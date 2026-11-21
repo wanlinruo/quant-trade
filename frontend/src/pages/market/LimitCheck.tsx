@@ -2,13 +2,14 @@ import type { LimitCheck as LC, LimitPair } from '../../api/market'
 import { usePalette } from '../../theme/context'
 import { dateTime } from '../../shell/time'
 import { Num } from '../../ui/Num'
+import { Missing } from '../../ui/Missing'
 
 const pair = (v: LimitPair | null) => (v ? `${v.up ?? '未知'} / ${v.down ?? '未知'}` : '无')
 
 /** 涨跌停价核对（Tushare stk_limit × QMT 合约详情，D-19 / #460），信息与旧页一致。 */
 export function LimitCheck({ check }: { check: LC | null }) {
   const p = usePalette()
-  if (!check) return <div style={{ color: p.muted }}>今日核对结果未发布</div>
+  if (!check) return <div data-region="limit-tiles" style={{ color: p.muted }}><Missing why="行情网关尚未发布今日涨停价核对" /> 今日核对结果未发布</div>
   const muted = { color: p.muted, fontSize: 12 }
   const split = check.missing_outside_roster !== null
   const tile = (k: string, v: number | null | undefined, color: string, sub?: string) => (
@@ -20,7 +21,7 @@ export function LimitCheck({ check }: { check: LC | null }) {
   return (
     <div style={{ fontSize: 13, lineHeight: 1.8 }}>
       {/* 原型：四个统计格在上，明细在下 */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 8, marginBottom: 8, lineHeight: 1.4 }}>
+      <div data-region="limit-tiles" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10, marginBottom: 8, lineHeight: 1.4 }}>
         {tile('已核对', check.checked, p.head, check.checked_at ? `核对于 ${dateTime(check.checked_at).slice(5, 16)}` : check.session)}
         {tile('价格不一致', check.mismatched, p.bad, '以 Tushare 直取为准')}
         {tile('QMT 未覆盖', check.missing_in_qmt, p.warn, '覆盖缺口，不是价格异常')}

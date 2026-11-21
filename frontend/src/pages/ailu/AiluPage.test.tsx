@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { EChartsOption } from '../../page/EChart'
 import { AiluPage } from './AiluPage'
@@ -6,8 +6,9 @@ import { research, shadow } from './fixtures'
 import type { ShadowBoard } from '../../api/ailu'
 
 const options: EChartsOption[] = []
+let onChartClick: ((p: unknown) => void) | undefined
 vi.mock('../../page/EChart', () => ({
-  EChart: ({ option }: { option: EChartsOption }) => { options.push(option); return <div data-testid="echart" /> },
+  EChart: ({ option, onClick }: { option: EChartsOption; onClick?: (p: unknown) => void }) => { options.push(option); if (onClick) onChartClick = onClick; return <div data-testid="echart" /> },
 }))
 
 function mockFetch(sh: unknown, rs: unknown = research()) {
@@ -22,7 +23,7 @@ afterEach(() => { vi.unstubAllGlobals() })
 test('ailu always shows the not-a-trading-signal notice', async () => {
   mockFetch(shadow({ state: 'unavailable', message: '影子榜单数据源未配置', snapshot: null, history: [] }))
   render(<AiluPage />)
-  expect(await screen.findByText('影子榜单数据源未配置')).toBeInTheDocument()
+  expect((await screen.findByTestId('hero-title')).textContent).toBe('影子榜单数据源未配置')
   expect(screen.getByText('不是交易信号，不进入实盘或模拟决策。')).toBeInTheDocument()
 })
 
@@ -47,7 +48,7 @@ test('ailu hero maps every view state', async () => {
 test('shadow table multiplies probabilities and shows 未出结果 for null outcomes', async () => {
   mockFetch(shadow())
   render(<AiluPage />)
-  const table = (await screen.findByText('今天模型看好谁？')).closest('section')!
+  const table = (await screen.findByText('今日榜单')).closest('section')!
   const row1 = within(table).getByText('样本1').closest('tr')!
   expect(within(row1).getByText('50.0%')).toBeInTheDocument()
   expect(within(row1).getByText('60.0%')).toBeInTheDocument()
@@ -70,16 +71,19 @@ test('precision chart keeps nulls and baseline shows 缺失', async () => {
 test('failed shadow shows error message and no table', async () => {
   mockFetch(shadow({ state: 'failed', message: '特征缺失：bars_daily 2026-11-16', snapshot: null }))
   render(<AiluPage />)
-  expect(await screen.findByText('特征缺失：bars_daily 2026-11-16')).toBeInTheDocument()
-  expect(screen.queryByText('今天模型看好谁？')).toBeNull()
+  expect((await screen.findByTestId('hero-title')).textContent).toBe('特征缺失：bars_daily 2026-11-16')
+  // 原型位置保留：今日榜单面板在，但没有表格
+  const panel = screen.getByText('今日榜单').closest('section')!
+  expect(panel.querySelector('table')).toBeNull()
 })
 
 test('clicking a history day loads that day and offers back to latest', async () => {
   const f = mockFetch(shadow())
   render(<AiluPage />)
-  await screen.findByText('今天模型看好谁？')
-  await userEvent.click(screen.getByRole('button', { name: '2026-11-13' }))
-  expect(f.mock.calls.some(([u]) => String(u).includes('day=2026-11-13'))).toBe(true)
+  await screen.findByText('今日榜单')
+  // 原型没有历史榜单列表：点“准不准”图上的某一天切换
+  onChartClick!({ name: '2026-11-13' })
+  await waitFor(() => expect(f.mock.calls.some(([u]) => String(u).includes('day=2026-11-13'))).toBe(true))
   expect(location.search).toContain('day=2026-11-13')
   expect(await screen.findByText(/正在查看 2026-11-13/)).toBeInTheDocument()
   await userEvent.click(screen.getByRole('button', { name: '回到最新' }))
@@ -89,8 +93,8 @@ test('clicking a history day loads that day and offers back to latest', async ()
 test('research tab shows monthly hits and receipts', async () => {
   mockFetch(shadow())
   render(<AiluPage />)
-  await screen.findByText('今天模型看好谁？')
-  await userEvent.click(screen.getByRole('tab', { name: '研究回测' }))
+  await screen.findByText('今日榜单')
+  await userEvent.click(screen.getByText('研究回测'))
   expect(await screen.findByText('月度稳定吗？')).toBeInTheDocument()
   expect(location.search).toContain('tab=research')
   const bars = options.flatMap((o) => (o.series as { name?: string; data?: unknown[] }[]) ?? []).find((x) => x.name === 'OBS')!

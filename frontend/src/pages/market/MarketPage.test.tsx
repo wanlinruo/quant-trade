@@ -1,5 +1,4 @@
 import { render, screen, within } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
 import type { EChartsOption } from '../../page/EChart'
 import { MarketPage } from './MarketPage'
 import { payload, snapshot } from './fixtures'
@@ -24,7 +23,7 @@ test('market hero shows counts, coverage and snapshot time', async () => {
   expect(title.textContent).toContain('跌停 3')
   expect(title.textContent).toContain('62.3%')
   const sub = screen.getByTestId('hero-subtitle').textContent!
-  expect(sub).toContain('有效 5,438 / 应有 5,441')
+  expect(sub).toContain('有效 5,438 / 5,441 只')
   expect(sub).toContain('10:42:00')
   expect(screen.getByRole('img', { name: '正常' })).toBeInTheDocument()
   expect(screen.getByText('上证指数')).toBeInTheDocument()
@@ -36,7 +35,7 @@ test('market page renders history without live snapshot', async () => {
   render(<MarketPage />)
   expect((await screen.findByTestId('hero-title')).textContent).toBe('无实时快照')
   expect(screen.getByRole('img', { name: '待运行' })).toBeInTheDocument()
-  expect(screen.getByText('近 60 日市场情绪怎样？')).toBeInTheDocument()
+  expect(screen.getByText('近 60 个交易日，短线情绪在升温还是降温？')).toBeInTheDocument()
   expect(options.length).toBeGreaterThan(0)
 })
 
@@ -55,33 +54,34 @@ test('coverage null shows unbound, never zeros', async () => {
   mockFetch(payload({ live: { available: true, stale: false, snapshot: s } }))
   const { unmount } = render(<MarketPage />)
   expect(await screen.findByText(/未绑定覆盖信息/)).toBeInTheDocument()
-  expect(screen.getByTestId('hero-subtitle').textContent).toContain('应有 未知')
+  expect(screen.getByTestId('hero-subtitle').textContent).toContain('应有未知')
   unmount()
   const s2 = snapshot()
   s2.coverage!.expected = null
   mockFetch(payload({ live: { available: true, stale: false, snapshot: s2 } }))
   render(<MarketPage />)
-  expect((await screen.findByTestId('hero-subtitle')).textContent).toContain('应有 未知')
+  expect((await screen.findByTestId('hero-subtitle')).textContent).toContain('应有未知')
   expect(screen.getByText('北交所')).toBeInTheDocument()
   expect(screen.getAllByText('未知').length).toBeGreaterThan(0) // 源时间缺失
 })
 
-test('intraday and distribution panels show 缺失 with reason', async () => {
+test('intraday keeps the prototype slot with reason and issue; distribution uses direct counts', async () => {
   mockFetch(payload())
   render(<MarketPage />)
-  await screen.findByText('上证分时')
-  expect(screen.getByText('涨跌幅分布')).toBeInTheDocument()
+  await screen.findByTestId('hero-title')
   vi.useRealTimers()
-  expect(screen.getAllByText('缺失').length).toBeGreaterThanOrEqual(3) // 两个面板 + 封板未知（涨）
-  const panel = screen.getByText('上证分时').closest('section')!
-  await userEvent.hover(within(panel).getByText('缺失'))
-  expect(await screen.findByText(/见 #675/)).toBeInTheDocument()
+  const panel = (await screen.findByText('大盘今天怎么走的？')).closest('section')!
+  const block = panel.querySelector('[data-missing="block"]') as HTMLElement
+  expect(block.textContent).toContain('缺失')
+  expect(within(block).getByText('#675 承接')).toBeInTheDocument()
+  expect(screen.getByText('今天多数股票在涨还是跌？')).toBeInTheDocument()
+  expect(screen.getByText(/上涨含涨停、下跌含跌停/)).toBeInTheDocument()
 })
 
 test('trend series keeps null days as gaps', async () => {
   mockFetch(payload())
   render(<MarketPage />)
-  await screen.findByText('近 60 日市场情绪怎样？')
+  await screen.findByText('近 60 个交易日，短线情绪在升温还是降温？')
   const slope = options.flatMap((o) => (o.series as { name?: string; data?: unknown[]; connectNulls?: boolean }[]) ?? [])
     .find((s) => s.name === 'HS300 MA20 五日斜率')!
   expect(slope.data).toEqual([['2026-11-13', 0.1], ['2026-11-14', null], ['2026-11-16', 0.2]])

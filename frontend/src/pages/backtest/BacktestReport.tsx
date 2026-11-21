@@ -1,12 +1,12 @@
 import { useMemo, useState } from 'react'
-import { Alert, Checkbox, Collapse, Segmented, Table } from 'antd'
+import { Alert, Checkbox, Collapse, Dropdown, Segmented, Table } from 'antd'
 import { backtestFileUrl, type BacktestDetail } from '../../api/research'
 import { EChart, type EChartsOption } from '../../page/EChart'
-import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { Value } from '../../page/Value'
 import { signedPct } from '../../page/format'
 import { usePalette } from '../../theme/context'
+import { MONO, Num } from '../../ui/Num'
 import { MonthlyHeatmap } from './MonthlyHeatmap'
 
 type Report = Extract<BacktestDetail, { report: true }>
@@ -18,6 +18,7 @@ const known = (v: number | null) => (v === null ? '未知' : v)
 export function BacktestReport({ d }: { d: Report }) {
   const p = usePalette()
   const s = d.summary
+  const m = d.metrics as Record<string, number | undefined>
   const last = d.series.at(-1)
   const entry = String(d.job?.config?.entry_fill ?? s.entry_fill ?? '')
   const [range, setRange] = useState<Range>('all')
@@ -74,18 +75,32 @@ export function BacktestReport({ d }: { d: Report }) {
         <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="这次回测有需要注意的地方"
           description={<ul style={{ margin: 0, paddingLeft: 18 }}>{d.warnings.map((w) => <li key={w}>{w}</li>)}</ul>} />
       )}
-      <Hero s={d.warnings.length ? 'warn' : 'ok'} statusText={d.warnings.length ? `${d.warnings.length} 条警告` : '已完成'}
-        title={`${s.strategy} · ${s.start} ~ ${s.end}`}
-        subtitle={`回测 ${d.name} · 入场口径 ${ENTRY[entry] ?? '未记录'} · 费用模型 ${s.cost_model || '未知'}`}
-        kpis={[
-          { k: '区间收益', v: <Value v={signedPct(s.cumulative_return)} why="报告没有累计收益" /> },
-          { k: '基准收益', v: <Value v={signedPct(d.metrics.benchmark_return)} why="报告没有基准收益" /> },
-          { k: '超额（期末）', v: <Value v={signedPct(last?.excess ?? null)} why="期末缺基准，无法计算超额" /> },
-          { k: '最大回撤', v: <Value v={signedPct(d.metrics.max_drawdown)} why="报告没有最大回撤" /> },
-          { k: '买 / 卖', v: `${known(s.buys)} / ${known(s.sells)}` },
-          { k: '被拒', v: known(s.rejects) },
-        ]} />
-      <Panel title="跑赢基准了吗？" info="上：累计收益相对首日（基准缺某日时该日断开，不连线）；下：回撤 = 净值 ÷ 此前最高 − 1，阴影为最深 5 段。两图共用横轴，可拖动下方滑条或滚轮缩放。"
+      {/* 原型：统计横幅（QuantConnect 做法），回测页不放结论条 */}
+      <section data-region="bt-banner" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', background: p.panel, border: `1px solid ${p.border}`, borderRadius: 4, marginBottom: 6 }}>
+        {[
+          { k: '年化收益', v: m.annualized_return, f: signedPct, c: (v: number) => v >= 0 ? p.up : p.down },
+          { k: '累计收益', v: m.total_return ?? s.cumulative_return, f: signedPct, c: (v: number) => v >= 0 ? p.up : p.down },
+          { k: '最大回撤', v: m.max_drawdown == null ? null : -Math.abs(m.max_drawdown), f: signedPct, c: () => p.down },
+          { k: 'Sharpe', v: m.sharpe, f: (v: number) => v.toFixed(2), c: () => p.head },
+          { k: '胜率', v: m.win_rate, f: (v: number) => `${(v * 100).toFixed(0)}%`, c: () => p.head },
+          { k: '交易笔数', v: m.n_trades, f: (v: number) => String(Math.round(v)), c: () => p.head },
+          { k: '手续费', v: m.fees, f: (v: number) => v.toLocaleString('zh-CN', { maximumFractionDigits: 0 }), c: () => p.head },
+        ].map((b, i) => (
+          <div key={b.k} data-testid="bt-banner-cell" style={{ padding: '10px 14px', borderLeft: i ? `1px solid ${p.border}` : undefined, minWidth: 0 }}>
+            <div style={{ color: p.muted, fontSize: 12 }}>{b.k}</div>
+            {b.v == null ? <Value v={null} why="报告没有该指标" /> : <Num size={20} weight={600} color={b.c(b.v)}>{b.f(b.v)}</Num>}
+          </div>))}
+      </section>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 14px', alignItems: 'center', fontSize: 12, color: p.muted, marginBottom: 10 }}>
+        <span>{s.strategy} · {s.start} ~ {s.end} · 回测 <span style={{ fontFamily: MONO }}>{d.name}</span></span>
+        <span>入场口径 {ENTRY[entry] ?? (entry || '未记录')}</span>
+        <span>费用模型 {s.cost_model || '未知'}</span>
+        <span>买 / 卖 {known(s.buys)} / {known(s.sells)} · 被拒 {known(s.rejects)}</span>
+        <span>基准 {signedPct(d.metrics.benchmark_return) ?? '—'} · 超额（期末）{signedPct(last?.excess ?? null) ?? '—'}</span>
+        {d.files.length > 0 && <Dropdown menu={{ items: d.files.map((f) => ({ key: f.name, label: <a href={backtestFileUrl(d.name, f.name)}>{f.name}</a> })) }}>
+          <a>报告文件（{d.files.length}）▾</a></Dropdown>}
+      </div>
+      <Panel title="策略跑赢基准了吗？" info="上：累计收益相对首日（基准缺某日时该日断开，不连线）；下：回撤 = 净值 ÷ 此前最高 − 1，阴影为最深 5 段。两图共用横轴，可拖动下方滑条或滚轮缩放。"
         extra={<div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
           <Checkbox checked={showBench} onChange={(e) => setShowBench(e.target.checked)}>显示基准</Checkbox>
           <Segmented size="small" value={range} onChange={(v) => setRange(v as Range)} options={[{ label: '1月', value: 'm1' }, { label: '3月', value: 'm3' }, { label: '1年', value: 'y1' }, { label: '全部', value: 'all' }]} />
@@ -100,8 +115,8 @@ export function BacktestReport({ d }: { d: Report }) {
             ]} />
         )}
       </Panel>
-      <div className="qs-grid-12">
-      <Panel title="每月表现如何？" info="来自 monthly_returns.csv。">
+      <div className="qs-grid-1-14">
+      <Panel title="哪些月份赚、哪些月份亏？" info="月度收益率，红为正、绿为负；来自 monthly_returns.csv。">
         {d.monthly.length === 0 ? <div style={{ color: p.muted }}>没有月度数据</div> : <MonthlyHeatmap months={d.monthly} />}
       </Panel>
       <Panel title="交易明细" extra={<span style={{ fontSize: 12, color: p.muted }}>共 {d.fills_total} 笔，显示最后 {d.fills.length} 笔</span>}>
@@ -124,11 +139,6 @@ export function BacktestReport({ d }: { d: Report }) {
         )}
       </Panel>
       </div>
-      <Panel title="报告文件">
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 12px', fontSize: 12 }}>
-          {d.files.map((f) => <a key={f.name} href={backtestFileUrl(d.name, f.name)}>{f.name}</a>)}
-        </div>
-      </Panel>
     </>
   )
 }

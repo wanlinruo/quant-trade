@@ -54,3 +54,6 @@ html[data-mode="dark"] ::-webkit-scrollbar-thumb { background: #2c3235; border-r
 /* 原型 3:2 两栏 */
 .qs-grid-32 { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 10px; align-items: start; }
 @media (max-width: 1100px) { .qs-grid-32 { grid-template-columns: minmax(0, 1fr); } }
+/* 原型回测：月度 1 : 交易明细 1.4 */
+.qs-grid-1-14 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 10px; align-items: start; }
+@media (max-width: 1100px) { .qs-grid-1-14 { grid-template-columns: minmax(0, 1fr); } }

@@ -2,6 +2,9 @@ import { Button, Result } from 'antd'
 import { fetchMarket, type MarketOverview, type MarketSnapshot } from '../../api/market'
 import { Freshness } from '../../page/Freshness'
 import { Hero, type Kpi } from '../../page/Hero'
+import { PageHead } from '../../page/PageHead'
+import { EChart, type EChartsOption } from '../../page/EChart'
+import { navigate } from '../../shell/router'
 import { Panel } from '../../page/Panel'
 import { usePolling } from '../../page/usePolling'
 import { Value } from '../../page/Value'
@@ -10,7 +13,7 @@ import { hms, parseLocal } from '../../shell/time'
 import type { Palette } from '../../theme/palette'
 import { usePalette } from '../../theme/context'
 import type { Status } from '../../theme/status'
-import { Missing } from '../../ui/Missing'
+import { Missing, MissingBlock } from '../../ui/Missing'
 import { Num } from '../../ui/Num'
 import { CoverageTable } from './CoverageTable'
 import { LimitCheck } from './LimitCheck'
@@ -33,73 +36,83 @@ function heroOf(d: MarketOverview, p: Palette) {
   const expected = snap.coverage?.expected ?? null
   return {
     s, statusText,
-    title: `涨停 ${snap.limit_up_count} · 跌停 ${snap.limit_down_count} · 上涨占比 ${pct(snap.market_advance_ratio)}`,
-    subtitle: `快照 ${snap.session} ${at ? hms(at) : '时间未知'} · 有效 ${int(snap.valid_stock_count)} / 应有 ${expected === null ? '未知' : int(expected)}`,
-    kpis: kpisOf(snap, p),
+    title: <>涨停 <span style={{ color: p.up }}>{snap.limit_up_count}</span> · 跌停 <span style={{ color: p.down }}>{snap.limit_down_count}</span> · 上涨 {pct(snap.market_advance_ratio)}</>,
+    subtitle: <>全市场快照 {snap.session} {at ? hms(at) : '时间未知'} · 有效 {int(snap.valid_stock_count)} / {expected === null ? '应有未知' : int(expected)} 只 ·
+      中位涨幅 <span style={{ color: upDown(p, snap.market_median_return_1d) }}>{signedPct(snap.market_median_return_1d)}</span> · 缺涨跌停价 {snap.limit_price_missing_count}（不计入涨跌停）
+      · 封板未知 涨 <Value v={snap.limit_up_unknown_count} why="旧生产者没有该口径（#647）" /> / 跌 <Value v={snap.limit_down_unknown_count} why="旧生产者没有该口径（#647）" /></>,
+    kpis: kpisOf(snap, d, p),
   }
 }
 
-function kpisOf(s: MarketSnapshot, p: Palette): Kpi[] {
+function kpisOf(s: MarketSnapshot, d: MarketOverview, p: Palette): Kpi[] {
+  const sh = s.indices.find((x) => x.name.includes('上证')) ?? s.indices[0]
+  // 较昨：取近 60 日情绪序列中快照日之前最近一个交易日的成交额（纯派生）
+  const prev = (d.regime ?? []).filter((x) => x.dt < s.session && x.market_total_money != null).at(-1)
   return [
-    { k: '触板 / 炸板', v: <Num>{s.touched_limit_up_count} / {s.broken_board_count}</Num> },
-    { k: '炸板率', v: <Num>{pct(s.broken_board_rate)}</Num> },
-    { k: '中位涨幅', v: <Num color={upDown(p, s.market_median_return_1d)}>{signedPct(s.market_median_return_1d)}</Num> },
-    { k: '成交额', v: <Num>{yi(s.market_total_money)}</Num> },
-    { k: '缺涨跌停价', v: <Num>{s.limit_price_missing_count}</Num>, sub: '不计入涨跌停统计' },
-    { k: '封板未知 涨 / 跌', v: <span><Value v={s.limit_up_unknown_count} why="旧生产者没有该口径（#647）" /> / <Value v={s.limit_down_unknown_count} why="旧生产者没有该口径（#647）" /></span> },
+    { k: sh?.name ?? '上证指数', v: sh ? sh.price.toFixed(2) : <Missing why="行情网关未发布指数快照" />, sub: sh ? <span style={{ color: upDown(p, sh.change_pct) }}>{signedPct(sh.change_pct)}</span> : undefined },
+    { k: '两市成交', v: yi(s.market_total_money), sub: prev?.market_total_money ? `较昨 ${signedPct(s.market_total_money / prev.market_total_money - 1)}` : undefined },
+    { k: '炸板率', v: pct(s.broken_board_rate), sub: `炸 ${s.broken_board_count} / 触板 ${s.touched_limit_up_count}` },
+    { k: '连板高度', v: <Missing why="市场快照与情绪序列未携带连板高度（#709）；见打板看板" />, onClick: () => navigate('board') },
   ]
 }
 
-function Indices({ snap }: { snap: MarketSnapshot | null }) {
+/** 原型“今天多数股票在涨还是跌？”：用快照直取的五个计数画柱（上涨含涨停、下跌含跌停，不相减）。 */
+function Distribution({ snap }: { snap: MarketSnapshot }) {
   const p = usePalette()
-  if (!snap || snap.indices.length === 0) return <div style={{ color: p.muted, marginBottom: 12 }}>行情网关尚未发布指数快照。</div>
-  return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 8, marginBottom: 12 }}>
-      {snap.indices.map((x) => (
-        <div key={x.symbol} style={{ background: p.panel, border: `1px solid ${p.border}`, borderRadius: 4, padding: '8px 10px' }}>
-          <div style={{ fontSize: 12, color: p.muted }}>{x.name}</div>
-          <Num size={16} color={p.head}>{x.price.toFixed(2)}</Num>{' '}
-          <Num color={upDown(p, x.change_pct)}>{signedPct(x.change_pct)}</Num>
-        </div>
-      ))}
-    </div>
-  )
+  const bars = [
+    { k: '跌停', v: snap.limit_down_count, c: p.down }, { k: '下跌', v: snap.decline_count, c: p.down },
+    { k: '平盘', v: snap.flat_count, c: p.idle }, { k: '上涨', v: snap.advance_count, c: p.up }, { k: '涨停', v: snap.limit_up_count, c: p.up },
+  ]
+  const option: EChartsOption = {
+    grid: { left: 44, right: 8, top: 18, bottom: 24 }, tooltip: { trigger: 'axis' },
+    xAxis: { type: 'category', data: bars.map((x) => x.k) }, yAxis: { type: 'value' },
+    series: [{ type: 'bar', barWidth: '55%', label: { show: true, position: 'top', color: p.muted, fontSize: 11 },
+      data: bars.map((x) => ({ value: x.v, itemStyle: { color: x.c, opacity: x.k === '涨停' || x.k === '跌停' ? 1 : 0.7 } })) }],
+  }
+  return <><EChart option={option} height={260} onClick={(raw) => { if ((raw as { name?: string }).name === '涨停') navigate('board') }} />
+    <div style={{ fontSize: 11, color: p.muted }}>上涨含涨停、下跌含跌停；涨跌幅分档直方图尚未接入（#675）。</div></>
 }
 
 export function MarketPage() {
   const p = usePalette()
   const poll = usePolling(fetchMarket, { intervalMs: 5000, minIntervalMs: 15000 })
   const fresh = <Freshness at={poll.fetchedAt} paused={poll.paused} onTogglePause={() => poll.setPaused(!poll.paused)} onRefresh={poll.refresh} error={poll.error} />
-  const head = <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>{fresh}</div>
   const d = poll.data
   if (!d) {
-    return <>{head}{poll.error ? <Hero s="bad" title="市场接口无法访问" subtitle={poll.error} /> : <Hero s="running" title="加载中" />}</>
+    return <><PageHead>{fresh}</PageHead>{poll.error ? <Hero s="bad" title="市场接口无法访问" subtitle={poll.error} /> : <Hero s="running" title="加载中" />}</>
   }
   if (!d.enabled) {
     return <Result status="info" title="行情控制台未启用" subTitle="当前部署没有接入行情服务。" extra={<Button href="/market">打开现有页面 →</Button>} />
   }
   const h = heroOf(d, p)
   const snap = d.live?.snapshot ?? null
+  const others = (snap?.indices ?? []).filter((x) => !x.name.includes('上证'))
   return (
     <>
-      {head}
+      <PageHead>{fresh}</PageHead>
       <Hero {...h} />
-      <Indices snap={snap} />
-      <Panel title="近 60 日市场情绪怎样？" info="数据来自 market_regime_daily：收盘后由直取日线纯派生；缺值的日子图上断开，不连线。">
-        {d.regime === null
-          ? <Missing why="历史数据读取失败" />
-          : d.regime.length === 0 ? <div style={{ color: p.muted }}>暂无历史数据</div> : <TrendChart rows={d.regime} />}
-      </Panel>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: 12 }}>
-        <Panel title="上证分时"><Missing why={d.missing.index_intraday} /></Panel>
-        <Panel title="涨跌幅分布"><Missing why={d.missing.return_distribution} /></Panel>
+      <div className="qs-grid-32">
+        <Panel title="大盘今天怎么走的？" info="上证指数 1 分钟分时，昨收为基线：上方红、下方绿；下方为成交量。分时尚未采集时不从当前价生成曲线。"
+          extra={others.length ? <span style={{ display: 'inline-flex', gap: 10, fontSize: 12 }}>{others.map((x) => <span key={x.name}><span style={{ color: p.muted }}>{x.name}</span> <Num size={12}>{x.price.toFixed(2)}</Num> <Num size={12} color={upDown(p, x.change_pct)}>{signedPct(x.change_pct)}</Num></span>)}</span> : undefined}>
+          <MissingBlock why={d.missing.index_intraday ?? '上证 1 分钟分时尚未采集'} issue={675} height={260} />
+        </Panel>
+        <Panel title="今天多数股票在涨还是跌？" info="全市场有效股票的涨跌计数；涨停 / 跌停按 stk_limit 直取价判定，缺直取价的不计入并单列。">
+          {snap ? <Distribution snap={snap} /> : <MissingBlock why="没有实时快照" height={260} />}
+        </Panel>
       </div>
-      <Panel title="各市场行情覆盖全了吗？" info="应有数来自绑定的股票池（stock_basic）；没有绑定时不推算。待核验 = 无效 + 其他交易日 + 停牌。">
-        <CoverageTable coverage={snap?.coverage ?? null} hasSnapshot={!!snap} />
+      <Panel title="近 60 个交易日，短线情绪在升温还是降温？" info="数据来自 market_regime_daily：收盘后由直取日线纯派生；缺值的日子图上断开，不连线。">
+        {d.regime === null
+          ? <MissingBlock why="历史数据读取失败" height={360} />
+          : d.regime.length === 0 ? <MissingBlock why="暂无历史数据" height={360} /> : <TrendChart rows={d.regime} />}
       </Panel>
-      <Panel title="涨停价核对" info="Tushare stk_limit 与 QMT 合约详情逐只核对，由行情网关发布（D-19）。">
-        <LimitCheck check={d.limit_check} />
-      </Panel>
+      <div className="qs-grid-32">
+        <Panel title="这份快照覆盖全了吗？" flush info="按市场列出应有 / 有效 / 缺失 / 无效与源时间范围。没有绑定股票池时“应有”记未知，不从返回结果反推。">
+          <CoverageTable coverage={snap?.coverage ?? null} hasSnapshot={!!snap} />
+        </Panel>
+        <Panel title="涨停价核对通过了吗？" info="盘前 Tushare stk_limit 直取涨停价与 QMT 合约详情逐只核对，由行情网关发布（D-19）。">
+          <LimitCheck check={d.limit_check} />
+        </Panel>
+      </div>
     </>
   )
 }

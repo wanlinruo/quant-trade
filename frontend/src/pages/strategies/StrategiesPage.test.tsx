@@ -30,7 +30,7 @@ test('strategy table shows stage steps and latest backtest from the shared row',
   expect(row.textContent).toContain('-20.00%')
   expect(row.textContent).toContain((fx.strategies() as StrategyList).strategies[0].version_id.slice(0, 8))
   const draft = screen.getByText('草稿策略').closest('tr') as HTMLElement
-  expect(within(draft).getByText('无回测')).toBeInTheDocument()
+  expect(within(draft).getAllByText('—').length).toBeGreaterThan(0)  // 无回测：收益、回撤显示 —
   expect(within(draft).getByText('草稿').getAttribute('aria-current')).toBe('step')
   expect(screen.getByTestId('hero-title').textContent).toContain('2 个策略')
 })
@@ -41,13 +41,14 @@ test('in-use strategy is read-only and offers save-as', async () => {
   render(<StrategiesPage />)
   const src = await screen.findByLabelText('策略源码')
   expect((src as HTMLTextAreaElement).readOnly).toBe(true)
-  expect(screen.getByText(/该版本正被模拟账户 模拟一号使用，只读/)).toBeInTheDocument()
+  expect(screen.getByText(/模拟账户 模拟一号使用中 · .* 只读/)).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: '保 存' })).toBeNull()
   expect(screen.queryByRole('button', { name: '保存' })).toBeNull()
-  expect(screen.getByRole('button', { name: '另存为新策略' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '保存为新版本' })).toBeInTheDocument()
   expect(screen.getAllByText('window').length).toBeGreaterThan(0)
   expect(screen.getByText(/回测 → 模拟 → 影子盘 推进/)).toBeInTheDocument()
-  expect(screen.getByText('已完成')).toBeInTheDocument()
+  await userEvent.click(screen.getByRole('tab', { name: '回测记录' }))
+  expect(await screen.findByText('已完成')).toBeInTheDocument()
 })
 
 test('saving asks for confirmation mentioning 不影响实盘 and surfaces 409 detail', async () => {
@@ -79,7 +80,7 @@ test('new backtest dialog builds params from spec and posts', async () => {
     return fx.strategies()
   })
   render(<StrategiesPage />)
-  await userEvent.click(await screen.findByRole('button', { name: '新建回测' }))
+  await userEvent.click(await screen.findByRole('button', { name: '用此版本回测' }))
   const dlg = await screen.findByRole('dialog')
   await userEvent.type(within(dlg).getByLabelText('开始日期'), '2024-01-02')
   await userEvent.type(within(dlg).getByLabelText('结束日期'), '2024-06-28')

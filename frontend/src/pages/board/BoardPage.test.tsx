@@ -19,7 +19,8 @@ test('board hero shows counts and provisional tag in live mode', async () => {
   vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(2026, 10, 13, 9, 31, 40))
   mockFetch(board())
   render(<BoardPage />)
-  const title = await screen.findByTestId('hero-title')
+  await screen.findByText(/涨停 2 · 跌停 1/)
+  const title = screen.getByTestId('hero-title')
   expect(title.textContent).toContain('涨停 2 · 跌停 1')
   expect(title.textContent).toContain('最高 2 板')
   expect(title.textContent).toContain('封板率 100.0%')
@@ -70,8 +71,9 @@ test('sentiment null promotions show 未知', async () => {
   d.sentiment!.promote_3_up = [null, null]
   mockFetch(d)
   render(<BoardPage />)
-  await screen.findByTestId('hero-title')
-  expect(screen.getByTestId('promote-3_up').textContent).toBe('未知')
+  await screen.findByTestId('promote-1_2')
+  // 原型 Hero 只放 1→2、2→3；3→4+ 在副行
+  expect(screen.getByTestId('hero-subtitle').textContent).toContain('晋级 3→4+ 未知')
   expect(screen.getByTestId('promote-1_2').textContent).toBe('1 / 1')
 })
 

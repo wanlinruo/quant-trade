@@ -1,4 +1,4 @@
-import { Alert, Tabs } from 'antd'
+import { Alert, Segmented } from 'antd'
 import { setSearch, useSearch } from '../../shell/router'
 import { ResearchView } from './ResearchView'
 import { ShadowView } from './ShadowView'
@@ -15,12 +15,12 @@ export function AiluPage() {
   const pick = (d: string | null) => setSearch({ day: d })
   return (
     <>
-      <Alert type="info" showIcon title={NOTICE} style={{ marginBottom: 8 }} />
-      <Tabs activeKey={tab} onChange={(k) => setSearch({ tab: k === 'shadow' ? null : k, day: null })}
-        items={[
-          { key: 'shadow', label: '影子榜单', children: tab === 'shadow' ? <ShadowView key={day ?? 'latest'} day={day} onPickDay={pick} /> : null },
-          { key: 'research', label: '研究回测', children: tab === 'research' ? <ResearchView day={day} onPickDay={pick} /> : null },
-        ]} />
+      <div data-region="ailu-notice"><Alert type="info" showIcon banner title={NOTICE} style={{ marginBottom: 10 }} /></div>
+      <div data-region="ailu-tab" style={{ marginBottom: 10 }}>
+        <Segmented value={tab} onChange={(k) => setSearch({ tab: k === 'shadow' ? null : String(k), day: null })}
+          options={[{ label: '今日影子榜单', value: 'shadow' }, { label: '研究回测', value: 'research' }]} />
+      </div>
+      {tab === 'shadow' ? <ShadowView key={day ?? 'latest'} day={day} onPickDay={pick} /> : <ResearchView day={day} onPickDay={pick} />}
     </>
   )
 }
