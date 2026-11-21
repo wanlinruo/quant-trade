@@ -83,3 +83,18 @@ for (const [name, base] of Object.entries(BASELINE)) {
     expect(problems, `${name} 与原型结构差异`).toEqual([])
   })
 }
+
+for (const width of [390, 1280]) {
+  test(`all prototype pages have no horizontal overflow at ${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 })
+    const bad: string[] = []
+    for (const [name, base] of Object.entries(BASELINE)) {
+      await page.goto(base.path)
+      await page.waitForSelector('section.qs-panel')
+      await page.waitForTimeout(300)
+      const [sw, cw] = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth])
+      if (sw > cw) bad.push(`${name}: ${sw} > ${cw}`)
+    }
+    expect(bad).toEqual([])
+  })
+}

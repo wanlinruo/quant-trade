@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Descriptions, Table, Tabs } from 'antd'
 import { fetchTable, type DependencyInfo as Dependency, type Dim, type Health, type TableDetail as Detail } from '../../api/data'
-import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { goTo, setSearch } from '../../shell/router'
 import { usePalette } from '../../theme/context'
@@ -12,6 +11,7 @@ import { DIMENSION_LABEL, domainLabel, sourceText } from './labels'
 import { dateTime } from '../../shell/time'
 import { HEALTH_LABEL, HEALTH_STATUS } from './healthStatus'
 import { TableSample } from './TableSample'
+import { Dots } from './TablesPage'
 
 const TABS = ['overview', 'fields', 'quality', 'lineage', 'sample'] as const
 type TabKey = (typeof TABS)[number]
@@ -85,9 +85,9 @@ export function TableDetail({ id, tab }: { id: string; tab: string | null }) {
   const content: Record<TabKey, React.ReactNode> = { overview, fields, quality, lineage, sample: <TableSample id={ds.id} /> }
   return (
     <>
-      <Hero s={HEALTH_STATUS[d.row.status]} statusText={HEALTH_LABEL[d.row.status]} title={`${ds.name} · ${ds.id}`} subtitle={`${domainLabel(ds.domain)} · ${ds.layer} · ${ds.status}`} />
-      <Panel title="这张表怎样？">
-        <Tabs activeKey={active} onChange={(k) => setSearch({ tab: k === 'overview' ? null : k })}
+      <Panel title={<span><span style={{ fontFamily: MONO }}>{ds.id}</span> <span style={{ color: p.muted, fontWeight: 400, fontSize: 12 }}>{ds.name} · {domainLabel(ds.domain)} · {ds.layer} · {ds.status}</span></span>}
+        extra={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>{health(d.row.status)}<Dots dims={d.dimensions as unknown as Record<string, Health>} /></span>}>
+        <Tabs size="small" activeKey={active} onChange={(k) => setSearch({ tab: k === 'overview' ? null : k })}
           items={[['overview', '概览'], ['fields', '字段'], ['quality', '质量'], ['lineage', '血缘'], ['sample', '样本']].map(([k, label]) => ({
             key: k, label, children: active === k ? content[k as TabKey] : null,
           }))} />

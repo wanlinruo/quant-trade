@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { Descriptions, Result, Select, Table } from 'antd'
+import { Collapse, Descriptions, Result, Select, Table } from 'antd'
 import { fetchCatalog, fetchMetric, type CatalogList, type MetricRow } from '../../api/data'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Hero } from '../../page/Hero'
@@ -10,6 +10,7 @@ import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { KIND_LABEL as KIND, METRIC_STATUS, METRIC_STATUS_ORDER, lineageText } from './labels'
 import { MONO } from '../../ui/Num'
+import { MissingBlock } from '../../ui/Missing'
 
 
 function MetricDetail({ id }: { id: string }) {
@@ -29,36 +30,33 @@ function MetricDetail({ id }: { id: string }) {
   if (!d || !d.enabled) return <Panel title="指标详情"><div style={{ color: p.muted }}>加载中</div></Panel>
   const r = d.row
   const join = (v: string[]) => (v.length ? v.join('、') : '—')
+  // 原型：一个详情面板内依次是口径、近 30 次违规走势、人工与第三方证据；最近检查明细折叠
   return (
-    <>
-      <Panel title={`指标「${r.id}」的口径`} info="来源：直取 = 数据源接口原值；纯派生 = 直取列的确定性算术（数据铁律）。">
-        <Descriptions size="small" bordered column={1} items={[
-          { key: 'm', label: '含义', children: r.meaning ?? '含义待查' }, { key: 'k', label: '来源', children: `${KIND[r.kind] ?? r.kind} · ${lineageText(r)}` },
-          { key: 'v', label: '有效性', children: r.validity }, { key: 's', label: '状态', children: `${METRIC_STATUS[r.status].label}${r.issues.length ? ` · ${r.issues.join('；')}` : ''}` },
-          { key: 'f', label: '公式', children: d.formula ? <span style={{ fontFamily: MONO }}>{d.formula}</span> : '—' },
-          { key: 'pa', label: '参数', children: Object.keys(d.params).length ? Object.entries(d.params).map(([k, v]) => `${k}=${String(v)}`).join(', ') : '—' },
-          { key: 'u', label: '上游', children: join(d.upstream) }, { key: 'r', label: '根数据源', children: join(r.roots) },
-          { key: 'd', label: '下游', children: join(d.downstream) }, { key: 'e', label: '外部消费者', children: join(d.ext_consumers) },
+    <Panel title={<span><span style={{ fontFamily: MONO }}>{r.id}</span> <span style={{ color: p.muted, fontWeight: 400, fontSize: 12 }}>{r.meaning ?? '含义待查'}</span></span>}
+      info="来源：直取 = 数据源接口原值；纯派生 = 直取列的确定性算术（数据铁律）。"
+      extra={<span style={{ color: METRIC_STATUS[r.status].pill === 'bad' ? p.bad : METRIC_STATUS[r.status].pill === 'warn' ? p.warn : METRIC_STATUS[r.status].pill === 'ok' ? p.ok : p.muted, fontSize: 12 }}>
+        {METRIC_STATUS[r.status].pill === 'warn' || METRIC_STATUS[r.status].pill === 'bad' ? '▲ ' : ''}{METRIC_STATUS[r.status].label}{r.issues.length ? `：${r.issues[0]}` : ''}</span>}>
+      <Descriptions size="small" bordered column={1} items={[
+        { key: 'k', label: '类别 / 来源', children: `${KIND[r.kind] ?? r.kind} · ${lineageText(r)}` },
+        { key: 'v', label: '有效性', children: r.validity },
+        { key: 'f', label: '公式', children: d.formula ? <span style={{ fontFamily: MONO }}>{d.formula}</span> : '—' },
+        { key: 'pa', label: '参数', children: Object.keys(d.params).length ? Object.entries(d.params).map(([k, v]) => `${k}=${String(v)}`).join(', ') : '—' },
+        { key: 'u', label: '上游 / 根数据源', children: `${join(d.upstream)} · ${join(r.roots)}` },
+        { key: 'd', label: '下游 / 外部消费者', children: `${join(d.downstream)} · ${join(d.ext_consumers)}` },
+      ]} />
+      <div style={{ margin: '12px 0 4px', color: p.head, fontWeight: 600 }}>近期违规数</div>
+      {option ? <EChart option={option} height={150} /> : <MissingBlock why="这个指标还没有检查历史" height={150} />}
+      <div style={{ margin: '12px 0 4px', color: p.head, fontWeight: 600 }}>人工与第三方证据</div>
+      <Table size="small" pagination={false} rowKey={(_, i) => String(i)} dataSource={d.evidence} scroll={{ x: 'max-content' }} locale={{ emptyText: '暂无人工抽样记录' }}
+        columns={[
+          { title: '日期', dataIndex: 'dt' }, { title: '标的', dataIndex: 'symbol' }, { title: '本系统值', dataIndex: 'our_value' },
+          { title: '参考值', dataIndex: 'reference_value' }, { title: '参考来源', dataIndex: 'reference_source' }, { title: '核验人', dataIndex: 'checked_by' },
+          { title: '结论', dataIndex: 'verdict' }, { title: '时间', dataIndex: 'checked_at', render: (v: string | null) => dateTime(v) }, { title: '备注', dataIndex: 'note' },
         ]} />
-      </Panel>
-      <Panel title="最近检查">
-        {d.checks.length === 0 ? <div style={{ color: p.muted }}>没有检查结果</div> : (
-          <Table size="small" pagination={false} rowKey={(_, i) => String(i)} dataSource={d.checks} scroll={{ x: 'max-content' }}
-            columns={['check_id', 'checked_at', 'passed', 'severity', 'known_issue', 'violations', 'checked_rows', 'detail'].map((k) => ({ title: k, dataIndex: k, render: (v: unknown) => (k === 'checked_at' ? dateTime(v as string | null) : String(v ?? '')) }))} />
-        )}
-        {option && <><div style={{ fontSize: 12, color: p.muted, margin: '8px 0 0' }}>违规数历史</div><EChart option={option} height={140} /></>}
-      </Panel>
-      <Panel title="人工抽样验真" info="维护者用同花顺等外部来源抽样核对的记录（metric_evidence）。">
-        {d.evidence.length === 0 ? <div style={{ color: p.muted }}>暂无人工抽样记录</div> : (
-          <Table size="small" pagination={false} rowKey={(_, i) => String(i)} dataSource={d.evidence} scroll={{ x: 'max-content' }}
-            columns={[
-              { title: '标的', dataIndex: 'symbol' }, { title: '日期', dataIndex: 'dt' }, { title: '本系统值', dataIndex: 'our_value' },
-              { title: '参考值', dataIndex: 'reference_value' }, { title: '参考来源', dataIndex: 'reference_source' }, { title: '结论', dataIndex: 'verdict' },
-              { title: '核验人', dataIndex: 'checked_by' }, { title: '时间', dataIndex: 'checked_at', render: (v: string | null) => dateTime(v) }, { title: '备注', dataIndex: 'note' },
-            ]} />
-        )}
-      </Panel>
-    </>
+      {d.checks.length > 0 && <Collapse size="small" style={{ marginTop: 10 }} items={[{ key: 'c', label: `最近检查明细（${d.checks.length}）`, children:
+        <Table size="small" pagination={false} rowKey={(_, i) => String(i)} dataSource={d.checks} scroll={{ x: 'max-content' }}
+          columns={['check_id', 'checked_at', 'passed', 'severity', 'known_issue', 'violations', 'checked_rows', 'detail'].map((k) => ({ title: k, dataIndex: k, render: (v: unknown) => (k === 'checked_at' ? dateTime(v as string | null) : String(v ?? '')) }))} /> }]} />}
+    </Panel>
   )
 }
 
@@ -85,7 +83,7 @@ export function CatalogPage() {
           { k: '已覆盖 / 待验证', v: `${s.covered} / ${s.pending}`, color: s.pending ? p.warn : p.ok },
         ]} />
       <div className="qs-master-detail">
-      <Panel title="有哪些指标？" extra={
+      <Panel title="指标" flush extra={
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxWidth: '100%', minWidth: 0 }}>
           <Select size="small" allowClear showSearch placeholder="按表" style={{ width: 180, maxWidth: '100%' }} value={f.dataset ?? undefined} onChange={(v) => setSearch({ dataset: v ?? null })} options={d.datasets.map((x) => ({ value: x, label: x }))} />
           <Select size="small" allowClear placeholder="按来源" style={{ width: 120, maxWidth: '100%' }} value={f.kind ?? undefined} onChange={(v) => setSearch({ kind: v ?? null })} options={d.kinds.map((x) => ({ value: x, label: KIND[x] ?? x }))} />

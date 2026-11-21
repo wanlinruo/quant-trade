@@ -143,5 +143,5 @@ export const BASELINE: Record<string, PageBaseline> = {
 
 /** 尚在整改的页面：结构测试预期失败（test.fail）。改好一页即移出；生产发布前必须清空。 */
 export const PENDING = new Set<string>([
-    'dataov', 'tables', 'catalog', 'quality',
+    
 ])

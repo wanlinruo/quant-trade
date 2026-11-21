@@ -85,7 +85,7 @@ for (const width of [390, 1280, 1600]) {
     await expect(page.getByText(/只读抽样，不代表全表/)).toBeVisible()
     await noOverflow(page)
     await page.goto('/app/catalog?id=tushare_daily.dt')
-    await expect(page.getByText('人工抽样验真')).toBeVisible()
+    await expect(page.getByText('人工与第三方证据')).toBeVisible()
     await noOverflow(page)
     await page.goto('/app/quality?rule=c.rule')
     await expect(page.getByRole('link', { name: '下载违规样本' })).toBeVisible()

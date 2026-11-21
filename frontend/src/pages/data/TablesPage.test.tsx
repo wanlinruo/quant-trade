@@ -34,8 +34,9 @@ test('tables list filters by domain and shows coverage pending', async () => {
   const first = (await screen.findByText(all[0].name)).closest('tr')!
   expect(first.textContent).toContain('统计中')
   const second = screen.getByText(all[1].name).closest('tr')!
-  expect(second.textContent).toContain('12,345 行')
-  expect(second.textContent).toContain('2020-01-02 ~ 2026-11-17')
+  expect(second.textContent).toContain('12,345')
+  expect(second.textContent).toContain('2020-01-02 ~ · 10 标的')
+  expect(second.textContent).toContain('2026-11-17')  // 最近更新 = 数据最末日期
   const dom = domainLabel(all[0].domain)
   history.replaceState(null, '', `/app/tables?domain=${encodeURIComponent(dom)}`)
   dispatchEvent(new PopStateEvent('popstate'))
@@ -47,8 +48,9 @@ test('detail tabs render overview fields quality lineage', async () => {
   history.replaceState(null, '', `/app/tables?id=${ID}`)
   render(<TablesPage />)
   const t = dfx.table()
-  expect(await screen.findByText(t.row.grain)).toBeInTheDocument()
-  await userEvent.click(screen.getByRole('tab', { name: '字段' }))
+  expect((await screen.findAllByText(t.row.grain)).length).toBeGreaterThan(0)
+  // 粒度先出现在列表里；详情异步加载，显式等待详情的页签
+  await userEvent.click(await screen.findByRole('tab', { name: '字段' }))
   expect(screen.getByText(t.fields[0].name)).toBeInTheDocument()
   await userEvent.click(screen.getByRole('tab', { name: '质量' }))
   expect(screen.getAllByText(t.reasons[0].message).length).toBeGreaterThan(0)
@@ -60,9 +62,9 @@ test('detail tabs render overview fields quality lineage', async () => {
 test('sample loads lazily and shows null literally', async () => {
   history.replaceState(null, '', `/app/tables?id=${ID}`)
   render(<TablesPage />)
-  await screen.findByText(dfx.table().row.grain)
+  const sampleTab = await screen.findByRole('tab', { name: '样本' })
   expect(urls.some((u) => u.endsWith('/sample'))).toBe(false)
-  await userEvent.click(screen.getByRole('tab', { name: '样本' }))
+  await userEvent.click(sampleTab)
   const nul = await screen.findByText('null')
   expect(nul.closest('tr')!.textContent).toContain('000001.SZ')
   expect(screen.getByText(/只读抽样，不代表全表/)).toBeInTheDocument()

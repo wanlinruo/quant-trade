@@ -90,9 +90,10 @@ test('clicking a dataset node in the graph opens table detail', async () => {
 
 test('domain summary lists counts', async () => {
   render(<DataOverviewPage />)
-  const panel = (await screen.findByText('各数据域怎样？')).closest('section')!
+  const panel = (await screen.findByText('按数据域')).closest('section')!
   const d = dfx.overview().domains[0]
-  expect(within(panel).getByText(domainLabel(d.domain))).toBeInTheDocument()
+  const row = within(panel).getByText(domainLabel(d.domain)).closest('tr')!
+  expect(row.textContent).toContain(`数据源 ${d.sources}`)
 })
 
 test('assets disabled shows message', async () => {

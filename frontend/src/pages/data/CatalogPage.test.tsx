@@ -24,7 +24,7 @@ test('catalog filters write url and detail shows evidence table', async () => {
   render(<CatalogPage />)
   expect((await screen.findByTestId('hero-title')).textContent).toContain(`${dfx.catalog().summary.total} 个指标`)
   await waitFor(() => expect(urls.some((u) => u === '/api/app/data/catalog?kind=derived')).toBe(true))
-  const ev = (await screen.findByText('人工抽样验真')).closest('section')!
+  const ev = (await screen.findByText('人工与第三方证据')).closest('section')!
   const row = within(ev).getByText('600000.SH').closest('tr')!
   expect(row.textContent).toContain('同花顺')
   expect(row.textContent).toContain('一致')
