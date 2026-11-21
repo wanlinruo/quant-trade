@@ -106,14 +106,14 @@ export function BacktestReport({ d }: { d: Report }) {
           <Segmented size="small" value={range} onChange={(v) => setRange(v as Range)} options={[{ label: '1月', value: 'm1' }, { label: '3月', value: 'm3' }, { label: '1年', value: 'y1' }, { label: '全部', value: 'all' }]} />
         </div>}>
         <EChart option={chart} height={420} />
-        {d.episodes.length === 0 ? <div style={{ color: p.muted }}>没有回撤</div> : (
+        {d.episodes.length > 0 && <Collapse size="small" ghost defaultActiveKey={['dd']} items={[{ key: 'dd', label: `最深 ${d.episodes.length} 段回撤`, children: (
           <Table size="small" pagination={false} rowKey="peak_date" dataSource={d.episodes} scroll={{ x: 'max-content' }}
             columns={[
               { title: '前高', dataIndex: 'peak_date' }, { title: '谷底', dataIndex: 'trough_date' },
               { title: '收复', dataIndex: 'recovery_date', render: (v: string | null) => v ?? <span style={{ color: p.warn }}>未收复</span> },
               { title: '深度', dataIndex: 'depth', render: (v: number) => <span style={{ color: p.down }}>{signedPct(v)}</span> },
             ]} />
-        )}
+        ) }]} />}
       </Panel>
       <div className="qs-grid-1-14">
       <Panel title="哪些月份赚、哪些月份亏？" info="月度收益率，红为正、绿为负；来自 monthly_returns.csv。">

@@ -20,14 +20,16 @@ export function HeightLadder({ data, onPick, highlight = null, hideBroken = fals
   ].filter((c) => c.items.length)
   if (!cols.length) return <div style={{ color: p.muted }}>当日没有涨停或触板记录</div>
   return (
-    <div data-testid="height-ladder" style={{ display: 'grid', gridAutoFlow: 'column', gridAutoColumns: 'minmax(150px, 1fr)', gap: 8, overflowX: 'auto', paddingBottom: 4 }}>
+    // 原型：各高度窄列、首板宽列（列内三栏）、炸板 / 触板 / 冲板一列
+    <div data-testid="height-ladder" style={{ display: 'grid', gap: 8, overflowX: 'auto', paddingBottom: 4,
+      gridTemplateColumns: cols.map((c) => c.key === 'h1' ? 'minmax(420px, 3.6fr)' : c.key === 'other' ? 'minmax(160px, 1.2fr)' : 'minmax(150px, 1fr)').join(' ') }}>
       {cols.map((c) => (
         <section key={c.key} data-col={c.key} style={{ minWidth: 0 }}>
           <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', padding: '2px 2px 6px', borderBottom: `2px solid ${c.key === 'other' ? p.border : p.up}`, marginBottom: 6 }}>
             <b style={{ color: c.key === 'other' ? p.muted : p.up }}>{c.title}</b>
             <span style={{ fontSize: 11, color: p.muted }}>{c.key === 'other' ? '' : '封 '}<Num size={11} color={p.muted}>{c.items.length}</Num></span>
           </header>
-          <div style={{ display: 'grid', gap: 4, maxHeight: 520, overflowY: 'auto' }}>
+          <div style={{ display: 'grid', gap: 4, maxHeight: 360, overflowY: 'auto', gridTemplateColumns: c.key === 'h1' ? 'repeat(3, minmax(0, 1fr))' : '1fr' }}>
             {c.items.map((card) => <BoardCard key={card.symbol} card={card} mode={data.mode} onPick={onPick} dim={!!highlight && card.column !== highlight} />)}
           </div>
         </section>
