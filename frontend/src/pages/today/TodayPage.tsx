@@ -12,7 +12,7 @@ import { axisHm, dateTime } from '../../shell/time'
 import { navigate } from '../../shell/router'
 import { usePalette } from '../../theme/context'
 import type { Palette } from '../../theme/palette'
-import { Missing } from '../../ui/Missing'
+import { Missing, MissingBlock } from '../../ui/Missing'
 import { Num } from '../../ui/Num'
 import { Spark } from '../../ui/Spark'
 import { StatusTag } from '../../ui/StatusTag'
@@ -29,7 +29,7 @@ const hhmm = (iso: string | null) => iso ? dateTime(iso).slice(11, 16) : '—'
 /** 阶段条：各段连成一条；进度 = 已完成 / 已记录（实际计数，不按时间推算）。 */
 function PhaseStrip({ phases }: { phases: TodayPhase[] }) {
   const p = usePalette()
-  return <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', marginBottom: 12 }}>
+  return <div data-region="phases" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', marginBottom: 10 }}>
     {phases.map((x, i) => {
       const ratio = x.recorded ? x.completed / x.recorded : 0
       return <section key={x.id} data-testid="phase" style={{ background: p.panel, border: `1px solid ${p.border}`, borderLeftWidth: i ? 0 : 1, padding: '7px 12px',
@@ -50,8 +50,7 @@ function PhaseStrip({ phases }: { phases: TodayPhase[] }) {
 
 function EventList({ events }: { events: TodayEvent[] }) {
   const p = usePalette()
-  if (!events.length) return <Missing why="当日没有策略事件记录" />
-  return <Table size="small" pagination={false} rowKey="event_key" showHeader={false} dataSource={events}
+  return <Table size="small" pagination={false} rowKey="event_key" showHeader={false} dataSource={events} locale={{ emptyText: '当日没有策略事件记录' }}
     onRow={() => ({ onClick: () => navigate('runs'), style: { cursor: 'pointer' } })} columns={[
       { dataIndex: 'scheduled_at', width: 56, render: (v, x) => <Num color={p.muted}>{hhmm(v ?? x.started_at)}</Num> },
       { dataIndex: 'phase', render: (v, x) => <div><div style={{ color: p.head }}>{label(v)}</div>
@@ -122,8 +121,10 @@ export function TodayPage() {
           spark: ageSeries.length > 1 ? ageSeries : undefined, sparkColor: p.ok }]} />
     <PhaseStrip phases={d.phases} />
     <div className="qs-grid-21">
-      <Panel title="大盘今天怎么走的？" info="上证 1 分钟分时；缺失时不从当前价生成曲线。"><Missing why={d.missing.index_intraday ?? '分时未采集'} /> <span style={{ color: p.muted }}>{d.missing.index_intraday}</span></Panel>
-      <Panel title="策略事件按时完成了吗？" info="当日策略事件；点击进入运行记录查看同日证据。"
+      <Panel title="大盘今天怎么走的？" info="上证指数 1 分钟分时；虚线为昨收。缺失时不从当前价生成曲线。">
+        <MissingBlock why={d.missing.index_intraday ?? '上证 1 分钟分时尚未采集'} issue={675} height={290} />
+      </Panel>
+      <Panel title="策略事件按时完成了吗？" flush info="当日策略事件；点击进入运行记录查看同日证据。"
         extra={<span style={{ color: p.muted, fontSize: 12 }}>{d.events.filter((x) => x.state === 'completed').length} / {d.events.length} 完成</span>}>
         <EventList events={d.events} />
       </Panel>
@@ -131,7 +132,7 @@ export function TodayPage() {
     <div className="qs-grid-21">
       <Panel title="交易链路一直在线吗？" info="每次实际采样画一道刻度：绿 = 新鲜，红 = 过期，灰 = 未知；没有采样的时段留空，不推断在线。来源：health-observer。">
         {linkTimeline ? <div data-testid="link-timeline" style={{ minWidth: 520 }}><EChart option={linkTimeline} height={Math.max(140, d.links.length * 32 + 40)} /></div>
-          : <Missing why={d.missing.links ?? '当日没有链路采样'} />}
+          : <MissingBlock why={d.missing.links ?? '当日没有链路采样'} height={196} />}
       </Panel>
       <Panel title="短线情绪热不热？" info="近 20 个交易日的直取 / 既有纯派生字段；不合成未定义的“情绪温度”。" extra={<span style={{ color: p.muted, fontSize: 12 }}>近 {s.length} 日</span>}>
         {s.length ? <div style={{ display: 'grid', gap: 10 }}>

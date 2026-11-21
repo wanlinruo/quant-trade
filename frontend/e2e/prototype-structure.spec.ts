@@ -17,12 +17,13 @@ async function inventory(page: Page) {
       const r = s.getBoundingClientRect()
       const els: string[] = []
       if (s.querySelector('canvas')) els.push('chart')
+      if (s.querySelector('.ant-table')) els.push('table')
       if (s.querySelector('[data-missing="block"]')) els.push('missing-block')
       if (s.querySelector('svg[role="img"]')) els.push('spark')
       for (const t of s.querySelectorAll('table thead')) els.push('thead:' + [...t.querySelectorAll('th')].map(txt).filter(Boolean).join('|'))
       for (const g of s.querySelectorAll('.ant-segmented')) els.push('seg:' + [...g.querySelectorAll('.ant-segmented-item')].map(txt).join('/'))
       for (const g of s.querySelectorAll('.ant-tabs-nav')) els.push('tabs:' + [...g.querySelectorAll('.ant-tabs-tab')].map(txt).join('/'))
-      for (const g of s.querySelectorAll('[data-region]')) els.push('region:' + g.getAttribute('data-region'))
+      for (const g of [s, ...s.querySelectorAll('[data-region]')]) if (g.getAttribute('data-region')) els.push('region:' + g.getAttribute('data-region'))
       return { title: txt(s.querySelector(':scope > header h3')), x: r.x, y: r.y, w: r.width, h: r.height, els }
     })
     const strips = [...document.querySelectorAll('[data-region]')].filter((x) => !x.closest('section.qs-panel')).map((x) => x.getAttribute('data-region'))
@@ -45,7 +46,7 @@ function checkElement(p: Panel, spec: string): boolean {
   const [kind, arg] = [spec.split(':')[0], spec.slice(spec.indexOf(':') + 1)]
   if (spec === 'chart') return p.els.includes('chart') || p.els.includes('missing-block')
   if (spec === 'spark') return p.els.includes('spark') || p.els.includes('missing-block')
-  if (spec === 'table') return p.els.some((e) => e.startsWith('thead:'))
+  if (spec === 'table') return p.els.includes('table')
   if (kind === 'table') return p.els.some((e) => e.startsWith('thead:') && arg.split('|').every((c) => e.slice(6).split('|').includes(c)))
   if (kind === 'seg') return p.els.some((e) => e.startsWith('seg:') && arg.split('/').every((c) => e.slice(4).split('/').some((x) => x.includes(c))))
   if (kind === 'tabs') return p.els.some((e) => e.startsWith('tabs:') && arg.split('/').every((c) => e.slice(5).split('/').some((x) => x.startsWith(c))))
@@ -69,7 +70,7 @@ for (const [name, base] of Object.entries(BASELINE)) {
     base.rows.forEach((want, i) => {
       const got = rows[i]
       if (!got) { problems.push(`第 ${i + 1} 行缺失：${want.map((x) => String(x.title)).join(' + ')}`); return }
-      const total = got.reduce((a, x) => a + x.w, 0) + (got.length - 1) * 12
+      const total = got.reduce((a, x) => a + x.w, 0) + (got.length - 1) * 10
       if (got.length !== want.length) problems.push(`第 ${i + 1} 行 ${got.length} 个面板（${got.map((x) => x.title).join(' + ')}），原型 ${want.length} 个`)
       want.forEach((w, j) => {
         const g = got[j]; if (!g) return

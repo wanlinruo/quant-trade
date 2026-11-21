@@ -43,9 +43,9 @@ test('tabs filter by status', async () => {
   const table = await screen.findByTestId('alerts-table')
   expect(within(table).getByText('模拟交易已停止')).toBeInTheDocument()
   expect(within(table).queryByText('Web 已恢复')).toBeNull()
-  await userEvent.click(screen.getByRole('tab', { name: /已恢复/ }))
+  await userEvent.click(screen.getByText(/^已恢复/))
   expect(await within(screen.getByTestId('alerts-table')).findByText('Web 已恢复')).toBeInTheDocument()
-  await userEvent.click(screen.getByRole('tab', { name: /全部/ }))
+  await userEvent.click(screen.getByText(/^全部/))
   expect(within(screen.getByTestId('alerts-table')).getByText('模拟｜A 竞价决策')).toBeInTheDocument()
 })
 

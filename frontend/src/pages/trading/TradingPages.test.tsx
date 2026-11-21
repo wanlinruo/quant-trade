@@ -49,7 +49,9 @@ test('reconciliation page has managed checklist but no release control', async (
   payload = { schema_version: 1, enabled: true, day, heatmap: [
     { day: '2026-11-19', layer: 'cash', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '' },
     { day: '2026-11-19', layer: 'positions', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '' },
-    { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null }], records: [], risks: [], kill,
+    { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null }], records: [], risks: [],
+    // 原型：停机闸触发时才展开解除前核对清单
+    kill: { ...kill, state: 'stopped', label: '停机闸已触发' },
     review: { reviewed_at: '2026-11-19T16:00:00+08:00', overall: 'needs_confirmation', engaged: true, stale: false,
       items: [{ id: 'maintainer.confirmation', label: '维护者确认', state: 'confirm', detail: '尚未确认', observed: {} }] }, missing: {} }
   wrap(<ReconciliationPage />)
@@ -66,7 +68,10 @@ test('runs page shows missing planned time instead of guessing', async () => {
   const missing = await screen.findAllByText('缺失')
   await userEvent.hover(missing[0])
   expect(await screen.findByText('调度记录未关联')).toBeInTheDocument()
-  await userEvent.hover(missing[missing.length - 1])
+  // 日报在页面底部的折叠条里（原型），展开后看到缺失原因
+  await userEvent.click(screen.getByText('当日日报（未生成）'))
+  const all = await screen.findAllByText('缺失')
+  await userEvent.hover(all[all.length - 1])
   expect(await screen.findByText('没有日报')).toBeInTheDocument()
 })
 
@@ -76,8 +81,13 @@ test('paper page only displays masked webhook', async () => {
     notify_mask: '••••••abcdef', positions: [], orders: [], fills: [], rejects: [], events: [], logs: [], runs: [], equity: [], source_backtest: [], day, missing: { fill_reference: '模拟成交尚未记录独立参考价' } }
   vi.stubGlobal('fetch', vi.fn(async (u: string) => new Response(JSON.stringify(String(u).endsWith('/paper') ? list : detail), { status: 200 })))
   wrap(<PaperPage />)
+  // 原型：通知设置在账户明细的 Tab 里
+  await userEvent.click(await screen.findByRole('tab', { name: '通知设置' }))
   expect(await screen.findByText(/已配置 ••••••abcdef/)).toBeInTheDocument()
   expect(screen.queryByText(/qyapi\.weixin/)).toBeNull()
+  // 账户操作在行尾菜单里，有确认框
+  await userEvent.click(screen.getByRole('button', { name: '模拟一号 操作' }))
+  expect(await screen.findByText('暂停账户…')).toBeInTheDocument()
 })
 
 test('orders map live_orders terminal/pending to labels and summarise in hero KPIs', async () => {
@@ -112,7 +122,8 @@ test('reconciliation hero shows each layer of the selected day and never counts 
   expect(kpis[0]).toContain('✓ 一致')
   expect(kpis[2]).toContain('○ 未对账')
   expect(kpis[3]).toContain('1 天')
-  expect(kpis[4]).toContain('停机闸已解除')
+  expect(kpis[4]).toContain('下一次对账')
+  expect(kpis[5]).toContain('停机闸已解除')
 })
 
 test('runs hero sums orders and reports the largest start lag from recorded times only', async () => {
@@ -148,6 +159,7 @@ test('reconciliation shows a 30-day matrix, gate sources and clickable inconsist
   expect(sources[1]).toContain('○ 未知')
   await userEvent.click(screen.getByText('reconcile: INCONSISTENT (cash diff 49,998.69)'))
   expect(location.search).toContain('day=2026-09-30')
+  expect(screen.getByText('急停记录')).toBeInTheDocument()
 })
 
 test('lifecycle lane merges same-instant stages and labels repeated stages once, without inventing times', () => {

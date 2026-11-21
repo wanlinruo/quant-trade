@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
-import { Button, Descriptions, Drawer, Result, Table, Tabs, Tag } from 'antd'
+import { Button, Descriptions, Drawer, Result, Segmented, Table, Tag } from 'antd'
 import { ackAlert, fetchAlertDetail, fetchAlerts, type AlertCenter, type AlertItem } from '../../api/alerts'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { DrawerNav } from '../../page/DrawerNav'
@@ -11,7 +11,7 @@ import { useSearch } from '../../shell/router'
 import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import type { Status } from '../../theme/status'
-import { MONO } from '../../ui/Num'
+import { MONO, Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/
@@ -113,20 +113,22 @@ export function AlertsPage() {
       {/* 原型：趋势在左、列表在右；窄屏改单栏 */}
       <div className="qs-grid-12">
       <Panel title="告警是在变多还是变少？" info="近 14 日按天堆叠：严重、警告、通知；已恢复单独一列。同一问题自动合并计数。">{option ? <EChart option={option} height={240} /> : <div style={{ color: p.muted }}>没有趋势数据</div>}</Panel>
-      <Panel title="有哪些事要我处理？">
-        <Tabs size="small" activeKey={current.key} onChange={setTab}
-          items={TABS.map((t) => ({ key: t.key, label: `${t.label}（${c.items.filter(t.pick).length}）` }))} />
+      <Panel title="告警" info="同一问题自动合并计数；点击行查看详情与处理记录。确认只记录已知悉，不改变任何交易状态。" flush
+        extra={<Segmented size="small" value={current.key} onChange={(v) => setTab(String(v))}
+          options={TABS.map((t) => ({ value: t.key, label: `${t.label}${c.items.filter(t.pick).length ? ` ${c.items.filter(t.pick).length}` : ''}` }))} />}>
         <div data-testid="alerts-table">
           <Table<AlertItem> size="small" rowKey={(r) => `${r.key}|${r.subject}`} dataSource={rows} scroll={{ x: 'max-content' }}
-            pagination={{ pageSize: 30, hideOnSinglePage: true }}
+            pagination={{ pageSize: 30, hideOnSinglePage: true }} locale={{ emptyText: `没有${current.label}的告警` }}
+            rowClassName={(r) => (picked && r.key === picked.key && r.subject === picked.subject ? 'qs-row-sel' : '')}
             onRow={(r) => ({ onClick: () => setPicked(r), style: { cursor: 'pointer' } })}
             columns={[
-              { title: '级别', dataIndex: 'severity', render: (v: AlertItem['severity']) => <StatusTag s={SEVERITY[v][0]} text={SEVERITY[v][1]} /> },
-              { title: '标题', dataIndex: 'title', render: (v: string, r) => <span>{v}{r.kind === 'unregistered' && <Tag color="red" style={{ marginLeft: 6 }}>未登记键</Tag>}</span> },
-              { title: '对象', dataIndex: 'subject', render: (v: string) => v || '—' }, { title: '来源', dataIndex: 'source' },
-              { title: '首次', dataIndex: 'first_at', render: (v: string) => dateTime(v) }, { title: '最近', dataIndex: 'last_at', render: (v: string) => dateTime(v) },
-              { title: '次数', dataIndex: 'count', align: 'right' },
-              { title: '状态', dataIndex: 'status', render: (v: AlertItem['status']) => <StatusTag s={STATUS[v][0]} text={STATUS[v][1]} /> },
+              { title: '告警', dataIndex: 'title', render: (v: string, r) => <div>
+                <div style={{ color: p.head }}>{v}{r.kind === 'unregistered' && <Tag color="red" style={{ marginLeft: 6 }}>未登记键</Tag>}</div>
+                <div style={{ color: p.muted, fontSize: 11 }}>{[r.subject, r.source].filter(Boolean).join(' · ')}</div></div> },
+              { title: '级别', dataIndex: 'severity', width: 90, render: (v: AlertItem['severity']) => <StatusTag s={SEVERITY[v][0]} text={SEVERITY[v][1]} /> },
+              { title: '状态', dataIndex: 'status', width: 90, render: (v: AlertItem['status']) => <StatusTag s={STATUS[v][0]} text={STATUS[v][1]} /> },
+              { title: '首次 / 最近', key: 'at', width: 170, render: (_, r) => <Num size={12} color={p.muted}>{dateTime(r.first_at).slice(5, 16)} → {dateTime(r.last_at).slice(5, 16)}</Num> },
+              { title: '次数', dataIndex: 'count', align: 'right', width: 60, render: (v) => <Num>{v}</Num> },
             ]} />
         </div>
       </Panel>

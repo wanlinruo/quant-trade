@@ -42,7 +42,7 @@ for (const width of [390, 1280, 1600]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/app/alerts')
     await expect(page.getByTestId('hero-title')).toContainText('2 条未处理')
-    await expect(page.getByText('有哪些事要我处理？')).toBeVisible()
+    await expect(page.getByRole('heading', { name: '告警', exact: true })).toBeVisible()
     await noOverflow(page)
   })
 
@@ -98,7 +98,7 @@ for (const width of [390, 1280, 1600]) {
     page.on('pageerror', (error) => pageErrors.push(error.stack ?? error.message))
     page.on('console', (message) => { if (message.type() === 'error') pageErrors.push(message.text()) })
     const pages: [string, string][] = [
-      ['live', '可下单'], ['orders', '1 笔委托'], ['recon', '解除停机闸前还差什么？'],
+      ['live', '可下单'], ['orders', '1 笔委托'], ['recon', '最近 30 个交易日每一层都对上了吗？'],
       ['runs', '1 个策略事件全部完成'], ['paper', '模拟一号'],
     ]
     for (const [path, text] of pages) {
