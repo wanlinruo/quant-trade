@@ -33,3 +33,5 @@ html[data-mode="dark"] ::-webkit-scrollbar-thumb { background: #2c3235; border-r
 @media (min-width: 1101px) {
   .qs-master-detail > .qs-detail-pane { position: sticky; top: 8px; max-height: calc(100vh - 120px); overflow-y: auto; }
 }
+/* 页头：页面提供了自己的刷新控件时，隐藏全局状态时间 */
+.qs-page-head-slot:not(:empty) + .qs-page-head-fallback { display: none; }

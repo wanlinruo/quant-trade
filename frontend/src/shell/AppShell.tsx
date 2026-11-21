@@ -4,6 +4,7 @@ import { useShellStatus } from '../api/shell'
 import { usePalette } from '../theme/context'
 import { KillBanner } from './KillBanner'
 import { NAV, pageByKey, DEFAULT_PAGE } from './nav'
+import { PAGE_HEAD_SLOT } from '../page/PageHead'
 import { PAGE_COMPONENTS } from '../pages/registry'
 import { Placeholder } from './Placeholder'
 import { refreshPage } from './refresh'
@@ -131,7 +132,9 @@ export function AppShell() {
             <span style={{ color: p.muted, fontSize: 12 }}>{page.group} /</span>
             <h1 style={{ color: p.head, fontSize: 18, fontWeight: 600, margin: 0 }}>{page.label}</h1>
             <span style={{ flex: 1 }} />
-            <span style={{ color: p.muted, fontSize: 11 }}>{status.data?.checked_at ? `状态截至 ${hms(new Date(status.data.checked_at))} · R 刷新` : '状态时间未知'}</span>
+            {/* 页面级“数据截至 · 暂停 / 刷新”由各页经 PageHead 放入；没有时显示全局状态时间 */}
+            <span id={PAGE_HEAD_SLOT} className="qs-page-head-slot" style={{ display: 'inline-flex', alignItems: 'center' }} />
+            <span className="qs-page-head-fallback" style={{ color: p.muted, fontSize: 12 }}>{status.data?.checked_at ? `状态截至 ${hms(new Date(status.data.checked_at))} · R 刷新` : '状态时间未知'}</span>
           </div>
           <div key={page.key} className="qs-page">{PageComponent ? <PageComponent /> : <Placeholder page={page} />}</div>
         </Layout.Content>
