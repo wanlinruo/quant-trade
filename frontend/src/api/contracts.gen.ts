@@ -382,6 +382,17 @@ export interface Created {
   id: string
 }
 
+export interface DataArrival {
+  schema_version: 1
+  available: boolean
+  message: string
+  session: string | null
+  expected: number
+  arrived: number
+  latest: TableArrival | null
+  tables: TableArrival[]
+}
+
 export interface DataDisabled {
   schema_version: 1
   enabled: false
@@ -1520,6 +1531,15 @@ export interface StrategyRunInfo {
 export interface StrategyVersion {
   id: string
   created_at: string | null
+}
+
+export interface TableArrival {
+  table: string
+  services: string[]
+  arrived_at: string | null
+  by: string | null
+  due_at: string | null
+  state: "arrived" | "pending" | "overdue"
 }
 
 export interface TableSample {
