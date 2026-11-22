@@ -54,7 +54,9 @@ class Market:
 
 class Health:
     def link_samples(self, since):
-        return [{"sampled_at_utc": NOW, "source": "agent", "age_s": 1.0, "threshold_s": 10.0, "fresh": True}]
+        # 与真实 HealthStore 一致：时间戳是 UTC ISO 字符串
+        return [{"sampled_at_utc": NOW.astimezone(ZoneInfo("UTC")).isoformat(), "source": "agent",
+                 "age_s": 1.0, "threshold_s": 10.0, "fresh": True}]
 
 
 def test_today_combines_direct_facts_without_inventing_intraday():
@@ -83,3 +85,21 @@ def test_today_route_disabled_without_sources():
     response = TestClient(app).get("/api/app/today")
     assert response.json() == {"schema_version": 1, "enabled": False}
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_today_links_read_real_health_store_iso_timestamps(tmp_path):
+    """真实健康库返回 ISO 字符串时间戳（不是 datetime）；11-23 生产今日页因此 500。"""
+    from datetime import timedelta
+
+    from qsys.ops.health import HealthStore, HealthStoreReader, LinkSample
+
+    path = tmp_path / "health.sqlite3"
+    store = HealthStore(path)
+    store.record_link_samples([LinkSample("agent", NOW - timedelta(seconds=2), 2.0, 10.0, True, {})], now=NOW)
+    # 前一个交易日的采样不得混进当天
+    store.record_link_samples([LinkSample("agent", NOW, 1.0, 10.0, False, {})], now=NOW - timedelta(days=1))
+    reader = HealthStoreReader((path,))
+    got = TodayQuery(trading=Trading(), market=Market(), health=reader, clock=lambda: NOW).overview(DAY)
+    assert [(link.source, len(link.points)) for link in got.links] == [("agent", 1)]
+    point = got.links[0].points[0]
+    assert point.fresh is True and point.sampled_at == NOW
