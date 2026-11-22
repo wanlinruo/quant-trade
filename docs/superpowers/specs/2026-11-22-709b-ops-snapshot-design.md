@@ -68,6 +68,8 @@
     常驻服务 `systemctl show` 只读属性（ActiveState、MainPID、NRestarts、User、MemoryMax）。
   - Windows / 链路：只用 Redis 已有心跳（agent、market、executor）与观察器 `link_samples`，不 SSH。
   - 仓库体量：数据盘 warehouse 目录的 `du` 由 storage-report 已有统计提供；ops-snapshot 读不到则记缺失，不自行全盘扫描。
+    实现（2026-11-22）：Web 尚读不到 storage-report 输出，Hero 该格改为“数据盘已用”（快照直取 `used_bytes`，df 口径），
+    不冒充仓库体量；偏离与首装步骤见 `docs/reference/ops-snapshot.md`。
 - `releases.json`：各组件 `/opt/qsys/components/<c>/current` 指针、`release.json` 的 `source_sha`、
   最近成功生产 record（`/data/qsys/var-deployments`）与回滚目标；`main_sha` 节点无法访问 GitHub，记缺失。
 - 快照含 `captured_at`、`ttl_seconds`、来源身份与缺失原因；读取端已实现过期判定。

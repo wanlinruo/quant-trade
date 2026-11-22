@@ -2699,7 +2699,7 @@ def test_component_workflow_streams_only_a_verified_artifact() -> None:
     assert ".before.linux == .after.linux" in workflow
     assert "PRODUCTION_DEPLOY_SSH_KEY" in workflow
     assert "cancel-in-progress: false" in workflow
-    assert "backtest-worker|web|paper|shadow-core|live-core|live-state-reader|limit-up-shadow|limit-up-board|reboot-drill|catalog-verify|service-checks|storage-report|daily-digest|health-observer|daily-archive|premarket-limits|tushare-sync" in workflow
+    assert "backtest-worker|web|paper|shadow-core|live-core|live-state-reader|limit-up-shadow|limit-up-board|reboot-drill|catalog-verify|service-checks|storage-report|ops-snapshot|daily-digest|health-observer|daily-archive|premarket-limits|tushare-sync" in workflow
     assert 'required = {"component-release-v15", "systemd-component-boundary-v1", "component-web-readiness-v1"}' in workflow
     assert 'entrypoint_version", 0) < 27' in workflow
     assert '.before["backtest-worker-identity"] == .after["backtest-worker-identity"]' in workflow
@@ -3286,3 +3286,25 @@ def test_frontend_paths_belong_to_web_components() -> None:
     test = manifest.plan(["frontend/src/main.tsx"], environment="test")
     assert set(test.components) == {"test-runtime"}
     assert test.unknown_paths == ()
+
+
+def test_ops_snapshot_component_is_read_only_and_writes_only_snapshot_dir() -> None:
+    """#697：快照账号独立、只写快照目录；目录属组 qsys-observers 供 Web 只读。"""
+    specs = json.loads(Path("deploy/component-releases.json").read_text(encoding="utf-8"))
+    spec = specs["components"]["ops-snapshot"]
+    assert spec["entrypoint"] == {"command": "qsys-ops-snapshot", "target": "qsys.ops.ops_snapshot:main"}
+    assert spec["scan_roots"] == ["src/qsys/ops"]
+    assert spec["state_directories"] == [{
+        "path": "/home/ubuntu/qsys/var/ops-snapshots", "owner": "qsys-ops-snapshot",
+        "group": "qsys-observers", "mode": "0750"}]
+    lines = spec["dropin_lines"]
+    assert "User=qsys-ops-snapshot" in lines and "Group=qsys-ops-snapshot" in lines
+    writable = [line for line in lines if line.startswith("ReadWritePaths=") and line != "ReadWritePaths="]
+    assert writable == ["ReadWritePaths=/home/ubuntu/qsys/var/ops-snapshots"]
+    command = next(line for line in lines if line.startswith("ExecStart=/"))
+    assert "--output /home/ubuntu/qsys/var/ops-snapshots" in command
+    for forbidden in ("redis", "ssh", "deploy.toml", "var-deployments"):
+        assert forbidden not in command.lower()
+    # 账号与组件激活前不得自动启用定时任务，否则会每分钟失败
+    entrypoint = _production_entrypoint_module()
+    assert "qsys-ops-snapshot.timer" not in entrypoint.SYSTEMD_ENABLE_ON_INSTALL

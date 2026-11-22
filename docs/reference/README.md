@@ -376,3 +376,8 @@ HIGH 与 LOW 两个分支。
 [打板看板设计](../superpowers/specs/2026-11-11-limit-up-board-dashboard-design.md)。
 盘中采集器的运行节奏、封板口径实测、存储与首次安装前的节点准备见
 [打板看板盘中采集器](limit-up-board-collector.md)。
+
+## 生产只读运维快照（#697）
+
+[ops-snapshot 组件](ops-snapshot.md)记录快照的只读来源、磁盘已用口径、数据总览“数据盘已用”
+偏离原型的原因，以及待维护者逐项确认的首次生产安装步骤与 systemd verify 顺序风险。

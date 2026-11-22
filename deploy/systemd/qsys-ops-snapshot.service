@@ -1,0 +1,24 @@
+[Unit]
+Description=qsys read-only operations snapshot for the Web nodes/releases pages (#697)
+After=network-online.target
+
+[Service]
+Type=oneshot
+# 独立最小权限账号：只读 /proc、systemctl show、健康观察库与组件白名单，只写快照目录。
+User=qsys-ops-snapshot
+Group=qsys-ops-snapshot
+WorkingDirectory=/
+ExecStart=/opt/qsys/components/ops-snapshot/current/venv/bin/qsys-ops-snapshot \
+          --output /home/ubuntu/qsys/var/ops-snapshots \
+          --health-state /home/ubuntu/qsys/var/health-observer/service-health.sqlite3 \
+          --whitelist /etc/qsys/component-releases.json
+TimeoutStartSec=50
+MemoryMax=256M
+CPUQuota=20%
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/qsys/var/ops-snapshots
