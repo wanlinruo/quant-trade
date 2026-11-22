@@ -245,6 +245,13 @@ manifest → `HANDOFF.md` → 其他历史文档。
   的循环（#672 已给 resume 后 30 秒启动宽限，但不应依赖它）。正确顺序：旧版仍运行时按复核脚本
   解除急停，确认三道闸与心跳正常后再发布；不要先停服务或在落闸时直接发布，不 reset-failed 硬启。
 
+- **新组件的隔离基础 unit 要在首装前手工安装**（2026-11-23，#697）：基础 unit 直接引用
+  `/opt/qsys/components/<c>/current` 和新账号时，组件首装前共享 systemd 发布的
+  `systemd-analyze verify` 会因可执行文件不存在而失败（已实测）。按打板看板（#648）和
+  ops-snapshot 的首装顺序：建账号 → 手工安装 unit 并 daemon-reload（不启用）→ 组件
+  `uninstalled` 首装 → 试跑后再启用。不把它交给共享发布，也不放宽 verify。改动 `ci.yml` 的
+  发布 PR 合并后，`Align test after main` 会因源与控制器的 workflow 哈希不一致而失败关闭，
+  合并前就应预判，并按上文的人工对齐流程处理。
 - **Web 页面对齐原型以结构基线测试为准**（2026-11-22，#705）：原型还原的验收不能靠缩略截图
   凭印象判断，也不能把“无横向溢出 / 无报错”当成对齐。每页的区域集合、顺序、并排占比、元素类型和
   结论条 KPI 数写在 `frontend/e2e/prototype-baseline.ts`，由 `prototype-structure.spec.ts` 判定；

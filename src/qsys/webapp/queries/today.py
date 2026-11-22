@@ -68,9 +68,14 @@ class TodayQuery:
             return []
         grouped: dict[str, list[TodayLinkPoint]] = {}
         for r in rows:
-            if r["sampled_at_utc"].astimezone(SHANGHAI).date() != day: continue
+            # 健康库存的是 UTC ISO 字符串（HealthStore.link_samples 原样返回），不是 datetime
+            raw = r["sampled_at_utc"]
+            at = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw))
+            if at.tzinfo is None:
+                continue  # 无时区的时刻无法判定归属交易日，不猜
+            if at.astimezone(SHANGHAI).date() != day: continue
             grouped.setdefault(str(r["source"]), []).append(TodayLinkPoint(
-                sampled_at=r["sampled_at_utc"], age_seconds=r.get("age_s"),
+                sampled_at=at, age_seconds=r.get("age_s"),
                 threshold_seconds=r.get("threshold_s"), fresh=r.get("fresh")))
         return [TodayLink(source=k, points=v) for k, v in sorted(grouped.items())]
 

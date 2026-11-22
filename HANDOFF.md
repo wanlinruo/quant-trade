@@ -1,5 +1,23 @@
 # 项目交接入口
 
+## 11-23：#709 B 组与 ops-snapshot 已发布生产（#714 / #697）——main `788bdc6`（以本节为准）
+
+- **发布范围**（维护者 11-23 批量授权，Claude Code 代行）：health-observer `ddfdb33`→`788bdc6`；
+  ops-snapshot 首装（新账号 `qsys-ops-snapshot`，timer 每分钟运行）；Web `b529839`→`788bdc6`；
+  Redis 只读代理策略给观察器 UID 987 追加 `state:account`；可信控制面和白名单从 `788bdc6`
+  重新安装。live-core、Paper、backtest-worker 不在发布范围，PID、启动时刻和 NRestarts 在发布前后相同，
+  急停为 clear。
+- **证据**：Deployment health-observer `7981824621`、ops-snapshot `7981885796`、Web `7981976942`
+  均为 success，节点 record 都绑定 `788bdc6`。节点执行记录与备份在
+  `/data/qsys/var-deployments/issue709-ops-snapshot-20261123-r1/`（含 `backup-redis-reader/policy.json.orig`）；
+  控制面备份在 `bootstrap-backups/production-entrypoint-20261122T164309Z`。#714 改了 `ci.yml`，
+  自动对齐按预判失败关闭，之后按 §2.1 用 exact lease 人工对齐 test，新控制器下的证据为 Deployment `7981793321`。
+- **未完成 / 待验证**：账户分时要到交易日 09:15 后才有第一批样本；急停事件只有启动基线，还没有观测到真实的
+  落闸或解除；运维快照的 main_sha、回滚目标、安全核验、Windows 指标仍为缺失（#697 第二步）。
+  Hero“数据盘已用”偏离原型的“仓库体量”（#709）。
+- **新问题**：观察器升级后，#679 的巡检首次上线，把 11 个历史临时 unit 的 failed 终态报为 CRITICAL，
+  由 #715 承接，没有 reset-failed。
+
 ## 11-21：页面原型一致性增量已发布生产（#662 / #694）——Web `699791b`（以本节为准）
 
 - **生产 Web 已升级**：维护者明确授权 Web-only 发布后，生产 `qsys-monitor` 已从
