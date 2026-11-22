@@ -33,12 +33,20 @@
         "total_return": -0.01,
         "benchmark_return": 0.1,
         "max_drawdown": -0.2,
+        "sharpe": 1.21,
         "has_report": true,
         "source": "web",
         "progress": 0,
         "total": 0,
         "current_session": null
-      }
+      },
+      "latest_backtest_nav": [
+        100000,
+        103200,
+        101500,
+        108800,
+        112200
+      ]
     },
     {
       "id": "90e0e6a5ad7e42feba38a275cc292f0f",
@@ -50,7 +58,8 @@
       "stage_detail": "",
       "in_use": false,
       "used_by": [],
-      "latest_backtest": null
+      "latest_backtest": null,
+      "latest_backtest_nav": []
     }
   ]
 }

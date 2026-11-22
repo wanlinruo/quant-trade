@@ -1,18 +1,24 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import type { EChartsOption } from '../../page/EChart'
 import { BoardPage } from './BoardPage'
 import { board } from './fixtures'
 
-vi.mock('../../page/EChart', () => ({ EChart: (_: { option: EChartsOption }) => <div data-testid="echart" /> }))
+const options: EChartsOption[] = []
+vi.mock('../../page/EChart', () => ({ EChart: ({ option }: { option: EChartsOption }) => { options.push(option); return <div data-testid="echart" /> } }))
 
 let fetchMock: ReturnType<typeof vi.fn>
-function mockFetch(body: unknown) {
-  fetchMock = vi.fn(async () => new Response(JSON.stringify(body), { status: 200 }))
+const RELAY = { schema_version: 1, available: true, message: 'limit_list_d 直取连板数（不含 ST）', days: [
+  { day: '2026-11-12', prev_day: '2026-11-11', max_height: 3, rates: [{ level: 1, base: 40, promoted: 10, rate: 0.25 }, { level: 2, base: 5, promoted: 2, rate: 0.4 }] },
+  { day: '2026-11-13', prev_day: '2026-11-12', max_height: null, rates: [{ level: 1, base: null, promoted: null, rate: null }, { level: 2, base: null, promoted: null, rate: null }] },
+] }
+function mockFetch(body: unknown, relay: unknown = RELAY) {
+  fetchMock = vi.fn(async (u: string) => new Response(JSON.stringify(String(u).includes('/board/relay') ? relay : body), { status: 200 }))
   vi.stubGlobal('fetch', fetchMock)
 }
 const boardCalls = () => fetchMock.mock.calls.filter(([u]) => String(u).startsWith('/api/app/board?') || String(u) === '/api/app/board')
 
-beforeEach(() => { history.replaceState(null, '', '/app/board') })
+beforeEach(() => { options.length = 0; history.replaceState(null, '', '/app/board') })
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 
 test('board hero shows counts and provisional tag in live mode', async () => {
@@ -105,4 +111,42 @@ test('replay writes at into the url and refetches', async () => {
   expect(location.search).toContain('at=09%3A31%3A15')
   await act(async () => { await Promise.resolve() })
   expect(boardCalls().some(([u]) => String(u).includes('at=2026-11-13T09%3A31%3A15'))).toBe(true)
+})
+
+test('relay chart plots daily promotion rates and breaks on unknown days', async () => {
+  mockFetch(board())
+  render(<BoardPage />)
+  const panel = (await screen.findByText('近 20 日接力成功率')).closest('section')!
+  await within(panel).findByTestId('echart')
+  const series = options.flatMap((o) => (o.series as { name?: string; data?: unknown[]; connectNulls?: boolean }[]) ?? [])
+  const one = series.find((x) => x.name === '1→2')!
+  expect(one.data).toEqual([0.25, null])
+  expect(one.connectNulls).toBe(false)
+})
+
+test('relay unavailable keeps the slot with the backend reason', async () => {
+  mockFetch(board(), { schema_version: 1, available: false, message: 'warehouse 中没有可用的 limit_list_d 交易日', days: [] })
+  render(<BoardPage />)
+  const panel = (await screen.findByText('近 20 日接力成功率')).closest('section')!
+  expect(await within(panel).findByText('warehouse 中没有可用的 limit_list_d 交易日')).toBeInTheDocument()
+})
+
+test('reconciled day defaults to final with direct diffs and can switch to observed', async () => {
+  const d = board({ mode: 'final', mismatch_count: 1 })
+  d.meta = { ...(d.meta as object), reconciled_at: '2026-11-13T17:40:00+08:00', reconcile_error: null } as typeof d.meta
+  const first = Object.keys(d.cards)[0]
+  d.cards[first] = { ...d.cards[first], diffs: { open_times: 3 } }
+  mockFetch(d)
+  render(<BoardPage />)
+  expect(await screen.findByText(/已与直取 limit_list_d 对账，1 处不一致/)).toBeInTheDocument()
+  expect(screen.getByText('≠ 直取开板 3')).toBeInTheDocument()
+  await userEvent.click(screen.getByText('收盘实时'))
+  expect(screen.queryByText('≠ 直取开板 3')).toBeNull()
+})
+
+test('final view before reconciliation explains instead of showing observed values', async () => {
+  history.replaceState(null, '', '/app/board?view=final')
+  mockFetch(board())
+  render(<BoardPage />)
+  expect(await screen.findByText('这一天还没有盘后定版')).toBeInTheDocument()
 })

@@ -23,7 +23,7 @@ class Trading:
             "day": {"selected": str(DAY), "available": [str(DAY)]}, "posture": "trading", "posture_label": "可下单",
             "observation": {"at": NOW.isoformat(), "cash": 90000, "market_value": 10000, "total_value": 100000, "return_ratio": None},
             "positions": [], "heartbeats": [], "kill": {"state": "clear", "label": "已解除", "message": "", "sources": []},
-            "risks": [], "equity": [], "order_count": 0, "missing": {"return_ratio": "缺流水"}})
+            "risks": [], "equity": [], "order_count": 0, "link_faults": 0, "missing": {"return_ratio": "缺流水"}})
 
     def orders(self, day):
         return TradingOrders(day={"selected": DAY, "available": [DAY]}, orders=[], fills=[], rejects=[], missing={})
@@ -34,7 +34,9 @@ class Trading:
             "started_at": "2026-11-19T09:25:01+08:00", "finished_at": "2026-11-19T09:25:02+08:00",
             "duration_ms": 1000, "status": "completed", "candidates": 1, "routed": 0, "passed": 0,
             "orders": 0, "rejects": 0, "summary": "未下单", "reasons": {}, "note": "", "error": "",
-            "event_status": "completed", "event_detail": ""}], report_text=None, missing={})
+            "event_status": "completed", "event_detail": ""}], report_text=None, missing={},
+                           binding={"version_id": None, "paper_account_name": None, "release_sha": None,
+                                    "released_at": None})
 
 
 class Market:

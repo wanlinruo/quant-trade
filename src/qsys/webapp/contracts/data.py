@@ -182,6 +182,8 @@ class DataOverview(Contract):
     tables: list[OverviewTable]
     domains: list[DomainSummary]
     lineage: Lineage
+    # 已登记的质检规则数（字段级 CHECKS + 表/关系级规则）；只在历史结果里出现的不计
+    rule_count: int
 
 
 # ---- 指标字典 ----

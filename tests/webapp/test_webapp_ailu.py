@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -120,3 +120,68 @@ def test_routes_unconfigured_200(warehouse):
     c = _client(warehouse)
     assert c.get("/api/app/ailu/shadow").json()["state"] == "unavailable"
     assert c.get("/api/app/ailu/research").json()["state"] == "unavailable"
+
+
+def test_shadow_entry_exposes_market_state():
+    v = shadow_view()
+    e = v.snapshot.entries[0].model_copy(update={"market_state": "weak"})
+    v = v.model_copy(update={"snapshot": v.snapshot.model_copy(update={"entries": (e,)})})
+    assert shadow_board(Reader(v), None).snapshot.entries[0].market_state == "weak"
+
+
+def _publish(path, day: date, ps: list[float], closed: list[bool] | None):
+    from qsys.research.limit_up_shadow_store import LimitUpShadowOutcome, LimitUpShadowPublisher
+    order = sorted(range(len(ps)), key=lambda i: -ps[i])
+    ps = [ps[i] for i in order]
+    closed = None if closed is None else [closed[i] for i in order]
+    entries = tuple(LimitUpShadowEntry(
+        rank=i + 1, symbol=f"6000{i:02d}.SH", name=f"样本{i}", board="主板", market_state="weak",
+        p_touch=min(1.0, p * 2), p_seal_given_touch=0.5, p_close_limit=p) for i, p in enumerate(ps))
+    snap = LimitUpShadowSnapshot(
+        prediction_date=day, target_session=day + timedelta(days=1), generated_at=GEN, model_version="v3",
+        model_sha="abcdef1", data_version="d1", data_sha="1234567", eligible_count=10, entries=entries)
+    pub = LimitUpShadowPublisher(path)
+    pub.publish(snap)
+    if closed is not None:
+        pub.record_outcomes(day, tuple(LimitUpShadowOutcome(
+            symbol=e.symbol, actual_touched=c, actual_closed_limit=c, opened_at_limit=False,
+            one_price_limit=False) for e, c in zip(entries, closed, strict=True)),
+            observed_at=GEN, source_data_sha="abcdef1")
+
+
+def test_calibration_bins_completed_days_only(tmp_path):
+    from qsys.webapp.queries.ailu import calibration
+    path = tmp_path / "shadow.sqlite3"
+    _publish(path, date(2026, 11, 10), [0.12, 0.15, 0.31], [False, True, True])
+    _publish(path, date(2026, 11, 11), [0.18, 0.35], [False, False])
+    _publish(path, date(2026, 11, 12), [0.19, 0.39], None)  # 未回填结果：不计入
+    c = calibration(path, date(2026, 11, 12))
+    assert c is not None and c.sessions == 2 and c.samples == 5
+    assert (c.first_date, c.last_date) == (date(2026, 11, 10), date(2026, 11, 11))
+    b = {(x.lo, x.hi): x for x in c.bins}
+    assert set(b) == {(0.1, 0.2), (0.3, 0.4)}
+    assert b[(0.1, 0.2)].count == 3 and abs(b[(0.1, 0.2)].actual_rate - 1 / 3) < 1e-9
+    assert abs(b[(0.1, 0.2)].mean_predicted - (0.12 + 0.15 + 0.18) / 3) < 1e-9
+    assert b[(0.3, 0.4)].count == 2 and b[(0.3, 0.4)].actual_rate == 0.5
+    # 窗口截至快照日：更早的快照看不到之后的日子
+    assert calibration(path, date(2026, 11, 10)).samples == 3
+
+
+def test_calibration_missing_inputs_return_none(tmp_path):
+    from qsys.webapp.queries.ailu import calibration
+    assert calibration(None, date(2026, 11, 12)) is None
+    assert calibration(tmp_path / "absent.sqlite3", date(2026, 11, 12)) is None
+    path = tmp_path / "shadow.sqlite3"
+    _publish(path, date(2026, 11, 12), [0.2], None)
+    assert calibration(path, date(2026, 11, 12)) is None
+
+
+def test_shadow_board_drops_calibration_missing_when_curve_present(tmp_path):
+    path = tmp_path / "shadow.sqlite3"
+    _publish(path, date(2026, 11, 16), [0.3], [True])
+    r = Reader(shadow_view())
+    r.path = path
+    b = shadow_board(r, None)
+    assert b.calibration is not None and b.calibration.samples == 1
+    assert "calibration_curve" not in b.missing and "baseline" in b.missing
+    assert shadow_board(Reader(shadow_view()), None).missing["calibration_curve"]

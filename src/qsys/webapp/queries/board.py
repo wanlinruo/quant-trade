@@ -16,7 +16,9 @@ import structlog
 
 from qsys.webapp.cache import SingleFlightCache
 from qsys.webapp.contracts.base import LOCAL_TZ
-from qsys.webapp.contracts.board import Board, BoardSeries, BoardUnavailable, BoardSeriesEvent
+from qsys.webapp.contracts.board import (
+    Board, BoardRelay, BoardSentimentLatest, BoardSeries, BoardSeriesEvent, BoardUnavailable,
+)
 from qsys.webapp.contracts.market import MarketSchedule
 from qsys.webapp.queries.board_effect import layer_rates, layer_rows, money_effect
 
@@ -56,9 +58,10 @@ class _PrevRates:
 
 class BoardQuery:
     def __init__(self, reader, market=None, *, latest_ttl: float = 15.0,
-                 prev_ttl: float = 300.0) -> None:
+                 prev_ttl: float = 300.0, relay=None, relay_ttl: float = 600.0) -> None:
         self._reader = reader
         self._market = market
+        self._relay = SingleFlightCache(relay, relay_ttl) if relay is not None else None
         self._prev = _PrevRates(reader, prev_ttl) if reader is not None else None
         self._latest = SingleFlightCache(lambda: self._build(None, None), latest_ttl)
 
@@ -96,6 +99,29 @@ class BoardQuery:
         if isinstance(body, BoardUnavailable):
             return body
         return body.model_copy(update={"schedule": self._schedule()})
+
+    def sentiment(self) -> BoardSentimentLatest:
+        if self._reader is None:
+            return BoardSentimentLatest(available=False, message=UNCONFIGURED, day=None, mode=None,
+                                        sentiment=None)
+        body = self._latest.get()
+        if isinstance(body, BoardUnavailable):
+            return BoardSentimentLatest(available=False, message=body.message, day=body.day, mode=None,
+                                        sentiment=None)
+        return BoardSentimentLatest(available=body.sentiment is not None, message=body.message,
+                                    day=body.day, mode=body.mode, sentiment=body.sentiment)
+
+    def relay(self) -> BoardRelay:
+        if self._relay is None:
+            return BoardRelay(available=False, message="接力数据源未配置", days=[])
+        try:
+            days = self._relay.get()
+        except Exception as exc:
+            log.warning("webapp.board.relay_failed", error_type=type(exc).__name__)
+            return BoardRelay(available=False, message=READ_FAILED, days=[])
+        if not days:
+            return BoardRelay(available=False, message="warehouse 中没有可用的 limit_list_d 交易日", days=[])
+        return BoardRelay(available=True, message="limit_list_d 直取连板数（不含 ST）", days=days)
 
     def series(self, day: date, symbol: str) -> BoardSeries:
         if self._reader is None:

@@ -113,6 +113,24 @@
     }
   ],
   "fills_total": 2,
+  "lots": [
+    {
+      "lot_id": "L1",
+      "stock": "600000.XSHG",
+      "symbol": "600000.SH",
+      "strategy_tag": "s6",
+      "entry_time": "2024-01-03T09:31:00",
+      "exit_time": "2024-01-05T14:55:00",
+      "entry_price": 10.0,
+      "exit_price": 10.4,
+      "qty": 100,
+      "return_pct": 0.04,
+      "realized_pnl_gross": 40.0,
+      "holding_trade_days": 2,
+      "entry_notional": 1000.0
+    }
+  ],
+  "lots_total": 1,
   "rejects": [
     {
       "date": "2024-01-04",

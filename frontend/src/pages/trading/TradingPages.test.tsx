@@ -12,16 +12,23 @@ const wrap = (page: React.ReactNode) => render(<ThemeProvider>{page}</ThemeProvi
 const day = { selected: '2026-11-19', available: ['2026-11-19'] }
 const kill = { state: 'clear', label: '停机闸已解除', message: '只表示三道闸未生效', sources: [] }
 let payload: unknown
+let ordersPayload: unknown
+const binding = { version_id: '24f79413abcd', paper_account_name: '结构模拟', release_sha: 'd540c8659768e3126b2108f3979172ad1aaa4215', released_at: '2026-11-17T18:17:45+08:00' }
 beforeEach(() => {
   history.replaceState(null, '', '/app/live')
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 })))
+  ordersPayload = undefined
+  // 实盘页另取当日委托算下单往返：未单独指定时委托接口返回空委托
+  vi.stubGlobal('fetch', vi.fn(async (u: string) => new Response(JSON.stringify(
+    String(u).includes('/trading/orders') && ordersPayload !== undefined ? ordersPayload
+      : String(u).includes('/trading/orders') && (payload as { orders?: unknown })?.orders === undefined
+        ? { schema_version: 1, enabled: true, day, orders: [], fills: [], rejects: [], missing: {} } : payload), { status: 200 })))
 })
 afterEach(() => vi.unstubAllGlobals())
 
 test('live page never turns total asset into return', async () => {
   payload = { schema_version: 1, enabled: true, day, posture: 'trading', posture_label: '可下单',
     observation: { at: '2026-11-19T14:00:00+08:00', cash: 90000, market_value: 10000, total_value: 100000, return_ratio: null },
-    positions: [], heartbeats: [], kill, risks: [], equity: [], order_count: 0,
+    positions: [], heartbeats: [], kill, risks: [], equity: [], order_count: 0, link_faults: 1,
     missing: { return_ratio: '缺少完整资金变动流水，不从总资产跳变计算收益' } }
   wrap(<LivePage />)
   expect(await screen.findByText('可下单')).toBeInTheDocument()
@@ -61,7 +68,7 @@ test('reconciliation page has managed checklist but no release control', async (
 })
 
 test('runs page shows missing planned time instead of guessing', async () => {
-  payload = { schema_version: 1, enabled: true, day, report_text: null, missing: { report: '没有日报' }, runs: [{
+  payload = { schema_version: 1, enabled: true, day, report_text: null, binding, missing: { report: '没有日报' }, runs: [{
     event_key: 'auction', phase: 'auction', scheduled_at: null, started_at: '2026-11-19T09:25:01+08:00', finished_at: '2026-11-19T09:25:02+08:00', duration_ms: 1000,
     status: 'completed', candidates: 3, routed: 2, passed: 1, orders: 0, rejects: 0, summary: '未下单', reasons: {}, note: '', error: '', event_status: null, event_detail: null }] }
   wrap(<RunsPage />)
@@ -76,13 +83,15 @@ test('runs page shows missing planned time instead of guessing', async () => {
 })
 
 test('paper page only displays masked webhook', async () => {
-  const list = { schema_version: 1, enabled: true, accounts: [{ id: 'p1', name: '模拟一号', strategy_name: 'S', version_id: 'v1', status: 'running', activation_date: '2026-11-19', error: null, total_value: 100001, return_ratio: .00001, max_drawdown_ratio: 0, position_count: 0 }] }
+  const list = { schema_version: 1, enabled: true, accounts: [{ id: 'p1', name: '模拟一号', strategy_name: 'S', version_id: 'v1', status: 'running', activation_date: '2026-11-19', error: null, total_value: 100001, return_ratio: .00001, max_drawdown_ratio: 0, position_count: 0, recent_nav: [] as number[] }] }
   const detail = { ...list.accounts[0], schema_version: 1, enabled: true, backtest_id: 'b1', strategy_id: 's1', initial_cash: 100000, cash: 100001,
     notify_mask: '••••••abcdef', positions: [], orders: [], fills: [], rejects: [], events: [], logs: [], runs: [], equity: [], source_backtest: [], day, missing: { fill_reference: '模拟成交尚未记录独立参考价' } }
   vi.stubGlobal('fetch', vi.fn(async (u: string) => new Response(JSON.stringify(String(u).endsWith('/paper') ? list : detail), { status: 200 })))
   wrap(<PaperPage />)
   // 原型：通知设置在账户明细的 Tab 里
   await userEvent.click(await screen.findByRole('tab', { name: '通知设置' }))
+  // 净值不足两天：列表迷你图位置显示缺失而不是空白
+  expect(screen.getAllByText('缺失').length).toBeGreaterThan(0)
   expect(await screen.findByText(/已配置 ••••••abcdef/)).toBeInTheDocument()
   expect(screen.queryByText(/qyapi\.weixin/)).toBeNull()
   // 账户操作在行尾菜单里，有确认框
@@ -126,20 +135,22 @@ test('reconciliation hero shows each layer of the selected day and never counts 
   expect(kpis[5]).toContain('停机闸已解除')
 })
 
-test('runs hero sums orders and reports the largest start lag from recorded times only', async () => {
+test('runs hero shows current binding, sums orders and the slowest step', async () => {
   const run = (key: string, phase: string, sched: string | null, start: string, ms: number, orders: number) => ({ event_key: key, phase, scheduled_at: sched, started_at: start,
     finished_at: start, duration_ms: ms, status: 'completed', candidates: phase === 'auction' ? 12 : null, routed: phase === 'auction' ? 3 : null, passed: phase === 'auction' ? 1 : null,
     orders, rejects: 0, summary: '', reasons: {}, note: '', error: '', event_status: null, event_detail: null })
-  payload = { schema_version: 1, enabled: true, day, report_text: null, missing: {}, runs: [
+  payload = { schema_version: 1, enabled: true, day, report_text: null, binding, missing: {}, runs: [
     run('a', 'auction', '2026-11-19T09:25:00+08:00', '2026-11-19T09:25:10+08:00', 2100, 2),
     run('b', 'checkpoint', '2026-11-19T10:05:00+08:00', '2026-11-19T10:05:44+08:00', 2400, 1),
     run('c', 'bar', null, '2026-11-19T15:00:01+08:00', 700, 0)] }
   wrap(<RunsPage />)
   expect((await screen.findByTestId('hero-title')).textContent).toBe('3 个策略事件全部完成')
   const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
-  expect(kpis[0]).toContain('12')
-  expect(kpis[1]).toContain('3 / 0')
-  expect(kpis[2]).toContain('44.0s')
+  // #709：第一格为当前绑定的策略版本与 live-core 发布
+  expect(kpis[0]).toContain('24f79413 · d540c86')
+  expect(kpis[0]).toContain('当前绑定 · 结构模拟')
+  expect(kpis[1]).toContain('12')
+  expect(kpis[2]).toContain('3 / 0')
   expect(kpis[3]).toContain('2.4s')
 })
 
@@ -174,4 +185,36 @@ test('lifecycle lane merges same-instant stages and labels repeated stages once,
   expect(lane.points[0].offset).toBe(0.01)
   expect(lane.points[1].offset).toBeCloseTo(3.527, 2)
   expect(lane.points).toHaveLength(4) // 没有时刻的 unknown 阶段不画点
+})
+
+test('paper list draws the recent 40-day nav sparkline', async () => {
+  const list = { schema_version: 1, enabled: true, accounts: [{ id: 'p1', name: '模拟一号', strategy_name: 'S', version_id: 'v1', status: 'running', activation_date: '2026-11-19', error: null, total_value: 100001, return_ratio: .00001, max_drawdown_ratio: 0, position_count: 0, recent_nav: [100000, 100500, 100001] }] }
+  const detail = { ...list.accounts[0], schema_version: 1, enabled: true, backtest_id: 'b1', strategy_id: 's1', initial_cash: 100000, cash: 100001,
+    notify_mask: null, positions: [], orders: [], fills: [], rejects: [], events: [], logs: [], runs: [], equity: [], source_backtest: [], day, missing: {} }
+  vi.stubGlobal('fetch', vi.fn(async (u: string) => new Response(JSON.stringify(String(u).endsWith('/paper') ? list : detail), { status: 200 })))
+  wrap(<PaperPage />)
+  expect(await screen.findByRole('img', { name: '近 40 个交易日收盘结算后的总资产' })).toBeInTheDocument()
+})
+
+test('live positions show name, today change from direct pre_close, and link stats', async () => {
+  const created = '2026-11-19T09:25:00+08:00'
+  payload = { schema_version: 1, enabled: true, day, posture: 'trading', posture_label: '可下单',
+    observation: { at: '2026-11-19T14:00:00+08:00', cash: 90000, market_value: 20000, total_value: 110000, return_ratio: null },
+    positions: [
+      { symbol: '600000.SH', name: '浦发银行', total_qty: 1000, available_qty: 1000, avg_cost: 10, last_price: null, market_value: 10500, reserved_qty: 0, pre_close: 10, pre_close_day: '2026-11-19' },
+      { symbol: '000001.SZ', name: null, total_qty: 1000, available_qty: 1000, avg_cost: 9, last_price: null, market_value: 9500, reserved_qty: 0, pre_close: null, pre_close_day: null }],
+    heartbeats: [], kill, risks: [], equity: [], order_count: 0, link_faults: 2,
+    missing: { pre_close: '当日昨收随 17:00 日线同步入库' } }
+  ordersPayload = { schema_version: 1, enabled: true, day, fills: [], rejects: [], missing: {}, orders: [
+    { id: 'o1', stages: [{ state: 'created', at: created, detail: null }, { state: 'accepted', at: '2026-11-19T09:25:01.200+08:00', detail: null }] },
+    { id: 'o2', stages: [{ state: 'created', at: created, detail: null }] }] }
+  wrap(<LivePage />)
+  const row = (await screen.findByText('浦发银行')).closest('tr')!
+  expect(row.textContent).toContain('+5.00%')   // 10.5 ÷ 10 − 1
+  const other = screen.getByText('000001.SZ').closest('tr')!
+  expect(other.textContent).toContain('缺失')
+  const stats = document.querySelector('[data-region="link-stats"]')!
+  expect(stats.textContent).toContain('2 次')
+  expect(await screen.findByText('1.20s')).toBeInTheDocument()
+  expect(stats.textContent).toContain('意图 → 券商受理 · 1 笔')
 })

@@ -7,10 +7,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+import json
+import os
 
 import structlog
 from fastapi import HTTPException
@@ -23,7 +26,7 @@ from qsys.webapp.contracts.shell import KillStatus
 from qsys.webapp.contracts.trading import (
     EquityPoint, KillReviewInfo, KillReviewItemInfo, LiveTradingOverview, MoneyObservation,
     OrderStage, PaperAccountDetail, PaperAccountRow, PaperAccounts, PaperBacktestPoint, PaperEquityPoint,
-    ReconciliationRecord, ReconCell, RiskLimit, StrategyRunInfo, TradingDayInfo,
+    ReconciliationRecord, ReconCell, RiskLimit, RunBinding, StrategyRunInfo, TradingDayInfo,
     TradingDisabled, TradingFill, TradingHeartbeat, TradingOrder, TradingOrders,
     TradingPosition, TradingReconciliation, TradingReject, TradingRuns,
 )
@@ -32,6 +35,8 @@ from qsys.webapp.queries.shell import build_status
 log = structlog.get_logger(__name__)
 REVIEW_MAX_AGE_SECONDS = 300.0
 UNKNOWN_NO_RETRY = frozenset({"unknown", "dispatch:unknown"})
+# 模拟账户列表迷你图取最近 40 个交易日（原型“近 40 日净值”）
+PAPER_NAV_DAYS = 40
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -52,6 +57,14 @@ def _day(value: Any) -> date | None:
         return None
 
 
+def _local_day(at: datetime) -> date:
+    """快照时刻所在的上海交易日（带时区时先换算，不按 UTC 日期取）。"""
+    if at.tzinfo is not None:
+        from zoneinfo import ZoneInfo
+        at = at.astimezone(ZoneInfo("Asia/Shanghai"))
+    return at.date()
+
+
 def _mask(value: str) -> str | None:
     value = value.strip()
     if not value:
@@ -66,7 +79,15 @@ class TradingQuery:
                  risk: RiskConfig | None = None, paper=None, review_path: Path | None = None,
                  live_mode: bool = True,
                  workbench=None, backtests=None,
+                 names: Callable[[str, date], str] | None = None,
+                 pre_close: Callable[[Sequence[str], date], dict[str, tuple[date, float]]] | None = None,
+                 lineage: Callable[[], Any] | None = None,
+                 live_release: Path | None = None,
+                 alert_roots: Sequence[Path] = (),
                  clock: Callable[[], datetime] = datetime.now) -> None:
+        self.names, self.pre_close = names, pre_close
+        self.lineage, self.live_release = lineage, live_release
+        self.alert_roots = tuple(Path(r) for r in alert_roots)
         self.journal, self.store, self.transport = journal, store, transport
         self.heartbeat_prefix, self.account_key = heartbeat_prefix, account_key
         self.heartbeat_max_age, self.kill_reader = heartbeat_max_age, kill_reader
@@ -165,6 +186,28 @@ class TradingQuery:
             log.info("webapp.trading.live_store_unavailable", table=table, error_type=type(exc).__name__)
             return []
 
+    def _position_facts(self, symbols: list[str], as_of: date
+                        ) -> tuple[dict[str, str], dict[str, tuple[date, float]]]:
+        """持仓名称与昨收只是展示辅助：读不到就留空，不影响持仓本身。"""
+        names: dict[str, str] = {}
+        closes: dict[str, tuple[date, float]] = {}
+        if not symbols:
+            return names, closes
+        if self.names is not None:
+            for symbol in symbols:
+                try:
+                    if name := self.names(symbol, as_of):
+                        names[symbol] = name
+                except Exception as exc:  # noqa: BLE001
+                    log.info("webapp.trading.name_unavailable", error_type=type(exc).__name__)
+                    break
+        if self.pre_close is not None:
+            try:
+                closes = self.pre_close(symbols, as_of)
+            except Exception as exc:  # noqa: BLE001
+                log.info("webapp.trading.pre_close_unavailable", error_type=type(exc).__name__)
+        return names, closes
+
     def live(self, selected: date | None) -> LiveTradingOverview | TradingDisabled:
         if not self.live_mode or (self.journal is None and self.transport is None and self.store is None):
             return TradingDisabled()
@@ -178,19 +221,28 @@ class TradingQuery:
             if o.get("side") == "sell" and int(o.get("remaining_qty") or 0) > 0:
                 pending_sell[str(o.get("symbol"))] += int(o["remaining_qty"])
         positions = []
+        as_of = (_local_day(account.at) if account is not None
+                 else (_day(state[0].get("updated_at")) if state else None)) or self.clock().date()
+        symbols = (sorted(s for s, p in account.positions.items() if p.total_qty != 0) if account is not None
+                   else [str(p["symbol"]) for p in positions_raw])
+        names, closes = self._position_facts(symbols, as_of)
         if account is not None:
             positions = [TradingPosition(
-                symbol=symbol, total_qty=p.total_qty, available_qty=p.available_qty,
+                symbol=symbol, name=names.get(symbol), total_qty=p.total_qty, available_qty=p.available_qty,
                 avg_cost=p.avg_cost, last_price=None, market_value=p.market_value,
-                reserved_qty=pending_sell.get(symbol, 0)) for symbol, p in sorted(account.positions.items())
-                if p.total_qty != 0]
+                reserved_qty=pending_sell.get(symbol, 0),
+                pre_close=closes[symbol][1] if symbol in closes else None,
+                pre_close_day=closes[symbol][0] if symbol in closes else None)
+                for symbol, p in sorted(account.positions.items()) if p.total_qty != 0]
         elif positions_raw:
             positions = [TradingPosition(
-                symbol=str(p["symbol"]), total_qty=int(p["total_qty"]),
+                symbol=str(p["symbol"]), name=names.get(str(p["symbol"])), total_qty=int(p["total_qty"]),
                 available_qty=int(p["available_qty"]),
                 avg_cost=(float(p["cost_basis"]) / int(p["total_qty"]) if int(p["total_qty"]) else None),
                 last_price=float(p["last_price"]) if p.get("last_price") is not None else None,
-                market_value=None, reserved_qty=pending_sell.get(str(p["symbol"]), 0))
+                market_value=None, reserved_qty=pending_sell.get(str(p["symbol"]), 0),
+                pre_close=closes[str(p["symbol"])][1] if str(p["symbol"]) in closes else None,
+                pre_close_day=closes[str(p["symbol"])][0] if str(p["symbol"]) in closes else None)
                 for p in positions_raw]
         observation = MoneyObservation(
             at=account.at if account else _parse_time(state[0].get("updated_at")) if state else None,
@@ -209,12 +261,35 @@ class TradingQuery:
             missing["equity"] = "实盘总资产历史不可读"
         if account is None:
             missing["account"] = "券商账户快照不可读"
+        if any(p.pre_close is None for p in positions):
+            missing["pre_close"] = ("当日昨收随 17:00 日线同步入库；盘前 stk_limit 不含昨收，"
+                                    "盘中不以前一日收盘价代替（除权日两者不同）")
         return LiveTradingOverview(
             day=days, posture=posture, posture_label={"trading": "可下单", "reduce_only": "仅允许减仓",
                                                        "unknown": "交易状态未知"}[posture],
             observation=observation, positions=positions, heartbeats=self._heartbeats(), kill=kill,
             risks=self._risk_rows(account, positions, orders), equity=equity,
-            order_count=account.active_order_count if account else None, missing=missing)
+            order_count=account.active_order_count if account else None,
+            link_faults=self._link_faults(days.selected or self.clock().date(), missing), missing=missing)
+
+    def _link_faults(self, day: date, missing: dict[str, str]) -> int | None:
+        from qsys.ops.alert_summary import AlertSummary
+
+        readable = [r for r in self.alert_roots if r.is_dir() and os.access(r, os.R_OK | os.X_OK)]
+        if not readable:
+            missing["link_faults"] = "告警存储不可读或未配置"
+            return None
+        try:
+            events = AlertSummary(readable).events(day, day)
+        except Exception as exc:  # noqa: BLE001
+            log.info("webapp.trading.alerts_unavailable", error_type=type(exc).__name__)
+            missing["link_faults"] = "告警事件读取失败"
+            return None
+        if len(readable) < len(self.alert_roots):
+            missing["link_faults"] = f"{len(self.alert_roots) - len(readable)} 个告警目录不可读，计数可能偏少"
+        return sum(1 for e in events if e.state == "firing" and (
+            e.key == "live.heartbeat.timeout"
+            or (e.key == "observer.chain.down" and e.subject == "live-core")))
 
     def orders(self, selected: date | None) -> TradingOrders | TradingDisabled:
         if not self.live_mode or (self.journal is None and self.store is None):
@@ -367,19 +442,54 @@ class TradingQuery:
             missing["report"] = "该日没有实盘会话"
         events = {str(e["event_key"]): e for e in self._live_rows("events")
                   if _day(e.get("scheduled_at")) == target}
+        binding = self._binding(missing)
         return TradingRuns(day=days, runs=[self._run(r, events.get(str(r["event_key"]))) for r in rows],
-                           report_text=report, missing=missing)
+                           binding=binding, report_text=report, missing=missing)
+
+    def _binding(self, missing: dict[str, str]) -> RunBinding:
+        lin = None
+        if self.lineage is not None:
+            try:
+                lin = self.lineage()
+            except Exception as exc:  # noqa: BLE001
+                log.info("webapp.trading.lineage_unavailable", error_type=type(exc).__name__)
+        version = (getattr(lin, "version_id", "") or None) if lin is not None else None
+        account = (getattr(lin, "paper_account_name", "") or None) if lin is not None else None
+        if version is None:
+            missing["binding_version"] = "未读到实盘核心承袭的模拟账户版本"
+        sha = released = None
+        path = self.live_release
+        try:
+            if path is not None and path.is_file():
+                sha = str(json.loads(path.read_text(encoding="utf-8")).get("source_sha") or "") or None
+                # path 形如 <组件>/current/release.json；current 是指向 releases/<sha> 的软链接，
+                # 其自身 mtime 即切换时刻。不是软链接时不给时间，不拿目录 mtime 代替。
+                link = path.parent
+                released = (datetime.fromtimestamp(link.lstat().st_mtime).astimezone()
+                            if link.is_symlink() else None)
+        except (OSError, ValueError) as exc:
+            log.info("webapp.trading.release_unavailable", error_type=type(exc).__name__)
+            sha = released = None
+        if sha is None:
+            missing["binding_release"] = "live-core 发布记录不可读"
+        return RunBinding(version_id=version, paper_account_name=account, release_sha=sha,
+                          released_at=released)
 
     def paper_accounts(self) -> PaperAccounts | TradingDisabled:
         if self.paper is None:
             return TradingDisabled()
         return PaperAccounts(accounts=[self._paper_row(a) for a in self.paper.accounts()])
 
-    def _paper_row(self, account) -> PaperAccountRow:
+    def _paper_row(self, account, daily: list[dict] | None = None) -> PaperAccountRow:
         try:
             summary = self.paper.summary(account.id)
         except Exception:  # noqa: BLE001
             summary = {}
+        if daily is None:
+            try:
+                daily = self.paper.equity_daily(account.id)
+            except Exception:  # noqa: BLE001
+                daily = []
         return PaperAccountRow(
             id=account.id, name=account.name, strategy_name=account.strategy_name,
             version_id=account.version_id, status=account.status,
@@ -388,7 +498,8 @@ class TradingQuery:
             return_ratio=(summary["return_pct"] / 100 if summary.get("return_pct") is not None else None),
             max_drawdown_ratio=(summary["max_drawdown_pct"] / 100
                                 if summary.get("max_drawdown_pct") is not None else None),
-            position_count=summary.get("position_count"))
+            position_count=summary.get("position_count"),
+            recent_nav=[float(r["total_value"]) for r in daily[-PAPER_NAV_DAYS:]])
 
     def paper_detail(self, ident: str, selected: date | None) -> PaperAccountDetail | TradingDisabled:
         if self.paper is None:
@@ -396,8 +507,8 @@ class TradingQuery:
         account = self.paper.account(ident)
         if account is None:
             raise HTTPException(status_code=404, detail="模拟账户不存在")
-        base = self._paper_row(account).model_dump()
         daily = self.paper.equity_daily(ident)
+        base = self._paper_row(account, daily).model_dump()
         points = [PaperEquityPoint(
             at=_parse_time(r.get("at")), day=_day(r.get("session")), total_value=float(r["total_value"]),
             strategy_ratio=(float(r["total_value"]) / account.initial_cash - 1 if account.initial_cash else None),

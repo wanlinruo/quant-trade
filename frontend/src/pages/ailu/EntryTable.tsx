@@ -1,8 +1,7 @@
-import { Table, Tooltip } from 'antd'
+import { Table, Tag, Tooltip } from 'antd'
 import type { ShadowEntry } from '../../api/ailu'
 import { pct } from '../../page/format'
 import { usePalette } from '../../theme/context'
-import { Missing } from '../../ui/Missing'
 import { Num } from '../../ui/Num'
 
 function Outcome({ e }: { e: ShadowEntry }) {
@@ -40,7 +39,10 @@ export function EntryTable({ entries, resultTitle }: { entries: ShadowEntry[]; r
         { title: '触板概率', dataIndex: 'p_touch', align: 'right', render: (v: number) => <Prob v={v} color={p.accent} /> },
         { title: '触板后封板', dataIndex: 'p_seal_given_touch', align: 'right', render: (v: number) => <Prob v={v} color={p.info} /> },
         { title: '收盘封板', dataIndex: 'p_close_limit', align: 'right', render: (v: number) => <Prob v={v} color={p.up} strong /> },
-        { title: '市场状态', key: 'ms', width: 90, render: () => <Missing why="影子榜单接口未携带开盘时的市场状态（#709）" /> },
+        // 原型口径：个股开盘是否一字（能否买进），取目标交易日实际结果，未出结果不判断
+        { title: '市场状态', key: 'ms', width: 90, render: (_, e) => e.actual_touched === null
+          ? <span style={{ color: p.muted }}>—</span>
+          : e.one_price_limit ? <Tag>一字</Tag> : <span style={{ color: p.muted }}>正常</span> },
         { title: resultTitle === '实际结果' ? '实际结果' : <Tooltip title={resultTitle}><span>实际结果</span></Tooltip>, key: 'r', render: (_, e) => <Outcome e={e} /> },
       ]} />
   )

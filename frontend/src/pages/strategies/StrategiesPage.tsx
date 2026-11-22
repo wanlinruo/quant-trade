@@ -9,7 +9,8 @@ import { setSearch, useSearch } from '../../shell/router'
 import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { Missing } from '../../ui/Missing'
-import { MONO } from '../../ui/Num'
+import { MONO, Num } from '../../ui/Num'
+import { Spark } from '../../ui/Spark'
 import { StageSteps } from './StageSteps'
 import { StrategyDetail } from './StrategyDetail'
 import { signedPct } from '../../page/format'
@@ -74,10 +75,17 @@ export function StrategiesPage() {
             { title: '推进', key: 's', render: (_, r) => <span title={r.stage_detail}><StageSteps stage={r.stage} coreLabel={d.core_label} /></span> },
             { title: '累计收益（最近回测）', key: 'ret', align: 'right', render: (_, r) => r.latest_backtest?.total_return == null ? <span style={{ color: p.muted }}>—</span>
               : <span style={{ fontFamily: MONO, color: r.latest_backtest.total_return >= 0 ? p.up : p.down }}>{signedPct(r.latest_backtest.total_return)}</span> },
-            { title: '夏普', key: 'sharpe', align: 'right', render: (_, r) => r.latest_backtest ? <Missing why="回测列表未携带夏普（#709）" /> : <span style={{ color: p.muted }}>—</span> },
+            { title: '夏普', key: 'sharpe', align: 'right', render: (_, r) => !r.latest_backtest ? <span style={{ color: p.muted }}>—</span>
+              : r.latest_backtest.sharpe == null ? <Missing why="该回测报告的 metrics.csv 没有 sharpe" /> : <Num>{r.latest_backtest.sharpe.toFixed(2)}</Num> },
             { title: '最大回撤', key: 'dd', align: 'right', render: (_, r) => r.latest_backtest?.max_drawdown == null ? <span style={{ color: p.muted }}>—</span>
               : <span style={{ fontFamily: MONO, color: p.down }}>{signedPct(r.latest_backtest.max_drawdown)}</span> },
-            { title: '回测净值', key: 'nav', width: 140, render: (_, r) => r.latest_backtest ? <Missing why="回测列表未携带净值序列（#709）；详情见回测页" /> : <span style={{ color: p.muted }}>—</span> },
+            { title: '回测净值', key: 'nav', width: 140, render: (_, r) => {
+              if (!r.latest_backtest) return <span style={{ color: p.muted }}>—</span>
+              const nav = r.latest_backtest_nav
+              const ends = nav.filter((x): x is number => x != null)
+              if (ends.length < 2) return <Missing why="该回测报告没有可画的逐日净值（daily_nav.csv）" />
+              return <Spark data={nav} color={ends[ends.length - 1] >= ends[0] ? p.up : p.down} label="最近一次回测逐日总资产" />
+            } },
             { title: '更新', dataIndex: 'updated_at', render: (v: string | null) => <span style={{ fontFamily: MONO, color: p.muted, fontSize: 12 }}>{dateTime(v).slice(5, 16)}</span> },
           ]} />
       </Panel>

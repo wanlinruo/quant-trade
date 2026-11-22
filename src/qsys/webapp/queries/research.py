@@ -106,40 +106,46 @@ class ResearchQuery:
     def _row_from_run(self, run: RunInfo, job=None) -> dict:
         m = self.runs.metrics(run.name)
         return {"total_return": run.cumulative_return, "benchmark_return": m.get("benchmark_return"),
-                "max_drawdown": m.get("max_drawdown"), "has_report": True,
+                "max_drawdown": m.get("max_drawdown"), "sharpe": m.get("sharpe"), "has_report": True,
                 "cost_model": run.cost_model}
 
     def backtest_rows(self) -> list[BacktestRow]:
+        return [row for row, _ in self._backtest_pairs()]
+
+    def _backtest_pairs(self) -> list[tuple[BacktestRow, str | None]]:
+        """回测行与其报告目录名（没有报告为 None）。"""
         if self.runs is None:
             return []
         runs = {r.name: r for r in self.runs.runs()}
-        rows: list[BacktestRow] = []
+        rows: list[tuple[BacktestRow, str | None]] = []
         seen: set[str] = set()
         for job in self._jobs():
             run_name = job.run_name or job.id
             run = runs.get(run_name)
             report = self._row_from_run(run) if run else {
-                "total_return": None, "benchmark_return": None, "max_drawdown": None, "has_report": False,
+                "total_return": None, "benchmark_return": None, "max_drawdown": None, "sharpe": None,
+                "has_report": False,
                 "cost_model": "聚宽兼容" if job.config.get("jq_compat") else "qsys 实盘档位"}
-            rows.append(BacktestRow(
+            rows.append((BacktestRow(
                 id=job.id, strategy=job.strategy_name, strategy_id=job.strategy_id,
                 start=parse_day(job.config.get("start")), end=parse_day(job.config.get("end")),
                 created_at=parse_time(job.created_at), started_at=parse_time(job.started_at),
                 finished_at=parse_time(job.finished_at),
                 duration_seconds=_duration(job.started_at, job.finished_at), status=job.status,
                 source="web", progress=job.progress, total=job.total,
-                current_session=parse_day(job.current_session), **report))
+                current_session=parse_day(job.current_session), **report), run_name if run else None))
             seen.add(run_name)
         for name, run in runs.items():
             if name in seen:
                 continue
-            rows.append(BacktestRow(
+            rows.append((BacktestRow(
                 id=name, strategy=run.strategy, strategy_id=None, start=parse_day(run.start),
                 end=parse_day(run.end), created_at=parse_time(run.generated_at), started_at=None,
                 finished_at=None, duration_seconds=None, status="succeeded", source=run.source,
-                progress=None, total=None, current_session=None, **self._row_from_run(run)))
+                progress=None, total=None, current_session=None, **self._row_from_run(run)), name))
         # 没有时间的排在最后，不猜它的先后
-        rows.sort(key=lambda r: (r.created_at is not None, r.created_at.timestamp() if r.created_at else 0),
+        rows.sort(key=lambda p: (p[0].created_at is not None,
+                                 p[0].created_at.timestamp() if p[0].created_at else 0),
                   reverse=True)
         return rows
 
@@ -155,14 +161,17 @@ class ResearchQuery:
         version = version_id_for(s.id, s.draft)
         stage = strategy_stage(s.id, succeeded_strategy_ids=succeeded, active_accounts=accts,
                                lineage=lin, core_label=self.core_label)
-        mine = [r for r in rows if r.strategy_id == s.id and r.status == "succeeded" and r.has_report]
-        latest = max(mine, key=lambda r: r.created_at.timestamp() if r.created_at else 0) if mine else None
+        mine = [(r, n) for r, n in rows if r.strategy_id == s.id and r.status == "succeeded" and r.has_report]
+        latest, run_name = (max(mine, key=lambda p: p[0].created_at.timestamp() if p[0].created_at else 0)
+                            if mine else (None, None))
+        nav = [v for _, v in self.runs.nav(run_name)] if run_name and self.runs is not None else []
         return {"id": s.id, "name": s.name, "updated_at": parse_time(s.updated_at), "version_id": version,
                 "stage": stage["stage"], "stage_label": stage["label"], "stage_detail": stage["detail"],
-                "in_use": version in used, "used_by": used.get(version, []), "latest_backtest": latest}
+                "in_use": version in used, "used_by": used.get(version, []), "latest_backtest": latest,
+                "latest_backtest_nav": nav}
 
     def _context(self):
-        rows, accts, lin = self.backtest_rows(), self.accounts(), self.lineage()
+        rows, accts, lin = self._backtest_pairs(), self.accounts(), self.lineage()
         used = in_use_versions(accts, lin, core_label=self.core_label)
         succeeded = {j.strategy_id for j in self._jobs() if j.status == "succeeded"}
         return {"rows": rows, "used": used, "succeeded": succeeded, "accts": accts, "lin": lin}
@@ -187,7 +196,7 @@ class ResearchQuery:
             parameters=[ParameterSpec(**{**asdict(p), "choices": list(p.choices)}) for p in s.parameters],
             versions=[StrategyVersion(id=v["id"], created_at=parse_time(v["created_at"]))
                       for v in self.workbench.versions(s.id)],
-            backtests=[r for r in ctx["rows"] if r.strategy_id == s.id])
+            backtests=[r for r, _ in ctx["rows"] if r.strategy_id == s.id])
 
     # ---- 回测详情 ----
     @staticmethod
@@ -216,6 +225,8 @@ class ResearchQuery:
         series = aligned_series([{"date": d, "total_value": v} for d, v in nav], bench)
         files = self.runs.files(run_name)
         fills = self.runs.table(run_name, "fills.csv")
+        has_lots = any(f.name == "closed_lots.csv" for f in files)
+        lots = self.runs.table(run_name, "closed_lots.csv") if has_lots else []
         daily = self.runs.table(run_name, "daily_nav.csv")
         summary = asdict(run) | {"start": parse_day(run.start), "end": parse_day(run.end),
                                  "generated_at": parse_time(run.generated_at)}
@@ -228,6 +239,7 @@ class ResearchQuery:
             monthly=[MonthReturn(month=str(r.get("month")), value=r.get("return"))
                      for r in self.runs.table(run_name, "monthly_returns.csv")],
             fills=fills[-FILLS_LIMIT:], fills_total=len(fills),
+            lots=lots[-FILLS_LIMIT:] if has_lots else None, lots_total=len(lots),
             rejects=self.runs.table(run_name, "rejects.csv", limit=REJECTS_LIMIT),
             files=[RunFileInfo(name=f.name, size=f.size) for f in files],
             warnings=backtest_warnings(

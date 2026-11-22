@@ -36,6 +36,8 @@ class BacktestRow(Contract):
     total_return: float | None
     benchmark_return: float | None
     max_drawdown: float | None
+    # 回测报告 metrics.csv 的 sharpe 直取；没有报告或缺该指标为 None
+    sharpe: float | None
     has_report: bool
     source: Literal["web", "cli"]
     progress: int | None
@@ -54,6 +56,8 @@ class StrategyRow(Contract):
     in_use: bool
     used_by: list[str]
     latest_backtest: BacktestRow | None
+    # 最近一次成功回测 daily_nav.csv 的逐日总资产（时间正序，直取；缺值为 None）
+    latest_backtest_nav: list[float | None]
 
 
 class ParameterSpec(Contract):
@@ -167,6 +171,9 @@ class BacktestReport(Contract):
     monthly: list[MonthReturn]
     fills: list[dict[str, Cell]]
     fills_total: int
+    # 引擎产出的 closed_lots.csv（买入→卖出配对，直取）；报告没有该文件时为 None
+    lots: list[dict[str, Cell]] | None
+    lots_total: int
     rejects: list[dict[str, Cell]]
     files: list[RunFileInfo]
     warnings: list[str]

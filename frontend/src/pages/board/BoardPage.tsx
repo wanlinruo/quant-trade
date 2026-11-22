@@ -5,7 +5,6 @@ import { Freshness } from '../../page/Freshness'
 import { Hero } from '../../page/Hero'
 import { PageHead } from '../../page/PageHead'
 import { usePalette } from '../../theme/context'
-import { Missing, MissingBlock } from '../../ui/Missing'
 import { Panel } from '../../page/Panel'
 import { usePolling } from '../../page/usePolling'
 import { pct } from '../../page/format'
@@ -16,6 +15,7 @@ import { CompareView, EFFECT_INFO } from './CompareView'
 import { DayControls } from './DayControls'
 import { HeightLadder } from './HeightLadder'
 import { sentimentKpis, sentimentLine } from './SentimentBar'
+import { RelayChart } from './RelayChart'
 import { SealScatter } from './SealScatter'
 import './board.css'
 import { StockDrawer } from './StockDrawer'
@@ -87,9 +87,12 @@ export function BoardPage() {
       {poll.error ? <Hero s="bad" title="打板看板接口无法访问" subtitle={poll.error} /> : <Hero s="running" title="加载中" />}</>
   }
   const h = heroOf(d, new Date())
-  const dataMode: 'live' | 'final' = d.available && d.mode === 'live' ? 'live' : 'final'
+  // 已与直取 limit_list_d 对账的日子可以在“收盘实时（快照观测）”与“盘后定版（叠加直取差异）”间切换；
+  // 两种口径在同一份响应里：定版只是给观测卡片标出与直取不一致的字段，不改观测值。
+  const reconciled = d.available && !!d.meta.reconciled_at && !d.meta.reconcile_error
+  const dataMode: 'live' | 'final' = reconciled ? 'final' : 'live'
   const shown = view ?? dataMode
-  const liveLabel = d.available && d.schedule && !d.schedule.is_open ? '收盘实时' : '盘中实时'
+  const liveLabel = d.available && (d.mode !== 'live' || (d.schedule && !d.schedule.is_open)) ? '收盘实时' : '盘中实时'
   const concepts = d.available ? d.columns.filter((c) => c.sealed_count) : []
   return (
     <>
@@ -108,19 +111,24 @@ export function BoardPage() {
             {shown !== 'compare' && <span style={{ color: p.muted, fontSize: 12 }}>隐藏炸板 <Switch size="small" checked={hideBroken} onChange={setHideBroken} /></span>}
           </div>}>
           {shown === 'compare' ? <CompareView data={d} onPick={setPicked} />
-            : shown !== dataMode ? <div style={{ padding: '36px 0', textAlign: 'center', color: p.muted }}>
-              <div style={{ color: p.head, fontSize: 15, marginBottom: 6 }}>{shown === 'final' ? '当前展示的是实时快照，不是盘后定版' : '当前展示的是盘后定版，不是实时快照'}</div>
-              <div style={{ fontSize: 12 }}>接口一次只返回一种口径（{d.mode === 'live' ? '盘中实时' : d.mode === 'final' ? '盘后定版' : '历史'}）；同一交易日分别查看实时与定版需要后端提供（<Missing why="#709 承接" />）。定版前不拿盘中值冒充。</div>
-              <div style={{ marginTop: 12 }}><a onClick={() => setSearch({ view: null })}>回到{dataMode === 'live' ? liveLabel : '盘后定版'}</a></div>
+            : shown === 'final' && !reconciled ? <div style={{ padding: '36px 0', textAlign: 'center', color: p.muted }}>
+              <div style={{ color: p.head, fontSize: 15, marginBottom: 6 }}>这一天还没有盘后定版</div>
+              <div style={{ fontSize: 12 }}>{d.meta.reconcile_error
+                ? <>与直取 limit_list_d 对账失败：{d.meta.reconcile_error}</>
+                : <>收盘后 limit_list_d 入库、与直取对账完成才有定版；定版前不拿盘中值冒充。</>}</div>
+              <div style={{ marginTop: 12 }}><a onClick={() => setSearch({ view: null })}>回到{liveLabel}</a></div>
             </div>
-            : <HeightLadder data={d} onPick={setPicked} highlight={highlight} hideBroken={hideBroken} />}
+            : <>
+              {shown === 'final' && <div style={{ fontSize: 12, color: p.muted, marginBottom: 6 }}>已与直取 limit_list_d 对账{d.mismatch_count ? `，${d.mismatch_count} 处不一致在卡片上以“≠ 直取”标出` : '，没有不一致'}。</div>}
+              <HeightLadder data={d} onPick={setPicked} highlight={highlight} hideBroken={hideBroken} basis={shown === 'live' ? 'live' : 'final'} />
+            </>}
         </Panel>
         <div className="qs-grid-32">
           <Panel title="什么时候封的板？" info="每个点一只股票的首封时间；空心 = 已炸板。选了题材时其他点变淡。">
             <SealScatter data={d} highlight={highlight} onPick={setPicked} />
           </Panel>
-          <Panel title="近 20 日接力成功率" info="前一交易日 N 板中，今日晋级为 N+1 板的比例。">
-            <MissingBlock why="逐日晋级率序列尚未接入；当日晋级见上方结论条" issue={709} height={220} />
+          <Panel title="近 20 日接力成功率" info="前一交易日连板数为 N 的股票中，当日连板数为 N+1 的比例；两端都取 warehouse limit_list_d 的直取连板数（不含 ST），按代码求交集。分母为 0 或当日缺 limit_list_d 时断开。收盘同步后才包含当天。">
+            <RelayChart />
           </Panel>
         </div>
       </>}

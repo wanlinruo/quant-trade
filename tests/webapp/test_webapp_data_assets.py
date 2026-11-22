@@ -43,6 +43,13 @@ def test_missing_evidence_is_gray_everywhere(make):
     assert {f"dataset:{d}" for d in DATASETS} <= {n["id"] for n in body["lineage"]["nodes"]}
 
 
+def test_overview_rule_count_is_registered_rules(make):
+    from qsys.data.catalog.checks import CHECKS
+    from qsys.webapp.queries.data_quality import RULE_METADATA
+    body = make().get("/api/app/data/overview").json()
+    assert body["rule_count"] == len(CHECKS) + len(RULE_METADATA) > 0
+
+
 def test_overview_has_no_display_labels(make):
     text = make().get("/api/app/data/overview").text
     for word in ("红·阻断", "灰·缺证据", "时效", "dimension_labels", "status_labels", "基础 Reference"):

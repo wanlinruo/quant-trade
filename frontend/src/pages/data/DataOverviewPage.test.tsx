@@ -101,3 +101,9 @@ test('assets disabled shows message', async () => {
   render(<DataOverviewPage />)
   expect(await screen.findByText('数据资产未启用')).toBeInTheDocument()
 })
+
+test('overview subtitle shows the registered quality rule count', async () => {
+  render(<DataOverviewPage />)
+  const sub = await screen.findByTestId('hero-subtitle')
+  expect(sub.textContent).toContain('已登记质检规则 186 条')
+})

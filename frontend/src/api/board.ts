@@ -1,9 +1,9 @@
 import { getJson } from './client'
-import type { Board, BoardSeries, BoardUnavailable } from './contracts.gen'
+import type { Board, BoardRelay, BoardSentimentLatest, BoardSeries, BoardUnavailable } from './contracts.gen'
 
 /** /api/app/board 的类型由后端契约生成（src/qsys/webapp/contracts/board.py）。 */
 export type {
-  Board, BoardCard, BoardColumn, BoardEvent, BoardMeta, BoardSentiment, BoardSeries, BoardShadow,
+  Board, BoardCard, BoardColumn, BoardRelay, BoardSentimentLatest, RelayDay, BoardEvent, BoardMeta, BoardSentiment, BoardSeries, BoardShadow,
   BoardUnavailable, CompareGroup, CompareItem, ConceptCurve, EffectItem, LadderRow, LayerRow, MoneyEffect,
 } from './contracts.gen'
 
@@ -23,3 +23,9 @@ export function fetchBoardSeries(day: string, symbol: string, signal?: AbortSign
   const q = new URLSearchParams({ day, symbol })
   return getJson<BoardSeries>(`/api/app/board/series?${q}`, signal)
 }
+
+/** 近 20 日 1→2、2→3 晋级率（warehouse limit_list_d 直取连板数，不含 ST；#709）。 */
+export const fetchBoardRelay = (signal?: AbortSignal) => getJson<BoardRelay>('/api/app/board/relay', signal)
+
+/** 最新看板快照的情绪摘要（市场页连板高度；复用看板缓存）。 */
+export const fetchBoardSentiment = (signal?: AbortSignal) => getJson<BoardSentimentLatest>('/api/app/board/sentiment', signal)

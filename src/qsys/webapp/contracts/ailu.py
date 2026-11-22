@@ -15,6 +15,8 @@ class ShadowEntry(Contract):
     symbol: str
     name: str
     board: str
+    # 模型输出的市场状态（strong / neutral / weak）；旧记录为空串时前端显示缺失
+    market_state: str
     p_touch: float
     p_seal_given_touch: float
     p_close_limit: float
@@ -22,6 +24,24 @@ class ShadowEntry(Contract):
     actual_closed_limit: bool | None
     opened_at_limit: bool | None
     one_price_limit: bool | None
+
+
+class CalibrationBin(Contract):
+    """按收盘封板概率分箱：区间 [lo, hi)、样本数、预测均值与实际收盘封板比例（纯派生）。"""
+    lo: float
+    hi: float
+    count: int
+    mean_predicted: float
+    actual_rate: float
+
+
+class Calibration(Contract):
+    # 与 calibration_error 同一窗口：截至快照日、最近 N 个全部出结果的预测日的榜单条目
+    sessions: int
+    samples: int
+    first_date: date
+    last_date: date
+    bins: list[CalibrationBin]
 
 
 class ShadowSnapshot(Contract):
@@ -54,6 +74,7 @@ class ShadowBoard(Contract):
     historical: bool
     snapshot: ShadowSnapshot | None
     history: list[ShadowDay]
+    calibration: Calibration | None
     missing: dict[str, str]
 
 
@@ -62,6 +83,7 @@ class ResearchEntry(Contract):
     symbol: str
     name: str
     board: str
+    market_state: str
     p_touch: float
     p_seal_given_touch: float
     p_close_limit: float

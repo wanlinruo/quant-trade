@@ -3,7 +3,7 @@ import shadowSample from '../../api/samples/shadow.json'
 
 export function entry(rank: number, over: Partial<ShadowEntry> = {}): ShadowEntry {
   return {
-    rank, symbol: `60000${rank}.SH`, name: `样本${rank}`, board: '主板',
+    rank, symbol: `60000${rank}.SH`, name: `样本${rank}`, board: '主板', market_state: 'weak',
     p_touch: 0.5, p_seal_given_touch: 0.6, p_close_limit: 0.3 - rank * 0.01,
     actual_touched: null, actual_closed_limit: null, opened_at_limit: null, one_price_limit: null, ...over,
   }
@@ -24,6 +24,7 @@ export function shadow(over: Partial<ShadowBoard> = {}): ShadowBoard {
       { prediction_date: '2026-11-13', target_session: '2026-11-14', generated_at: '2026-11-13T19:36:00+08:00', status: 'ready', model_version: 'lgbm-v3', entry_count: 20, precision_at_20: null },
       { prediction_date: '2026-11-12', target_session: '2026-11-13', generated_at: '2026-11-12T19:36:00+08:00', status: 'ready', model_version: 'lgbm-v3', entry_count: 20, precision_at_20: 0.35 },
     ],
+    calibration: null,
     ...over,
   }
 }

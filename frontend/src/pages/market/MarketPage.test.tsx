@@ -8,8 +8,11 @@ vi.mock('../../page/EChart', () => ({
   EChart: ({ option }: { option: EChartsOption }) => { options.push(option); return <div data-testid="echart" /> },
 }))
 
-function mockFetch(body: unknown) {
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(body), { status: 200 })))
+const sentiment = (day: string, max_height: number | null = 4) => ({ schema_version: 1, available: true, message: '盘中观测', day, mode: 'live',
+  sentiment: { published_at: `${day}T10:42:30+08:00`, quotes: 5000, sealed: 54, limit_down: 3, touched: 60, broken: 6, seal_rate: 0.9,
+    max_height, promote_1_2: [5, 40], promote_2_3: [2, 5], promote_3_up: [1, 2], rushing: 3, missing_limit: 0, seal_unknown: 0 } })
+function mockFetch(body: unknown, sent: unknown = sentiment('2026-11-17')) {
+  vi.stubGlobal('fetch', vi.fn(async (u: string) => new Response(JSON.stringify(String(u).includes('/board/sentiment') ? sent : body), { status: 200 })))
 }
 
 beforeEach(() => { options.length = 0; vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(2026, 10, 17, 10, 43)) })
@@ -98,4 +101,19 @@ test('market disabled shows message', async () => {
   mockFetch({ enabled: false })
   render(<MarketPage />)
   expect(await screen.findByText('行情控制台未启用')).toBeInTheDocument()
+})
+
+test('board height kpi comes from the same-day board snapshot only', async () => {
+  mockFetch(payload())
+  render(<MarketPage />)
+  const kpi = (await screen.findByText('连板高度')).closest('[data-testid="hero-kpi"]') as HTMLElement
+  expect(await within(kpi).findByText('≈4 板')).toBeInTheDocument()
+})
+
+test('board height kpi is missing when board snapshot is another day', async () => {
+  mockFetch(payload(), sentiment('2026-11-14'))
+  render(<MarketPage />)
+  const kpi = (await screen.findByText('连板高度')).closest('[data-testid="hero-kpi"]') as HTMLElement
+  expect(await within(kpi).findByText('缺失')).toBeInTheDocument()
+  expect(within(kpi).queryByText(/板$/)).toBeNull()
 })

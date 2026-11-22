@@ -213,3 +213,35 @@ class BoardSeries(Contract):
     first_seal: Timestamp | None
     points: list[BoardSeriesPoint]
     events: list[BoardSeriesEvent]
+
+
+# ---- 近 N 日接力（#709）：warehouse limit_list_d 直取连板数的纯派生，不含 ST ----
+class RelayRate(Contract):
+    level: int                # k：k→k+1
+    base: int | None          # 前一交易日连板数为 k 的家数；该日无 limit_list_d 记录为 None
+    promoted: int | None      # 其中当日连板数为 k+1 的家数
+    rate: float | None        # promoted / base；分母为 0 或未知时为 None
+
+
+class RelayDay(Contract):
+    day: date
+    prev_day: date
+    rates: list[RelayRate]
+    max_height: int | None    # 当日 limit_list_d 最高连板数（不含 ST）
+
+
+class BoardRelay(Contract):
+    schema_version: Literal[1] = 1
+    available: bool
+    message: str
+    days: list[RelayDay]
+
+
+class BoardSentimentLatest(Contract):
+    """最新一份看板快照的情绪摘要（供市场页连板高度，复用看板缓存，不另读库）。"""
+    schema_version: Literal[1] = 1
+    available: bool
+    message: str
+    day: date | None
+    mode: Literal["live", "final", "history"] | None
+    sentiment: BoardSentiment | None

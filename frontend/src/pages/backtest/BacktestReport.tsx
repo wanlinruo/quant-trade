@@ -69,6 +69,20 @@ export function BacktestReport({ d }: { d: Report }) {
     }
   }, [d.series, d.episodes, p, range, showBench])
 
+  const fillsTable = (
+    <Table size="small" rowKey={(r, i) => `${String(r.filled_at)}-${i}`} dataSource={d.fills} scroll={{ x: 'max-content' }} pagination={{ pageSize: 20, hideOnSinglePage: true }}
+      columns={[
+        // 回测成交时刻是无时区的市场本地时间：只格式化到秒，不按浏览器时区重新解释
+        { title: '时间', dataIndex: 'filled_at', render: (v) => String(v).replace('T', ' ').slice(0, 19) },
+        { title: '代码', dataIndex: 'symbol' },
+        { title: '方向', dataIndex: 'side', render: (v) => <span style={{ color: v === 'buy' ? p.up : p.down }}>{v === 'buy' ? '买' : v === 'sell' ? '卖' : String(v)}</span> },
+        { title: '数量', dataIndex: 'qty', align: 'right', render: (v) => num(v, 0) },
+        { title: '价格', dataIndex: 'price', align: 'right', render: (v) => num(v, 3) },
+        { title: '费用', dataIndex: 'fee', align: 'right', render: (v) => num(v, 2) },
+        { title: '金额', dataIndex: 'notional', align: 'right', render: (v) => num(v, 2) },
+      ]} />
+  )
+
   return (
     <>
       {d.warnings.length > 0 && (
@@ -119,18 +133,25 @@ export function BacktestReport({ d }: { d: Report }) {
       <Panel title="哪些月份赚、哪些月份亏？" info="月度收益率，红为正、绿为负；来自 monthly_returns.csv。">
         {d.monthly.length === 0 ? <div style={{ color: p.muted }}>没有月度数据</div> : <MonthlyHeatmap months={d.monthly} />}
       </Panel>
-      <Panel title="交易明细" extra={<span style={{ fontSize: 12, color: p.muted }}>共 {d.fills_total} 笔，显示最后 {d.fills.length} 笔</span>}>
-        <Table size="small" rowKey={(r, i) => `${String(r.filled_at)}-${i}`} dataSource={d.fills} scroll={{ x: 'max-content' }} pagination={{ pageSize: 20, hideOnSinglePage: true }}
-          columns={[
-            // 回测成交时刻是无时区的市场本地时间：只格式化到秒，不按浏览器时区重新解释
-            { title: '时间', dataIndex: 'filled_at', render: (v) => String(v).replace('T', ' ').slice(0, 19) },
-            { title: '代码', dataIndex: 'symbol' },
-            { title: '方向', dataIndex: 'side', render: (v) => <span style={{ color: v === 'buy' ? p.up : p.down }}>{v === 'buy' ? '买' : v === 'sell' ? '卖' : String(v)}</span> },
-            { title: '数量', dataIndex: 'qty', align: 'right', render: (v) => num(v, 0) },
-            { title: '价格', dataIndex: 'price', align: 'right', render: (v) => num(v, 3) },
-            { title: '费用', dataIndex: 'fee', align: 'right', render: (v) => num(v, 2) },
-            { title: '金额', dataIndex: 'notional', align: 'right', render: (v) => num(v, 2) },
-          ]} />
+      <Panel title="交易明细" info="买入→卖出配对（引擎按 FIFO 配对的 closed_lots.csv，直取）；逐笔成交流水在下方折叠区。"
+        extra={<span style={{ fontSize: 12, color: p.muted }}>{d.lots ? `共 ${d.lots_total} 笔往返，显示最后 ${d.lots.length} 笔` : `共 ${d.fills_total} 笔成交，显示最后 ${d.fills.length} 笔`}</span>}>
+        {d.lots ? <>
+          <Table size="small" rowKey={(r, i) => `${String(r.lot_id)}-${i}`} dataSource={d.lots} scroll={{ x: 'max-content' }} pagination={{ pageSize: 20, hideOnSinglePage: true }}
+            columns={[
+              { title: '入场', dataIndex: 'entry_time', render: (v) => String(v).replace('T', ' ').slice(0, 16) },
+              { title: '代码', dataIndex: 'symbol' },
+              { title: '入场价', dataIndex: 'entry_price', align: 'right', render: (v) => num(v, 3) },
+              { title: '出场价', dataIndex: 'exit_price', align: 'right', render: (v) => num(v, 3) },
+              { title: '数量', dataIndex: 'qty', align: 'right', render: (v) => num(v, 0) },
+              { title: '持有', dataIndex: 'holding_trade_days', align: 'right', render: (v) => v == null ? '—' : `${v} 天` },
+              { title: '收益', dataIndex: 'return_pct', align: 'right', render: (v) => typeof v === 'number'
+                ? <span style={{ color: v > 0 ? p.up : v < 0 ? p.down : undefined }}>{signedPct(v)}</span> : '—' },
+            ]} />
+          <Collapse size="small" style={{ marginTop: 8 }} items={[{ key: 'f', label: `成交流水（共 ${d.fills_total} 笔，显示最后 ${d.fills.length} 笔）`, children: fillsTable }]} />
+        </> : <>
+          <div style={{ fontSize: 12, color: p.muted, marginBottom: 6 }}>该回测报告没有 closed_lots.csv，只显示逐笔成交流水。</div>
+          {fillsTable}
+        </>}
         {d.rejects.length > 0 && (
           <Collapse size="small" style={{ marginTop: 8 }} items={[{ key: 'r', label: `被拒的单（${d.rejects.length}）`, children: (
             <Table size="small" pagination={false} rowKey={(_, i) => String(i)} dataSource={d.rejects} scroll={{ x: 'max-content' }}

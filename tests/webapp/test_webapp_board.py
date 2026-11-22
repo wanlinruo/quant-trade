@@ -205,3 +205,18 @@ def test_reconciled_diffs_keep_direct_types(make_client, tmp_path):
     assert body["mode"] == "final" and body["mismatch_count"] == 3
     assert body["cards"]["A.SH"]["diffs"] == {"height": 3, "open_times": None}
     assert body["cards"]["B.SZ"]["diffs"] == {"first_seal": "2026-11-13 09:31:00"}
+
+
+def test_board_sentiment_reuses_latest_view(make_client, tmp_path):
+    build(tmp_path)
+    r = CountingReader(tmp_path)
+    c = make_client(r)
+    full = c.get("/api/app/board").json()
+    s = c.get("/api/app/board/sentiment")
+    assert s.headers["cache-control"] == "no-store"
+    body = s.json()
+    assert body["available"] and body["mode"] == "live" and body["day"] == DAY.isoformat()
+    assert body["sentiment"] == full["sentiment"]
+    assert len(r.calls) == 1  # 复用最新视图缓存，不另读库
+    relay = c.get("/api/app/board/relay").json()
+    assert relay["available"] is False and relay["days"] == []

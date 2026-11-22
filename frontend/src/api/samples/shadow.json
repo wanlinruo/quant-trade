@@ -19,6 +19,7 @@
     "symbol": "600000.SH",
     "name": "甲",
     "board": "主板",
+    "market_state": "weak",
     "p_touch": 0.5,
     "p_seal_given_touch": 0.6,
     "p_close_limit": 0.3,
@@ -40,6 +41,7 @@
    "precision_at_20": null
   }
  ],
+ "calibration": null,
  "missing": {
   "baseline": "影子榜单记录尚未提供基线与分桶校准数据（见 #676）",
   "rolling_10d": "影子榜单记录尚未提供基线与分桶校准数据（见 #676）",

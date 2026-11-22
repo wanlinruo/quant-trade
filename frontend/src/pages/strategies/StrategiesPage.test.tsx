@@ -28,6 +28,9 @@ test('strategy table shows stage steps and latest backtest from the shared row',
   expect(within(row).getByText('模拟').getAttribute('aria-current')).toBe('step')
   expect(row.textContent).toContain('-1.00%')
   expect(row.textContent).toContain('-20.00%')
+  // #709：夏普直取回测 metrics.csv，净值迷你图来自 daily_nav.csv
+  expect(within(row).getByText('1.21')).toBeInTheDocument()
+  expect(within(row).getByRole('img', { name: '最近一次回测逐日总资产' })).toBeInTheDocument()
   expect(row.textContent).toContain((fx.strategies() as StrategyList).strategies[0].version_id.slice(0, 8))
   const draft = screen.getByText('草稿策略').closest('tr') as HTMLElement
   expect(within(draft).getAllByText('—').length).toBeGreaterThan(0)  // 无回测：收益、回撤显示 —

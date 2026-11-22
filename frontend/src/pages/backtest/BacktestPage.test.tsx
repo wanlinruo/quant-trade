@@ -48,18 +48,23 @@ test('report shows kpis, warnings and charts with null benchmark gaps', async ()
   const bench = series().find((s) => s.name === '基准')!
   expect((bench.data![2] as [string, number | null])[1]).toBeNull()
   expect(bench.connectNulls).toBe(false)
-  expect(screen.getByText('2 笔，显示最后 2 笔', { exact: false })).toBeInTheDocument()
-  expect(screen.getByText('1,000.00')).toBeInTheDocument()
+  // #709：主表为买入→卖出配对（closed_lots.csv），成交流水收在折叠区
+  expect(screen.getByText('共 1 笔往返，显示最后 1 笔')).toBeInTheDocument()
+  expect(screen.getByText('2 天')).toBeInTheDocument()
+  await userEvent.click(screen.getByText('成交流水（共 2 笔，显示最后 2 笔）'))
+  expect(await screen.findByText('1,000.00')).toBeInTheDocument()
   expect(screen.getByText('990.00')).toBeInTheDocument()
   expect(document.body.textContent).toContain('入场口径 连续竞价判定')
 })
 
 test('trade times are formatted to seconds without timezone reinterpretation', async () => {
-  detail = () => ({ ...fx.backtest(), fills: [{ ...(fx.backtest() as Report).fills[0], filled_at: '2025-01-08T09:31:00.000000' }] })
+  // 报告没有 closed_lots.csv 时直接显示成交流水
+  detail = () => ({ ...fx.backtest(), lots: null, lots_total: 0, fills: [{ ...(fx.backtest() as Report).fills[0], filled_at: '2025-01-08T09:31:00.000000' }] })
   mockApi()
   render(<BacktestPage />)
   expect(await screen.findByText('2025-01-08 09:31:00')).toBeInTheDocument()
   expect(screen.queryByText(/09:31:00\.000000/)).toBeNull()
+  expect(screen.getByText('该回测报告没有 closed_lots.csv，只显示逐笔成交流水。')).toBeInTheDocument()
 })
 
 test('underwater chart marks the 5 deepest episodes and lists them', async () => {
