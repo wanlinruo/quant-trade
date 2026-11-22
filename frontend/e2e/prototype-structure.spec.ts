@@ -91,9 +91,11 @@ for (const width of [390, 1280]) {
     for (const [name, base] of Object.entries(BASELINE)) {
       await page.goto(base.path)
       await page.waitForSelector('section.qs-panel')
-      await page.waitForTimeout(300)
-      const [sw, cw] = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth])
-      if (sw > cw) bad.push(`${name}: ${sw} > ${cw}`)
+      // 只判稳定后的布局：首帧样式挂载前的瞬时超宽不算，持续 2 秒仍超宽才记为溢出
+      const over = () => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+      let ov = await over()
+      for (let waited = 0; ov > 0 && waited < 2000; waited += 200) { await page.waitForTimeout(200); ov = await over() }
+      if (ov > 0) bad.push(`${name}: 超出 ${ov}px`)
     }
     expect(bad).toEqual([])
   })

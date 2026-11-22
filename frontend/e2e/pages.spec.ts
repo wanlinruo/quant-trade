@@ -3,9 +3,10 @@ import { mockApi } from './mocks'
 
 test.beforeEach(async ({ page }) => { await mockApi(page) })
 
+// 只判稳定后的布局：首帧样式挂载前会有一两帧瞬时超宽（用户不可见），真实溢出会一直存在。
 async function noOverflow(page: import('@playwright/test').Page) {
-  const [sw, cw] = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth])
-  expect(sw).toBe(cw)
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth),
+    { timeout: 2000, intervals: [100, 200, 400] }).toBe(0)
 }
 
 for (const width of [390, 1280, 1600]) {
