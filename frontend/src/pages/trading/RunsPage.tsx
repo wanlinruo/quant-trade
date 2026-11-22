@@ -94,8 +94,10 @@ export function RunsPage() {
       ]} />
     </Panel>
     <div data-region="report">
+      {/* 窄屏下标题与按钮换行，不把页面撑宽 */}
       <Collapse size="small" items={[{ key: 'r', label: d.report_text ? `当日日报（${d.day.selected ?? ''}）` : '当日日报（未生成）',
-        extra: <Space onClick={(e) => e.stopPropagation()}>
+        styles: { header: { flexWrap: 'wrap', rowGap: 4 } },
+        extra: <Space wrap size={6} onClick={(e) => e.stopPropagation()}>
           <Button size="small" icon={<CopyOutlined />} disabled={!d.report_text} onClick={copy}>{copied ? '已复制' : '复制'}</Button>
           {d.report_text && <Button size="small" icon={<DownloadOutlined />} href={reportUrl(d.day.selected)}>下载 .txt</Button>}
         </Space>,
