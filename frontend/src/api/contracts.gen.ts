@@ -1,5 +1,12 @@
 // 由 scripts/gen_frontend_contracts.py 生成，勿手改。契约来源：src/qsys/webapp/contracts/
 
+export interface AccountPoint {
+  at: string
+  total_value: number | null
+  cash: number | null
+  market_value: number | null
+}
+
 export interface AckInfo {
   by: string
   acked_at: string
@@ -382,6 +389,17 @@ export interface Created {
   id: string
 }
 
+export interface DataArrival {
+  schema_version: 1
+  available: boolean
+  message: string
+  session: string | null
+  expected: number
+  arrived: number
+  latest: TableArrival | null
+  tables: TableArrival[]
+}
+
 export interface DataDisabled {
   schema_version: 1
   enabled: false
@@ -485,6 +503,7 @@ export interface DiskInfo {
   total_bytes: number | null
   fail_below_bytes: number | null
   state: "ok" | "warning" | "failed" | "running" | "fixed" | "paused" | "unknown" | "not_due"
+  used_bytes: number | null
 }
 
 export interface DomainRef {
@@ -570,6 +589,15 @@ export interface IndexQuote {
 }
 
 export type JsonValue = unknown
+
+export interface KillEventInfo {
+  observed_at: string
+  source: "redis" | "linux_local" | "windows_gateway"
+  state: "engaged" | "clear" | "unknown"
+  reason: string | null
+  stamp: string | null
+  baseline: boolean
+}
 
 export interface KillReviewInfo {
   reviewed_at: string
@@ -699,6 +727,7 @@ export interface LiveTradingOverview {
   kill: KillStatus
   risks: RiskLimit[]
   equity: EquityPoint[]
+  intraday: AccountPoint[] | null
   order_count: number | null
   link_faults: number | null
   missing: Record<string, string>
@@ -1522,6 +1551,15 @@ export interface StrategyVersion {
   created_at: string | null
 }
 
+export interface TableArrival {
+  table: string
+  services: string[]
+  arrived_at: string | null
+  by: string | null
+  due_at: string | null
+  state: "arrived" | "pending" | "overdue"
+}
+
 export interface TableSample {
   schema_version: 1
   enabled: true
@@ -1699,6 +1737,7 @@ export interface TradingReconciliation {
   risks: RiskLimit[]
   kill: KillStatus
   review: KillReviewInfo | null
+  kill_events: KillEventInfo[] | null
   missing: Record<string, string>
 }
 

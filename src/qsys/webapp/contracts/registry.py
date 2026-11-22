@@ -13,7 +13,7 @@ from qsys.webapp.contracts.board import (
 )
 from qsys.webapp.contracts.base import Contract, ErrorBody
 from qsys.webapp.contracts.data import (
-    DataDisabled, DataOverview, DataTableDetail, DataTableList, MetricDetail, MetricList, QualitySummary, RuleDetail,
+    DataArrival, DataDisabled, DataOverview, DataTableDetail, DataTableList, MetricDetail, MetricList, QualitySummary, RuleDetail,
     TableSample,
 )
 from qsys.webapp.contracts.market import MarketDisabled, MarketOverview
@@ -55,6 +55,7 @@ EXPORTED: tuple[type[Contract], ...] = (
     Resubmitted,
     DataDisabled,
     DataOverview,
+    DataArrival,
     DataTableList,
     DataTableDetail,
     TableSample,

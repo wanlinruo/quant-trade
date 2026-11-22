@@ -17,8 +17,8 @@
   "nodes": {
     "schema_version": 1, "enabled": true, "captured_at": "2026-11-19T17:30:00+08:00", "ttl_seconds": 300, "stale": false,
     "nodes": [{"id": "linux", "label": "Linux", "platform": "linux", "state": "ok", "cpu": [], "memory": [], "io": [], "disks": [
-      {"id": "system", "label": "系统盘", "mount": "/opt", "free_bytes": 21474836480, "total_bytes": 53687091200, "fail_below_bytes": 10737418240, "state": "ok"},
-      {"id": "data", "label": "数据盘", "mount": "/data", "free_bytes": 16106127360, "total_bytes": 107374182400, "fail_below_bytes": 10737418240, "state": "ok"}
+      {"id": "system", "label": "系统盘", "mount": "/opt", "free_bytes": 21474836480, "total_bytes": 53687091200, "used_bytes": 30064771072, "fail_below_bytes": 10737418240, "state": "ok"},
+      {"id": "data", "label": "数据盘", "mount": "/data", "free_bytes": 16106127360, "total_bytes": 107374182400, "used_bytes": 85899345920, "fail_below_bytes": 10737418240, "state": "ok"}
     ]}],
     "links": [{"id": "redis", "label": "Redis 隧道", "state": "ok", "last_ok_at": "2026-11-19T17:29:58+08:00", "latency_ms": [], "last_error": null}],
     "processes": [{"id": "qmt", "label": "QMT 客户端", "node_id": "windows", "state": "ok", "pid": 1234, "restart_count": 0, "identity": "Administrator", "resource_limit": null, "last_log": "运行中"}],

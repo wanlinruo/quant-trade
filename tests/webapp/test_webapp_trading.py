@@ -242,3 +242,25 @@ def test_live_link_faults_count_only_link_down_events_of_the_day(warehouse, tmp_
     q.alert_roots = (root,)
     got = q.live(DAY)
     assert got.link_faults == 2 and "link_faults" not in got.missing
+
+
+def test_live_intraday_and_recon_kill_events_from_health_store(warehouse, tmp_path):
+    from qsys.ops.health import AccountSample, HealthStore, HealthStoreReader, KillSourceState
+    q, _, _ = query(warehouse, tmp_path)
+    got = q.live(DAY)
+    assert got.intraday is None and got.missing["intraday"]
+    assert q.reconciliation(DAY).kill_events is None
+    path = tmp_path / "health.sqlite3"
+    store = HealthStore(path)
+    store.record_account_sample(AccountSample(NOW - timedelta(minutes=1), 90_000, 10_000, 100_000), now=NOW)
+    store.record_account_sample(AccountSample(NOW, 90_000, 10_100, 100_100), now=NOW)
+    store.record_account_sample(AccountSample(NOW - timedelta(days=1), 1, 1, 1), now=NOW)  # 前一日不计
+    store.record_kill_states([KillSourceState("redis", "clear")], now=NOW - timedelta(hours=1), baseline=True)
+    store.record_kill_states([KillSourceState("redis", "engaged", "拒单熔断", NOW - timedelta(minutes=5))],
+                             now=NOW - timedelta(minutes=5))
+    q.health = HealthStoreReader((path,))
+    points = q.live(DAY).intraday
+    assert [p.total_value for p in points] == [100_000, 100_100]
+    events = q.reconciliation(DAY).kill_events
+    assert [(e.state, e.baseline) for e in events] == [("engaged", False), ("clear", True)]
+    assert events[0].reason == "拒单熔断" and events[0].stamp is not None

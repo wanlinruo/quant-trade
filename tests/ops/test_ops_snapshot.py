@@ -1,0 +1,150 @@
+"""生产只读运维快照（#697 第一步）：生成的文件必须通过 Web 契约，缺失如实记录。"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+from qsys.ops import ops_snapshot as snap
+from qsys.ops.health import HealthStore, HealthStoreReader, LinkSample
+from qsys.ops.storage import GIB
+from qsys.webapp.contracts.operations import NodesView, ReleasesView
+
+NOW = datetime(2026, 11, 22, 8, 0, tzinfo=timezone.utc)
+
+
+def proc_fixture(root, step=[0]):
+    """每次读取 /proc/stat 与 diskstats 时计数推进，模拟 1 秒间隔的两次采样。"""
+    root.mkdir(exist_ok=True)
+    (root / "meminfo").write_text("MemTotal:       8000000 kB\nMemAvailable:   2000000 kB\n")
+
+    def write(n):
+        (root / "stat").write_text(f"cpu  {100 + 30 * n} 0 {50 + 10 * n} {800 + 60 * n} 0 0 0 0 0 0\n")
+        (root / "diskstats").write_text(
+            f" 252 0 vda 1 0 0 0 0 0 0 0 0 {1000 + 250 * n} 0\n 252 16 vdb 1 0 0 0 0 0 0 0 0 {500 + 900 * n} 0\n")
+    write(0)
+    return write
+
+
+def statvfs(free_gib, total_gib=100, reserved_gib=5):
+    # f_bfree 含 root 保留块，f_bavail 不含：已用 = blocks - bfree，与 df 一致
+    return lambda _m: SimpleNamespace(f_bavail=free_gib * GIB // 4096, f_frsize=4096,
+                                      f_bfree=(free_gib + reserved_gib) * GIB // 4096,
+                                      f_blocks=total_gib * GIB // 4096)
+
+
+def show(unit):
+    if unit == "qsys-shadow-core.service":
+        return {"ActiveState": "inactive", "UnitFileState": "disabled", "MainPID": "0", "LoadState": "loaded"}
+    if unit == "qsys-paper.service":
+        return {"ActiveState": "failed", "UnitFileState": "enabled", "MainPID": "0", "NRestarts": "3",
+                "LoadState": "loaded"}
+    return {"ActiveState": "active", "MainPID": "4242", "NRestarts": "0", "User": "qsys-x",
+            "MemoryMax": "1073741824", "CPUQuotaPerSecUSec": "500ms", "LoadState": "loaded"}
+
+
+def test_linux_sampling_is_pure_difference(tmp_path):
+    write = proc_fixture(tmp_path / "proc")
+    m = snap.sample_linux(tmp_path / "proc", sleep=lambda _s: write(1))
+    assert abs(m["cpu"] - 40 / 100) < 1e-9            # 忙 40 / 总 100
+    assert m["memory"] == 0.75
+    assert m["io"] == 0.9                              # vdb 900ms / 1000ms 繁忙
+
+
+def test_nodes_validate_and_record_disks_processes_and_missing(tmp_path):
+    write = proc_fixture(tmp_path / "proc")
+    body = snap.build_nodes(NOW, proc=tmp_path / "proc", health=None, previous=None,
+                            statvfs=statvfs(15), show=show, sleep=lambda _s: write(1))
+    view = NodesView.model_validate(body)
+    linux = view.nodes[0]
+    assert [d.mount for d in linux.disks] == ["/", "/data/qsys"]
+    assert {d.state for d in linux.disks} == {"warning"} and linux.state == "warning"   # 15 GiB < 20 GiB
+    # 已用按 df 口径（100 - 15 - 5 保留 = 80 GiB），不是 total - free 的 85 GiB
+    assert {d.used_bytes for d in linux.disks} == {80 * GIB}
+    procs = {p.id: p for p in view.processes}
+    assert procs["qsys-live-core"].state == "ok" and procs["qsys-live-core"].pid == 4242
+    assert procs["qsys-live-core"].resource_limit == "内存 1073741824 · CPU 500ms/s"
+    assert procs["qsys-shadow-core"].state == "paused"
+    assert procs["qsys-paper"].state == "failed" and procs["qsys-paper"].restart_count == 3
+    assert procs["shadow-agent"].state == "unknown" and view.nodes[1].state == "unknown"
+    assert {"windows", "links", "windows_metrics", "security"} <= set(view.missing)
+
+
+def test_history_rolls_from_previous_snapshot(tmp_path):
+    write = proc_fixture(tmp_path / "proc")
+    previous = None
+    for i in range(3):
+        write(0)
+        previous = snap.build_nodes(NOW + timedelta(minutes=i), proc=tmp_path / "proc", health=None,
+                                    previous=previous, statvfs=statvfs(50), show=show, sleep=lambda _s: write(1))
+    assert len(previous["nodes"][0]["cpu"]) == 3
+    late = snap.build_nodes(NOW + timedelta(hours=2), proc=tmp_path / "proc", health=None, previous=previous,
+                            statvfs=statvfs(50), show=show, sleep=lambda _s: None)
+    assert len(late["nodes"][0]["cpu"]) == 1                                   # 超过 1 小时的点丢弃
+
+
+def test_disk_read_failure_is_unknown_not_ok(tmp_path):
+    def broken(_m):
+        raise PermissionError
+    rows, missing = snap.disk_rows(broken)
+    assert {r["state"] for r in rows} == {"unknown"} and rows[0]["free_bytes"] is None
+    assert rows[0]["used_bytes"] is None
+    assert set(missing) == {"disk_system", "disk_data"}
+
+
+def test_windows_and_links_from_health_store(tmp_path):
+    from qsys.ops.health import HealthObservation
+    path = tmp_path / "h.sqlite3"
+    store = HealthStore(path)
+    for sid, state in (("shadow-agent", "healthy"), ("market-gateway", "degraded"), ("watchdog", "healthy")):
+        store.record(HealthObservation(service_id=sid, observed_at_utc=NOW, phase="off_hours",
+                                       expected_interval_s=30, warn_after_s=60, down_after_s=90, state=state,
+                                       process_state=state, business_state="unknown", reason_code="r",
+                                       source="redis_heartbeat", details={}))
+    beat = NOW - timedelta(seconds=2)
+    store.record_link_samples([
+        LinkSample("agent", beat, 2.0, 10.0, True, {}),
+        LinkSample("market", beat - timedelta(seconds=60), 62.0, 45.0, False, {})], now=NOW - timedelta(seconds=30))
+    reader = HealthStoreReader((path,))
+    rows, node, _ = snap.windows_rows(reader)
+    assert node == "warning" and {r["id"]: r["state"] for r in rows}["market-gateway"] == "warning"
+    links, missing = snap.link_rows(reader, NOW)
+    by = {r["id"]: r for r in links}
+    assert by["agent"]["state"] == "ok" and by["agent"]["last_ok_at"] is not None
+    assert by["market"]["state"] == "failed" and "62s" in by["market"]["last_error"]
+    assert by["executor"]["state"] == "unknown" and "links" not in missing
+
+
+def test_releases_from_managed_whitelist_and_pointer_check(tmp_path):
+    def component(name, sha, recorded):
+        rel = tmp_path / name / "releases" / sha
+        rel.mkdir(parents=True)
+        (rel / "release.json").write_text(json.dumps({"source_sha": recorded}))
+        (tmp_path / name / "current").symlink_to(rel)
+        return str(tmp_path / name / "current")
+    a, b = "a" * 40, "b" * 40
+    whitelist = tmp_path / "component-releases.json"
+    whitelist.write_text(json.dumps({"schema_version": 1, "components": {
+        "web": {"current": component("web", a, a)},
+        "paper": {"current": component("paper", a, b)},
+        "new": {"current": str(tmp_path / "new" / "current")}}}))
+    view = ReleasesView.model_validate(snap.build_releases(NOW, whitelist=whitelist))
+    by = {c.id: c for c in view.components}
+    assert by["web"].state == "ok" and by["web"].current_sha == a and by["web"].released_at is not None
+    assert by["paper"].state == "failed" and "≠" in by["paper"].steps[0].detail
+    assert by["new"].state == "unknown" and by["new"].current_sha is None
+    assert view.component_count == 3 and view.main_sha is None and view.consistent_components is None
+    assert by["web"].rollback_sha is None and "rollback" in view.missing
+
+
+def test_main_writes_atomically_with_group_readable_mode(tmp_path):
+    whitelist = tmp_path / "w.json"
+    whitelist.write_text(json.dumps({"schema_version": 1, "components": {}}))
+    out = tmp_path / "ops-snapshots"
+    assert snap.main(["--output", str(out), "--whitelist", str(whitelist)]) == 0
+    for name in ("nodes.json", "releases.json"):
+        assert oct(os.stat(out / name).st_mode & 0o777) == "0o640"
+    assert sorted(p.name for p in out.iterdir()) == ["nodes.json", "releases.json"]   # 无残留临时文件
+    NodesView.model_validate_json((out / "nodes.json").read_text())

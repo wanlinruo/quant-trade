@@ -23,7 +23,7 @@ class Trading:
             "day": {"selected": str(DAY), "available": [str(DAY)]}, "posture": "trading", "posture_label": "可下单",
             "observation": {"at": NOW.isoformat(), "cash": 90000, "market_value": 10000, "total_value": 100000, "return_ratio": None},
             "positions": [], "heartbeats": [], "kill": {"state": "clear", "label": "已解除", "message": "", "sources": []},
-            "risks": [], "equity": [], "order_count": 0, "link_faults": 0, "missing": {"return_ratio": "缺流水"}})
+            "risks": [], "equity": [], "intraday": None, "order_count": 0, "link_faults": 0, "missing": {"return_ratio": "缺流水"}})
 
     def orders(self, day):
         return TradingOrders(day={"selected": DAY, "available": [DAY]}, orders=[], fills=[], rejects=[], missing={})

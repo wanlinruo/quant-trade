@@ -607,7 +607,7 @@
         "ReadWritePaths=",
         "ReadWritePaths=/home/ubuntu/qsys/var/health-observer",
         "ReadWritePaths=/home/ubuntu/qsys/var/alerts/health-observer",
-        "ExecStart=/opt/qsys/components/health-observer/current/venv/bin/qsys-health-observer --config /etc/qsys/components/health-observer/deploy.toml --service-runs /home/ubuntu/qsys/var/service-runs --state /home/ubuntu/qsys/var/health-observer/service-health.sqlite3 --alert-ledger /home/ubuntu/qsys/var/alerts/health-observer --shadow-state /home/ubuntu/qsys/var/shadow-state.sqlite3 --live-state /home/ubuntu/qsys/var/live-state.sqlite3 --workbench /home/ubuntu/qsys/var/workbench/workbench.sqlite3 --storage-base /data/qsys --tls-site wanlinruo.cn --tls-port 8443",
+        "ExecStart=/opt/qsys/components/health-observer/current/venv/bin/qsys-health-observer --config /etc/qsys/components/health-observer/deploy.toml --service-runs /home/ubuntu/qsys/var/service-runs --state /home/ubuntu/qsys/var/health-observer/service-health.sqlite3 --alert-ledger /home/ubuntu/qsys/var/alerts/health-observer --shadow-state /home/ubuntu/qsys/var/shadow-state.sqlite3 --live-state /home/ubuntu/qsys/var/live-state.sqlite3 --workbench /home/ubuntu/qsys/var/workbench/workbench.sqlite3 --storage-base /data/qsys --live-kill /home/ubuntu/qsys/var/live-core/var/KILL --tls-site wanlinruo.cn --tls-port 8443",
         "MemoryMax=1G",
         "CPUQuota=50%",
         "Nice=10",
@@ -646,6 +646,43 @@
         "ReadWritePaths=",
         "ReadWritePaths=/home/ubuntu/qsys/var/storage-history",
         "ExecStart=/opt/qsys/components/storage-report/current/venv/bin/qsys-storage-report --base /data/qsys --scratch /home/ubuntu/scratch --history-root /home/ubuntu/qsys/var/storage-history"
+      ]
+    },
+    "ops-snapshot": {
+      "entrypoint": {
+        "command": "qsys-ops-snapshot",
+        "target": "qsys.ops.ops_snapshot:main"
+      },
+      "scan_roots": [
+        "src/qsys/ops"
+      ],
+      "release_root": "/opt/qsys/components/ops-snapshot/releases",
+      "current": "/opt/qsys/components/ops-snapshot/current",
+      "executable": "venv/bin/qsys-ops-snapshot",
+      "unit": "qsys-ops-snapshot.service",
+      "dropin": "/etc/systemd/system/qsys-ops-snapshot.service.d/zz-isolated-release.conf",
+      "state_directories": [
+        {
+          "path": "/home/ubuntu/qsys/var/ops-snapshots",
+          "owner": "qsys-ops-snapshot",
+          "group": "qsys-observers",
+          "mode": "0750"
+        }
+      ],
+      "seed": null,
+      "dropin_lines": [
+        "[Service]",
+        "User=qsys-ops-snapshot",
+        "Group=qsys-ops-snapshot",
+        "WorkingDirectory=/",
+        "ExecStart=",
+        "ReadWritePaths=",
+        "ReadWritePaths=/home/ubuntu/qsys/var/ops-snapshots",
+        "ExecStart=/opt/qsys/components/ops-snapshot/current/venv/bin/qsys-ops-snapshot --output /home/ubuntu/qsys/var/ops-snapshots --health-state /home/ubuntu/qsys/var/health-observer/service-health.sqlite3 --whitelist /etc/qsys/component-releases.json",
+        "MemoryMax=256M",
+        "CPUQuota=20%",
+        "Nice=10",
+        "IOSchedulingClass=idle"
       ]
     },
     "limit-up-shadow": {

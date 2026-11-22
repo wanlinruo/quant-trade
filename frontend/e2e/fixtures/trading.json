@@ -8,7 +8,7 @@
     "heartbeats": [{ "source": "agent", "at": "2026-11-19T14:00:00+08:00", "age_seconds": 0.2, "threshold_seconds": 15, "fresh": true, "detail": "live" }],
     "kill": { "state": "clear", "label": "停机闸已解除", "message": "只表示三道闸未生效", "sources": [] },
     "risks": [{ "id": "max_gross_exposure", "label": "总敞口", "value": 0.1, "limit": 0.1, "ratio": 1, "unit": "ratio", "state": "ok" }],
-    "equity": [{ "day": "2026-11-19", "total_value": 100000 }], "order_count": 0, "link_faults": 0,
+    "equity": [{ "day": "2026-11-19", "total_value": 100000 }], "intraday": [{ "at": "2026-11-19T09:30:00+08:00", "total_value": 100000, "cash": 90000, "market_value": 10000 }, { "at": "2026-11-19T14:00:00+08:00", "total_value": 100120, "cash": 90000, "market_value": 10120 }], "order_count": 0, "link_faults": 0,
     "missing": { "return_ratio": "缺少完整资金变动流水，不从总资产跳变计算收益" }
   },
   "orders": {
@@ -20,7 +20,7 @@
     "schema_version": 1, "enabled": true, "day": { "selected": "2026-11-19", "available": ["2026-11-19"] },
     "heatmap": [{ "day": "2026-11-19", "layer": "cash", "state": "consistent", "at": "2026-11-19T15:30:00+08:00", "detail": "" }, { "day": "2026-11-19", "layer": "positions", "state": "consistent", "at": "2026-11-19T15:30:00+08:00", "detail": "" }, { "day": "2026-11-19", "layer": "orders", "state": "unknown", "at": null, "detail": null }],
     "records": [], "risks": [], "kill": { "state": "clear", "label": "停机闸已解除", "message": "", "sources": [] },
-    "review": { "reviewed_at": "2026-11-19T16:00:00+08:00", "overall": "needs_confirmation", "engaged": true, "stale": false, "items": [{ "id": "maintainer.confirmation", "label": "维护者确认", "state": "confirm", "detail": "尚未确认", "observed": {} }] }, "missing": {}
+    "review": { "reviewed_at": "2026-11-19T16:00:00+08:00", "overall": "needs_confirmation", "engaged": true, "stale": false, "items": [{ "id": "maintainer.confirmation", "label": "维护者确认", "state": "confirm", "detail": "尚未确认", "observed": {} }] }, "kill_events": [{ "observed_at": "2026-11-17T09:25:08+08:00", "source": "redis", "state": "engaged", "reason": "竞价熔断", "stamp": "2026-11-17T09:25:03+08:00", "baseline": false }, { "observed_at": "2026-11-17T18:10:00+08:00", "source": "redis", "state": "clear", "reason": null, "stamp": null, "baseline": false }], "missing": {}
   },
   "runs": {
     "schema_version": 1, "enabled": true, "day": { "selected": "2026-11-19", "available": ["2026-11-19"] },

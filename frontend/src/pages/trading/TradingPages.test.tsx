@@ -218,3 +218,42 @@ test('live positions show name, today change from direct pre_close, and link sta
   expect(await screen.findByText('1.20s')).toBeInTheDocument()
   expect(stats.textContent).toContain('意图 → 券商受理 · 1 笔')
 })
+
+test('reconciliation shows kill history from observer and hides baseline rows', async () => {
+  payload = { schema_version: 1, enabled: true, day, heatmap: [], records: [], risks: [], kill, review: null, missing: {},
+    kill_events: [
+      { observed_at: '2026-11-17T18:10:00+08:00', source: 'redis', state: 'clear', reason: null, stamp: null, baseline: false },
+      { observed_at: '2026-11-17T09:25:08+08:00', source: 'redis', state: 'engaged', reason: '竞价熔断', stamp: '2026-11-17T09:25:03+08:00', baseline: false },
+      { observed_at: '2026-11-16T08:00:00+08:00', source: 'linux_local', state: 'clear', reason: null, stamp: null, baseline: true }] }
+  wrap(<ReconciliationPage />)
+  const rows = await screen.findAllByTestId('kill-event')
+  expect(rows).toHaveLength(2)
+  expect(rows[0].textContent).toContain('观测到解除')
+  expect(rows[1].textContent).toContain('落闸')
+  expect(rows[1].textContent).toContain('09:25:03')
+  expect(rows[1].textContent).toContain('竞价熔断')
+})
+
+test('reconciliation kill history unreadable stays missing', async () => {
+  payload = { schema_version: 1, enabled: true, day, heatmap: [], records: [], risks: [], kill, review: null,
+    kill_events: null, missing: { kill_events: '健康观察库未配置' } }
+  wrap(<ReconciliationPage />)
+  const region = (await screen.findByText(/近 30 天状态变化/)).parentElement!
+  expect(region.textContent).toContain('缺失')
+})
+
+test('live account panel prefers intraday samples and falls back to daily closes', async () => {
+  const base = { schema_version: 1, enabled: true, day, posture: 'trading', posture_label: '可下单',
+    observation: { at: '2026-11-19T14:00:00+08:00', cash: 90000, market_value: 10000, total_value: 100000, return_ratio: null },
+    positions: [], heartbeats: [], kill, risks: [], equity: [{ day: '2026-11-18', total_value: 99000 }, { day: '2026-11-19', total_value: 100000 }],
+    order_count: 0, link_faults: 0, missing: {} }
+  payload = { ...base, intraday: [
+    { at: '2026-11-19T09:30:00+08:00', total_value: 100000, cash: 90000, market_value: 10000 },
+    { at: '2026-11-19T09:31:00+08:00', total_value: 100050, cash: 90000, market_value: 10050 }] }
+  const { unmount } = wrap(<LivePage />)
+  expect(await screen.findByText('2026-11-19 当日分时 · 2 个券商快照')).toBeInTheDocument()
+  unmount()
+  payload = { ...base, intraday: [], missing: {} }
+  wrap(<LivePage />)
+  expect(await screen.findByText(/该日没有分时样本.*近 2 个交易日收盘观测/)).toBeInTheDocument()
+})

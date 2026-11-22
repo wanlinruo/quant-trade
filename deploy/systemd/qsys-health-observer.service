@@ -17,6 +17,7 @@ ExecStart=/home/ubuntu/qsys/.venv/bin/python scripts/run_health_observer.py \
           --live-state /home/ubuntu/qsys/var/live-state.sqlite3 \
           --workbench /home/ubuntu/qsys/var/workbench/workbench.sqlite3 \
           --storage-base /data/qsys \
+          --live-kill /home/ubuntu/qsys/var/live-core/var/KILL \
           --tls-site wanlinruo.cn --tls-port 8443
 Restart=on-failure
 RestartSec=5

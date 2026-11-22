@@ -93,6 +93,9 @@ class DiskInfo(Contract):
     total_bytes: int | None
     fail_below_bytes: int | None
     state: OpsState
+    # statvfs (f_blocks - f_bfree) * f_frsize，与 df / storage-report 的已用口径一致（含 root 保留块
+    # 之外的全部已分配块）；不能用 total - free 代替（free 是非特权可用量）。旧快照没有此字段时为 null。
+    used_bytes: int | None = None
 
 
 class NodeInfo(Contract):

@@ -111,7 +111,16 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     from qsys.webapp.routes.search import search_router
     app.include_router(search_router(SearchQuery(research=research_query, trading=deps.trading,
                                                   alerts=alerts, operations=deps.operations)))
-    data = data_router(deps.data_assets, deps.data_catalog, deps.data_quality)
+    arrival = None
+    if deps.operations is not None and deps.data_assets is not None:
+        from datetime import datetime as _dt
+
+        from qsys.data.catalog.types import DatasetLayer
+        from qsys.webapp.queries.data_assets import DATASETS
+        from qsys.webapp.queries.data_arrival import data_arrival as _arrival
+        core = [d.id for d in DATASETS.values() if d.layer is not DatasetLayer.RAW]
+        arrival = lambda: _arrival(deps.operations.runs_root, core, deps.operations.trading_days, _dt.now())  # noqa: E731
+    data = data_router(deps.data_assets, deps.data_catalog, deps.data_quality, arrival)
     app.state.webapp_routers = [data]
     app.include_router(data)
     mount_spa(app, deps.spa_root if deps.spa_root is not None else SPA_DIST)

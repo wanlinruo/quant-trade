@@ -8,7 +8,7 @@ from fastapi.exceptions import RequestValidationError
 
 from qsys.webapp.cache import SingleFlightCache
 from qsys.webapp.contracts.data import (
-    DataDisabled, DataOverview, DataTableDetail, DataTableList, MetricDetail, MetricList, QualitySummary, RuleDetail,
+    DataArrival, DataDisabled, DataOverview, DataTableDetail, DataTableList, MetricDetail, MetricList, QualitySummary, RuleDetail,
     TableSample,
 )
 from qsys.webapp.queries.data_catalog import STATUSES
@@ -16,7 +16,7 @@ from qsys.webapp.queries.data_catalog import STATUSES
 LIST_TTL_SECONDS = 60.0
 
 
-def data_router(assets, catalog=None, quality=None) -> APIRouter:
+def data_router(assets, catalog=None, quality=None, arrival=None) -> APIRouter:
     from qsys.webapp.app import no_store
 
     router = APIRouter()
@@ -31,6 +31,13 @@ def data_router(assets, catalog=None, quality=None) -> APIRouter:
     @router.get("/api/app/data/overview", response_model=DataOverview | DataDisabled)
     def overview():
         return no_store(DataDisabled() if assets is None else cached("overview", assets.overview))
+
+    @router.get("/api/app/data/arrival", response_model=DataArrival)
+    def data_arrival():
+        if arrival is None:
+            return no_store(DataArrival(available=False, message="运行记录未配置", session=None, expected=0,
+                                        arrived=0, latest=None, tables=[]))
+        return no_store(cached("arrival", arrival))
 
     @router.get("/api/app/data/tables", response_model=DataTableList | DataDisabled)
     def tables(include_raw: bool = False):
