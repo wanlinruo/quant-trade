@@ -17,7 +17,7 @@ type S = { name?: string; stack?: string; data?: unknown[] }
 
 test('quality runs chart stacks counts and marks missing table-level', async () => {
   render(<QualityPage />)
-  await screen.findByText('近 30 次质检结构')
+  await screen.findByText('近 30 次质检的结果构成')
   const series = options.flatMap((o) => (o.series as S[]) ?? [])
   const get = (n: string) => series.find((s) => s.name === n)!
   expect(get('阻断').stack).toBe('fields')
@@ -47,7 +47,7 @@ test('rule drawer shows sample download link', async () => {
 
 test('rules table sorted with blocking first', async () => {
   render(<QualityPage />)
-  const panel = (await screen.findByText('有哪些规则？')).closest('section')!
+  const panel = (await screen.findByRole('heading', { name: '规则' })).closest('section')!
   const first = within(panel).getAllByRole('row')[1]
   expect(first.textContent).toContain('c.other')
   expect(within(first).getByText('✕ 阻断')).toBeInTheDocument()

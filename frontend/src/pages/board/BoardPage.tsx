@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Segmented } from 'antd'
+import { Segmented, Select, Switch } from 'antd'
 import { fetchBoard, type BoardData } from '../../api/board'
 import { Freshness } from '../../page/Freshness'
 import { Hero } from '../../page/Hero'
+import { PageHead } from '../../page/PageHead'
+import { usePalette } from '../../theme/context'
+import { Missing, MissingBlock } from '../../ui/Missing'
 import { Panel } from '../../page/Panel'
 import { usePolling } from '../../page/usePolling'
 import { pct } from '../../page/format'
@@ -11,10 +14,9 @@ import { setSearch, useSearch } from '../../shell/router'
 import type { Status } from '../../theme/status'
 import { CompareView, EFFECT_INFO } from './CompareView'
 import { DayControls } from './DayControls'
-import { LadderMatrix } from './LadderMatrix'
 import { HeightLadder } from './HeightLadder'
 import { sentimentKpis, sentimentLine } from './SentimentBar'
-import { ConceptCurves, Timeline } from './SidePanels'
+import { SealScatter } from './SealScatter'
 import './board.css'
 import { StockDrawer } from './StockDrawer'
 
@@ -48,13 +50,16 @@ export function heroOf(d: BoardData, now: Date): { s: Status; statusText?: strin
 }
 
 export function BoardPage() {
+  const p = usePalette()
   const q = useSearch()
   const rawDay = q.get('day'), rawAt = q.get('at')
   const day = rawDay && DAY.test(rawDay) ? rawDay : null
   const at = day && rawAt && TIME.test(rawAt) ? rawAt : null
-  // 默认“高度梯队”（原型）；题材梯队与昨日涨停今日表现为切换项
+  // 原型三个切换项：实时 / 盘后定版 / 昨日涨停今日表现。接口一次只返回一种模式，与数据模式一致的一项画梯队
   const rawView = q.get('view')
-  const view = rawView === 'compare' ? 'compare' : rawView === 'concept' ? 'ladder' : 'height'
+  const view: 'live' | 'final' | 'compare' | null = rawView === 'compare' ? 'compare' : rawView === 'final' ? 'final' : rawView === 'live' ? 'live' : null
+  const [highlight, setHighlight] = useState<string | null>(null)
+  const [hideBroken, setHideBroken] = useState(false)
 
   const fetcher = useCallback((signal: AbortSignal) => fetchBoard(day, at, signal), [day, at])
   // 刷新节奏取决于最近一次数据：只有盘中实时视图续取；休市时 60 秒（§10）
@@ -78,36 +83,47 @@ export function BoardPage() {
   const fresh = <Freshness at={poll.fetchedAt} paused={poll.paused} onTogglePause={() => poll.setPaused(!poll.paused)} onRefresh={poll.refresh} error={poll.error} />
   const d = poll.data
   if (!d) {
-    return <><div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>{fresh}</div>
+    return <><PageHead>{fresh}</PageHead>
       {poll.error ? <Hero s="bad" title="打板看板接口无法访问" subtitle={poll.error} /> : <Hero s="running" title="加载中" />}</>
   }
   const h = heroOf(d, new Date())
+  const dataMode: 'live' | 'final' = d.available && d.mode === 'live' ? 'live' : 'final'
+  const shown = view ?? dataMode
+  const liveLabel = d.available && d.schedule && !d.schedule.is_open ? '收盘实时' : '盘中实时'
+  const concepts = d.available ? d.columns.filter((c) => c.sealed_count) : []
   return (
     <>
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-        {d.available && <div style={{ flex: '1 1 320px', minWidth: 0 }}><DayControls data={d} urlDay={day} urlAt={at} /></div>}
-        <div style={{ marginLeft: 'auto', marginBottom: 8 }}>{fresh}</div>
-      </div>
+      <PageHead>{fresh}</PageHead>
+      {d.available && <DayControls data={d} urlDay={day} urlAt={at} />}
       <Hero {...h} subtitle={d.available && d.sentiment ? <>{h.subtitle}<br />{sentimentLine(d.sentiment, !!d.provisional)}</> : h.subtitle}
         kpis={d.available && d.sentiment ? sentimentKpis(d.sentiment, d.columns, !!d.provisional) : undefined} />
-      {d.available && (
-        <div className="qs-board-grid">
-          <div style={{ minWidth: 0 }}>
-            <Panel title={view === 'compare' ? '昨日涨停今天怎样？' : '谁在封板、梯队如何？'}
-              info={view === 'height' ? '按今日连板高度分列，最高板在左、首板在右；炸板、触板、冲板单列在最后；列内按首封时间排序。≈ 为 15 秒快照观测值。'
-                : view === 'ladder' ? '列为同花顺概念（每只票只归一列：当日涨停家数最多的概念），行为今日连板高度；≈ 为 15 秒快照观测值。' : EFFECT_INFO}
-              extra={<Segmented size="small" style={{ maxWidth: '100%', overflowX: 'auto' }} value={view}
-                onChange={(v) => setSearch({ view: v === 'height' ? null : v === 'ladder' ? 'concept' : String(v) })}
-                options={[{ value: 'height', label: '高度梯队' }, { value: 'ladder', label: '题材梯队' }, { value: 'compare', label: '昨日涨停今日表现' }]} />}>
-              {view === 'height' ? <HeightLadder data={d} onPick={setPicked} /> : view === 'ladder' ? <LadderMatrix data={d} onPick={setPicked} /> : <CompareView data={d} onPick={setPicked} />}
-            </Panel>
-          </div>
-          <div style={{ minWidth: 0 }}>
-            <Panel title="哪些题材在发酵？" info="前 4 个题材当日封过板的累计家数（北交所不计入），随封板事件逐步增加。"><ConceptCurves data={d} /></Panel>
-            <Panel title="封板时间轴"><Timeline data={d} onPick={setPicked} /></Panel>
-          </div>
+      {d.available && <>
+        <Panel title={shown === 'compare' ? '昨天的涨停，今天接上了吗？' : '今天的连板梯队'}
+          info={shown === 'compare' ? EFFECT_INFO : '按连板高度分列，最高板在左、首板在右；炸板、触板、冲板单列在最后。每张卡片：首封时间、开板次数、当前涨幅；点击看分时与封板过程。ST 只认 stock_st 直取；北交所仅用于情绪。≈ 为 15 秒快照观测值。'}
+          extra={<div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Segmented size="small" value={shown} onChange={(v) => setSearch({ view: v === dataMode ? null : String(v) })}
+              options={[{ value: 'live', label: liveLabel }, { value: 'final', label: '盘后定版' }, { value: 'compare', label: '昨日涨停今日表现' }]} />
+            {shown !== 'compare' && <Select size="small" allowClear placeholder="按题材高亮" style={{ width: 140 }} value={highlight ?? undefined} onChange={(v) => setHighlight(v ?? null)}
+              options={concepts.map((c) => ({ value: c.code, label: `${c.name}（${c.sealed_count}）` }))} />}
+            {shown !== 'compare' && <span style={{ color: p.muted, fontSize: 12 }}>隐藏炸板 <Switch size="small" checked={hideBroken} onChange={setHideBroken} /></span>}
+          </div>}>
+          {shown === 'compare' ? <CompareView data={d} onPick={setPicked} />
+            : shown !== dataMode ? <div style={{ padding: '36px 0', textAlign: 'center', color: p.muted }}>
+              <div style={{ color: p.head, fontSize: 15, marginBottom: 6 }}>{shown === 'final' ? '当前展示的是实时快照，不是盘后定版' : '当前展示的是盘后定版，不是实时快照'}</div>
+              <div style={{ fontSize: 12 }}>接口一次只返回一种口径（{d.mode === 'live' ? '盘中实时' : d.mode === 'final' ? '盘后定版' : '历史'}）；同一交易日分别查看实时与定版需要后端提供（<Missing why="#709 承接" />）。定版前不拿盘中值冒充。</div>
+              <div style={{ marginTop: 12 }}><a onClick={() => setSearch({ view: null })}>回到{dataMode === 'live' ? liveLabel : '盘后定版'}</a></div>
+            </div>
+            : <HeightLadder data={d} onPick={setPicked} highlight={highlight} hideBroken={hideBroken} />}
+        </Panel>
+        <div className="qs-grid-32">
+          <Panel title="什么时候封的板？" info="每个点一只股票的首封时间；空心 = 已炸板。选了题材时其他点变淡。">
+            <SealScatter data={d} highlight={highlight} onPick={setPicked} />
+          </Panel>
+          <Panel title="近 20 日接力成功率" info="前一交易日 N 板中，今日晋级为 N+1 板的比例。">
+            <MissingBlock why="逐日晋级率序列尚未接入；当日晋级见上方结论条" issue={709} height={220} />
+          </Panel>
         </div>
-      )}
+      </>}
       {d.available && d.day && <StockDrawer day={d.day} symbol={picked} symbols={Object.keys(d.cards ?? {}).sort()}
         card={picked ? d.cards?.[picked] : undefined} onPick={setPicked} onClose={() => setPicked(null)} />}
     </>

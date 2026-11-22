@@ -10,7 +10,7 @@ const LAYER: Record<string, number> = { source: 0, raw: 1, canonical: 1, realtim
 const LAYER_LABEL = ['数据源', '原始 / 真值层', '实时 / 派生 / 运行记录', '消费者']
 const KIND_LABEL: Record<string, string> = { source: '数据源', raw: '原始层', canonical: '真值层', realtime: '实时层', derived: '派生层', operational: '运行记录', consumer: '消费者' }
 const ROW_GAP = 22
-const COL_GAP = 240
+const COL_GAP = 168
 const CONSUMER_SPLIT = 24
 const STATUS_RANK: Record<string, number> = { red: 0, yellow: 1, gray: 2, green: 3 }
 
@@ -19,7 +19,7 @@ function colorOf(n: LineageNode, p: Palette): string {
   return { red: p.bad, yellow: p.warn, green: p.ok, gray: p.idle }[n.status ?? 'gray'] ?? p.idle
 }
 
-const clip = (s: string, n = 22) => s.length > n ? `${s.slice(0, n)}…` : s
+const clip = (s: string, n = 12) => s.length > n ? `${s.slice(0, n)}…` : s
 
 /** 血缘图（原型“数据从哪来、被谁用？”）：按层分列、不压缩行距；列内按与相邻层连线的平均位置排序以减少交叉；
  *  有问题的表排在真值层最前。悬停高亮上下游；点数据集节点看表详情。 */
@@ -67,7 +67,7 @@ export function LineageGraph({ nodes, edges }: { nodes: LineageNode[]; edges: { 
       animation: false,
       tooltip: { formatter: (x: unknown) => { const d = (x as { data?: { name?: string; kind?: string } }).data; return d?.name ? `${d.name}（${KIND_LABEL[d.kind ?? ''] ?? d.kind}）` : '' } },
       series: [{
-        type: 'graph', layout: 'none', roam: false, top: 12, left: 16, right: 190, bottom: 8,
+        type: 'graph', layout: 'none', roam: false, top: 12, left: 12, right: 130, bottom: 8,
         data: [...headers, ...data], links: edges.map((e) => ({ source: e.source, target: e.target })),
         edgeSymbol: ['none', 'arrow'], edgeSymbolSize: 4,
         lineStyle: { color: p.muted, opacity: 0.22, curveness: 0.12 },
@@ -82,7 +82,7 @@ export function LineageGraph({ nodes, edges }: { nodes: LineageNode[]; edges: { 
   }, [])
   return (
     <div style={{ overflowX: 'auto' }}>
-      <div style={{ minWidth: 1180 }}><EChart option={option} height={height} onClick={onClick} /></div>
+      <div style={{ minWidth: 780 }}><EChart option={option} height={height} onClick={onClick} /></div>
       <div style={{ fontSize: 11, color: p.muted }}>悬停节点高亮上下游；点真值 / 派生表打开表详情。有问题的表排在真值层最前。</div>
     </div>
   )

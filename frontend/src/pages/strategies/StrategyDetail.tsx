@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
-import { Button, Input, Space, Table } from 'antd'
+import { Button, Input, Space, Table, Tabs, Tag } from 'antd'
+import { CodeOutlined } from '@ant-design/icons'
 import { createStrategy, fetchStrategy, saveStrategy, type StrategyDetail as Detail } from '../../api/research'
 import { useConfirmAction } from '../../page/ConfirmAction'
 import { Panel } from '../../page/Panel'
 import { goTo, setSearch } from '../../shell/router'
+import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { MONO } from '../../ui/Num'
 import { NewBacktestDialog } from './NewBacktestDialog'
@@ -48,46 +50,54 @@ export function StrategyDetail({ id, onChanged }: { id: string; onChanged(): voi
 
   return (
     <>
-      <Panel title={`策略「${d.name}」`} info="版本号 = 源码哈希前 16 位；回测与模拟按版本冻结源码，草稿修改不会改动已冻结的版本。"
+      {/* 原型：一个面板内左侧源码（3/5）、右侧 参数 / 版本 / 回测记录（2/5） */}
+      <Panel title={<span><CodeOutlined /> {d.name}</span>} info="版本号 = 源码哈希前 16 位；回测与模拟按版本冻结源码，草稿修改不会改动已冻结的版本。"
         extra={<Space wrap>
+          {d.in_use && <Tag color="orange">{d.used_by.join('、')}使用中 · {d.version_id.slice(0, 8)} 只读</Tag>}
           {!d.in_use && <Button size="small" type="primary" onClick={save}>保存</Button>}
-          <Button size="small" onClick={saveAs}>另存为新策略</Button>
-          <Button size="small" onClick={() => setNewBt(true)}>新建回测</Button>
+          <Button size="small" onClick={saveAs}>保存为新版本</Button>
+          <Button size="small" onClick={() => setNewBt(true)}>用此版本回测</Button>
         </Space>}>
-        {d.in_use && <div style={{ color: p.warn, marginBottom: 8 }}>▲ 该版本正被{d.used_by.join('、')}使用，只读；修改请另存为新策略，再按 回测 → 模拟 → {d.core_label} 推进。</div>}
         {msg && <div role="status" style={{ color: msg.ok ? p.ok : p.bad, marginBottom: 8 }}>{msg.text}</div>}
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' }}>
-          <span style={{ color: p.muted, fontSize: 12 }}>名称</span>
-          <Input size="small" style={{ maxWidth: 280 }} value={name} readOnly={d.in_use} onChange={(e) => setName(e.target.value)} />
-          <span style={{ color: p.muted, fontSize: 12 }}>版本 <span style={{ fontFamily: MONO }}>{d.version_id}</span></span>
+        <div className="qs-grid-32" style={{ gap: 12 }}>
+          <div data-region="source" style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }}>
+              <span style={{ color: p.muted, fontSize: 12 }}>名称</span>
+              <Input size="small" style={{ maxWidth: 240 }} value={name} readOnly={d.in_use} onChange={(e) => setName(e.target.value)} />
+              <span style={{ color: p.muted, fontSize: 12 }}>版本 <span style={{ fontFamily: MONO }}>{d.version_id}</span></span>
+            </div>
+            <Input.TextArea aria-label="策略源码" value={source} readOnly={d.in_use} onChange={(e) => setSource(e.target.value)}
+              autoSize={{ minRows: 14, maxRows: 18 }} spellCheck={false} style={{ fontFamily: MONO, fontSize: 12, lineHeight: '19px', background: p.bg }} />
+          </div>
+          <Tabs size="small" items={[
+            { key: 'params', label: '参数', children: <>
+              {d.parameters.length === 0 ? <div style={{ color: p.muted }}>该策略没有声明参数</div> : (
+                <Table size="small" pagination={false} rowKey="name" dataSource={d.parameters} scroll={{ x: 'max-content' }}
+                  columns={[
+                    { title: '参数', key: 'n', render: (_, s) => <div><div style={{ color: p.head }}>{s.label || s.name}</div><div style={{ color: p.muted, fontSize: 11, fontFamily: MONO }}>{s.name} · {s.type}</div></div> },
+                    { title: '默认值', dataIndex: 'default', render: (v) => <span style={{ fontFamily: MONO }}>{String(v)}</span> },
+                    { title: '范围', key: 'r', render: (_, s) => s.choices.length ? s.choices.join(' / ') : `${s.minimum ?? '—'} ~ ${s.maximum ?? '—'}` },
+                  ]} />
+              )}
+              <div style={{ color: p.muted, fontSize: 12, lineHeight: '18px', marginTop: 8 }}>{d.in_use ? `${d.core_label}正在使用的版本参数只读；要调整请另存为新版本，再按 回测 → 模拟 → ${d.core_label} 推进。` : '修改后需保存才会生效。'}冻结阈值（S6_*）只读，不在此修改。</div>
+            </> },
+            { key: 'versions', label: '版本', children: d.versions.length === 0 ? <div style={{ color: p.muted }}>没有版本记录</div> : (
+              <Table size="small" pagination={false} rowKey="id" dataSource={d.versions} columns={[
+                { title: '源码哈希', dataIndex: 'id', render: (v: string) => <span style={{ fontFamily: MONO, fontSize: 12 }}>{v.slice(0, 16)}</span> },
+                { title: '创建', dataIndex: 'created_at', render: (v: string | null) => <span style={{ color: p.muted, fontSize: 12 }}>{v ? dateTime(v) : '—'}</span> },
+                { title: '使用', key: 'u', render: (_, v) => v.id === d.version_id && d.in_use ? <Tag color="orange">{d.used_by.join('、')}</Tag> : '—' },
+              ]} />) },
+            { key: 'backtests', label: '回测记录', children: d.backtests.length === 0 ? <div style={{ color: p.muted }}>还没有回测</div> : (
+              <Table size="small" pagination={{ pageSize: 8, hideOnSinglePage: true }} rowKey="id" dataSource={d.backtests} scroll={{ x: 'max-content' }}
+                onRow={(r) => ({ onClick: () => goTo('backtest', { id: r.id }), style: { cursor: 'pointer' } })}
+                columns={[
+                  { title: '回测', dataIndex: 'id', render: (v: string) => <a style={{ fontFamily: MONO }}>{v.slice(0, 8)}</a> },
+                  { title: '区间', key: 'r', render: (_, r) => <span style={{ fontSize: 12 }}>{r.start} ~ {r.end}</span> },
+                  { title: '状态', dataIndex: 'status', render: (v: string) => BT_STATUS[v] ?? v },
+                  { title: '收益', dataIndex: 'total_return', align: 'right', render: (v) => v == null ? '—' : <span style={{ fontFamily: MONO, color: v >= 0 ? p.up : p.down }}>{signedPct(v)}</span> },
+                ]} />) },
+          ]} />
         </div>
-        <Input.TextArea aria-label="策略源码" value={source} readOnly={d.in_use} onChange={(e) => setSource(e.target.value)}
-          autoSize={{ minRows: 12, maxRows: 32 }} spellCheck={false} style={{ fontFamily: MONO, fontSize: 12 }} />
-      </Panel>
-      <Panel title="有哪些参数？">
-        {d.parameters.length === 0 ? <div style={{ color: p.muted }}>该策略没有声明参数</div> : (
-          <Table size="small" pagination={false} rowKey="name" dataSource={d.parameters} scroll={{ x: 'max-content' }}
-            columns={[
-              { title: '名称', dataIndex: 'name' }, { title: '类型', dataIndex: 'type' },
-              { title: '默认值', dataIndex: 'default', render: (v) => String(v) },
-              { title: '范围', key: 'r', render: (_, s) => s.choices.length ? s.choices.join(' / ') : `${s.minimum ?? '—'} ~ ${s.maximum ?? '—'}` },
-              { title: '说明', key: 'd', render: (_, s) => s.description || s.label },
-            ]} />
-        )}
-      </Panel>
-      <Panel title="跑过哪些回测？">
-        {d.backtests.length === 0 ? <div style={{ color: p.muted }}>还没有回测</div> : (
-          <Table size="small" pagination={{ pageSize: 10, hideOnSinglePage: true }} rowKey="id" dataSource={d.backtests} scroll={{ x: 'max-content' }}
-            onRow={(r) => ({ onClick: () => goTo('backtest', { id: r.id }), style: { cursor: 'pointer' } })}
-            columns={[
-              { title: '回测', dataIndex: 'id', render: (v: string) => <span style={{ fontFamily: MONO }}>{v.slice(0, 8)}</span> },
-              { title: '区间', key: 'r', render: (_, r) => `${r.start} ~ ${r.end}` },
-              { title: '状态', dataIndex: 'status', render: (v: string) => BT_STATUS[v] ?? v },
-              { title: '收益', dataIndex: 'total_return', render: (v) => signedPct(v) ?? '—' },
-              { title: '最大回撤', dataIndex: 'max_drawdown', render: (v) => signedPct(v) ?? '—' },
-            ]} />
-        )}
-        <div style={{ fontSize: 12, color: p.muted, marginTop: 6 }}>版本 {d.versions.length} 个：{d.versions.map((v) => v.id.slice(0, 8)).join('、') || '—'}</div>
       </Panel>
       <NewBacktestDialog open={newBt} onClose={() => setNewBt(false)} strategyId={d.id} strategyName={d.name} specs={d.parameters} />
       {holder}

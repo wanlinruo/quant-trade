@@ -1,4 +1,7 @@
-import { Button, Result, Table } from 'antd'
+import { Button, Collapse, Descriptions, Drawer, Result, Space, Table } from 'antd'
+import { CopyOutlined, DownloadOutlined } from '@ant-design/icons'
+import type { StrategyRunInfo } from '../../api/contracts.gen'
+import { DrawerNav } from '../../page/DrawerNav'
 import { useMemo, useState } from 'react'
 import { fetchRuns, reportUrl } from '../../api/trading'
 import { Hero } from '../../page/Hero'
@@ -6,13 +9,14 @@ import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
 import { axisHm, dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
-import { Missing } from '../../ui/Missing'
+import { Missing, MissingBlock } from '../../ui/Missing'
+import { Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
 import { dayNote, label, useTradingDay } from './common'
 import { EChart, type EChartsOption } from '../../page/EChart'
 
 export function RunsPage() {
-  const p = usePalette(); const day = useTradingDay(); const [copied, setCopied] = useState(false)
+  const p = usePalette(); const day = useTradingDay(); const [copied, setCopied] = useState(false); const [sel, setSel] = useState<StrategyRunInfo | null>(null)
   const { data, error } = useFetch((s) => fetchRuns(day, s), [day])
   /** 计划（空心）与实际（实心）分开画，连线表示偏差；午间休市以阴影带标出；没有计划时刻不补点。 */
   const timing = useMemo<EChartsOption | null>(() => {
@@ -66,29 +70,50 @@ export function RunsPage() {
         { k: '最大开始偏差', v: maxLag == null ? '—' : `${maxLag.seconds.toFixed(1)}s`, sub: maxLag ? `${label(maxLag.run.phase)}（实际 − 计划）` : '缺计划时刻' },
         { k: '最慢一步', v: slowest ? `${(slowest.duration_ms / 1000).toFixed(1)}s` : '—', sub: slowest ? label(slowest.phase) : undefined },
       ]} />
-    <Panel title="策略事件是否按时触发？" info="空心点是计划、实心点是实际；连线表示迟到或提前。没有计划时刻不补点。">
-      {timing ? <EChart option={timing} height={Math.max(220, d.runs.length * 38)} /> : <Missing why="当日没有可绘制的计划/实际时点" />}
+    <Panel title="今天每个时点按时触发了吗？" info="空心圈＝计划时间，实心点＝实际触发，连线表示偏差；午间休市以阴影标出。没有计划时刻不补点。点击点或行看这次运行的候选与过滤。">
+      {timing ? <EChart option={timing} height={Math.max(220, d.runs.length * 32 + 50)}
+        onClick={(raw) => { const i = (raw as { data?: unknown }).data; const idx = Array.isArray(i) ? Number(i[1]) : Number((i as { value?: number[] })?.value?.[1]); if (Number.isFinite(idx) && d.runs[idx]) setSel(d.runs[idx]) }} />
+        : <MissingBlock why="当日没有可绘制的计划 / 实际时点" height={220} />}
     </Panel>
-    <Panel title="策略事件是否按时完成？" info="计划空心点/实际实心点的事实先以表格精确展示；计划时刻缺失不补。">
-      <Table size="small" pagination={false} rowKey="event_key" dataSource={d.runs} scroll={{ x: 'max-content' }} columns={[
-        { title: '事件', dataIndex: 'event_key' }, { title: '阶段', dataIndex: 'phase', render: label },
-        { title: '计划', dataIndex: 'scheduled_at', render: (v) => v ? dateTime(v) : <Missing why="调度记录未关联" /> },
-        { title: '实际开始', dataIndex: 'started_at', render: dateTime }, { title: '完成', dataIndex: 'finished_at', render: dateTime },
-        { title: '耗时', dataIndex: 'duration_ms', render: (v) => `${(v / 1000).toFixed(2)}s` },
+    <Panel title="运行明细" flush info="点击行查看候选过滤、闸门与摘要。计划时刻缺失不补。">
+      <Table size="small" pagination={false} rowKey="event_key" dataSource={d.runs} scroll={{ x: 'max-content' }}
+        rowClassName={(r) => (r.event_key === sel?.event_key ? 'qs-row-sel' : '')}
+        onRow={(r) => ({ onClick: () => setSel(r), style: { cursor: 'pointer' } })} columns={[
+        { title: '计划', dataIndex: 'scheduled_at', render: (v) => v ? <Num color={p.muted}>{dateTime(v).slice(11)}</Num> : <Missing why="调度记录未关联" /> },
+        { title: '实际', dataIndex: 'started_at', render: (v) => v ? <Num>{dateTime(v).slice(11)}</Num> : '—' },
+        { title: '阶段', dataIndex: 'phase', render: (v) => <span style={{ color: p.head }}>{label(v)}</span> },
         { title: '结果', dataIndex: 'status', render: (v) => <StatusTag s={v === 'failed' ? 'bad' : 'ok'} text={v === 'failed' ? '失败' : '完成'} /> },
-        { title: '摘要', dataIndex: 'summary' },
+        { title: '候选', dataIndex: 'candidates', align: 'right', render: (v) => <Num>{v ?? '—'}</Num> },
+        { title: '发出委托', dataIndex: 'orders', align: 'right', render: (v) => <Num>{v}</Num> },
+        { title: '被风控拦截', dataIndex: 'rejects', align: 'right', render: (v) => <Num color={v ? p.bad : undefined}>{v}</Num> },
+        { title: '耗时', dataIndex: 'duration_ms', align: 'right', render: (v) => <Num>{`${(v / 1000).toFixed(1)}s`}</Num> },
       ]} />
     </Panel>
-    <Panel title="候选如何被过滤？">
-      <Table size="small" pagination={false} rowKey="event_key" dataSource={d.runs.filter((r) => r.candidates != null)} columns={[
-        { title: '事件', dataIndex: 'event_key' }, { title: '候选', dataIndex: 'candidates', align: 'right' },
-        { title: '入档', dataIndex: 'routed', align: 'right', render: (v) => v ?? <Missing why="该版本未记录入档数" /> },
-        { title: '闸门通过', dataIndex: 'passed', align: 'right' }, { title: '下单', dataIndex: 'orders', align: 'right' }, { title: '拒绝', dataIndex: 'rejects', align: 'right' },
-        { title: '过滤原因', dataIndex: 'reasons', render: (v: Record<string, number>) => Object.entries(v).map(([k, n]) => `${k} ${n}`).join('；') || '—' },
+    <div data-region="report">
+      <Collapse size="small" items={[{ key: 'r', label: d.report_text ? `当日日报（${d.day.selected ?? ''}）` : '当日日报（未生成）',
+        extra: <Space onClick={(e) => e.stopPropagation()}>
+          <Button size="small" icon={<CopyOutlined />} disabled={!d.report_text} onClick={copy}>{copied ? '已复制' : '复制'}</Button>
+          {d.report_text && <Button size="small" icon={<DownloadOutlined />} href={reportUrl(d.day.selected)}>下载 .txt</Button>}
+        </Space>,
+        children: d.report_text ? <pre style={{ whiteSpace: 'pre-wrap', color: p.text, margin: 0, fontSize: 12 }}>{d.report_text}</pre> : <Missing why={d.missing.report ?? '没有日报'} /> }]} />
+    </div>
+    {sel && <Drawer open title={`${label(sel.phase)} · ${sel.scheduled_at ? dateTime(sel.scheduled_at).slice(11, 16) : '计划未记录'}`} size="large" onClose={() => setSel(null)}
+      extra={<DrawerNav<StrategyRunInfo> rows={d.runs} current={sel} identify={(x) => x.event_key} onPick={(r) => setSel(r)} copyText={sel.event_key} />}>
+      <Descriptions size="small" column={2} bordered items={[
+        { key: 'a', label: '计划', children: sel.scheduled_at ? dateTime(sel.scheduled_at) : <Missing why="调度记录未关联" /> },
+        { key: 'b', label: '实际开始', children: sel.started_at ? dateTime(sel.started_at) : '—' },
+        { key: 'c', label: '完成', children: sel.finished_at ? dateTime(sel.finished_at) : '—' },
+        { key: 'd', label: '耗时', children: `${(sel.duration_ms / 1000).toFixed(2)}s` },
+        { key: 'e', label: '候选 / 入档 / 闸门通过', children: `${sel.candidates ?? '—'} / ${sel.routed ?? '—'} / ${sel.passed ?? '—'}` },
+        { key: 'f', label: '发出 / 拦截', children: `${sel.orders} / ${sel.rejects}` },
+        { key: 'g', label: '摘要', span: 2, children: sel.summary || '—' },
+        { key: 'h', label: '事件', span: 2, children: <Num size={12}>{sel.event_key}</Num> },
       ]} />
-    </Panel>
-    <Panel title="当日日报" extra={<div style={{ display: 'flex', gap: 8 }}><Button size="small" disabled={!d.report_text} onClick={copy}>{copied ? '已复制' : '复制'}</Button>{d.report_text && <Button size="small" href={reportUrl(d.day.selected)}>下载 .txt</Button>}</div>}>
-      {d.report_text ? <pre style={{ whiteSpace: 'pre-wrap', color: p.text, margin: 0 }}>{d.report_text}</pre> : <Missing why={d.missing.report ?? '没有日报'} />}
-    </Panel>
+      <div style={{ margin: '14px 0 6px', color: p.head, fontWeight: 600 }}>候选如何被过滤？</div>
+      {Object.keys(sel.reasons).length ? <Table size="small" pagination={false} rowKey="k" dataSource={Object.entries(sel.reasons).map(([k, n]) => ({ k, n }))}
+        columns={[{ title: '过滤原因', dataIndex: 'k' }, { title: '只数', dataIndex: 'n', align: 'right', render: (v) => <Num>{v}</Num> }]} />
+        : <span style={{ color: p.muted }}>这一步没有过滤记录</span>}
+      {(sel.note || sel.error) && <div style={{ marginTop: 10, color: sel.error ? p.bad : p.muted }}>{sel.error || sel.note}</div>}
+    </Drawer>}
   </>
 }

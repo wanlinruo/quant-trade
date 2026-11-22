@@ -1,12 +1,12 @@
 import { useEffect, useRef } from 'react'
 import * as echarts from 'echarts/core'
 import { BarChart, CustomChart, GraphChart, HeatmapChart, LineChart, ScatterChart } from 'echarts/charts'
-import { DataZoomComponent, GridComponent, LegendComponent, MarkLineComponent, TooltipComponent } from 'echarts/components'
+import { DataZoomComponent, GridComponent, LegendComponent, MarkAreaComponent, MarkLineComponent, MarkPointComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { EChartsOption } from 'echarts'
 import { usePalette } from '../theme/context'
 
-echarts.use([LineChart, BarChart, CustomChart, GraphChart, HeatmapChart, ScatterChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, DataZoomComponent, CanvasRenderer])
+echarts.use([LineChart, BarChart, CustomChart, GraphChart, HeatmapChart, ScatterChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, MarkAreaComponent, MarkPointComponent, DataZoomComponent, CanvasRenderer])
 
 export type { EChartsOption }
 
@@ -26,12 +26,28 @@ export function EChart({ option, height = 240, onClick }: { option: EChartsOptio
   }, [])
 
   useEffect(() => {
+    // 原型 axisStyle / tooltipStyle：只补调用方没有显式设置的项，不覆盖页面自己的配置
+    const axis = (a: unknown) => {
+      const fill = (x: Record<string, unknown>) => ({
+        ...x,
+        axisLine: { lineStyle: { color: p.border } , ...(x.axisLine as object) },
+        axisTick: { show: false, ...(x.axisTick as object) },
+        axisLabel: { color: p.muted, fontSize: 11, ...(x.axisLabel as object) },
+        splitLine: { lineStyle: { color: p.grid }, ...(x.splitLine as object) },
+      })
+      return Array.isArray(a) ? a.map((x) => fill(x as Record<string, unknown>)) : a && typeof a === 'object' ? fill(a as Record<string, unknown>) : a
+    }
+    const o = option as Record<string, unknown>
+    const tip = o.tooltip === undefined ? { trigger: 'axis' } : o.tooltip
     chart.current?.setOption({
       backgroundColor: 'transparent',
       textStyle: { color: p.text, fontSize: 11 },
       color: [p.line, p.line2, p.up, p.down, p.accent],
-      tooltip: { trigger: 'axis' },
       ...option,
+      ...(o.xAxis ? { xAxis: axis(o.xAxis) } : {}),
+      ...(o.yAxis ? { yAxis: axis(o.yAxis) } : {}),
+      ...(tip && !Array.isArray(tip) ? { tooltip: { confine: true, transitionDuration: 0, backgroundColor: p.panel2, borderColor: p.border,
+        textStyle: { color: p.text, fontSize: 12 }, extraCssText: 'box-shadow:0 6px 18px rgba(0,0,0,.35);border-radius:4px', ...(tip as object) } } : {}),
     }, { notMerge: true })
   }, [option, p])
 
@@ -42,5 +58,5 @@ export function EChart({ option, height = 240, onClick }: { option: EChartsOptio
     return () => { c.off('click', onClick) }
   }, [onClick])
 
-  return <div ref={el} style={{ width: '100%', height }} />
+  return <div ref={el} style={{ width: '100%', height, cursor: onClick ? 'pointer' : undefined }} />
 }

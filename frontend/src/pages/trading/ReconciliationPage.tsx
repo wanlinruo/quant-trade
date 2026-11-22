@@ -1,5 +1,5 @@
-import { Result, Table, Tag } from 'antd'
-import { useMemo } from 'react'
+import { Drawer, Result, Table, Tag } from 'antd'
+import { useMemo, useState } from 'react'
 import { fetchReconciliation } from '../../api/trading'
 import type { ReconCell } from '../../api/contracts.gen'
 import { EChart, type EChartsOption } from '../../page/EChart'
@@ -29,6 +29,7 @@ const countOf = (c: ReconCell) => { const m = c.detail?.match(/(\d+)\s*(条|项|
 
 export function ReconciliationPage() {
   const p = usePalette(); const day = useTradingDay(); const { data, error } = useFetch((s) => fetchReconciliation(day, s), [day])
+  const [drawerDay, setDrawerDay] = useState<string | null>(null)
   const days = useMemo(() => data?.enabled ? [...new Set(data.heatmap.map((x) => x.day))].sort() : [], [data])
 
   /** 30 日 × 3 层热力格：每列一个有记录的交易日、每行一个对账层；点格子切换到当天。 */
@@ -71,8 +72,9 @@ export function ReconciliationPage() {
   const badDays = new Set(inconsistent.map((x) => x.day)).size
   const reviewState = !d.review ? 'idle' : d.review.stale || d.review.overall === 'blocked' ? 'bad' : d.review.overall === 'needs_confirmation' ? 'warn' : 'ok'
   // 原型：停机闸生效（或核对正在进行）时才展开解除前核对清单
-  const showReview = d.kill.state !== 'clear' || !!d.review?.engaged
-  const pick = (dt: string) => setSearch({ day: dt })
+  const showReview = d.kill.state !== 'clear'
+  // 原型：点格子 / 不一致行打开当天的对账明细抽屉（切换到当天并取当天原始记录）
+  const pick = (dt: string) => { setSearch({ day: dt }); setDrawerDay(dt) }
 
   return <>
     <Hero s={failed ? 'bad' : reviewState} title={failed ? `${failed} 次对账不一致` : dayTitle}
@@ -84,7 +86,8 @@ export function ReconciliationPage() {
           return { k: LAYER_NAME[layer], v: `${v[0] === 'ok' ? '✓' : v[0] === 'bad' ? '✕' : '○'} ${v[1]}`, color: v[0] === 'ok' ? p.ok : v[0] === 'bad' ? p.bad : p.muted }
         }),
         { k: '近 30 日不一致', v: `${badDays} 天`, color: badDays ? p.warn : p.ok, sub: `共 ${days.length} 个有记录交易日` },
-        { k: '停机闸', v: d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted },
+        { k: '下一次对账', v: '15:30', sub: '每个交易日收盘后自动运行', color: p.muted },
+        { k: '停机闸', v: d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => document.getElementById('kill-log')?.scrollIntoView({ behavior: 'smooth' }) },
       ]} />
     {showReview && <Panel title="解除停机闸前还差什么？" info="读取 kill.py review live --record 的机器可读输出；记录过期也不能当通过。" extra={<Tag color="error">只读 · 解除走受管入口</Tag>}>
       {!d.review ? <Missing why={d.missing.kill_review ?? '核对记录缺失'} /> : <>
@@ -105,16 +108,17 @@ export function ReconciliationPage() {
         onClick={(raw) => { const x = (raw as { data?: { day?: string } }).data; if (x?.day) pick(x.day) }} /></div>
         : <Missing why="近 30 日没有对账记录" />}
     </Panel>
-    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(380px, 100%), 1fr))', gap: 12 }}>
-      <Panel title="风控门禁都在吗？" info="只读配置与当前可计算值；修改走配置发布。" extra={<Tag>只读 · 修改走配置发布</Tag>}>
+    <div className="qs-grid-32">
+      <Panel title="风控门禁都在吗？" flush info="只读配置与当前可计算值；修改走配置发布。" extra={<Tag>只读 · 修改走配置发布</Tag>}>
         <Table size="small" pagination={false} rowKey="id" dataSource={d.risks} columns={[
-          { title: '门禁', dataIndex: 'label', render: (v) => <span style={{ color: p.head }}>{v}</span> },
-          { title: '硬上限', key: 'l', align: 'right', render: (_, r) => <Num>{r.unit === 'ratio' ? pct(r.limit) : yuan(r.limit)}</Num> },
-          { title: '当前值', key: 'v', align: 'right', render: (_, r) => r.value == null ? <Missing why="当前事实不足" /> : <Num>{r.unit === 'ratio' ? pct(r.value) : yuan(r.value)}</Num> },
-          { title: '状态', dataIndex: 'state', width: 90, render: (v) => <StatusTag s={v === 'blocked' ? 'bad' : v === 'warning' ? 'warn' : v === 'ok' ? 'ok' : 'idle'} text={{ blocked: '阻断', warning: '接近上限', ok: '正常', unknown: '未知' }[v as string]} /> },
+          { title: '规则', dataIndex: 'label', render: (v) => <span style={{ color: p.head }}>{v}</span> },
+          { title: '上限', key: 'l', align: 'right', render: (_, r) => <Num>{r.unit === 'ratio' ? pct(r.limit) : yuan(r.limit)}</Num> },
+          { title: '当前', key: 'v', align: 'right', render: (_, r) => r.value == null ? <Missing why="当前事实不足" /> : <Num>{r.unit === 'ratio' ? pct(r.value) : yuan(r.value)}</Num> },
+          { title: '状态', dataIndex: 'state', width: 100, render: (v) => <StatusTag s={v === 'blocked' ? 'bad' : v === 'warning' ? 'warn' : v === 'ok' ? 'ok' : 'idle'} text={{ blocked: '阻断', warning: '接近上限', ok: '正常', unknown: '无数据' }[v as string]} /> },
         ]} />
       </Panel>
-      <Panel title="三道闸现在什么状态？" info="停机闸各来源的当前状态与记录时刻；页面只展示，不提供清除入口。没有历史事件流时不伪造历史。" extra={<Tag>只读 · 清除走受管入口</Tag>}>
+      <Panel title="急停记录" region="kill-log" info="页面只展示状态与历史；清除急停走受管入口，不在网页上提供按钮。" extra={<Tag>只读 · 清除走受管入口</Tag>}>
+        <span id="kill-log" style={{ scrollMarginTop: 60 }} />
         <div style={{ marginBottom: 8 }}><StatusTag s={d.kill.state === 'stopped' ? 'bad' : d.kill.state === 'clear' ? 'ok' : 'idle'} text={d.kill.label} /> <span style={{ color: p.muted, fontSize: 12 }}>{d.kill.message}</span></div>
         {d.kill.sources.length ? <div style={{ display: 'grid', gap: 6 }}>
           {d.kill.sources.map((s) => {
@@ -127,24 +131,31 @@ export function ReconciliationPage() {
             </div>
           })}
         </div> : <Missing why="没有读到各闸来源" />}
+        <div style={{ marginTop: 10, fontSize: 12, color: p.muted }}>触发 / 清除的历史事件流尚未接入，<Missing why="急停历史事件流未接入 Web（#709）" />；以上为各道闸的当前状态。</div>
       </Panel>
     </div>
-    <Panel title="不一致记录" info="近 30 个有记录交易日内的全部不一致格；点击切换到当天查看原始对账记录。">
-      {inconsistent.length ? <Table size="small" pagination={false} rowKey={(r) => `${r.day}-${r.layer}`} dataSource={inconsistent}
+    <Panel title="不一致记录" flush info="近 30 个有记录交易日内的全部不一致格；点击查看当天的原始对账记录。">
+      {<Table size="small" pagination={false} rowKey={(r) => `${r.day}-${r.layer}`} dataSource={inconsistent} locale={{ emptyText: '近 30 日没有不一致' }}
         onRow={(r) => ({ onClick: () => pick(r.day), style: { cursor: 'pointer' } })} columns={[
           { title: '交易日', dataIndex: 'day', width: 110, render: (v) => <Num>{v}</Num> },
           { title: '层级', dataIndex: 'layer', width: 110, render: (v: ReconCell['layer']) => LAYER_NAME[v] },
+          { title: '差异条数', key: 'n', width: 90, align: 'right', render: (_, r) => { const n = countOf(r); return n == null ? <Missing why="对账明细没有写明条数" /> : <Num color={p.bad}>{n}</Num> } },
           { title: '结论', key: 's', width: 100, render: () => <StatusTag s="bad" text="不一致" /> },
           { title: '说明', dataIndex: 'detail', render: (v) => v || <Missing why="对账明细没有说明" /> },
-        ]} /> : <span style={{ color: p.muted }}>近 30 日没有不一致。</span>}
+        ]} />}
     </Panel>
-    <Panel title={`${d.day.selected ?? '选中日'} 的原始对账记录`}>
-      <Table size="small" pagination={false} rowKey={(r) => `${r.at}-${r.layer}`} dataSource={d.records} scroll={{ x: 'max-content' }} columns={[
-        { title: '时间', dataIndex: 'at', render: dateTime }, { title: '层', dataIndex: 'layer' }, { title: '模式', dataIndex: 'mode' },
-        { title: '结果', dataIndex: 'consistent', render: (v) => <StatusTag s={v ? 'ok' : 'bad'} text={v ? '一致' : '不一致'} /> },
-        { title: '现金差', dataIndex: 'cash_diff', render: (v) => v == null ? <Missing why="无法判定" /> : yuan(v) },
-        { title: '不符项', dataIndex: 'mismatches' }, { title: '明细', dataIndex: 'detail' },
-      ]} />
-    </Panel>
+    {drawerDay && <Drawer open size="large" title={`对账明细 · ${drawerDay}`} onClose={() => setDrawerDay(null)}>
+      {d.day.selected !== drawerDay ? <span style={{ color: p.muted }}>加载中…</span> : <>
+        <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+          {LAYERS.map((layer) => { const c = cell(drawerDay, layer); const v = c ? CELL[c.state] : CELL.unknown; return <span key={layer}>{LAYER_NAME[layer]} <StatusTag s={v[0]} text={v[1]} /></span> })}
+        </div>
+        <Table size="small" pagination={false} rowKey={(r) => `${r.at}-${r.layer}`} dataSource={d.records} scroll={{ x: 'max-content' }} locale={{ emptyText: '当天没有原始对账记录' }} columns={[
+          { title: '时间', dataIndex: 'at', render: dateTime }, { title: '层', dataIndex: 'layer' }, { title: '模式', dataIndex: 'mode' },
+          { title: '结果', dataIndex: 'consistent', render: (v) => <StatusTag s={v ? 'ok' : 'bad'} text={v ? '一致' : '不一致'} /> },
+          { title: '现金差', dataIndex: 'cash_diff', render: (v) => v == null ? <Missing why="无法判定" /> : yuan(v) },
+          { title: '不符项', dataIndex: 'mismatches' }, { title: '明细', dataIndex: 'detail' },
+        ]} />
+      </>}
+    </Drawer>}
   </>
 }

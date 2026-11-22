@@ -1,66 +1,7 @@
 import { expect, test } from '@playwright/test'
-import market from './fixtures/market.json' with { type: 'json' }
-import research from './fixtures/research.json' with { type: 'json' }
-import shadow from './fixtures/shadow.json' with { type: 'json' }
-import board from './fixtures/board.json' with { type: 'json' }
-import boardSeries from './fixtures/board-series.json' with { type: 'json' }
-import strategies from './fixtures/strategies.json' with { type: 'json' }
-import strategy from './fixtures/strategy.json' with { type: 'json' }
-import backtests from './fixtures/backtests.json' with { type: 'json' }
-import backtest from './fixtures/backtest.json' with { type: 'json' }
-import researchJobs from './fixtures/research-jobs.json' with { type: 'json' }
-import dOverview from './fixtures/data-overview.json' with { type: 'json' }
-import dTables from './fixtures/data-tables.json' with { type: 'json' }
-import dTable from './fixtures/data-table.json' with { type: 'json' }
-import dSample from './fixtures/data-sample.json' with { type: 'json' }
-import dCatalog from './fixtures/data-catalog.json' with { type: 'json' }
-import dMetric from './fixtures/data-metric.json' with { type: 'json' }
-import dQuality from './fixtures/data-quality.json' with { type: 'json' }
-import dRule from './fixtures/data-rule.json' with { type: 'json' }
-import alerts from './fixtures/alerts.json' with { type: 'json' }
-import trading from './fixtures/trading.json' with { type: 'json' }
-import operations from './fixtures/operations.json' with { type: 'json' }
-import today from './fixtures/today.json' with { type: 'json' }
+import { mockApi } from './mocks'
 
-const CLEAR = {
-  schema_version: 1, checked_at: '2026-11-17T10:40:00+08:00',
-  kill: { state: 'clear', label: '未触发', message: '', sources: [] },
-  live: { state: 'trading', label: '实盘运行' }, agent_heartbeat_at: '2026-11-17T10:39:58+08:00',
-  qmt: null, alerts_open: null, missing: { qmt: '后续计划接入', alerts_open: '后续计划接入' },
-}
-
-test.beforeEach(async ({ page }) => {
-  await page.route('**/api/app/shell/status', (r) => r.fulfill({ json: CLEAR }))
-  await page.route('**/api/app/market', (r) => r.fulfill({ json: market }))
-  await page.route('**/api/app/ailu/shadow*', (r) => r.fulfill({ json: shadow }))
-  await page.route('**/api/app/ailu/research*', (r) => r.fulfill({ json: research }))
-  await page.route('**/api/app/board/series*', (r) => r.fulfill({ json: boardSeries }))
-  await page.route(/\/api\/app\/board(\?.*)?$/, (r) => r.fulfill({ json: board }))
-  await page.route('**/api/app/strategies', (r) => r.fulfill({ json: strategies }))
-  await page.route('**/api/app/strategies/*', (r) => r.fulfill({ json: strategy }))
-  await page.route('**/api/app/backtests', (r) => r.fulfill({ json: backtests }))
-  await page.route('**/api/app/backtests/*', (r) => r.fulfill({ json: backtest }))
-  await page.route('**/api/app/research-jobs', (r) => r.fulfill({ json: researchJobs }))
-  await page.route(/\/api\/app\/alerts(\?.*)?$/, (r) => r.fulfill({ json: alerts }))
-  await page.route('**/api/app/data/overview', (r) => r.fulfill({ json: dOverview }))
-  await page.route(/\/api\/app\/data\/tables(\?.*)?$/, (r) => r.fulfill({ json: dTables }))
-  await page.route('**/api/app/data/tables/*/sample', (r) => r.fulfill({ json: dSample }))
-  await page.route(/\/api\/app\/data\/tables\/[^/]+$/, (r) => r.fulfill({ json: dTable }))
-  await page.route(/\/api\/app\/data\/catalog(\?.*)?$/, (r) => r.fulfill({ json: dCatalog }))
-  await page.route(/\/api\/app\/data\/catalog\/[^/?]+$/, (r) => r.fulfill({ json: dMetric }))
-  await page.route('**/api/app/data/quality', (r) => r.fulfill({ json: dQuality }))
-  await page.route('**/api/app/data/quality/rules/*', (r) => r.fulfill({ json: dRule }))
-  await page.route(/\/api\/app\/trading\/live(\?.*)?$/, (r) => r.fulfill({ json: trading.live }))
-  await page.route(/\/api\/app\/trading\/orders(\?.*)?$/, (r) => r.fulfill({ json: trading.orders }))
-  await page.route(/\/api\/app\/trading\/reconciliation(\?.*)?$/, (r) => r.fulfill({ json: trading.reconciliation }))
-  await page.route(/\/api\/app\/trading\/runs(\?.*)?$/, (r) => r.fulfill({ json: trading.runs }))
-  await page.route(/\/api\/app\/trading\/paper$/, (r) => r.fulfill({ json: trading.paperAccounts }))
-  await page.route(/\/api\/app\/trading\/paper\/[^/?]+(\?.*)?$/, (r) => r.fulfill({ json: trading.paper }))
-  await page.route(/\/api\/app\/operations\/services(\?.*)?$/, (r) => r.fulfill({ json: operations.services }))
-  await page.route('**/api/app/operations/nodes', (r) => r.fulfill({ json: operations.nodes }))
-  await page.route('**/api/app/operations/releases', (r) => r.fulfill({ json: operations.releases }))
-  await page.route(/\/api\/app\/today(\?.*)?$/, (r) => r.fulfill({ json: today }))
-})
+test.beforeEach(async ({ page }) => { await mockApi(page) })
 
 async function noOverflow(page: import('@playwright/test').Page) {
   const [sw, cw] = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth])
@@ -80,7 +21,7 @@ for (const width of [390, 1280, 1600]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/app/market')
     await expect(page.getByTestId('hero-title')).toContainText('涨停 54')
-    await expect(page.getByText('近 60 日市场情绪怎样？')).toBeVisible()
+    await expect(page.getByText('近 60 个交易日，短线情绪在升温还是降温？')).toBeVisible()
     await expect(page.locator('canvas').first()).toBeVisible()
     await noOverflow(page)
   })
@@ -89,9 +30,9 @@ for (const width of [390, 1280, 1600]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/app/ailu')
     await expect(page.getByText('不是交易信号，不进入实盘或模拟决策。')).toBeVisible()
-    await expect(page.getByText('今天模型看好谁？')).toBeVisible()
+    await expect(page.getByRole('heading', { name: '今日榜单' })).toBeVisible()
     await noOverflow(page)
-    await page.getByRole('tab', { name: '研究回测' }).click()
+    await page.getByText('研究回测', { exact: true }).click()
     await expect(page.getByText('月度稳定吗？')).toBeVisible()
     await expect(page).toHaveURL(/tab=research/)
     await noOverflow(page)
@@ -101,7 +42,7 @@ for (const width of [390, 1280, 1600]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/app/alerts')
     await expect(page.getByTestId('hero-title')).toContainText('2 条未处理')
-    await expect(page.getByText('有哪些事要我处理？')).toBeVisible()
+    await expect(page.getByRole('heading', { name: '告警', exact: true })).toBeVisible()
     await noOverflow(page)
   })
 
@@ -109,7 +50,7 @@ for (const width of [390, 1280, 1600]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/app/board')
     await expect(page.getByTestId('hero-title')).toContainText('涨停 72')
-    await expect(page.getByText('谁在封板、梯队如何？')).toBeVisible()
+    await expect(page.getByRole('heading', { name: '今天的连板梯队' })).toBeVisible()
     await noOverflow(page)
     await page.getByText('昨日涨停今日表现').click()
     await expect(page).toHaveURL(/view=compare/)
@@ -144,7 +85,7 @@ for (const width of [390, 1280, 1600]) {
     await expect(page.getByText(/只读抽样，不代表全表/)).toBeVisible()
     await noOverflow(page)
     await page.goto('/app/catalog?id=tushare_daily.dt')
-    await expect(page.getByText('人工抽样验真')).toBeVisible()
+    await expect(page.getByText('人工与第三方证据')).toBeVisible()
     await noOverflow(page)
     await page.goto('/app/quality?rule=c.rule')
     await expect(page.getByRole('link', { name: '下载违规样本' })).toBeVisible()
@@ -157,7 +98,7 @@ for (const width of [390, 1280, 1600]) {
     page.on('pageerror', (error) => pageErrors.push(error.stack ?? error.message))
     page.on('console', (message) => { if (message.type() === 'error') pageErrors.push(message.text()) })
     const pages: [string, string][] = [
-      ['live', '可下单'], ['orders', '1 笔委托'], ['recon', '解除停机闸前还差什么？'],
+      ['live', '可下单'], ['orders', '1 笔委托'], ['recon', '最近 30 个交易日每一层都对上了吗？'],
       ['runs', '1 个策略事件全部完成'], ['paper', '模拟一号'],
     ]
     for (const [path, text] of pages) {

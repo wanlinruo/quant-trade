@@ -11,7 +11,7 @@ function Tag({ children, color }: { children: string; color: string }) {
 }
 
 /** 梯队卡片（对齐旧页 chip）：盘中首封带“≈”，定版标出与直取不一致的值；封单额待单位核实前不展示。 */
-export function BoardCard({ card, mode, onPick }: { card: Card; mode: BoardMode; onPick(symbol: string): void }) {
+export function BoardCard({ card, mode, onPick, dim = false }: { card: Card; mode: BoardMode; onPick(symbol: string): void; dim?: boolean }) {
   const p = usePalette()
   const approx = mode === 'live' ? '≈' : ''
   const meta: { text: string; color?: string }[] = []
@@ -32,7 +32,7 @@ export function BoardCard({ card, mode, onPick }: { card: Card; mode: BoardMode;
   return (
     <div data-card={card.symbol} role="button" tabIndex={0} onClick={() => onPick(card.symbol)}
       onKeyDown={(e) => { if (e.key === 'Enter') onPick(card.symbol) }}
-      style={{ cursor: 'pointer', padding: '4px 6px', borderRadius: 3, minWidth: 0, opacity: card.is_bj ? 0.55 : 1,
+      style={{ cursor: 'pointer', padding: '4px 6px', borderRadius: 3, minWidth: 0, opacity: dim ? 0.25 : card.is_bj ? 0.55 : 1,
         border: `1px ${dashed ? 'dashed' : 'solid'} ${card.status === 'sealed' ? p.up + '66' : p.border}`,
         background: card.status === 'sealed' && card.resealed ? `${p.warn}1f` : p.panel2 }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, fontSize: 12, color: p.head }}>

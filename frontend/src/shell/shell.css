@@ -21,15 +21,39 @@ html[data-mode="dark"] ::-webkit-scrollbar-thumb { background: #2c3235; border-r
 @media (max-width: 760px) { .qs-h-date { width: 40px; overflow: hidden; } }
 
 /* 页面主体 2:1 两栏（原型：主图 + 侧栏）；窄屏改单栏 */
-.qs-grid-21 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px; }
+.qs-grid-21 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px; }
 @media (max-width: 1100px) { .qs-grid-21 { grid-template-columns: minmax(0, 1fr); } }
 /* 1:2 两栏（原型：趋势 + 列表）；窄屏改单栏 */
-.qs-grid-12 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px; align-items: start; }
+.qs-grid-12 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 10px; align-items: start; }
 @media (max-width: 1100px) { .qs-grid-12 { grid-template-columns: minmax(0, 1fr); } }
 /* 主从两栏（原型：左列表、右详情）；窄屏改单栏 */
-.qs-master-detail { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px; align-items: start; }
+.qs-master-detail { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 10px; align-items: start; }
 @media (max-width: 1100px) { .qs-master-detail { grid-template-columns: minmax(0, 1fr); } }
 /* 宽屏下右侧详情为独立滚动的粘性窗格，列表滚动时详情常驻 */
 @media (min-width: 1101px) {
   .qs-master-detail > .qs-detail-pane { position: sticky; top: 8px; max-height: calc(100vh - 120px); overflow-y: auto; }
 }
+/* 页头：页面提供了自己的刷新控件时，隐藏全局状态时间 */
+.qs-page-head-slot:not(:empty) + .qs-page-head-fallback { display: none; }
+
+/* —— 以下与原型 index.css 一致 —— */
+.ant-table-wrapper .ant-table-tbody > tr > td { font-variant-numeric: tabular-nums; }
+.ant-menu-item .ant-menu-title-content { flex: 1; }
+.qs-page { animation: qs-fade .18s ease-out; }
+@keyframes qs-fade { from { opacity: 0 } to { opacity: 1 } }
+/* 可点击的表格行；抽屉打开时当前行保持高亮 */
+.qs-click .ant-table-tbody > tr.ant-table-row { cursor: pointer; }
+.ant-table-wrapper .ant-table-tbody > tr.qs-row-sel > td { background: var(--qs-sel) !important; }
+.ant-table-wrapper .ant-table-tbody > tr.qs-row-sel > td:first-child { box-shadow: inset 2px 0 0 var(--qs-accent); }
+/* 可复制的编号 */
+.qs-copy { cursor: copy; border-bottom: 1px dotted transparent; }
+.qs-copy:hover { border-bottom-color: currentColor; }
+/* KPI 可点击 */
+.qs-kpi-link { cursor: pointer; transition: background .15s; }
+.qs-kpi-link:hover { background: rgba(127,127,127,.08); }
+/* 原型 3:2 两栏 */
+.qs-grid-32 { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 10px; align-items: start; }
+@media (max-width: 1100px) { .qs-grid-32 { grid-template-columns: minmax(0, 1fr); } }
+/* 原型回测：月度 1 : 交易明细 1.4 */
+.qs-grid-1-14 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 10px; align-items: start; }
+@media (max-width: 1100px) { .qs-grid-1-14 { grid-template-columns: minmax(0, 1fr); } }
