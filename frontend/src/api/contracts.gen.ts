@@ -1,5 +1,12 @@
 // 由 scripts/gen_frontend_contracts.py 生成，勿手改。契约来源：src/qsys/webapp/contracts/
 
+export interface AccountPoint {
+  at: string
+  total_value: number | null
+  cash: number | null
+  market_value: number | null
+}
+
 export interface AckInfo {
   by: string
   acked_at: string
@@ -582,6 +589,15 @@ export interface IndexQuote {
 
 export type JsonValue = unknown
 
+export interface KillEventInfo {
+  observed_at: string
+  source: "redis" | "linux_local" | "windows_gateway"
+  state: "engaged" | "clear" | "unknown"
+  reason: string | null
+  stamp: string | null
+  baseline: boolean
+}
+
 export interface KillReviewInfo {
   reviewed_at: string
   overall: "ready" | "blocked" | "needs_confirmation"
@@ -710,6 +726,7 @@ export interface LiveTradingOverview {
   kill: KillStatus
   risks: RiskLimit[]
   equity: EquityPoint[]
+  intraday: AccountPoint[] | null
   order_count: number | null
   link_faults: number | null
   missing: Record<string, string>
@@ -1719,6 +1736,7 @@ export interface TradingReconciliation {
   risks: RiskLimit[]
   kill: KillStatus
   review: KillReviewInfo | null
+  kill_events: KillEventInfo[] | null
   missing: Record<string, string>
 }
 

@@ -26,7 +26,7 @@ from qsys.webapp.contracts.shell import KillStatus
 from qsys.webapp.contracts.trading import (
     EquityPoint, KillReviewInfo, KillReviewItemInfo, LiveTradingOverview, MoneyObservation,
     OrderStage, PaperAccountDetail, PaperAccountRow, PaperAccounts, PaperBacktestPoint, PaperEquityPoint,
-    ReconciliationRecord, ReconCell, RiskLimit, RunBinding, StrategyRunInfo, TradingDayInfo,
+    ReconciliationRecord, ReconCell, RiskLimit, RunBinding, StrategyRunInfo, KillEventInfo, AccountPoint, TradingDayInfo,
     TradingDisabled, TradingFill, TradingHeartbeat, TradingOrder, TradingOrders,
     TradingPosition, TradingReconciliation, TradingReject, TradingRuns,
 )
@@ -84,10 +84,12 @@ class TradingQuery:
                  lineage: Callable[[], Any] | None = None,
                  live_release: Path | None = None,
                  alert_roots: Sequence[Path] = (),
+                 health=None,
                  clock: Callable[[], datetime] = datetime.now) -> None:
         self.names, self.pre_close = names, pre_close
         self.lineage, self.live_release = lineage, live_release
         self.alert_roots = tuple(Path(r) for r in alert_roots)
+        self.health = health  # HealthStoreReader：急停事件与账户分时（#709 B1/B2）
         self.journal, self.store, self.transport = journal, store, transport
         self.heartbeat_prefix, self.account_key = heartbeat_prefix, account_key
         self.heartbeat_max_age, self.kill_reader = heartbeat_max_age, kill_reader
@@ -270,6 +272,7 @@ class TradingQuery:
             observation=observation, positions=positions, heartbeats=self._heartbeats(), kill=kill,
             risks=self._risk_rows(account, positions, orders), equity=equity,
             order_count=account.active_order_count if account else None,
+            intraday=self._intraday(days.selected, missing),
             link_faults=self._link_faults(days.selected or self.clock().date(), missing), missing=missing)
 
     def _link_faults(self, day: date, missing: dict[str, str]) -> int | None:
@@ -402,7 +405,39 @@ class TradingQuery:
         live = self.live(days.selected)
         risks = live.risks if isinstance(live, LiveTradingOverview) else []
         return TradingReconciliation(day=days, heatmap=heatmap, records=records, risks=risks,
-                                     kill=self._kill(), review=review, missing=missing)
+                                     kill=self._kill(), review=review,
+                                     kill_events=self._kill_events(missing), missing=missing)
+
+    def _kill_events(self, missing: dict[str, str]) -> list[KillEventInfo] | None:
+        if self.health is None:
+            missing["kill_events"] = "健康观察库未配置"
+            return None
+        since = self.clock().astimezone() - timedelta(days=30)
+        try:
+            rows = self.health.kill_events(since)
+        except Exception as exc:  # noqa: BLE001
+            log.info("webapp.trading.kill_events_unavailable", error_type=type(exc).__name__)
+            missing["kill_events"] = "急停事件读取失败"
+            return None
+        return [KillEventInfo(observed_at=r["observed_at_utc"], source=r["source"], state=r["state"],
+                              reason=r["reason"], stamp=r["stamp_utc"], baseline=r["baseline"])
+                for r in reversed(rows)]
+
+    def _intraday(self, day: date | None, missing: dict[str, str]) -> list[AccountPoint] | None:
+        if self.health is None or day is None:
+            missing["intraday"] = "健康观察库未配置" if self.health is None else "没有所选交易日"
+            return None
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Asia/Shanghai")
+        start = datetime.combine(day, datetime.min.time(), tz)
+        try:
+            rows = self.health.account_samples(start, start + timedelta(days=1))
+        except Exception as exc:  # noqa: BLE001
+            log.info("webapp.trading.intraday_unavailable", error_type=type(exc).__name__)
+            missing["intraday"] = "账户分时读取失败"
+            return None
+        return [AccountPoint(at=r["snapshot_at_utc"], total_value=r["total_asset"], cash=r["cash"],
+                             market_value=r["market_value"]) for r in rows]
 
     @staticmethod
     def _run(row: dict[str, Any], event: dict[str, Any] | None = None) -> StrategyRunInfo:

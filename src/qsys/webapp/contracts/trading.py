@@ -71,6 +71,14 @@ class EquityPoint(Contract):
     total_value: float | None
 
 
+class AccountPoint(Contract):
+    """health-observer 留存的券商账户快照（#709 B2）；at 为快照自带时刻。"""
+    at: Timestamp
+    total_value: float | None
+    cash: float | None
+    market_value: float | None
+
+
 class LiveTradingOverview(Contract):
     schema_version: Literal[1] = 1
     enabled: Literal[True] = True
@@ -83,6 +91,8 @@ class LiveTradingOverview(Contract):
     kill: KillStatus
     risks: list[RiskLimit]
     equity: list[EquityPoint]
+    # 所选交易日的账户分时（每 60 秒一次留存，#709 B2）；观察器库不可读为 None
+    intraday: list[AccountPoint] | None
     order_count: int | None
     # 所选交易日实盘链路中断告警次数：live.heartbeat.timeout 与 subject=live-core 的
     # observer.chain.down 的 firing 事件；告警目录不可读为 None（#709）
@@ -179,6 +189,16 @@ class KillReviewInfo(Contract):
     items: list[KillReviewItemInfo]
 
 
+class KillEventInfo(Contract):
+    """一道停机闸的一次状态变化（health-observer 留存，#709 B1）。"""
+    observed_at: Timestamp          # 观测到变化的时刻（精度 = 观测周期）
+    source: Literal["redis", "linux_local", "windows_gateway"]
+    state: Literal["engaged", "clear", "unknown"]
+    reason: str | None              # 写入方原样写下的原因；网关只报布尔，为 None
+    stamp: Timestamp | None         # 写入方自带的落闸时刻（直取）；解除没有
+    baseline: bool                  # 观察器启动时的初始状态，不是一次变化
+
+
 class TradingReconciliation(Contract):
     schema_version: Literal[1] = 1
     enabled: Literal[True] = True
@@ -188,6 +208,8 @@ class TradingReconciliation(Contract):
     risks: list[RiskLimit]
     kill: KillStatus
     review: KillReviewInfo | None
+    # 近 30 天三道停机闸的状态变化（时间倒序）；观察器库不可读为 None
+    kill_events: list[KillEventInfo] | None
     missing: dict[str, str]
 
 
