@@ -28,10 +28,18 @@ const ARRIVAL = { schema_version: 1, available: true, message: '', session: '202
     { table: 'price_limits_daily', services: ['premarket-limits'], arrived_at: '2026-11-20T09:01:00+08:00', by: 'premarket-limits', due_at: '2026-11-20T09:25:00+08:00', state: 'arrived' },
     { table: 'auction_ticks', services: ['daily-archive'], arrived_at: null, by: null, due_at: '2026-11-20T17:00:00+08:00', state: 'overdue' }] }
 let arrival: unknown = ARRIVAL
+const GIB = 2 ** 30
+const NODES = { schema_version: 1, enabled: true, captured_at: '2026-11-22T08:00:00+00:00', ttl_seconds: 180, stale: false,
+  nodes: [{ id: 'linux', label: 'Linux', platform: 'linux', state: 'warning', cpu: [], memory: [], io: [], disks: [
+    { id: 'system', label: '系统盘', mount: '/', free_bytes: 17 * GIB, total_bytes: 118 * GIB, used_bytes: 95 * GIB, fail_below_bytes: 10 * GIB, state: 'warning' },
+    { id: 'data', label: '数据盘', mount: '/data/qsys', free_bytes: 15 * GIB, total_bytes: 100 * GIB, used_bytes: 80 * GIB, fail_below_bytes: 10 * GIB, state: 'warning' }] }],
+  links: [], processes: [], security: [], missing: {} }
+let nodes: unknown = NODES
 beforeEach(() => {
   options.length = 0; handlers.length = 0; history.replaceState(null, '', '/app/dataov')
-  body = () => dfx.overview(); arrival = ARRIVAL
-  vi.stubGlobal('fetch', vi.fn(async (u: string) => new Response(JSON.stringify(String(u).includes('/data/arrival') ? arrival : body()), { status: 200 })))
+  body = () => dfx.overview(); arrival = ARRIVAL; nodes = NODES
+  vi.stubGlobal('fetch', vi.fn(async (u: string) => new Response(JSON.stringify(
+    String(u).includes('/data/arrival') ? arrival : String(u).includes('/operations/nodes') ? nodes : body()), { status: 200 })))
 })
 afterEach(() => { vi.unstubAllGlobals() })
 
@@ -108,7 +116,7 @@ test('assets disabled shows message', async () => {
   expect(await screen.findByText('数据资产未启用')).toBeInTheDocument()
 })
 
-test('overview hero shows arrival, latest arrival, rule count and missing warehouse size', async () => {
+test('overview hero shows arrival, latest arrival, rule count and data-disk usage', async () => {
   render(<DataOverviewPage />)
   await screen.findByText('2 / 3')
   const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent!)
@@ -117,7 +125,33 @@ test('overview hero shows arrival, latest arrival, rule count and missing wareho
   expect(kpis[1]).toContain('17:12')
   expect(kpis[1]).toContain('limit_list_daily · tushare-sync')
   expect(kpis[2]).toContain('186')
-  expect(kpis[3]).toContain('缺失')
+  // 直取快照的 used_bytes（df 口径 80 GiB），不是 total − free 的 85 GiB；不冒充仓库体量
+  expect(kpis[3]).toContain('数据盘已用')
+  expect(kpis[3]).toContain('80.0 GiB')
+  expect(kpis[3]).not.toContain('85.0 GiB')
+  expect(kpis[3]).toContain('可用 15.0 GiB')
+})
+
+test('data-disk usage is missing when the snapshot is disabled, stale or lacks used_bytes', async () => {
+  nodes = { schema_version: 1, enabled: false }
+  const { unmount } = render(<DataOverviewPage />)
+  await screen.findByText('2 / 3')
+  expect(screen.getAllByTestId('hero-kpi')[3].textContent).toContain('缺失')
+  unmount()
+  nodes = { ...NODES, stale: true, missing: { snapshot: '采集快照已过期' } }
+  const second = render(<DataOverviewPage />)
+  await screen.findByText('2 / 3')
+  expect(screen.getAllByTestId('hero-kpi')[3].textContent).toContain('缺失')
+  second.unmount()
+  // 旧版快照没有 used_bytes：不得退回 total − free 推算
+  const old = structuredClone(NODES)
+  for (const d of old.nodes[0].disks) delete (d as { used_bytes?: number }).used_bytes
+  nodes = old
+  render(<DataOverviewPage />)
+  await screen.findByText('2 / 3')
+  const kpi = screen.getAllByTestId('hero-kpi')[3].textContent!
+  expect(kpi).toContain('缺失')
+  expect(kpi).not.toContain('85.0 GiB')
 })
 
 test('arrival unavailable keeps the slot as missing', async () => {
