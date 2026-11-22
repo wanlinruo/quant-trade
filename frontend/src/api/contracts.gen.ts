@@ -503,6 +503,7 @@ export interface DiskInfo {
   total_bytes: number | null
   fail_below_bytes: number | null
   state: "ok" | "warning" | "failed" | "running" | "fixed" | "paused" | "unknown" | "not_due"
+  used_bytes: number | null
 }
 
 export interface DomainRef {
