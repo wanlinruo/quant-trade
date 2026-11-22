@@ -53,7 +53,7 @@ export function StrategyDetail({ id, onChanged }: { id: string; onChanged(): voi
       {/* 原型：一个面板内左侧源码（3/5）、右侧 参数 / 版本 / 回测记录（2/5） */}
       <Panel title={<span><CodeOutlined /> {d.name}</span>} info="版本号 = 源码哈希前 16 位；回测与模拟按版本冻结源码，草稿修改不会改动已冻结的版本。"
         extra={<Space wrap>
-          {d.in_use && <Tag color="orange">{d.used_by.join('、')}使用中 · {d.version_id.slice(0, 8)} 只读</Tag>}
+          {d.in_use && <Tag color="orange" style={{ whiteSpace: 'normal', maxWidth: '100%', marginInlineEnd: 0 }}>{d.used_by.join('、')}使用中 · {d.version_id.slice(0, 8)} 只读</Tag>}
           {!d.in_use && <Button size="small" type="primary" onClick={save}>保存</Button>}
           <Button size="small" onClick={saveAs}>保存为新版本</Button>
           <Button size="small" onClick={() => setNewBt(true)}>用此版本回测</Button>
