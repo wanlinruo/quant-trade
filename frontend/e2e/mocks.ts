@@ -21,6 +21,7 @@ import dQuality from './fixtures/data-quality.json' with { type: 'json' }
 import dRule from './fixtures/data-rule.json' with { type: 'json' }
 import alerts from './fixtures/alerts.json' with { type: 'json' }
 import trading from './fixtures/trading.json' with { type: 'json' }
+import dataArrival from './fixtures/data-arrival.json' with { type: 'json' }
 import operations from './fixtures/operations.json' with { type: 'json' }
 import today from './fixtures/today.json' with { type: 'json' }
 
@@ -38,6 +39,7 @@ export async function mockApi(page: Page) {
   await page.route('**/api/app/ailu/shadow*', (r) => r.fulfill({ json: shadow }))
   await page.route('**/api/app/ailu/research*', (r) => r.fulfill({ json: research }))
   await page.route('**/api/app/board/series*', (r) => r.fulfill({ json: boardSeries }))
+  await page.route('**/api/app/data/arrival', (r) => r.fulfill({ json: dataArrival }))
   await page.route('**/api/app/board/relay', (r) => r.fulfill({ json: boardRelay }))
   await page.route('**/api/app/board/sentiment', (r) => r.fulfill({ json: boardSentiment }))
   await page.route(/\/api\/app\/board(\?.*)?$/, (r) => r.fulfill({ json: board }))

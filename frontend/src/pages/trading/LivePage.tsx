@@ -6,7 +6,7 @@ import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
 import { pct, signedPct } from '../../page/format'
-import { dateTime } from '../../shell/time'
+import { axisHm, dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { Missing, MissingBlock } from '../../ui/Missing'
 import { Num } from '../../ui/Num'
@@ -43,6 +43,14 @@ export function LivePage() {
   const { data, error } = useFetch((s) => fetchLive(day, s), [day])
   // 下单往返：取所选交易日委托，复用委托页的“意图 → 券商受理”中位（纯派生）
   const orders = useFetch((s) => fetchOrders(day, s), [day])
+  // 当日分时（health-observer 每 60 秒留存，#709 B2）优先；没有样本时退回近 30 日收盘观测并标注
+  const intraday = data?.enabled ? (data.intraday ?? []) : []
+  const intradayOption = useMemo<EChartsOption | null>(() => intraday.length >= 2 ? ({
+    grid: { left: 64, right: 12, top: 12, bottom: 24 }, tooltip: { trigger: 'axis' },
+    xAxis: { type: 'time', axisLabel: { formatter: (v: number) => axisHm(v) } },
+    yAxis: { type: 'value', scale: true },
+    series: [{ name: '总资产（券商快照）', type: 'line', data: intraday.map((x) => [Date.parse(x.at), x.total_value]), connectNulls: false, showSymbol: false, lineStyle: { color: p.line }, areaStyle: { color: p.line, opacity: 0.08 } }],
+  }) : null, [intraday, p])
   const option = useMemo<EChartsOption | null>(() => data?.enabled && data.equity.length ? ({
     grid: { left: 64, right: 12, top: 12, bottom: 24 }, tooltip: { trigger: 'axis' },
     xAxis: { type: 'category', data: data.equity.map((x) => x.day), boundaryGap: false },
@@ -102,9 +110,10 @@ export function LivePage() {
         <div data-region="bullets">{d.risks.length ? d.risks.map((r) => <Bullet key={r.id} r={r} />) : <Missing why="没有风控配置" />}</div>
       </Panel>
     </div>
-    <Panel title="今天账户怎么走的？" info="总资产原始观测（含入出金，不是收益）。当日分时观测尚未接入（#709），下图为近 30 个交易日的收盘观测。">
-      {option ? <><div style={{ fontSize: 11, color: p.muted }}>当日分时未接入 · 近 {d.equity.length} 个交易日收盘观测</div><EChart option={option} height={220} /></>
-        : <MissingBlock why={d.missing.equity ?? '没有账户观测'} issue={709} height={220} />}
+    <Panel title="今天账户怎么走的？" info="总资产原始观测（含入出金，不是收益）。当日分时为健康观察每 60 秒留存的券商快照（09:15–15:05，快照未更新不重复记）；所选交易日没有分时样本时显示近 30 个交易日收盘观测。">
+      {intradayOption ? <><div style={{ fontSize: 11, color: p.muted }}>{d.day.selected} 当日分时 · {intraday.length} 个券商快照</div><EChart option={intradayOption} height={220} /></>
+        : option ? <><div style={{ fontSize: 11, color: p.muted }}>该日没有分时样本（{d.missing.intraday ?? '观察器未留存'}）· 近 {d.equity.length} 个交易日收盘观测</div><EChart option={option} height={220} /></>
+        : <MissingBlock why={d.missing.equity ?? '没有账户观测'} height={220} />}
     </Panel>
     <Panel title="持仓" flush info="点击行查看该持仓。T+1：今日买入可用为 0。本系统预留 = 已发出、尚未终态的卖单占用，以券商快照为准对账。"
       extra={<span style={{ color: p.muted, fontSize: 12 }}>{d.observation.at ? `券商快照 ${dateTime(d.observation.at).slice(11)} · ` : ''}{d.positions.length} 只</span>}>

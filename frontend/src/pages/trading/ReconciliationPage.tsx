@@ -27,6 +27,8 @@ const cellColor = (p: Palette, s: CellState) => s === 'consistent' ? p.ok : s ==
 /** 不一致条数：只认对账明细里写明的数字，取不到就不标数字。 */
 const countOf = (c: ReconCell) => { const m = c.detail?.match(/(\d+)\s*(条|项|处)/); return m ? Number(m[1]) : null }
 
+const KILL_SOURCE = { redis: 'Redis 停机键', linux_local: 'Linux 本地闸', windows_gateway: 'Windows 网关闸' } as const
+
 export function ReconciliationPage() {
   const p = usePalette(); const day = useTradingDay(); const { data, error } = useFetch((s) => fetchReconciliation(day, s), [day])
   const [drawerDay, setDrawerDay] = useState<string | null>(null)
@@ -131,7 +133,20 @@ export function ReconciliationPage() {
             </div>
           })}
         </div> : <Missing why="没有读到各闸来源" />}
-        <div style={{ marginTop: 10, fontSize: 12, color: p.muted }}>触发 / 清除的历史事件流尚未接入，<Missing why="急停历史事件流未接入 Web（#709）" />；以上为各道闸的当前状态。</div>
+        <div data-region="kill-history" style={{ marginTop: 10, borderTop: `1px solid ${p.border}`, paddingTop: 8 }}>
+          <div style={{ fontSize: 12, color: p.muted, marginBottom: 4 }}>近 30 天状态变化（健康观察留存；落闸时刻取写入方记录，解除只有“观测到”的时刻）</div>
+          {d.kill_events == null ? <Missing why={d.missing.kill_events ?? '急停事件不可读'} />
+            : !d.kill_events.some((e) => !e.baseline) ? <span style={{ fontSize: 12, color: p.muted }}>近 30 天没有落闸或解除{d.kill_events.length ? '（只有观察器启动时记下的初始状态）' : ''}</span>
+            : <div style={{ display: 'grid', gap: 4 }}>{d.kill_events.filter((e) => !e.baseline).map((e, i) => {
+              const tone = e.state === 'engaged' ? p.bad : e.state === 'clear' ? p.ok : p.muted
+              return <div key={i} data-testid="kill-event" style={{ fontSize: 12 }}>
+                <Num size={12} color={p.muted}>{dateTime(e.stamp ?? e.observed_at)}</Num>{' '}
+                <b style={{ color: p.head, fontWeight: 500 }}>{KILL_SOURCE[e.source]}</b>{' '}
+                <span style={{ color: tone }}>{e.state === 'engaged' ? '落闸' : e.state === 'clear' ? '观测到解除' : '状态未知'}</span>
+                {e.reason ? <span style={{ color: p.muted }}> · {e.reason}</span> : null}
+              </div>
+            })}</div>}
+        </div>
       </Panel>
     </div>
     <Panel title="不一致记录" flush info="近 30 个有记录交易日内的全部不一致格；点击查看当天的原始对账记录。">

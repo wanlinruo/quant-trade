@@ -1,7 +1,11 @@
 import { useCallback } from 'react'
 import { domainLabel } from './labels'
 import { Result, Table } from 'antd'
-import { fetchOverview, type DataOverview, type Health } from '../../api/data'
+import { fetchArrival, fetchOverview, type DataArrival, type DataOverview, type Health } from '../../api/data'
+import type { Kpi } from '../../page/Hero'
+import { useFetch } from '../../page/useFetch'
+import { hms } from '../../shell/time'
+import { Missing } from '../../ui/Missing'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { usePolling } from '../../page/usePolling'
@@ -9,15 +13,34 @@ import { HealthMatrix } from './HealthMatrix'
 import { LineageGraph } from './LineageGraph'
 import { navigate } from '../../shell/router'
 import { usePalette } from '../../theme/context'
-import { Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
 import { HEALTH_ORDER, HEALTH_SHORT, HEALTH_STATUS, worst } from './healthStatus'
+
+const fmt = (at: string | null | undefined) => { if (!at) return null; const x = new Date(at); return Number.isNaN(x.getTime()) ? null : hms(x).slice(0, 5) }
+
+/** 原型 Hero 四格：今日已到达、最晚到达（服务登记表 + ServiceRun 纯派生）、质检规则、仓库体量（#697 运维快照）。 */
+function arrivalKpis(a: DataArrival | null, error: string | null, d: DataOverview & { enabled: true }, ok: string, warn: string): Kpi[] {
+  const why = error ?? (a ? a.message : '加载中')
+  const usable = a && a.available
+  const overdue = usable ? a.tables.filter((t) => t.state === 'overdue') : []
+  const pending = usable ? a.tables.filter((t) => t.state === 'pending').length : 0
+  return [
+    { k: usable ? `已到达（${a.session?.slice(5)}）` : '今日已到达', v: usable ? `${a.arrived} / ${a.expected}` : <Missing why={why} />,
+      color: usable ? (overdue.length ? warn : a.arrived === a.expected ? ok : undefined) : undefined,
+      sub: usable ? (overdue.length ? `过截止未到 ${overdue.length} 张` : pending ? `未到截止 ${pending} 张` : '每日采集的核心表') : undefined },
+    { k: '最晚到达', v: usable && a.latest ? fmt(a.latest.arrived_at) ?? '—' : <Missing why={usable ? '该交易日还没有表到达' : why} />,
+      sub: usable && a.latest ? `${a.latest.table} · ${a.latest.by}` : undefined },
+    { k: '质检规则', v: d.rule_count, sub: '已登记（字段 + 表 / 关系）', onClick: () => navigate('quality') },
+    { k: '仓库体量', v: <Missing why="待生产运维快照（#697）提供数据盘统计" /> },
+  ]
+}
 
 export function DataOverviewPage() {
   const p = usePalette()
   const fetcher = useCallback((s: AbortSignal) => fetchOverview(s), [])
   const poll = usePolling(fetcher, { intervalMs: 60_000, enabled: false })
   const d = poll.data as DataOverview | null
+  const arr = useFetch((s) => fetchArrival(s), [])
   if (!d) return poll.error ? <Hero s="bad" title="数据接口无法访问" subtitle={poll.error} /> : <Hero s="running" title="加载中" />
   if (!d.enabled) return <Result status="info" title="数据资产未启用" subTitle="当前部署没有接入数据资产服务。" />
   const count = (h: Health) => d.tables.filter((t) => t.status === h).length
@@ -26,12 +49,8 @@ export function DataOverviewPage() {
     <>
       <Hero s={w ? HEALTH_STATUS[w] : 'idle'}
         title={`${d.tables.length} 张核心表 · ${count('green')} 健康${count('red') ? ` · ${count('red')} 张故障` : ''}${count('yellow') ? ` · ${count('yellow')} 张有风险` : ''}`}
-        subtitle={<>灰 = 缺证据（没有可用的质检结果），不等于健康。原始层不计入核心表。· 已登记质检规则 <Num>{d.rule_count}</Num> 条（<a onClick={() => navigate('quality')}>数据质量</a>）</>}
-        kpis={HEALTH_ORDER.map((h) => ({
-          k: { red: '故障（红）', yellow: '有风险（黄）', gray: '缺证据（灰）', green: '健康（绿）' }[h], v: count(h),
-          color: count(h) ? { red: p.bad, yellow: p.warn, gray: p.muted, green: p.ok }[h] : undefined,
-          sub: h === 'gray' ? '没有可用质检结果' : undefined,
-        }))} />
+        subtitle={<>{HEALTH_ORDER.map((h) => `${HEALTH_SHORT[h]} ${count(h)}`).join(' · ')}。灰 = 缺证据（没有可用的质检结果），不等于健康；原始层不计入核心表。</>}
+        kpis={arrivalKpis(arr.data, arr.error, d, p.ok, p.warn)} />
       {/* 原型：健康矩阵 2/5 + 血缘 3/5，数据域通栏 */}
       <div className="qs-grid-12">
         <Panel title="每张表在五个维度上都健康吗？" info="五维：时效、完整、结构、真实、血缘；任一维缺证据即为灰（○），不等于健康。数据来自 dataset_checks 的最新有效证据。有问题的表排在最前，点格子打开表详情。">

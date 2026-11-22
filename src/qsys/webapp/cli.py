@@ -181,6 +181,7 @@ def build_app(
             names=names, pre_close=_warehouse_pre_close(warehouse),
             lineage=lambda: _shadow_lineage(strategy_cfg), live_release=LIVE_CORE_RELEASE,
             alert_roots=tuple(alert_roots),
+            health=health_reader,
         ),
         paper_activation=lambda: paper_activation(datetime.now(), trading_calendar),
         operations=OperationsQuery(

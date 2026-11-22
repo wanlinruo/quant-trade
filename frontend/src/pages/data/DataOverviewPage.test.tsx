@@ -21,10 +21,17 @@ const heatmap = () => {
   return { rows: (o.yAxis as { data: string[] }).data, cells: ((o.series as { data: Cell[] }[])[0]).data, click: handlers[i]! }
 }
 let body: () => unknown
+const ARRIVAL = { schema_version: 1, available: true, message: '', session: '2026-11-20', expected: 3, arrived: 2,
+  latest: { table: 'limit_list_daily', services: ['tushare-sync'], arrived_at: '2026-11-20T17:12:00+08:00', by: 'tushare-sync', due_at: '2026-11-20T19:30:00+08:00', state: 'arrived' },
+  tables: [
+    { table: 'limit_list_daily', services: ['tushare-sync'], arrived_at: '2026-11-20T17:12:00+08:00', by: 'tushare-sync', due_at: '2026-11-20T19:30:00+08:00', state: 'arrived' },
+    { table: 'price_limits_daily', services: ['premarket-limits'], arrived_at: '2026-11-20T09:01:00+08:00', by: 'premarket-limits', due_at: '2026-11-20T09:25:00+08:00', state: 'arrived' },
+    { table: 'auction_ticks', services: ['daily-archive'], arrived_at: null, by: null, due_at: '2026-11-20T17:00:00+08:00', state: 'overdue' }] }
+let arrival: unknown = ARRIVAL
 beforeEach(() => {
   options.length = 0; handlers.length = 0; history.replaceState(null, '', '/app/dataov')
-  body = () => dfx.overview()
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(body()), { status: 200 })))
+  body = () => dfx.overview(); arrival = ARRIVAL
+  vi.stubGlobal('fetch', vi.fn(async (u: string) => new Response(JSON.stringify(String(u).includes('/data/arrival') ? arrival : body()), { status: 200 })))
 })
 afterEach(() => { vi.unstubAllGlobals() })
 
@@ -41,8 +48,7 @@ test('overview hero counts statuses and never shows gray as ok', async () => {
   const n = dfx.overview().tables.length
   expect(title.textContent).toContain(`${n} 张核心表 · 0 健康`)
   // 灰（缺证据）单独计数，不算健康
-  const gray = screen.getAllByTestId('hero-kpi').find((x) => x.textContent!.startsWith('缺证据（灰）'))!
-  expect(gray.textContent).toContain(String(n))
+  expect(screen.getByTestId('hero-subtitle').textContent).toContain(`灰 ${n}`)
   expect(screen.getByRole('img', { name: '待运行' })).toBeInTheDocument()
   expect(screen.queryByRole('img', { name: '正常' })).toBeNull()
 })
@@ -102,8 +108,23 @@ test('assets disabled shows message', async () => {
   expect(await screen.findByText('数据资产未启用')).toBeInTheDocument()
 })
 
-test('overview subtitle shows the registered quality rule count', async () => {
+test('overview hero shows arrival, latest arrival, rule count and missing warehouse size', async () => {
   render(<DataOverviewPage />)
-  const sub = await screen.findByTestId('hero-subtitle')
-  expect(sub.textContent).toContain('已登记质检规则 186 条')
+  await screen.findByText('2 / 3')
+  const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent!)
+  expect(kpis[0]).toContain('已到达（11-20）')
+  expect(kpis[0]).toContain('过截止未到 1 张')
+  expect(kpis[1]).toContain('17:12')
+  expect(kpis[1]).toContain('limit_list_daily · tushare-sync')
+  expect(kpis[2]).toContain('186')
+  expect(kpis[3]).toContain('缺失')
+})
+
+test('arrival unavailable keeps the slot as missing', async () => {
+  arrival = { schema_version: 1, available: false, message: '交易日历未配置', session: null, expected: 0, arrived: 0, latest: null, tables: [] }
+  render(<DataOverviewPage />)
+  await screen.findByTestId('hero-title')
+  const kpis = screen.getAllByTestId('hero-kpi')
+  expect(kpis[0].textContent).toContain('缺失')
+  expect(kpis[1].textContent).toContain('缺失')
 })
