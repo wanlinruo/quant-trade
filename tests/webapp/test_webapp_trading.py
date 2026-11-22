@@ -119,3 +119,126 @@ def test_action_request_rejects_extra_fields(warehouse, tmp_path):
     response = TestClient(app).post("/api/app/trading/paper/x/action",
                                     json={"action": "pause", "force": True})
     assert response.status_code == 422
+
+
+class _Paper:
+    """模拟账户读取器替身：只实现列表需要的三个方法。"""
+
+    def __init__(self, daily, *, broken=False):
+        self.daily, self.broken = daily, broken
+
+    def accounts(self):
+        from types import SimpleNamespace
+        return [SimpleNamespace(id="a1", name="甲", strategy_name="s", version_id="v1", status="running",
+                                activation_date="2026-09-01", error="")]
+
+    def summary(self, ident):
+        return {"total_value": 101.0, "return_pct": 1.0, "max_drawdown_pct": 2.0, "position_count": 1}
+
+    def equity_daily(self, ident):
+        if self.broken:
+            raise OSError("db locked")
+        return self.daily
+
+
+def test_paper_list_recent_nav_is_last_40_settled_days():
+    from qsys.webapp.queries.trading import PAPER_NAV_DAYS, TradingQuery
+    daily = [{"session": f"d{i}", "total_value": 100 + i} for i in range(55)]
+    row = TradingQuery(paper=_Paper(daily)).paper_accounts().accounts[0]
+    assert PAPER_NAV_DAYS == 40 and len(row.recent_nav) == 40
+    assert row.recent_nav[0] == 115.0 and row.recent_nav[-1] == 154.0
+
+
+def test_paper_list_recent_nav_unreadable_is_empty_not_error():
+    from qsys.webapp.queries.trading import TradingQuery
+    row = TradingQuery(paper=_Paper([], broken=True)).paper_accounts().accounts[0]
+    assert row.recent_nav == [] and row.total_value == 101.0
+
+
+def test_live_positions_name_and_pre_close_by_snapshot_day(warehouse, tmp_path):
+    q, _, _ = query(warehouse, tmp_path)
+    seen = {}
+
+    def pre_close(symbols, as_of):
+        seen["args"] = (list(symbols), as_of)
+        return {"600000.SH": (date(2026, 11, 19), 9.8)}
+
+    q.names, q.pre_close = (lambda s, d: "浦发银行" if s == "600000.SH" else ""), pre_close
+    p = q.live(DAY).positions[0]
+    assert seen["args"] == (["600000.SH"], DAY)  # 快照所在的上海交易日
+    assert p.name == "浦发银行" and p.pre_close == 9.8 and p.pre_close_day == date(2026, 11, 19)
+
+
+def test_live_positions_facts_missing_or_failing_stay_null(warehouse, tmp_path):
+    q, _, _ = query(warehouse, tmp_path)
+    p = q.live(DAY).positions[0]
+    assert p.name is None and p.pre_close is None and p.pre_close_day is None
+
+    def boom(*a):
+        raise OSError("warehouse busy")
+    q.names, q.pre_close = boom, boom
+    got = q.live(DAY)
+    p = got.positions[0]
+    assert p.name is None and p.pre_close is None and p.market_value == 10_000
+    assert "17:00" in got.missing["pre_close"]
+
+
+def test_warehouse_pre_close_uses_latest_row_without_falling_back(tmp_path):
+    from qsys.data.storage import Warehouse
+    from qsys.data.schema import PRICE_LIMITS_DAILY
+    from qsys.webapp.cli import _warehouse_pre_close
+    import polars as pl
+    wh = Warehouse(tmp_path / "wh")
+    rows = pl.DataFrame({"symbol": ["600000.SH", "600000.SH", "000001.SZ", "000001.SZ"],
+                         "dt": [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 18), date(2026, 11, 19)],
+                         "pre_close": [9.5, 9.8, 11.0, None], "limit_up": [1.0] * 4, "limit_down": [1.0] * 4})
+    wh.write("price_limits_daily", rows.to_arrow().cast(PRICE_LIMITS_DAILY), year=2026)
+    got = _warehouse_pre_close(wh)(["600000.SH", "000001.SZ"], date(2026, 11, 22))
+    assert got == {"600000.SH": (date(2026, 11, 19), 9.8)}  # 000001 最新一行为空：缺失，不退回 11-18
+
+
+def test_runs_binding_reads_lineage_and_release_pointer(warehouse, tmp_path):
+    import json as _json
+    from types import SimpleNamespace
+    q, _, _ = query(warehouse, tmp_path)
+    comp = tmp_path / "components" / "live-core"
+    rel = comp / "releases" / ("a" * 40)
+    rel.mkdir(parents=True)
+    (rel / "release.json").write_text(_json.dumps({"source_sha": "a" * 40}), encoding="utf-8")
+    (comp / "current").symlink_to(rel)
+    q.lineage = lambda: SimpleNamespace(version_id="24f79413abcd", paper_account_name="结构模拟")
+    q.live_release = comp / "current" / "release.json"
+    b = q.runs(DAY).binding
+    assert (b.version_id, b.paper_account_name, b.release_sha) == ("24f79413abcd", "结构模拟", "a" * 40)
+    assert b.released_at is not None and b.released_at.tzinfo is not None
+
+
+def test_runs_binding_missing_sources_are_null_with_reasons(warehouse, tmp_path):
+    q, _, _ = query(warehouse, tmp_path)
+    got = q.runs(DAY)
+    assert got.binding.version_id is None and got.binding.release_sha is None
+    assert got.binding.released_at is None
+    assert got.missing["binding_version"] and got.missing["binding_release"]
+
+
+def test_live_link_faults_count_only_link_down_events_of_the_day(warehouse, tmp_path):
+    from qsys.ops.alert_events import AlertEvent, AlertEventLog
+    from qsys.ops.alerts import Severity
+    q, _, _ = query(warehouse, tmp_path)
+    assert q.live(DAY).link_faults is None and q.live(DAY).missing["link_faults"]
+    root = tmp_path / "alerts"
+    log_ = AlertEventLog(root)
+
+    def ev(key, subject="", state="firing", at=NOW):
+        log_.append(AlertEvent(event_id=f"{key}-{subject}-{state}-{at:%d}", key=key, source="t",
+                               subject=subject, severity=Severity.CRITICAL, state=state, title="t",
+                               occurred_at=at))
+    ev("live.heartbeat.timeout", "agent")
+    ev("live.heartbeat.timeout", "agent", state="resolved")     # 恢复不算
+    ev("observer.chain.down", "live-core")
+    ev("observer.chain.down", "paper")                          # 模拟账户链路不算实盘
+    ev("observer.chain.degraded", "live-core")                  # 事件延迟不是断线
+    ev("live.heartbeat.timeout", "market", at=NOW - timedelta(days=1))  # 前一日
+    q.alert_roots = (root,)
+    got = q.live(DAY)
+    assert got.link_faults == 2 and "link_faults" not in got.missing

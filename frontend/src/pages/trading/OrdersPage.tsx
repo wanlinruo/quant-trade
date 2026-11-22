@@ -10,7 +10,7 @@ import { usePalette } from '../../theme/context'
 import { Missing } from '../../ui/Missing'
 import { MONO, Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
-import { dayNote, label, useTradingDay, yuan } from './common'
+import { ackMedian, dayNote, label, useTradingDay, yuan } from './common'
 import { DrawerNav } from '../../page/DrawerNav'
 
 function Lifecycle({ order, rows, close, onPick }: { order: TradingOrder; rows: TradingOrder[]; close(): void; onPick(row: TradingOrder): void }) {
@@ -115,13 +115,7 @@ export function OrdersPage() {
       : pending ? `${d.orders.length} 笔委托，${pending} 笔未终结` : `${d.orders.length} 笔委托，全部终态`
   const rows = scope === 'all' ? d.orders : d.orders.filter(isOpen)
   // 意图 → 券商受理：只用两端都有记录时刻的委托，取中位数（纯派生，不补缺）
-  const ackLags = d.orders.flatMap((o) => {
-    const created = o.stages.find((x) => x.state === 'created' && x.at)?.at
-    const accepted = o.stages.find((x) => x.state === 'accepted' && x.at)?.at
-    return created && accepted ? [(Date.parse(accepted) - Date.parse(created)) / 1000] : []
-  }).sort((a, b) => a - b)
-  const ackSamples = ackLags.length
-  const ackMedian = ackSamples ? (ackSamples % 2 ? ackLags[(ackSamples - 1) / 2] : (ackLags[ackSamples / 2 - 1] + ackLags[ackSamples / 2]) / 2) : null
+  const { median: ackMid, samples: ackSamples } = ackMedian(d.orders)
   return <>
     <Hero s={unknown ? 'bad' : pending ? 'running' : d.orders.length ? 'ok' : 'idle'} title={title}
       subtitle={`${dayNote(d.day)} · ${unknown ? `${unknown} 笔状态未知，均不自动重发` : '生命周期只画真实记录节点；未记录的券商事实保持缺失。'}`}
@@ -131,8 +125,8 @@ export function OrdersPage() {
         { k: '状态未知', v: unknown, color: unknown ? p.bad : undefined, sub: '不自动重发', onClick: () => setScope('open') },
         { k: '风控拦截', v: d.rejects.length, color: d.rejects.length ? p.warn : undefined, sub: '不计入委托',
           onClick: () => document.getElementById('order-rejects')?.scrollIntoView({ behavior: 'smooth' }) },
-        { k: '意图 → 券商受理 中位', v: ackMedian == null ? <Missing why="当日没有同时记录意图与券商受理时刻的委托" /> : `${ackMedian.toFixed(2)}s`,
-          sub: ackMedian == null ? undefined : `${ackSamples} 笔有记录` },
+        { k: '意图 → 券商受理 中位', v: ackMid == null ? <Missing why="当日没有同时记录意图与券商受理时刻的委托" /> : `${ackMid.toFixed(2)}s`,
+          sub: ackMid == null ? undefined : `${ackSamples} 笔有记录` },
       ]} />
     <Panel title="每笔委托走到哪一步了？" info="每行一笔，依次经过：意图生成 → 风控通过 → 已发送 → 券商受理 → 成交 / 终态。横轴为距意图的耗时（对数）；同一时刻的阶段合成一点；journal 没记时刻的环节不画点，不推算。状态未知以红色虚线延伸并明确不重发。">
       <LifecycleLanes rows={d.orders} onPick={setPicked} />

@@ -35,12 +35,12 @@ STATUS = (
 )
 
 
-def publish_report(root: Path, name: str, *, bench_missing_day: bool = False) -> None:
+def publish_report(root: Path, name: str, *, bench_missing_day: bool = False, lots: bool = True) -> None:
     run = root / name
     run.mkdir(parents=True)
     (run / "run_status.csv").write_text(STATUS, encoding="utf-8")
     (run / "config.json").write_text(json.dumps({"cost_model": "qsys 实盘档位"}), encoding="utf-8")
-    (run / "metrics.csv").write_text("metric,value\nmax_drawdown,-0.2\nbenchmark_return,0.1\n",
+    (run / "metrics.csv").write_text("metric,value\nmax_drawdown,-0.2\nbenchmark_return,0.1\nsharpe,1.25\n",
                                      encoding="utf-8")
     (run / "daily_nav.csv").write_text(
         "date,total_value,available_cash,position_count,daily_return\n"
@@ -59,6 +59,12 @@ def publish_report(root: Path, name: str, *, bench_missing_day: bool = False) ->
         "2024-01-05T14:55:00,600000.XSHG,600000.SH,sell,100,9.9,5.0,990.0\n", encoding="utf-8")
     (run / "rejects.csv").write_text("date,symbol,reason\n2024-01-04,600001.SH,涨停\n",
                                      encoding="utf-8")
+    if lots:
+        (run / "closed_lots.csv").write_text(
+            "lot_id,stock,symbol,strategy_tag,entry_time,exit_time,entry_price,exit_price,qty,"
+            "return_pct,realized_pnl_gross,holding_trade_days,entry_notional\n"
+            "L1,600000.XSHG,600000.SH,s6,2024-01-03T09:31:00,2024-01-05T14:55:00,10.0,9.9,100,"
+            "-0.01,-10.0,2,1000.0\n", encoding="utf-8")
 
 
 @pytest.fixture
@@ -111,6 +117,10 @@ def test_strategies_list_stage_and_latest_backtest(env):
     assert rows["demo"]["latest_backtest"]["total_return"] == pytest.approx(-0.01)
     assert rows["demo"]["latest_backtest"]["max_drawdown"] == pytest.approx(-0.2)
     assert rows["draft-only"]["latest_backtest"] is None
+    # #709：夏普直取 metrics.csv，净值直取 daily_nav.csv（时间正序）
+    assert rows["demo"]["latest_backtest"]["sharpe"] == pytest.approx(1.25)
+    assert rows["demo"]["latest_backtest_nav"] == [100000, 110000, 88000, 99000]
+    assert rows["draft-only"]["latest_backtest_nav"] == []
 
 
 def test_strategy_stage_paper_and_live(env):
@@ -148,6 +158,16 @@ def test_backtest_detail_report(env):
     assert d["monthly"] == [{"month": "2024-01", "value": -0.01}]
     assert d["fills_total"] == 2 and len(d["fills"]) == 2 and len(d["rejects"]) == 1
     assert d["warnings"] == ["下单被拒 1 笔（详见 rejects.csv）"]
+    # #709：往返交易直取 closed_lots.csv
+    assert d["lots_total"] == 1 and d["lots"][0]["holding_trade_days"] == 2
+    assert d["lots"][0]["return_pct"] == pytest.approx(-0.01)
+
+
+def test_backtest_report_without_closed_lots_file_is_null(env):
+    s = env.wb.create_strategy("demo", SOURCE)
+    bt = succeeded_backtest(env, s.id, lots=False)
+    d = env.client().get(f"/api/app/backtests/{bt}").json()
+    assert d["lots"] is None and d["lots_total"] == 0 and d["fills_total"] == 2
 
 
 def test_series_keeps_missing_benchmark_as_null(env):

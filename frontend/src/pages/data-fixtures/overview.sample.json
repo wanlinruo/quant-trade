@@ -2479,5 +2479,6 @@
         "target": "dataset:strategy"
       }
     ]
-  }
+  },
+  "rule_count": 186
 }

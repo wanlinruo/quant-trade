@@ -34,12 +34,17 @@ class MoneyObservation(Contract):
 
 class TradingPosition(Contract):
     symbol: str
+    # 证券名称（warehouse 名称历史，按快照日）；取不到为 None
+    name: str | None
     total_qty: int
     available_qty: int
     avg_cost: float | None
     last_price: float | None
     market_value: float | None
     reserved_qty: int | None
+    # 昨收：price_limits_daily（Tushare stk_limit）直取 pre_close，取不晚于快照日的最近交易日
+    pre_close: float | None
+    pre_close_day: date | None
 
 
 class TradingHeartbeat(Contract):
@@ -79,6 +84,9 @@ class LiveTradingOverview(Contract):
     risks: list[RiskLimit]
     equity: list[EquityPoint]
     order_count: int | None
+    # 所选交易日实盘链路中断告警次数：live.heartbeat.timeout 与 subject=live-core 的
+    # observer.chain.down 的 firing 事件；告警目录不可读为 None（#709）
+    link_faults: int | None
     missing: dict[str, str]
 
 
@@ -204,11 +212,20 @@ class StrategyRunInfo(Contract):
     event_detail: str | None
 
 
+class RunBinding(Contract):
+    """实盘核心**当前**绑定（读取时刻），不是逐次运行时的版本；运行记录本身不带版本。"""
+    version_id: str | None            # 承袭模拟账户的策略版本
+    paper_account_name: str | None    # 承袭的模拟账户
+    release_sha: str | None           # live-core 当前发布的 source_sha（节点 release.json 直取）
+    released_at: Timestamp | None     # current 指针切换时刻（文件系统 mtime）
+
+
 class TradingRuns(Contract):
     schema_version: Literal[1] = 1
     enabled: Literal[True] = True
     day: TradingDayInfo
     runs: list[StrategyRunInfo]
+    binding: RunBinding
     report_text: str | None
     missing: dict[str, str]
 
@@ -225,6 +242,8 @@ class PaperAccountRow(Contract):
     return_ratio: float | None
     max_drawdown_ratio: float | None
     position_count: int | None
+    # 最近 40 个交易日每日收盘结算后的总资产（时间正序，直取 paper_equity）；读不到为空
+    recent_nav: list[float]
 
 
 class PaperAccounts(Contract):

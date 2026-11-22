@@ -1,0 +1,1 @@
+{"schema_version":1,"available":true,"message":"盘中观测（≈ 为快照观测值）","day":"2026-11-17","mode":"final","sentiment":{"published_at":"2026-11-17T09:31:30+08:00","quotes":3,"sealed":72,"limit_down":5,"touched":95,"broken":23,"seal_rate":0.758,"max_height":5,"promote_1_2":[61,15],"promote_2_3":[12,5],"promote_3_up":[6,2],"rushing":14,"missing_limit":2,"seal_unknown":1}}

@@ -29,6 +29,7 @@ class WebappDeps:
     shadow: Any | None = None       # 影子榜单读取器
     research: Any | None = None     # 研究回测读取器
     board: Any | None = None        # queries.board_reader.LimitUpBoardReader
+    board_relay: Any | None = None  # () -> list[RelayDay]，见 queries.relay.relay_reader
     # 研究侧（R3）
     workbench: Any | None = None    # web.workbench.WorkbenchStore（合入时搬到 qsys.backtest）
     runs: Any | None = None         # queries.backtest_runs.BacktestRuns
@@ -96,7 +97,7 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     app.include_router(alerts_router(alerts))
     app.include_router(market_router(deps.market))
     app.include_router(ailu_router(deps.shadow, deps.research))
-    app.include_router(board_router(BoardQuery(deps.board, deps.market)))
+    app.include_router(board_router(BoardQuery(deps.board, deps.market, relay=deps.board_relay)))
     research_query = ResearchQuery(
         workbench=deps.workbench, runs=deps.runs, paper=deps.paper, research_jobs=deps.research_jobs,
         strategy_templates=deps.strategy_templates, shadow_lineage=deps.shadow_lineage,

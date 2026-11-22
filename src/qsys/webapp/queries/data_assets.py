@@ -252,4 +252,8 @@ class DataAssets:
         rows = [DomainSummary(domain=d["domain"], tables=d["tables"], sources=len(d["sources"]),
                               status_counts=d["status_counts"]) for d in domains.values()]
         rows.sort(key=lambda d: (d.domain.code, d.domain.unclassified_reason or ""))
-        return DataOverview(tables=tables, domains=rows, lineage=Lineage(**graph))
+        from qsys.data.catalog.checks import CHECKS
+        from qsys.webapp.queries.data_quality import RULE_METADATA
+
+        return DataOverview(tables=tables, domains=rows, lineage=Lineage(**graph),
+                            rule_count=len(CHECKS) + len(RULE_METADATA))

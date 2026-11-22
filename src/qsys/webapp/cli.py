@@ -160,6 +160,7 @@ def build_app(
             names=names,
             shadow=shadow_reader,
         ),
+        board_relay=_warehouse_relay(warehouse),
         workbench=workbench,
         runs=backtests,
         paper=paper,
@@ -177,6 +178,9 @@ def build_app(
             risk=risk_config, paper=paper, review_path=kill_review_path,
             live_mode=strategy_mode == "live",
             workbench=workbench, backtests=backtests,
+            names=names, pre_close=_warehouse_pre_close(warehouse),
+            lineage=lambda: _shadow_lineage(strategy_cfg), live_release=LIVE_CORE_RELEASE,
+            alert_roots=tuple(alert_roots),
         ),
         paper_activation=lambda: paper_activation(datetime.now(), trading_calendar),
         operations=OperationsQuery(
@@ -189,6 +193,10 @@ def build_app(
         spa_root=spa_root,
     )
     return create_app(webapp, config)
+
+
+# live-core 组件发布记录（只读）；Web 单元 ProtectSystem=strict 下 /opt 可读（#709）
+LIVE_CORE_RELEASE = Path("/opt/qsys/components/live-core/current/release.json")
 
 
 def _spa_root_from_environment() -> Path | None:
@@ -231,6 +239,55 @@ def _warehouse_trading_days(warehouse: Warehouse):
                 if row["is_open"] is not None}
 
     return read
+
+
+def _warehouse_pre_close(warehouse: Warehouse):
+    """持仓昨收：price_limits_daily（Tushare stk_limit）直取 pre_close（#709）。
+
+    取不晚于快照日的最近一条；盘前作业 09:25 前写入当日行。短连接，只读。
+    """
+    from datetime import timedelta
+
+    from qsys.data.query import WarehouseQuery
+
+    import threading
+    import time
+
+    lock, cache = threading.Lock(), {}
+    ttl = 300.0  # 今日运行页轮询也会读持仓；昨收一天只在 17:00 同步时变化一次
+
+    def read(symbols, as_of: date) -> dict[str, tuple[date, float]]:
+        key = (tuple(sorted(symbols)), as_of)
+        with lock:
+            hit = cache.get(key)
+            if hit is not None and time.monotonic() - hit[0] < ttl:
+                return hit[1]
+        value = _read(symbols, as_of)
+        with lock:
+            cache.clear()
+            cache[key] = (time.monotonic(), value)
+        return value
+
+    def _read(symbols, as_of: date) -> dict[str, tuple[date, float]]:
+        frame = WarehouseQuery(warehouse).price_limits(list(symbols), as_of - timedelta(days=15), as_of)
+        out: dict[str, tuple[date, float]] = {}
+        latest: dict[str, tuple[date, float | None]] = {}
+        for row in frame.sort("dt").iter_rows(named=True):
+            latest[row["symbol"]] = (row["dt"], row["pre_close"])
+        # 最近一行的 pre_close 为空即缺失，不退回更早一天的值
+        return {s: (d, float(v)) for s, (d, v) in latest.items() if v is not None}
+
+    return read
+
+
+def _warehouse_relay(warehouse: Warehouse):
+    """近 20 日接力率：读 warehouse limit_list_d 与交易日历，每次新建短连接（#709）。"""
+    from qsys.data.query import WarehouseQuery
+    from qsys.webapp.queries.relay import relay_reader
+
+    return relay_reader(
+        lambda start, end: WarehouseQuery(warehouse).limit_list(None, start, end),
+        _warehouse_trading_days(warehouse))
 
 
 def _shadow_lineage(strategy_cfg):

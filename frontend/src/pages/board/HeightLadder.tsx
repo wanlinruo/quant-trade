@@ -7,7 +7,8 @@ const OTHER = '炸板 · 触板 · 冲板'
 
 /** 高度梯队（原型“今天的连板梯队”）：按今日连板高度分列，最高板在左、首板在右；
  *  炸板 / 触板 / 冲板单列在最后；高度未知的封板卡单独成列，不推算高度。列内按首封时间排序。 */
-export function HeightLadder({ data, onPick, highlight = null, hideBroken = false }: { data: Board; onPick(symbol: string): void; highlight?: string | null; hideBroken?: boolean }) {
+/** basis：live = 只看快照观测值（≈，不叠加对账差异）；final = 已对账的日子叠加与直取 limit_list_d 的差异。 */
+export function HeightLadder({ data, onPick, highlight = null, hideBroken = false, basis }: { data: Board; onPick(symbol: string): void; highlight?: string | null; hideBroken?: boolean; basis?: 'live' | 'final' }) {
   const p = usePalette()
   const cards = Object.values(data.cards ?? {})
   const sealed = cards.filter((c) => c.status === 'sealed' || c.status === 'unknown')
@@ -30,7 +31,7 @@ export function HeightLadder({ data, onPick, highlight = null, hideBroken = fals
             <span style={{ fontSize: 11, color: p.muted }}>{c.key === 'other' ? '' : '封 '}<Num size={11} color={p.muted}>{c.items.length}</Num></span>
           </header>
           <div style={{ display: 'grid', gap: 4, maxHeight: 360, overflowY: 'auto', gridTemplateColumns: c.key === 'h1' ? 'repeat(3, minmax(0, 1fr))' : '1fr' }}>
-            {c.items.map((card) => <BoardCard key={card.symbol} card={card} mode={data.mode} onPick={onPick} dim={!!highlight && card.column !== highlight} />)}
+            {c.items.map((card) => <BoardCard key={card.symbol} card={card} mode={basis === 'live' ? 'live' : data.mode} onPick={onPick} dim={!!highlight && card.column !== highlight} />)}
           </div>
         </section>
       ))}

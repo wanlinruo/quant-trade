@@ -7,6 +7,7 @@ import { fetchRuns, reportUrl } from '../../api/trading'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
+import { navigate } from '../../shell/router'
 import { axisHm, dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { Missing, MissingBlock } from '../../ui/Missing'
@@ -57,17 +58,20 @@ export function RunsPage() {
   const d = data; const failed = d.runs.filter((r) => r.status === 'failed').length
   const auction = d.runs.find((r) => r.phase === 'auction')
   const orders = d.runs.reduce((n, r) => n + r.orders, 0); const rejects = d.runs.reduce((n, r) => n + r.rejects, 0)
-  const lags = d.runs.flatMap((r) => r.scheduled_at && r.started_at ? [{ run: r, seconds: (Date.parse(r.started_at) - Date.parse(r.scheduled_at)) / 1000 }] : [])
-  const maxLag = lags.length ? lags.reduce((a, b) => (b.seconds > a.seconds ? b : a)) : null
   const slowest = d.runs.length ? d.runs.reduce((a, b) => (b.duration_ms > a.duration_ms ? b : a)) : null
   const copy = async () => { if (!d.report_text) return; await navigator.clipboard.writeText(d.report_text); setCopied(true) }
   return <>
     <Hero s={failed ? 'bad' : d.runs.length ? 'ok' : 'idle'} title={failed ? `${failed} 个策略事件失败` : d.runs.length ? `${d.runs.length} 个策略事件全部完成` : '当日没有运行记录'}
       subtitle={`${dayNote(d.day)} · 计划时刻与实际开始分别展示；缺计划记录时不推算。`}
       kpis={[
+        // 运行记录本身不带版本：这里是读取时刻实盘核心的**当前**绑定（承袭模拟账户的策略版本 + live-core 发布）
+        { k: '策略 / 发布', v: <span title="当前绑定，不是这一天运行时的版本">
+            {d.binding.version_id ? d.binding.version_id.slice(0, 8) : <Missing why={d.missing.binding_version ?? '未读到策略版本'} />} · {d.binding.release_sha ? d.binding.release_sha.slice(0, 7) : <Missing why={d.missing.binding_release ?? '未读到发布记录'} />}
+          </span>,
+          sub: `当前绑定${d.binding.paper_account_name ? ` · ${d.binding.paper_account_name}` : ''}${d.binding.released_at ? ` · 发布于 ${dateTime(d.binding.released_at).slice(5, 16)}` : ''}`,
+          onClick: () => navigate('strategies') },
         { k: '候选（竞价）', v: auction?.candidates ?? '—', sub: auction ? `入档 ${auction.routed ?? '—'} · 闸门通过 ${auction.passed ?? '—'}` : '当日没有竞价事件' },
         { k: '发出委托 / 被拒', v: `${orders} / ${rejects}`, color: rejects ? p.warn : undefined },
-        { k: '最大开始偏差', v: maxLag == null ? '—' : `${maxLag.seconds.toFixed(1)}s`, sub: maxLag ? `${label(maxLag.run.phase)}（实际 − 计划）` : '缺计划时刻' },
         { k: '最慢一步', v: slowest ? `${(slowest.duration_ms / 1000).toFixed(1)}s` : '—', sub: slowest ? label(slowest.phase) : undefined },
       ]} />
     <Panel title="今天每个时点按时触发了吗？" info="空心圈＝计划时间，实心点＝实际触发，连线表示偏差；午间休市以阴影标出。没有计划时刻不补点。点击点或行看这次运行的候选与过滤。">

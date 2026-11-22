@@ -123,6 +123,8 @@ export interface BacktestReport {
   monthly: MonthReturn[]
   fills: (Record<string, string | number | boolean | null>)[]
   fills_total: number
+  lots: (Record<string, string | number | boolean | null>)[] | null
+  lots_total: number
   rejects: (Record<string, string | number | boolean | null>)[]
   files: RunFileInfo[]
   warnings: string[]
@@ -143,6 +145,7 @@ export interface BacktestRow {
   total_return: number | null
   benchmark_return: number | null
   max_drawdown: number | null
+  sharpe: number | null
   has_report: boolean
   source: "web" | "cli"
   progress: number | null
@@ -224,6 +227,13 @@ export interface BoardMeta {
   has_raw: boolean
 }
 
+export interface BoardRelay {
+  schema_version: 1
+  available: boolean
+  message: string
+  days: RelayDay[]
+}
+
 export interface BoardSentiment {
   published_at: string
   quotes: number
@@ -239,6 +249,15 @@ export interface BoardSentiment {
   rushing: number
   missing_limit: number
   seal_unknown: number
+}
+
+export interface BoardSentimentLatest {
+  schema_version: 1
+  available: boolean
+  message: string
+  day: string | null
+  mode: "live" | "final" | "history" | null
+  sentiment: BoardSentiment | null
 }
 
 export interface BoardSeries {
@@ -282,6 +301,22 @@ export interface BoardUnavailable {
   message: string
   day: string | null
   days: string[]
+}
+
+export interface Calibration {
+  sessions: number
+  samples: number
+  first_date: string
+  last_date: string
+  bins: CalibrationBin[]
+}
+
+export interface CalibrationBin {
+  lo: number
+  hi: number
+  count: number
+  mean_predicted: number
+  actual_rate: number
 }
 
 export interface Cancelled {
@@ -358,6 +393,7 @@ export interface DataOverview {
   tables: OverviewTable[]
   domains: DomainSummary[]
   lineage: Lineage
+  rule_count: number
 }
 
 export interface DataTableDetail {
@@ -664,6 +700,7 @@ export interface LiveTradingOverview {
   risks: RiskLimit[]
   equity: EquityPoint[]
   order_count: number | null
+  link_faults: number | null
   missing: Record<string, string>
 }
 
@@ -875,6 +912,7 @@ export interface PaperAccountDetail {
   return_ratio: number | null
   max_drawdown_ratio: number | null
   position_count: number | null
+  recent_nav: number[]
   schema_version: 1
   enabled: true
   backtest_id: string
@@ -907,6 +945,7 @@ export interface PaperAccountRow {
   return_ratio: number | null
   max_drawdown_ratio: number | null
   position_count: number | null
+  recent_nav: number[]
 }
 
 export interface PaperAccounts {
@@ -1010,6 +1049,20 @@ export interface RegimeDay {
   index_ma20_slope_5d: number | null
 }
 
+export interface RelayDay {
+  day: string
+  prev_day: string
+  rates: RelayRate[]
+  max_height: number | null
+}
+
+export interface RelayRate {
+  level: number
+  base: number | null
+  promoted: number | null
+  rate: number | null
+}
+
 export interface ReleaseEvent {
   id: string
   component_id: string
@@ -1071,6 +1124,7 @@ export interface ResearchEntry {
   symbol: string
   name: string
   board: string
+  market_state: string
   p_touch: number
   p_seal_given_touch: number
   p_close_limit: number
@@ -1212,6 +1266,13 @@ export interface RuleRow {
   latest_status: "blocking" | "warning" | "unknown" | "passed"
 }
 
+export interface RunBinding {
+  version_id: string | null
+  paper_account_name: string | null
+  release_sha: string | null
+  released_at: string | null
+}
+
 export interface RunFileInfo {
   name: string
   size: number
@@ -1331,6 +1392,7 @@ export interface ShadowBoard {
   historical: boolean
   snapshot: ShadowSnapshot | null
   history: ShadowDay[]
+  calibration: Calibration | null
   missing: Record<string, string>
 }
 
@@ -1349,6 +1411,7 @@ export interface ShadowEntry {
   symbol: string
   name: string
   board: string
+  market_state: string
   p_touch: number
   p_seal_given_touch: number
   p_close_limit: number
@@ -1401,6 +1464,7 @@ export interface StrategyDetail {
   in_use: boolean
   used_by: string[]
   latest_backtest: BacktestRow | null
+  latest_backtest_nav: (number | null)[]
   schema_version: 1
   enabled: true
   core_label: string
@@ -1429,6 +1493,7 @@ export interface StrategyRow {
   in_use: boolean
   used_by: string[]
   latest_backtest: BacktestRow | null
+  latest_backtest_nav: (number | null)[]
 }
 
 export interface StrategyRunInfo {
@@ -1614,12 +1679,15 @@ export interface TradingOrders {
 
 export interface TradingPosition {
   symbol: string
+  name: string | null
   total_qty: number
   available_qty: number
   avg_cost: number | null
   last_price: number | null
   market_value: number | null
   reserved_qty: number | null
+  pre_close: number | null
+  pre_close_day: string | null
 }
 
 export interface TradingReconciliation {
@@ -1648,6 +1716,7 @@ export interface TradingRuns {
   enabled: true
   day: TradingDayInfo
   runs: StrategyRunInfo[]
+  binding: RunBinding
   report_text: string | null
   missing: Record<string, string>
 }

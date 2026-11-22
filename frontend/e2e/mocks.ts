@@ -4,6 +4,8 @@ import research from './fixtures/research.json' with { type: 'json' }
 import shadow from './fixtures/shadow.json' with { type: 'json' }
 import board from './fixtures/board.json' with { type: 'json' }
 import boardSeries from './fixtures/board-series.json' with { type: 'json' }
+import boardRelay from './fixtures/board-relay.json' with { type: 'json' }
+import boardSentiment from './fixtures/board-sentiment.json' with { type: 'json' }
 import strategies from './fixtures/strategies.json' with { type: 'json' }
 import strategy from './fixtures/strategy.json' with { type: 'json' }
 import backtests from './fixtures/backtests.json' with { type: 'json' }
@@ -36,6 +38,8 @@ export async function mockApi(page: Page) {
   await page.route('**/api/app/ailu/shadow*', (r) => r.fulfill({ json: shadow }))
   await page.route('**/api/app/ailu/research*', (r) => r.fulfill({ json: research }))
   await page.route('**/api/app/board/series*', (r) => r.fulfill({ json: boardSeries }))
+  await page.route('**/api/app/board/relay', (r) => r.fulfill({ json: boardRelay }))
+  await page.route('**/api/app/board/sentiment', (r) => r.fulfill({ json: boardSentiment }))
   await page.route(/\/api\/app\/board(\?.*)?$/, (r) => r.fulfill({ json: board }))
   await page.route('**/api/app/strategies', (r) => r.fulfill({ json: strategies }))
   await page.route('**/api/app/strategies/*', (r) => r.fulfill({ json: strategy }))

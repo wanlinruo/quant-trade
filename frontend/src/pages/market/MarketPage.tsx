@@ -1,4 +1,5 @@
 import { Button, Result } from 'antd'
+import { fetchBoardSentiment, type BoardSentimentLatest } from '../../api/board'
 import { fetchMarket, type MarketOverview, type MarketSnapshot } from '../../api/market'
 import { Freshness } from '../../page/Freshness'
 import { Hero, type Kpi } from '../../page/Hero'
@@ -21,7 +22,7 @@ import { TrendChart } from './TrendChart'
 
 const upDown = (p: Palette, v: number) => (v > 0 ? p.up : v < 0 ? p.down : p.muted)
 
-function heroOf(d: MarketOverview, p: Palette) {
+function heroOf(d: MarketOverview, p: Palette, sent: BoardSentimentLatest | null) {
   const live = d.live
   const snap = live?.snapshot ?? null
   if (!snap) {
@@ -40,11 +41,23 @@ function heroOf(d: MarketOverview, p: Palette) {
     subtitle: <>全市场快照 {snap.session} {at ? hms(at) : '时间未知'} · 有效 {int(snap.valid_stock_count)} / {expected === null ? '应有未知' : int(expected)} 只 ·
       中位涨幅 <span style={{ color: upDown(p, snap.market_median_return_1d) }}>{signedPct(snap.market_median_return_1d)}</span> · 缺涨跌停价 {snap.limit_price_missing_count}（不计入涨跌停）
       · 封板未知 涨 <Value v={snap.limit_up_unknown_count} why="旧生产者没有该口径（#647）" /> / 跌 <Value v={snap.limit_down_unknown_count} why="旧生产者没有该口径（#647）" /></>,
-    kpis: kpisOf(snap, d, p),
+    kpis: kpisOf(snap, d, p, sent),
   }
 }
 
-function kpisOf(s: MarketSnapshot, d: MarketOverview, p: Palette): Kpi[] {
+/** 连板高度取打板看板最新快照（含 ST，≈ 观测值）；只在与市场快照同一交易日时显示，日期对不上不混用。 */
+function heightKpi(s: MarketSnapshot, sent: BoardSentimentLatest | null): Kpi {
+  const go = () => navigate('board')
+  if (!sent) return { k: '连板高度', v: <Missing why="打板看板摘要加载中或不可读" />, onClick: go }
+  if (!sent.available || !sent.sentiment) return { k: '连板高度', v: <Missing why={sent.message || '打板看板没有快照'} />, onClick: go }
+  if (sent.day !== s.session) return { k: '连板高度', v: <Missing why={`打板看板最新快照是 ${sent.day ?? '未知日'}，与市场快照 ${s.session} 不是同一交易日`} />, onClick: go }
+  const h = sent.sentiment.max_height
+  const at = parseLocal(sent.sentiment.published_at)
+  return { k: '连板高度', v: h == null ? <Missing why="打板看板快照未给出最高连板（昨日高度缺失）" /> : `${sent.mode === 'live' ? '≈' : ''}${h} 板`,
+    sub: `打板看板 ${at ? hms(at) : ''}`.trim(), onClick: go }
+}
+
+function kpisOf(s: MarketSnapshot, d: MarketOverview, p: Palette, sent: BoardSentimentLatest | null): Kpi[] {
   const sh = s.indices.find((x) => x.name.includes('上证')) ?? s.indices[0]
   // 较昨：取近 60 日情绪序列中快照日之前最近一个交易日的成交额（纯派生）
   const prev = (d.regime ?? []).filter((x) => x.dt < s.session && x.market_total_money != null).at(-1)
@@ -52,7 +65,7 @@ function kpisOf(s: MarketSnapshot, d: MarketOverview, p: Palette): Kpi[] {
     { k: sh?.name ?? '上证指数', v: sh ? sh.price.toFixed(2) : <Missing why="行情网关未发布指数快照" />, sub: sh ? <span style={{ color: upDown(p, sh.change_pct) }}>{signedPct(sh.change_pct)}</span> : undefined },
     { k: '两市成交', v: yi(s.market_total_money), sub: prev?.market_total_money ? `较昨 ${signedPct(s.market_total_money / prev.market_total_money - 1)}` : undefined },
     { k: '炸板率', v: pct(s.broken_board_rate), sub: `炸 ${s.broken_board_count} / 触板 ${s.touched_limit_up_count}` },
-    { k: '连板高度', v: <Missing why="市场快照与情绪序列未携带连板高度（#709）；见打板看板" />, onClick: () => navigate('board') },
+    heightKpi(s, sent),
   ]
 }
 
@@ -76,6 +89,8 @@ function Distribution({ snap }: { snap: MarketSnapshot }) {
 export function MarketPage() {
   const p = usePalette()
   const poll = usePolling(fetchMarket, { intervalMs: 5000, minIntervalMs: 15000 })
+  // 打板看板摘要：后端复用看板 15 秒缓存，不另读库
+  const sentPoll = usePolling(fetchBoardSentiment, { intervalMs: 15000, minIntervalMs: 15000 })
   const fresh = <Freshness at={poll.fetchedAt} paused={poll.paused} onTogglePause={() => poll.setPaused(!poll.paused)} onRefresh={poll.refresh} error={poll.error} />
   const d = poll.data
   if (!d) {
@@ -84,7 +99,7 @@ export function MarketPage() {
   if (!d.enabled) {
     return <Result status="info" title="行情控制台未启用" subTitle="当前部署没有接入行情服务。" extra={<Button href="/market">打开现有页面 →</Button>} />
   }
-  const h = heroOf(d, p)
+  const h = heroOf(d, p, sentPoll.data ?? (sentPoll.error ? { schema_version: 1, available: false, message: `读取失败：${sentPoll.error}`, day: null, mode: null, sentiment: null } : null))
   const snap = d.live?.snapshot ?? null
   const others = (snap?.indices ?? []).filter((x) => !x.name.includes('上证'))
   return (

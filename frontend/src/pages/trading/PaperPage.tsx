@@ -12,6 +12,7 @@ import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { Missing, MissingBlock } from '../../ui/Missing'
 import { Num } from '../../ui/Num'
+import { Spark } from '../../ui/Spark'
 import { StatusTag } from '../../ui/StatusTag'
 import { dayNote, label } from './common'
 
@@ -109,7 +110,9 @@ export function PaperPage() {
           { title: '收益', dataIndex: 'return_ratio', align: 'right', render: (v) => v == null ? <Missing why="无权益快照" /> : <Num color={v > 0 ? p.up : v < 0 ? p.down : undefined}>{pct(v)}</Num> },
           { title: '最大回撤', dataIndex: 'max_drawdown_ratio', align: 'right', render: (v) => v == null ? <Missing why="无权益快照" /> : <Num>{pct(v)}</Num> },
           { title: '持仓', dataIndex: 'position_count', align: 'right', render: (v) => v ?? '—' },
-          { title: '近 40 日净值', key: 'nav', width: 150, render: () => <Missing why="账户列表接口未携带净值序列（#709）；选中账户的净值见下方图" /> },
+          { title: '近 40 日净值', key: 'nav', width: 150, render: (_, r) => r.recent_nav.length < 2
+            ? <Missing why="该账户收盘结算后的总资产不足两天" />
+            : <Spark data={r.recent_nav} color={r.recent_nav[r.recent_nav.length - 1] >= r.recent_nav[0] ? p.up : p.down} label="近 40 个交易日收盘结算后的总资产" /> },
           { title: '启用日', dataIndex: 'activation_date', render: (v) => <Num color={p.muted}>{v}</Num> },
           { title: '', key: 'ops', width: 44, render: (_, r) => {
             const items = [

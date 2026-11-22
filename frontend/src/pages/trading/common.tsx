@@ -27,3 +27,14 @@ export const label = (s: string) => ({ buy: '买入', sell: '卖出', limit: '�
   pending: '未终结', terminal: '已终结',
   // 策略事件阶段（qsys.core.clock.Phase）
   session_start: '盘前', auction: '竞价', checkpoint: '盘中检查', bar: '收盘', session_end: '收盘后' } as Record<string, string>)[s] ?? s
+
+/** 意图 → 券商受理：只用两端都有记录时刻的委托，取中位数（秒，纯派生，不补缺）。 */
+export function ackMedian(orders: { stages: { state: string; at: string | null }[] }[]): { median: number | null; samples: number } {
+  const lags = orders.flatMap((o) => {
+    const created = o.stages.find((x) => x.state === 'created' && x.at)?.at
+    const accepted = o.stages.find((x) => x.state === 'accepted' && x.at)?.at
+    return created && accepted ? [(Date.parse(accepted) - Date.parse(created)) / 1000] : []
+  }).sort((a, b) => a - b)
+  const n = lags.length
+  return { median: n ? (n % 2 ? lags[(n - 1) / 2] : (lags[n / 2 - 1] + lags[n / 2]) / 2) : null, samples: n }
+}

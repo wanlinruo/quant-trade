@@ -102,3 +102,33 @@ test('research tab shows monthly hits and receipts', async () => {
   expect(screen.getByText(/srcsha1234/)).toBeInTheDocument()
   expect(screen.getByText(/datasha567/)).toBeInTheDocument()
 })
+
+test('market state column shows 一字 only from actual outcome and day regime in panel', async () => {
+  mockFetch(shadow())
+  render(<AiluPage />)
+  const table = (await screen.findByText('今日榜单')).closest('section')!
+  expect(within(table).getByText('预测日市场：弱势')).toBeInTheDocument()
+  const row1 = within(table).getByText('样本1').closest('tr')!
+  expect(within(row1).getByText('正常')).toBeInTheDocument()
+  const row2 = within(table).getByText('样本2').closest('tr')!
+  expect(within(row2).queryByText('正常')).toBeNull()
+})
+
+test('calibration panel plots bins against the diagonal or shows missing', async () => {
+  mockFetch(shadow({ calibration: { sessions: 30, samples: 600, first_date: '2026-10-09', last_date: '2026-11-20',
+    bins: [{ lo: 0.1, hi: 0.2, count: 400, mean_predicted: 0.16, actual_rate: 0.12 },
+      { lo: 0.3, hi: 0.4, count: 50, mean_predicted: 0.34, actual_rate: 0.4 }] } }))
+  render(<AiluPage />)
+  const panel = (await screen.findByText('概率可信吗？')).closest('section')!
+  expect(within(panel).getByText('2026-10-09 ~ 2026-11-20 · 30 日 · 600 条')).toBeInTheDocument()
+  const s = options.flatMap((o) => (o.series as { name?: string; data?: unknown[] }[]) ?? []).find((x) => x.name === '实际')!
+  expect(s.data).toEqual([[0.16, 0.12], [0.34, 0.4]])
+  expect(within(panel).queryByText('缺失')).toBeNull()
+})
+
+test('calibration missing keeps the slot with reason', async () => {
+  mockFetch(shadow())
+  render(<AiluPage />)
+  const panel = (await screen.findByText('概率可信吗？')).closest('section')!
+  expect(within(panel).getByText('缺失')).toBeInTheDocument()
+})
