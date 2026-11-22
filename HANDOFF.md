@@ -1,5 +1,15 @@
 # 项目交接入口
 
+## 11-23 06:35：Redis 隧道改走内网（#666 根因修复，以本节为准）
+
+- **根因**：`qsys-redis-tunnel` 原来连 Windows 公网地址，带宽约 12 Mbps，读一次 1.8 MB 行情快照要 1.2–1.5 秒，
+  同隧道的小命令因此排队超时。两机同在内网（Linux `10.0.0.16`，Windows `10.0.4.9`），内网读同一键只要 0.03–0.05 秒。
+- **已执行**（维护者确认）：unit 目标改为 `Administrator@10.0.4.9`，known_hosts 增加同一把已核对的主机密钥；
+  中断 0.51 秒，live-core、Paper 没有重启，0 报错，三道闸 clear。执行记录与原 unit 备份在
+  `/data/qsys/var-deployments/issue666-tunnel-private-20261123-r1/`。回退方法：恢复 `.orig` 后重启隧道。
+- **待验证**：11-23 盘中超时数；15:10 节点自动写 `intraday-summary-2026-11-23.txt`。其他 Linux→Windows 的 SSH 通道
+  （daily-archive、观察器 key 带 `from=`）仍走公网，另行处理。
+
 ## 11-23：#709 B 组与 ops-snapshot 已发布生产（#714 / #697）——main `788bdc6`（以本节为准）
 
 - **发布范围**（维护者 11-23 批量授权，Claude Code 代行）：health-observer `ddfdb33`→`788bdc6`；
