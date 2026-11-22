@@ -1,12 +1,12 @@
 import { getJson } from './client'
 import type {
-  DataDisabled, DataOverview as Overview, DataTableDetail, DataTableList, MetricDetail, MetricList, QualitySummary as Quality,
+  DataArrival, DataDisabled, DataOverview as Overview, DataTableDetail, DataTableList, MetricDetail, MetricList, QualitySummary as Quality,
   RuleDetail as Rule, TableSample as Sample,
 } from './contracts.gen'
 
 /** /api/app/data/* 的类型由后端契约生成（src/qsys/webapp/contracts/data.py）。只读；文案见 pages/data/labels.ts。 */
 export type {
-  Coverage, DataTableRow, DatasetContract, DependencyInfo, DomainRef, DomainSummary, FieldInfo, LineageNode, MetricCheckRow,
+  Coverage, DataArrival, DataTableRow, TableArrival, DatasetContract, DependencyInfo, DomainRef, DomainSummary, FieldInfo, LineageNode, MetricCheckRow,
   MetricRow, OverviewTable, QualityRun, RuleResult, RuleRow, SourceRef, WarningSource,
 } from './contracts.gen'
 
@@ -30,6 +30,8 @@ const qs = (p: Record<string, string | null | undefined>) => {
 }
 
 export const fetchOverview = (s?: AbortSignal) => get<DataOverview>('/api/app/data/overview', s)
+/** 数据到达（#709 B4a）：服务登记表 + ServiceRun 纯派生。 */
+export const fetchArrival = (s?: AbortSignal) => getJson<DataArrival>('/api/app/data/arrival', s)
 export const fetchTables = (includeRaw: boolean, s?: AbortSignal) => get<TableList>(`/api/app/data/tables${includeRaw ? '?include_raw=true' : ''}`, s)
 export const fetchTable = (id: string, s?: AbortSignal) => get<TableDetail>(`/api/app/data/tables/${enc(id)}`, s)
 export const fetchSample = (id: string, s?: AbortSignal) => get<TableSample>(`/api/app/data/tables/${enc(id)}/sample`, s)
