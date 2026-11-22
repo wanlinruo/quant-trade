@@ -244,6 +244,12 @@ manifest → `HANDOFF.md` → 其他历史文档。
   改隧道目标前要核对主机密钥与已信任的条目一致，保持 StrictHostKeyChecking。live-core 每秒 tick 一次、
   连续 3 次失败即熔断，因此重启隧道须在非交易时段进行，并实测中断时长，3 秒内不通就回退。
 
+- **结案时归档并清理临时单元的 failed 状态**（2026-11-23，#715）：`qsys-issue*` 临时单元的 failed 状态
+  会被健康巡检报为 CRITICAL，并每天出现在日报里；这个状态本身也不是持久证据（journal 会轮转，整机重启后就没了）。
+  关闭 Issue 时，先把该 Issue 所留单元的 `systemctl show --all`、`status`、`cat` 和完整 journal 归档到
+  `var-deployments`，加 SHA-256 清单并回读校验，再对精确的单元名执行 `reset-failed`。未结案或仍在验收中的
+  不清理；停机维护期间要绑定原失败终态的场景（§4 #550/#553）照旧不 reset-failed。
+
 - **急停落闸时发布 live-core：先解闸、后发布**（2026-11-17，#670）：live-core 的 preflight 要求
   三道闸（含 Windows 本地闸）已解除，组件发布又拒绝非 active 目标，网关则在核心心跳中断时重新
   落本地闸。若在落闸状态下发布，preflight 拒绝后 live-core 停在 failed，就进入“停机→落闸→无法启动”
