@@ -189,6 +189,33 @@ class HealthObservation:
 
 
 LINK_RETENTION = timedelta(hours=48)
+KILL_RETENTION = timedelta(days=400)
+ACCOUNT_RETENTION = timedelta(days=60)
+KILL_SOURCES = ("redis", "linux_local", "windows_gateway")
+
+
+@dataclass(frozen=True, slots=True)
+class KillSourceState:
+    """一道停机闸的一次观测（#709 B1）。state：engaged / clear / unknown。
+
+    reason / stamp 只取写入方原样写下的内容（停机键或本地闸文件 ``<ISO时间> <原因>``）；
+    Windows 网关只上报布尔，没有原因与时间。
+    """
+
+    source: str
+    state: str
+    reason: str | None = None
+    stamp: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AccountSample:
+    """券商账户快照的一次留存（#709 B2）：只存三个金额与快照自带时刻，不存持仓。"""
+
+    snapshot_at: datetime
+    cash: float | None
+    market_value: float | None
+    total_asset: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +311,25 @@ class HealthStore:
                 );
                 CREATE INDEX IF NOT EXISTS ix_link_source_time ON link_samples(source, sampled_at_utc);
                 CREATE INDEX IF NOT EXISTS ix_link_time ON link_samples(sampled_at_utc);
+                CREATE TABLE IF NOT EXISTS kill_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    observed_at_utc TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    reason TEXT,
+                    stamp_utc TEXT,
+                    baseline INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS ix_kill_time ON kill_events(observed_at_utc);
+                CREATE TABLE IF NOT EXISTS account_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sampled_at_utc TEXT NOT NULL,
+                    snapshot_at_utc TEXT NOT NULL UNIQUE,
+                    cash REAL,
+                    market_value REAL,
+                    total_asset REAL
+                );
+                CREATE INDEX IF NOT EXISTS ix_account_time ON account_samples(snapshot_at_utc);
             """)
 
     @staticmethod
@@ -324,6 +370,87 @@ class HealthStore:
                 "WHERE sampled_at_utc >= ? ORDER BY sampled_at_utc, id", (_utc_iso(since),)).fetchall()
         return [{**dict(r), "fresh": None if r["fresh"] is None else bool(r["fresh"]),
                  "details": json.loads(r["details"])} for r in rows]
+
+    # ---- 急停事件（#709 B1）----
+    def last_kill_states(self) -> dict[str, str]:
+        """每道闸最近一次记录的状态；没有记录的闸不出现。"""
+        with self._connect() as con:
+            if not self._has(con, "kill_events"):
+                return {}
+            rows = con.execute(
+                "SELECT source, state FROM kill_events WHERE id IN "
+                "(SELECT MAX(id) FROM kill_events GROUP BY source)").fetchall()
+        return {r["source"]: r["state"] for r in rows}
+
+    def record_kill_states(self, states: list[KillSourceState], *, now: datetime,
+                           baseline: bool = False) -> list[KillSourceState]:
+        """只写状态（或原因）与上次记录不同的闸；返回实际写入的行。失败只记日志。"""
+        if self.read_only:
+            raise RuntimeError("cannot record into a read-only health store")
+        written: list[KillSourceState] = []
+        try:
+            with self._connect() as con:
+                last = {r["source"]: (r["state"], r["reason"]) for r in con.execute(
+                    "SELECT source, state, reason FROM kill_events WHERE id IN "
+                    "(SELECT MAX(id) FROM kill_events GROUP BY source)")}
+                for st in states:
+                    if last.get(st.source) == (st.state, st.reason):
+                        continue
+                    con.execute(
+                        "INSERT INTO kill_events (observed_at_utc, source, state, reason, stamp_utc, baseline)"
+                        " VALUES (?, ?, ?, ?, ?, ?)",
+                        (_utc_iso(now), st.source, st.state, st.reason,
+                         _utc_iso(st.stamp) if st.stamp else None,
+                         int(baseline or st.source not in last)))
+                    written.append(st)
+                con.execute("DELETE FROM kill_events WHERE observed_at_utc < ?", (_utc_iso(now - KILL_RETENTION),))
+        except (sqlite3.Error, OSError) as exc:
+            logging.getLogger(__name__).warning("kill events not recorded: %s", type(exc).__name__)
+            return []
+        return written
+
+    def kill_events(self, since: datetime) -> list[dict]:
+        with self._connect() as con:
+            if not self._has(con, "kill_events"):
+                return []
+            rows = con.execute(
+                "SELECT observed_at_utc, source, state, reason, stamp_utc, baseline FROM kill_events "
+                "WHERE observed_at_utc >= ? ORDER BY observed_at_utc, id", (_utc_iso(since),)).fetchall()
+        return [{**dict(r), "baseline": bool(r["baseline"])} for r in rows]
+
+    # ---- 账户分时（#709 B2）----
+    def record_account_sample(self, sample: AccountSample, *, now: datetime) -> bool:
+        """同一快照时刻只记一次（UNIQUE）；返回是否新写入。失败只记日志。"""
+        if self.read_only:
+            raise RuntimeError("cannot record into a read-only health store")
+        try:
+            with self._connect() as con:
+                cur = con.execute(
+                    "INSERT OR IGNORE INTO account_samples (sampled_at_utc, snapshot_at_utc, cash, market_value,"
+                    " total_asset) VALUES (?, ?, ?, ?, ?)",
+                    (_utc_iso(now), _utc_iso(sample.snapshot_at), sample.cash, sample.market_value,
+                     sample.total_asset))
+                con.execute("DELETE FROM account_samples WHERE snapshot_at_utc < ?",
+                            (_utc_iso(now - ACCOUNT_RETENTION),))
+                return cur.rowcount == 1
+        except (sqlite3.Error, OSError) as exc:
+            logging.getLogger(__name__).warning("account sample not recorded: %s", type(exc).__name__)
+            return False
+
+    def account_samples(self, start: datetime, end: datetime) -> list[dict]:
+        with self._connect() as con:
+            if not self._has(con, "account_samples"):
+                return []
+            rows = con.execute(
+                "SELECT sampled_at_utc, snapshot_at_utc, cash, market_value, total_asset FROM account_samples "
+                "WHERE snapshot_at_utc >= ? AND snapshot_at_utc < ? ORDER BY snapshot_at_utc",
+                (_utc_iso(start), _utc_iso(end))).fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _has(con: sqlite3.Connection, table: str) -> bool:
+        return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                           (table,)).fetchone() is not None
 
     def record(self, observation: HealthObservation) -> bool:
         if self.read_only:
@@ -560,6 +687,14 @@ class HealthStoreReader(HealthStore):
         rows = self._read_rows("link_samples", since)
         rows.sort(key=lambda row: row["sampled_at_utc"])
         return rows
+
+    def kill_events(self, since: datetime) -> list[dict]:
+        unique = {(r["observed_at_utc"], r["source"], r["state"]): r for r in self._read_rows("kill_events", since)}
+        return sorted(unique.values(), key=lambda r: r["observed_at_utc"])
+
+    def account_samples(self, start: datetime, end: datetime) -> list[dict]:
+        unique = {r["snapshot_at_utc"]: r for r in self._read_rows("account_samples", start, end)}
+        return [unique[k] for k in sorted(unique)]
 
     def latest(self, service_id: str | None = None) -> list[dict]:
         rows = self._read_rows("latest", service_id)

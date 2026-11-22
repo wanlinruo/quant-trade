@@ -563,6 +563,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--infra-interval", type=float, default=300.0,
                         help="基础设施巡检间隔；磁盘与证书都不是秒级变化的东西")
     parser.add_argument("--storage-base", default="/data/qsys")
+    parser.add_argument("--live-kill", default=None,
+                        help="live-core 本地停机闸文件（只读，#709 B1）；不给则该道闸记未知")
     parser.add_argument("--tls-site", default=None,
                         help="公网入口域名（作 SNI 探 127.0.0.1）；不给则不看证书")
     parser.add_argument("--tls-port", type=int, default=8443)
@@ -606,6 +608,10 @@ def main(argv: list[str] | None = None) -> int:
     store.pin_reader_sidecars()
     import atexit
     atexit.register(store.close)
+    from qsys.ops.kill_account_watch import KillAccountWatch
+
+    watch = KillAccountWatch(store, local_kill=Path(args.live_kill) if args.live_kill else None,
+                             heartbeat_prefix=deploy.streams.heartbeat)
     log.info("health_observer.started", state=args.state)
     active_core = active_core_service(deploy.safety.mode)
     while True:
@@ -660,6 +666,8 @@ def main(argv: list[str] | None = None) -> int:
         if transport is not None:
             # 链路时间序列（#662 计划 03b）：每轮两个小心跳键，读不到也记未知行
             store.record_link_samples(link_rows(transport, deploy.streams.heartbeat, now), now=now)
+        # 急停事件与账户分时留存（#709 B1/B2）：内部吞掉异常，不影响其他观测
+        watch.run(transport, now, sessions)
         if infra_alerts.due(started):
             infra_alerts.run(started, transport)
         active = phase in (PREPARE, MORNING, AFTERNOON, CALENDAR_UNKNOWN)

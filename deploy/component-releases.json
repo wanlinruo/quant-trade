@@ -607,7 +607,7 @@
         "ReadWritePaths=",
         "ReadWritePaths=/home/ubuntu/qsys/var/health-observer",
         "ReadWritePaths=/home/ubuntu/qsys/var/alerts/health-observer",
-        "ExecStart=/opt/qsys/components/health-observer/current/venv/bin/qsys-health-observer --config /etc/qsys/components/health-observer/deploy.toml --service-runs /home/ubuntu/qsys/var/service-runs --state /home/ubuntu/qsys/var/health-observer/service-health.sqlite3 --alert-ledger /home/ubuntu/qsys/var/alerts/health-observer --shadow-state /home/ubuntu/qsys/var/shadow-state.sqlite3 --live-state /home/ubuntu/qsys/var/live-state.sqlite3 --workbench /home/ubuntu/qsys/var/workbench/workbench.sqlite3 --storage-base /data/qsys --tls-site wanlinruo.cn --tls-port 8443",
+        "ExecStart=/opt/qsys/components/health-observer/current/venv/bin/qsys-health-observer --config /etc/qsys/components/health-observer/deploy.toml --service-runs /home/ubuntu/qsys/var/service-runs --state /home/ubuntu/qsys/var/health-observer/service-health.sqlite3 --alert-ledger /home/ubuntu/qsys/var/alerts/health-observer --shadow-state /home/ubuntu/qsys/var/shadow-state.sqlite3 --live-state /home/ubuntu/qsys/var/live-state.sqlite3 --workbench /home/ubuntu/qsys/var/workbench/workbench.sqlite3 --storage-base /data/qsys --live-kill /home/ubuntu/qsys/var/live-core/var/KILL --tls-site wanlinruo.cn --tls-port 8443",
         "MemoryMax=1G",
         "CPUQuota=50%",
         "Nice=10",

@@ -366,3 +366,24 @@ class RuleDetail(Contract):
     targets: list[str]
     latest: list[RuleResult]
     history: list[RuleResult]
+
+
+# ---- 数据到达（#709 B4a）：服务登记表 + ServiceRun 纯派生 ----
+class TableArrival(Contract):
+    table: str
+    services: list[str]
+    arrived_at: Timestamp | None
+    by: str | None
+    due_at: Timestamp | None
+    state: Literal["arrived", "pending", "overdue"]
+
+
+class DataArrival(Contract):
+    schema_version: Literal[1] = 1
+    available: bool
+    message: str
+    session: date | None
+    expected: int
+    arrived: int
+    latest: TableArrival | None
+    tables: list[TableArrival]
