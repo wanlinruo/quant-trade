@@ -137,3 +137,38 @@ def test_endpoint_is_no_store_and_escapes_nothing_sensitive(warehouse, tmp_path)
     assert body["kill"]["state"] == "unknown"  # 没有 transport，不能显示已解除
     assert str(kill_root) not in r.text
     assert "live-state-root" not in r.text
+
+
+def _nodes(*, stale=False, executor="ok", links=("agent", "market", "executor")):
+    from qsys.webapp.contracts.operations import NodesView
+    states = {"agent": "ok", "market": "ok", "executor": executor}
+    return NodesView.model_validate({
+        "schema_version": 1, "enabled": True, "captured_at": "2026-11-23T01:30:00+00:00", "ttl_seconds": 180,
+        "stale": stale, "nodes": [], "processes": [], "security": [],
+        "missing": {"snapshot": "采集快照已过期"} if stale else {},
+        "links": [{"id": i, "label": i, "state": states[i], "last_ok_at": "2026-11-23T01:29:45+00:00",
+                   "latency_ms": [], "last_error": None} for i in links]})
+
+
+def test_shell_qmt_from_ops_snapshot_links() -> None:
+    """#697：顶栏 QMT 取运维快照的 agent / executor 链路行，带采集时刻。"""
+    body = ShellQuery(CountingReader(), nodes=lambda: _nodes()).get()
+    assert body.qmt is not None and body.qmt.state == "ok" and body.qmt.label == "在线"
+    assert [x.id for x in body.qmt.links] == ["agent", "executor"] and "qmt" not in body.missing
+    assert body.qmt.captured_at == datetime.fromisoformat("2026-11-23T01:30:00+00:00")
+    bad = ShellQuery(CountingReader(), nodes=lambda: _nodes(executor="failed")).get()
+    assert bad.qmt.state == "failed" and bad.qmt.label == "离线"
+
+
+def test_shell_qmt_missing_when_snapshot_stale_incomplete_or_unreadable() -> None:
+    from qsys.webapp.contracts.operations import OperationsDisabled
+    cases = [(lambda: _nodes(stale=True), "过期"), (lambda: _nodes(links=("agent", "market")), "链路行"),
+             (lambda: OperationsDisabled(), "未配置")]
+    for nodes, why in cases:
+        body = ShellQuery(CountingReader(), nodes=nodes).get()
+        assert body.qmt is None and why in body.missing["qmt"]
+
+    def boom():
+        raise OSError("secret path")
+    body = ShellQuery(CountingReader(), nodes=boom).get()
+    assert body.qmt is None and body.missing["qmt"] == "运维快照读取失败"
