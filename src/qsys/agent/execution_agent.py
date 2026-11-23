@@ -322,9 +322,15 @@ class ExecutionAgent:
 
     def poll_reports(self) -> int:
         """发布券商真实回报；重复轮询和重启均不会重复记账。"""
+        orders = [o for o in self._adapter.query_orders() if self._owned(o.client_order_id)]
+        if self._async_dispatcher is not None:
+            # 柜台已有本系统委托：派发尝试结算为 resolved_present，网关重启不再把它降为 unknown（#718）
+            for order in orders:
+                if order.broker_order_id:
+                    self._async_dispatcher.settle_broker_reported(order.client_order_id, order.broker_order_id)
         output = self._tracker.observe(
             [t for t in self._adapter.query_trades() if self._owned(t.client_order_id)],
-            [o for o in self._adapter.query_orders() if self._owned(o.client_order_id)],
+            orders,
             seen_trade_ids=self._ledger.seen_trade_ids(),
             closed_order_ids=self._ledger.closed_order_ids(), now=datetime.now(),
         )

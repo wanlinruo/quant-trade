@@ -125,6 +125,20 @@ class DispatchStore:
                 raise RuntimeError("dispatch attempt is not unknown")
         return self.read(client_order_id)
 
+    def settle_broker_reported(self, client_order_id: str, *, reason: str, at: datetime) -> dict | None:
+        """柜台已回报该委托：transport_received → resolved_present（#718）。
+
+        只有收到本系统备注的柜台委托回报才调用；其后真实状态由回报推进。已是其他状态时不动，
+        返回 None（重复回报幂等）。这样网关重启的 recover 不会把已在柜台的委托降为 unknown。
+        """
+        if not reason:
+            raise ValueError("settle reason required")
+        with self.connection() as db:
+            count = db.execute('''UPDATE dispatch_attempts SET state='resolved_present', reason=?,
+                updated_at=? WHERE client_order_id=? AND state='transport_received' ''',
+                (reason, at.isoformat(), client_order_id)).rowcount
+        return self.read(client_order_id) if count == 1 else None
+
     def unresolved(self) -> list[dict]:
         with self.connection() as db:
             return [dict(r) for r in db.execute(

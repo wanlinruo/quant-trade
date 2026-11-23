@@ -97,7 +97,8 @@ def test_signal_reaches_qmt_and_fill_returns_to_core(tmp_path, monkeypatch):
         agent.poll_reports()
     statuses = [DispatchStatusEvent.from_payload(m.payload).state
                 for m in w.transport.all_messages(w.cfg.streams.dispatch_status)]
-    assert statuses == ['dispatching', 'transport_received']
+    # 柜台回报到达后派发尝试结算为 resolved_present，网关重启不再降为 unknown（#718）
+    assert statuses == ['dispatching', 'transport_received', 'resolved_present']
     fills = w.broker.poll_fills()
     assert [(f.qty, f.price) for f in fills] == [(100, 4.0)]
     w.broker.poll_statuses()

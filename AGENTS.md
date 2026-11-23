@@ -239,6 +239,23 @@ manifest → `HANDOFF.md` → 其他历史文档。
   退避而不是重试，研究/展示类组件必须给实盘和模拟让路。首个盘中运行日前要有带真实负载的
   隧道验证，收盘后安装通过不代表盘中可用。
 
+- **Linux↔Windows 通道走内网**（2026-11-23，#666）：公网链路约 12 Mbps，1.8 MB 快照要 1.2–1.5 秒，会阻塞同隧道
+  心跳；内网（Windows `10.0.4.9`）约 470 Mbps。新建或排查跨节点通道时，先确认走的是内网，再考虑压缩或限流。
+  改隧道目标前要核对主机密钥与已信任的条目一致，保持 StrictHostKeyChecking。live-core 每秒 tick 一次、
+  连续 3 次失败即熔断，因此重启隧道须在非交易时段进行，并实测中断时长，3 秒内不通就回退。
+
+- **网关重启前后核对派发库 unresolved**（2026-11-23，#718）：Windows 执行网关启动时会把 `dispatching` /
+  `transport_received` 的派发尝试降为 unknown；只要有一条 unknown，网关就拒绝全部新买入（卖出不受影响）。
+  跨日 unknown 自动对账查不到当日柜台委托，只能人工对账。重启网关前只读统计 `dispatch_attempts` 各状态，
+  重启后 `unknown`/`dispatching` 为 0 才算发布完成；不为 0 时，按 `qmt-signal-executor.md` 的人工对账请求处理
+  （`present` 须有账本成交与券商单号证据），并赶在下一个买入事件前完成。不直接改派发库。
+
+- **结案时归档并清理临时单元的 failed 状态**（2026-11-23，#715）：`qsys-issue*` 临时单元的 failed 状态
+  会被健康巡检报为 CRITICAL，并每天出现在日报里；这个状态本身也不是持久证据（journal 会轮转，整机重启后就没了）。
+  关闭 Issue 时，先把该 Issue 所留单元的 `systemctl show --all`、`status`、`cat` 和完整 journal 归档到
+  `var-deployments`，加 SHA-256 清单并回读校验，再对精确的单元名执行 `reset-failed`。未结案或仍在验收中的
+  不清理；停机维护期间要绑定原失败终态的场景（§4 #550/#553）照旧不 reset-failed。
+
 - **急停落闸时发布 live-core：先解闸、后发布**（2026-11-17，#670）：live-core 的 preflight 要求
   三道闸（含 Windows 本地闸）已解除，组件发布又拒绝非 active 目标，网关则在核心心跳中断时重新
   落本地闸。若在落闸状态下发布，preflight 拒绝后 live-core 停在 failed，就进入“停机→落闸→无法启动”
