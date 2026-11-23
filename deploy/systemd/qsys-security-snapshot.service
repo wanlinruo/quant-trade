@@ -1,0 +1,18 @@
+[Unit]
+Description=qsys Linux node security verdicts for the read-only ops snapshot (#697)
+After=network-online.target
+
+[Service]
+Type=oneshot
+# root：只有 root 能读 sshd -T 与认证日志。只输出结论、不一致项名称与计数（无 key、指纹、地址、原文）。
+ExecStart=/opt/qsys/components/ops-snapshot/current/venv/bin/python -I -B -m qsys.ops.security_snapshot \
+          --output /home/ubuntu/qsys/var/security-snapshot
+TimeoutStartSec=120
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/qsys/var/security-snapshot

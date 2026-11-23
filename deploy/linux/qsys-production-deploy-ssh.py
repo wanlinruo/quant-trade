@@ -10,7 +10,7 @@ import sys
 
 ENTRYPOINT = "/usr/local/libexec/qsys-production-deploy-entrypoint"
 ALLOWED_COMMANDS = {
-    "status", "deploy", "component-deploy", "windows-deploy", "record", "history",
+    "status", "deploy", "component-deploy", "windows-deploy", "record", "history", "attest",
 }
 
 

@@ -39,6 +39,14 @@ from qsys.live.safety import SafetyPolicy, TradingMode
 log = structlog.get_logger("qmt-agent")
 
 
+def _host_sampler():
+    if os.name != "nt":
+        return None
+    from qsys.agent.host_status import HostSampler
+
+    return HostSampler().start().current
+
+
 def _now_ms() -> int:
     return int(datetime.now().timestamp() * 1000)
 
@@ -96,6 +104,8 @@ def assemble(cfg: DeployConfig, transport, memory: SharedMemory, *, run_id: str,
             async_dispatcher=dispatcher,
             cycle_hook=QmtLink(memory, reconciler, clock_ms=clock_ms),
             conflict_quarantine=conflict_quarantine,
+            # Windows 主机资源与 QMT / Redis 进程观测（#697）：后台线程采样，心跳只读缓存
+            host_status=_host_sampler(),
         )
         yield agent, adapter
 

@@ -109,13 +109,26 @@ class NodeInfo(Contract):
     disks: list[DiskInfo]
 
 
+class LinkEvent(Contract):
+    at: Timestamp
+    state: OpsState
+    detail: str
+
+
 class LinkInfo(Contract):
     id: str
     label: str
     state: OpsState
     last_ok_at: Timestamp | None
+    # 序列口径由 series_label 写明（“往返延迟”或“心跳年龄”），单位毫秒；没有序列时为空，不冒充延迟
     latency_ms: list[MetricPoint]
     last_error: str | None
+    series_label: str | None = None
+    direction: str | None = None          # 如 “Linux → Windows”
+    note: str | None = None
+    method: str | None = None             # 检查方式
+    last_check_at: Timestamp | None = None
+    events: list[LinkEvent] = []          # 近 24 小时异常（新在前）
 
 
 class ProcessInfo(Contract):
@@ -128,6 +141,9 @@ class ProcessInfo(Contract):
     identity: str | None
     resource_limit: str | None
     last_log: str | None
+    memory_bytes: int | None = None       # 当前内存（systemd MemoryCurrent / Windows 工作集）
+    started_at: Timestamp | None = None   # 本次启动时刻
+    source: str | None = None             # 采集来源说明
 
 
 class SecurityCheck(Contract):
@@ -172,6 +188,7 @@ class ComponentRelease(Contract):
     deployment_id: str | None
     record_id: str | None
     steps: list[ReleaseStep]
+    pr_number: int | None = None
     # 白名单 release_root 下保留的 release 目录数（#697）；旧快照没有时为 null
     retained_releases: int | None = None
 
@@ -184,6 +201,8 @@ class ReleaseEvent(Contract):
     state: OpsState
     current: bool
     detail: str | None
+    run_id: str | None = None
+    steps: list[ReleaseStep] = []
 
 
 class ReleasesView(Contract):
@@ -198,3 +217,6 @@ class ReleasesView(Contract):
     components: list[ComponentRelease]
     events: list[ReleaseEvent]
     missing: dict[str, str]
+    main_sha_at: Timestamp | None = None          # main_sha 的取得时刻（发布 workflow 回执）
+    whitelist_consistent: bool | None = None      # 节点白名单与回执中 main 的 component-releases.json 一致
+    pending_prune: int | None = None              # 超出“current + 回退目标”的旧 release 目录数
