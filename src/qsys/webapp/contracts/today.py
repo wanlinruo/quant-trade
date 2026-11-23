@@ -6,6 +6,7 @@ from datetime import date
 from typing import Literal
 
 from qsys.webapp.contracts.base import Contract, Timestamp
+from qsys.webapp.contracts.market import IndexIntraday
 from qsys.webapp.contracts.shell import KillStatus
 
 
@@ -90,4 +91,5 @@ class TodayView(Contract):
     events: list[TodayEvent]
     links: list[TodayLink]
     sentiment: list[TodaySentimentPoint]
+    index_intraday: IndexIntraday | None = None
     missing: dict[str, str]

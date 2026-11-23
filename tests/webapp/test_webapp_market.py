@@ -17,7 +17,7 @@ from qsys.webapp.app import WebappDeps, create_app
 from qsys.webapp.config import WebConfig
 from qsys.webapp.live_kill_status import LiveKillReader
 from qsys.webapp.contracts.market import MarketOverview
-from qsys.webapp.queries.market import MISSING, MarketQuery
+from qsys.webapp.queries.market import NO_DISTRIBUTION, MarketQuery
 
 NOW = datetime(2026, 11, 17, 10, 42, 20)
 
@@ -66,11 +66,11 @@ def row(d: date, slope: float | None = 0.1) -> dict:
     return {"dt": d, "limit_up_count": 50, "index_ma20_slope_5d": slope}
 
 
-def make(transport=None, rows=None, roster=frozenset({"600001.SH"}), clock=None) -> MarketQuery:
+def make(transport=None, rows=None, roster=frozenset({"600001.SH"}), clock=None, health=None) -> MarketQuery:
     frame = regime_frame(rows if rows is not None else [row(date(2026, 11, 17))])
     return MarketQuery(transport if transport is not None else FakeTransport(),
                        regime_source=lambda: frame, roster_source=lambda: roster,
-                       now=lambda: NOW, clock=clock or (lambda: 0.0))
+                       now=lambda: NOW, clock=clock or (lambda: 0.0), health=health)
 
 
 def test_overview_shape_and_snapshot_time_has_offset():
@@ -141,9 +141,38 @@ def test_part_failure_is_isolated_and_not_leaked():
     assert "secret" not in body.model_dump_json()
 
 
-def test_missing_reasons_cite_issue():
-    assert set(MISSING) == {"index_intraday", "return_distribution"}
-    assert all("#675" in v for v in MISSING.values())
+def test_old_gateway_snapshot_and_no_health_keep_missing_with_reasons():
+    body = make().overview()
+    assert body.live.snapshot.return_distribution is None and body.index_intraday is None
+    assert body.missing["return_distribution"] == NO_DISTRIBUTION and "#675" in NO_DISTRIBUTION
+    assert "未配置" in body.missing["index_intraday"]
+
+
+def test_distribution_and_intraday_from_gateway_and_health_store(tmp_path):
+    """#675：分布直接透出网关快照；分时读观察器留存，不从当前价生成曲线。"""
+    from qsys.live.messages import MarketIndexQuote
+    from qsys.ops.health import HealthStore, HealthStoreReader, IndexSample
+    from qsys.paper.quotes import return_distribution
+
+    dist = return_distribution([0.01, -0.02, 0.0, 0.1], [False, False, False, True], [False] * 4)
+    t = FakeTransport()
+    t.keys["state:market_overview"] = _snapshot(
+        valid_stock_count=4, return_distribution=dist,
+        indices=[MarketIndexQuote(symbol="000001.SH", name="上证指数", price=3333.0, change_pct=0.01)],
+    ).model_dump_json()
+    path = tmp_path / "h.sqlite3"
+    store = HealthStore(path)
+    for minute, price in ((40, 3300.0), (41, 3310.0)):
+        store.record_index_samples([IndexSample(datetime(2026, 11, 17, 10, minute), "000001.SH", "上证指数",
+                                                price, price / 3300.0 - 1, 1e9)], now=NOW)
+    store.record_index_samples([IndexSample(datetime(2026, 11, 16, 10, 0), "000001.SH", "上证指数",
+                                            3200.0, 0.0, 1e9)], now=NOW)   # 前一日，不得混入
+    body = make(transport=t, health=HealthStoreReader((path,))).overview()
+    got = {b.label: b.count for b in body.live.snapshot.return_distribution.bins}
+    assert got["涨停"] == 1 and sum(got.values()) == body.live.snapshot.return_distribution.sample_count == 4
+    assert [p.price for p in body.index_intraday.points] == [3300.0, 3310.0]
+    assert abs(body.index_intraday.prev_close - 3300.0) < 1e-9 and body.index_intraday.interval_seconds == 60
+    assert "index_intraday" not in body.missing and "return_distribution" not in body.missing
 
 
 @pytest.fixture

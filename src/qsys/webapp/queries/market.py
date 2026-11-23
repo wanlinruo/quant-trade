@@ -38,10 +38,7 @@ REGIME_TTL_SECONDS = 300.0
 REGIME_DAYS = 60
 STALE_SECONDS = 45.0
 READ_FAILED = "读取失败"
-MISSING = {
-    "index_intraday": "行情快照只保存当前值，没有指数分时序列；需采集器保存（见 #675）",
-    "return_distribution": "行情快照没有涨跌幅分布；需采集器提供（见 #675）",
-}
+NO_DISTRIBUTION = "行情快照没有涨跌幅分布（行情网关未升级，#675）；不由涨跌家数反推"
 
 
 class Transport(Protocol):
@@ -68,8 +65,10 @@ class MarketQuery:
                  limit_check_prefix: str = "state:price_limits_check",
                  stale_seconds: float = STALE_SECONDS,
                  now: Callable[[], datetime] = datetime.now,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 health=None) -> None:
         self._t = transport
+        self._health = health   # HealthStoreReader：指数分时（#675）
         self._regime_source, self._roster_source = regime_source, roster_source
         self._snapshot_key, self._schedule_key = snapshot_key, schedule_key
         self._limit_prefix, self._stale = limit_check_prefix, stale_seconds
@@ -174,5 +173,15 @@ class MarketQuery:
         except Exception:
             regime = None
             errors["regime"] = READ_FAILED
+        missing: dict[str, str] = {}
+        if live is None or live.snapshot is None:
+            missing["return_distribution"] = "没有实时快照"
+        elif live.snapshot.return_distribution is None:
+            missing["return_distribution"] = NO_DISTRIBUTION
+        from qsys.webapp.queries.index_intraday import index_intraday
+        day = snap.session if snap is not None else self._now().date()
+        intraday, why = index_intraday(self._health, day)
+        if intraday is None:
+            missing["index_intraday"] = why or "指数分时不可用"
         return MarketOverview(live=live, schedule=self.schedule(), limit_check=parts["limit_check"],
-                              regime=regime, missing=MISSING, errors=errors)
+                              regime=regime, index_intraday=intraday, missing=missing, errors=errors)

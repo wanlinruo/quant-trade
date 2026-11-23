@@ -31,7 +31,9 @@ class TodayQuery:
         market = self._call(self.market, "overview")
         alerts = self._call(self.alerts, "center", day)
         links = self._links(day)
-        missing: dict[str, str] = {"index_intraday": "上证 1 分钟分时尚未采集，由 #675 承接；不从当前价生成曲线"}
+        from qsys.webapp.queries.index_intraday import index_intraday
+        intraday, why = index_intraday(self.health, day)
+        missing: dict[str, str] = {} if intraday is not None else {"index_intraday": why or "指数分时不可用"}
         if not isinstance(live, LiveTradingOverview): missing["live"] = "实盘状态不可读或未启用"
         if market is None: missing["market"] = "市场状态不可读或未配置"
         if alerts is None: missing["alerts"] = "告警汇总不可读或未配置"
@@ -44,7 +46,8 @@ class TodayQuery:
         if day not in available: available = [day, *available]
         return TodayView(day=day, days=available, state=state, title=title, kill=kill, concerns=concerns,
                          kpis=self._kpis(live, market, links), phases=self._phases(day, now, events),
-                         events=events, links=links, sentiment=self._sentiment(market), missing=missing)
+                         events=events, links=links, sentiment=self._sentiment(market),
+                         index_intraday=intraday, missing=missing)
 
     @staticmethod
     def _call(obj, name: str, *args):
