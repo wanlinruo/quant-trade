@@ -612,6 +612,9 @@ def main(argv: list[str] | None = None) -> int:
 
     watch = KillAccountWatch(store, local_kill=Path(args.live_kill) if args.live_kill else None,
                              heartbeat_prefix=deploy.streams.heartbeat)
+    from qsys.ops.market_index_watch import MarketIndexWatch
+
+    index_watch = MarketIndexWatch(store, key=deploy.streams.market_snapshot)
     log.info("health_observer.started", state=args.state)
     active_core = active_core_service(deploy.safety.mode)
     while True:
@@ -668,6 +671,8 @@ def main(argv: list[str] | None = None) -> int:
             store.record_link_samples(link_rows(transport, deploy.streams.heartbeat, now), now=now)
         # 急停事件与账户分时留存（#709 B1/B2）：内部吞掉异常，不影响其他观测
         watch.run(transport, now, sessions)
+        # 指数分时留存（#675）：60 秒一次、只读小键，内部吞掉异常
+        index_watch.run(transport, now, sessions)
         if infra_alerts.due(started):
             infra_alerts.run(started, transport)
         active = phase in (PREPARE, MORNING, AFTERNOON, CALENDAR_UNKNOWN)
