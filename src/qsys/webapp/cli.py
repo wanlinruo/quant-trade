@@ -153,7 +153,8 @@ def build_app(
         live_kill=live_kill,
         market=MarketQuery.from_warehouse(
             transport, warehouse, snapshot_key=market_snapshot_key,
-            schedule_key=market_schedule_key, limit_check_prefix=f"{limits_prefix}_check"),
+            schedule_key=market_schedule_key, limit_check_prefix=f"{limits_prefix}_check",
+            health=health_reader),
         shadow=shadow_reader, research=research_reader,
         board=LimitUpBoardReader(
             limit_up_board_root or Path("var/limit-up-board"),

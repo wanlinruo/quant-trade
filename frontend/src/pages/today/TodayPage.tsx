@@ -16,6 +16,7 @@ import { Missing, MissingBlock } from '../../ui/Missing'
 import { Num } from '../../ui/Num'
 import { Spark } from '../../ui/Spark'
 import { StatusTag } from '../../ui/StatusTag'
+import { IndexIntradayChart } from '../../page/IndexIntradayChart'
 import { dayNote, label, useTradingDay, yuan } from '../trading/common'
 
 type PhaseState = TodayPhase['state']
@@ -121,8 +122,10 @@ export function TodayPage() {
           spark: ageSeries.length > 1 ? ageSeries : undefined, sparkColor: p.ok }]} />
     <PhaseStrip phases={d.phases} />
     <div className="qs-grid-21">
-      <Panel title="大盘今天怎么走的？" info="上证指数 1 分钟分时；虚线为昨收。缺失时不从当前价生成曲线。">
-        <MissingBlock why={d.missing.index_intraday ?? '上证 1 分钟分时尚未采集'} issue={675} height={290} />
+      <Panel title="大盘今天怎么走的？" info="上证指数分时：按行情快照约每 60 秒采样，缺采样处断开；虚线为昨收。缺失时不从当前价生成曲线。">
+        {d.index_intraday
+          ? <IndexIntradayChart data={d.index_intraday} height={290} />
+          : <MissingBlock why={d.missing.index_intraday ?? '上证分时尚未采集'} issue={675} height={290} />}
       </Panel>
       <Panel title="策略事件按时完成了吗？" flush info="当日策略事件；点击进入运行记录查看同日证据。"
         extra={<span style={{ color: p.muted, fontSize: 12 }}>{d.events.filter((x) => x.state === 'completed').length} / {d.events.length} 完成</span>}>

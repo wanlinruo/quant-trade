@@ -66,7 +66,7 @@ def test_today_combines_direct_facts_without_inventing_intraday():
     assert got.kpis.seal_ratio == 5 / 6
     assert got.state == "running"
     assert got.events[0].state == "completed"
-    assert "#675" in got.missing["index_intraday"]
+    assert got.index_intraday is None and "index_intraday" in got.missing
     assert got.links[0].points[0].fresh is True
 
 

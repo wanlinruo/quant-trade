@@ -19,6 +19,7 @@ import { Num } from '../../ui/Num'
 import { CoverageTable } from './CoverageTable'
 import { LimitCheck } from './LimitCheck'
 import { TrendChart } from './TrendChart'
+import { IndexIntradayChart } from '../../page/IndexIntradayChart'
 
 const upDown = (p: Palette, v: number) => (v > 0 ? p.up : v < 0 ? p.down : p.muted)
 
@@ -70,8 +71,22 @@ function kpisOf(s: MarketSnapshot, d: MarketOverview, p: Palette, sent: BoardSen
 }
 
 /** 原型“今天多数股票在涨还是跌？”：用快照直取的五个计数画柱（上涨含涨停、下跌含跌停，不相减）。 */
-function Distribution({ snap }: { snap: MarketSnapshot }) {
+function Distribution({ snap, why }: { snap: MarketSnapshot; why?: string }) {
   const p = usePalette()
+  const dist = snap.return_distribution
+  if (dist) {
+    // 网关同一次聚合的 11 档（#675）：合计 = 有效家数；涨停 / 跌停只计封板证据成立的
+    const color = (k: string) => (k === 'limit_down' ? p.down : k === 'limit_up' ? p.up : k === 'flat' ? p.idle : undefined)
+    const option: EChartsOption = {
+      grid: { left: 44, right: 8, top: 18, bottom: 28 }, tooltip: { trigger: 'axis' },
+      xAxis: { type: 'category', data: dist.bins.map((b) => b.label), axisLabel: { interval: 0, fontSize: 10, hideOverlap: false } },
+      yAxis: { type: 'value' },
+      series: [{ type: 'bar', barWidth: '70%', label: { show: true, position: 'top', color: p.muted, fontSize: 10 },
+        data: dist.bins.map((b) => ({ value: b.count, itemStyle: { color: color(b.kind) ?? ((b.upper ?? 1) <= 0 ? p.down : p.up), opacity: b.kind === 'range' ? 0.75 : 1, borderRadius: [2, 2, 0, 0] } })) }],
+    }
+    return <><EChart option={option} height={260} onClick={(raw) => { if ((raw as { name?: string }).name === '涨停') navigate('board') }} />
+      <div data-testid="dist-total" style={{ fontSize: 11, color: p.muted }}>合计 {int(dist.sample_count)} 只 = 有效家数；按 现价 ÷ 昨收 − 1 分档，缺直取涨跌停价或封板未知的按涨跌幅归档。</div></>
+  }
   const bars = [
     { k: '跌停', v: snap.limit_down_count, c: p.down }, { k: '下跌', v: snap.decline_count, c: p.down },
     { k: '平盘', v: snap.flat_count, c: p.idle }, { k: '上涨', v: snap.advance_count, c: p.up }, { k: '涨停', v: snap.limit_up_count, c: p.up },
@@ -83,7 +98,7 @@ function Distribution({ snap }: { snap: MarketSnapshot }) {
       data: bars.map((x) => ({ value: x.v, itemStyle: { color: x.c, opacity: x.k === '涨停' || x.k === '跌停' ? 1 : 0.7 } })) }],
   }
   return <><EChart option={option} height={260} onClick={(raw) => { if ((raw as { name?: string }).name === '涨停') navigate('board') }} />
-    <div style={{ fontSize: 11, color: p.muted }}>上涨含涨停、下跌含跌停；涨跌幅分档直方图尚未接入（#675）。</div></>
+    <div style={{ fontSize: 11, color: p.muted }}>上涨含涨停、下跌含跌停。涨跌幅分档：<Missing why={why ?? '行情快照没有涨跌幅分布（#675）'} /></div></>
 }
 
 export function MarketPage() {
@@ -107,12 +122,14 @@ export function MarketPage() {
       <PageHead>{fresh}</PageHead>
       <Hero {...h} />
       <div className="qs-grid-32">
-        <Panel title="大盘今天怎么走的？" info="上证指数 1 分钟分时，昨收为基线：上方红、下方绿；下方为成交量。分时尚未采集时不从当前价生成曲线。"
+        <Panel title="大盘今天怎么走的？" info="上证指数分时：观察器按行情网关快照采样，约每 60 秒一点，缺采样处断开；虚线为昨收，上方红、下方绿。成交量需逐分钟成交，快照的累计成交额不对齐分钟边界，暂不画（#675 偏离）。不从当前价生成曲线。"
           extra={others.length ? <span style={{ display: 'inline-flex', gap: 10, fontSize: 12 }}>{others.map((x) => <span key={x.name}><span style={{ color: p.muted }}>{x.name}</span> <Num size={12}>{x.price.toFixed(2)}</Num> <Num size={12} color={upDown(p, x.change_pct)}>{signedPct(x.change_pct)}</Num></span>)}</span> : undefined}>
-          <MissingBlock why={d.missing.index_intraday ?? '上证 1 分钟分时尚未采集'} issue={675} height={260} />
+          {d.index_intraday
+            ? <IndexIntradayChart data={d.index_intraday} height={260} />
+            : <MissingBlock why={d.missing.index_intraday ?? '上证分时尚未采集'} issue={675} height={260} />}
         </Panel>
         <Panel title="今天多数股票在涨还是跌？" info="全市场有效股票的涨跌计数；涨停 / 跌停按 stk_limit 直取价判定，缺直取价的不计入并单列。">
-          {snap ? <Distribution snap={snap} /> : <MissingBlock why="没有实时快照" height={260} />}
+          {snap ? <Distribution snap={snap} why={d.missing.return_distribution} /> : <MissingBlock why="没有实时快照" height={260} />}
         </Panel>
       </div>
       <Panel title="近 60 个交易日，短线情绪在升温还是降温？" info="数据来自 market_regime_daily：收盘后由直取日线纯派生；缺值的日子图上断开，不连线。">
