@@ -148,3 +148,50 @@ def test_main_writes_atomically_with_group_readable_mode(tmp_path):
         assert oct(os.stat(out / name).st_mode & 0o777) == "0o640"
     assert sorted(p.name for p in out.iterdir()) == ["nodes.json", "releases.json"]   # 无残留临时文件
     NodesView.model_validate_json((out / "nodes.json").read_text())
+
+
+def test_releases_use_public_summary_for_rollback_history_and_retained(tmp_path):
+    """#697 第二步：回滚目标、record、历史来自公开摘要；保留数按 release_root 计数。"""
+    a, b, c = "a" * 40, "b" * 40, "c" * 40
+
+    def component(name, sha, extra=()):
+        root = tmp_path / name / "releases"
+        for s in (sha, *extra):
+            (root / s).mkdir(parents=True)
+            (root / s / "release.json").write_text(json.dumps({"source_sha": s}))
+        (tmp_path / name / "current").symlink_to(root / sha)
+        return {"current": str(tmp_path / name / "current"), "release_root": str(root)}
+
+    whitelist = tmp_path / "w.json"
+    whitelist.write_text(json.dumps({"schema_version": 1, "components": {
+        "web": component("web", b, extra=(a,)), "paper": component("paper", a), "solo": component("solo", c)}}))
+    summary = tmp_path / "release-summary.json"
+    summary.write_text(json.dumps({"schema_version": 1, "generated_at": NOW.isoformat(), "components": {
+        "web": {"latest_success": {"run_id": "web-r2", "completed_at": "2026-11-23T01:28:12+00:00",
+                                   "source_sha": b, "pr_number": 716, "rollback_sha": a},
+                "recent_successes": [
+                    {"run_id": "web-r2", "completed_at": "2026-11-23T01:28:12+00:00", "source_sha": b, "pr_number": 716},
+                    {"run_id": "web-r1", "completed_at": "2026-11-22T17:00:00+00:00", "source_sha": a, "pr_number": None}]},
+        "paper": {"latest_success": {"run_id": "paper-r1", "completed_at": "2026-11-12T12:00:00+00:00",
+                                     "source_sha": b, "pr_number": None, "rollback_sha": None},
+                  "recent_successes": []}}}))
+    view = ReleasesView.model_validate(snap.build_releases(NOW, whitelist=whitelist, summary=summary))
+    by = {x.id: x for x in view.components}
+    assert by["web"].state == "ok" and by["web"].rollback_sha == a and by["web"].record_id == "web-r2"
+    assert by["web"].retained_releases == 2 and by["paper"].retained_releases == 1
+    # 记录的最近成功 SHA 与 current 不同：不默认为一致
+    assert by["paper"].state == "warning" and by["paper"].steps[-1].id == "record"
+    assert by["solo"].state == "ok" and by["solo"].record_id is None and by["solo"].steps[-1].state == "unknown"
+    assert [(e.id, e.current) for e in view.events] == [("web:web-r2", True), ("web:web-r1", False)]
+    assert "rollback" not in view.missing and "three_way" in view.missing and by["web"].three_way_consistent is None
+
+
+def test_releases_missing_or_corrupt_summary_is_reported(tmp_path):
+    whitelist = tmp_path / "w.json"
+    whitelist.write_text(json.dumps({"schema_version": 1, "components": {}}))
+    view = ReleasesView.model_validate(snap.build_releases(NOW, whitelist=whitelist, summary=tmp_path / "none.json"))
+    assert "尚未生成" in view.missing["rollback"]
+    bad = tmp_path / "bad.json"
+    bad.write_text("{oops")
+    view = ReleasesView.model_validate(snap.build_releases(NOW, whitelist=whitelist, summary=bad))
+    assert "读取失败" in view.missing["rollback"]

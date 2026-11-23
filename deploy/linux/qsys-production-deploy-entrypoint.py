@@ -506,6 +506,77 @@ def deployment_history(config: dict[str, object]) -> dict[str, object]:
     }
 
 
+RELEASE_SUMMARY_HISTORY = 20
+_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+
+
+def release_summary(config: dict[str, object]) -> dict[str, object]:
+    """Public, non-secret per-component release summary for the read-only ops snapshot (#697).
+
+    Only whitelisted, format-validated fields leave the private records: run id, completion
+    time, source SHA, PR number and the recorded rollback target. No repository, actor,
+    config fingerprints or node identities. Anything malformed becomes null or is skipped.
+    """
+    root = Path(str(config["production_record_root"]))
+    cutoff = datetime.now(UTC) - timedelta(days=30)
+    per: dict[str, list[dict[str, object]]] = {}
+    for path in root.glob("*/record.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            completed = datetime.fromisoformat(str(record["completed_at"]))
+        except (KeyError, OSError, ValueError, json.JSONDecodeError):
+            continue
+        if record.get("status") != "success" or completed.tzinfo is None:
+            continue
+        run_id = str(record.get("run_id", ""))
+        components = record.get("components")
+        if not _RUN_ID_PATTERN.fullmatch(run_id) or not isinstance(components, list):
+            continue
+        sha = str(record.get("source_sha", ""))
+        pr = record.get("pr_number")
+        targets = record.get("rollback_targets") if isinstance(record.get("rollback_targets"), dict) else {}
+        for component in components:
+            if component not in COMPONENT_RELEASES:
+                continue
+            rollback = str(targets.get(component, ""))
+            per.setdefault(component, []).append({
+                "run_id": run_id,
+                "completed_at": completed.astimezone(UTC).isoformat(),
+                "source_sha": sha if SHA_PATTERN.fullmatch(sha) else None,
+                "pr_number": pr if isinstance(pr, int) and not isinstance(pr, bool) and pr > 0 else None,
+                "rollback_sha": rollback if SHA_PATTERN.fullmatch(rollback) else None,
+            })
+    components_out: dict[str, object] = {}
+    for component, items in sorted(per.items()):
+        items.sort(key=lambda item: str(item["completed_at"]), reverse=True)
+        recent = [item for item in items
+                  if datetime.fromisoformat(str(item["completed_at"])) >= cutoff]
+        components_out[component] = {
+            "latest_success": items[0],
+            "recent_successes": recent[:RELEASE_SUMMARY_HISTORY],
+        }
+    return {
+        "schema_version": 1,
+        "generated_at": datetime.now(UTC).isoformat(),
+        "components": components_out,
+    }
+
+
+def _write_public_json(target: Path, payload: dict[str, object]) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=f"{target.stem}.", suffix=".json", dir=target.parent)
+    path = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(path, 0o644)  # 只含非敏感摘要，供 ops-snapshot 账号只读
+        path.replace(target)
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def _refresh_success_index(config: dict[str, object]) -> Path:
     target = Path(str(config["production_record_root"])).parent / "success-index.json"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -520,6 +591,11 @@ def _refresh_success_index(config: dict[str, object]) -> Path:
         path.replace(target)
     finally:
         path.unlink(missing_ok=True)
+    # 公开摘要失败不能让已成功的发布记录变成失败；下一次发布会重写（#697）
+    try:
+        _write_public_json(target.parent / "release-summary.json", release_summary(config))
+    except (OSError, ValueError) as exc:
+        print(f"release summary not refreshed: {type(exc).__name__}", file=sys.stderr)
     return target
 
 
