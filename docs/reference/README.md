@@ -127,6 +127,10 @@ History容器仅处理明确完整的内存数值；#538另增加规范前复权
 [native-minute-zero-review.md](native-minute-zero-review.md)记录五组False/True及raw/canonical
 逐值对照、tick缺证据与保留阻断的诊断修复；同源一致不代表市场真值或已证实填充。
 
+[#724 北交所分钟最高价跨源核验](issue724-minute-high-source-review.md)记录 920289.BJ
+2026-11-23 的 QMT 分钟、Tushare 日线与东财分钟/日线逐项对照；只登记精确源差异，
+不改写分钟值、不放宽北交所或价格容差。
+
 ## 本地分钟读取与填充（#550 / #478）
 
 [qmt-local-minute-reads.md](qmt-local-minute-reads.md)与两份10-30实测JSON记录当前SDK

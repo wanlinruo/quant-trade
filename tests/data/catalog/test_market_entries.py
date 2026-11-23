@@ -123,10 +123,11 @@ def test_minute_dt_means_the_closing_minute():
     assert "收盘" in BY_ID["minute_bars.dt"].meaning
 
 
-def test_qmt_high_registers_only_the_exact_d24_rule():
+def test_qmt_high_registers_only_the_exact_source_difference_rules():
     metric = BY_ID["minute_bars.high"]
     assert "A3.minute_known_source_difference" in metric.checks
-    assert metric.known_issues == ("D-24",)
+    assert "A3.minute_known_source_difference_issue724" in metric.checks
+    assert metric.known_issues == ("D-24", "#724")
     assert BY_ID["minute_bars.open"].known_issues == ()
 
 

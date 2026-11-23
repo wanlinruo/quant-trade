@@ -133,6 +133,32 @@ def test_d24_does_not_hide_the_same_shape_on_another_day(warehouse, write_daily_
     assert issue.known_issue is None
 
 
+def test_only_the_exact_issue724_source_difference_is_known(warehouse, write_daily_bars):
+    day = date(2026, 11, 23)
+    seed(
+        warehouse, write_daily_bars,
+        [(13, 52, 19.58, 19.58, 19.58, 19.58, 2)],
+        daily=(18.84, 19.72, 18.50, 19.33, 2),
+        symbol="920289.BJ",
+        day=day,
+    )
+    issue = next(i for i in check_minute_bars(warehouse, day) if i.rule == "high_vs_daily")
+    assert issue.known_issue == "#724"
+
+
+def test_issue724_does_not_hide_another_symbol(warehouse, write_daily_bars):
+    day = date(2026, 11, 23)
+    seed(
+        warehouse, write_daily_bars,
+        [(13, 52, 19.58, 19.58, 19.58, 19.58, 2)],
+        daily=(18.84, 19.72, 18.50, 19.33, 2),
+        symbol="920288.BJ",
+        day=day,
+    )
+    issue = next(i for i in check_minute_bars(warehouse, day) if i.rule == "high_vs_daily")
+    assert issue.known_issue is None
+
+
 def test_first_bar_open_must_equal_the_daily_open(warehouse, write_daily_bars):
     """竞价成交价即开盘价，2-1a 已实测。对不上说明时间戳约定错了。"""
     seed(
