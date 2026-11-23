@@ -27,6 +27,46 @@
 - 生产启用顺序（等维护者指示）：从精确 main 重新安装固定入口与白名单 → 发布 ops-snapshot（新参数）
   → 发布 Web。摘要要等下一次任意生产发布成功后才首次生成，之前快照如实记为“尚未生成”。
 
+## 对齐原型的第三步（#697，2026-11-23 进 test）
+
+### 节点与链路
+- **资源历史**：Linux CPU / 内存 / 磁盘 IO 每分钟一点，滚动保留 24 小时（原来 1 小时）。
+- **Windows 节点**：执行网关新增后台线程（`src/qsys/agent/host_status.py`，系统 API + `tasklist`，60 秒一采），
+  心跳带 `host`（CPU、内存、C: 余量、QMT 客户端 `XtItClient.exe` 与 `redis-server.exe` 的 PID/工作集）。
+  观察器把它随链路采样存进健康库，快照据此画 Windows 节点与进程行；超过 5 分钟没有新观测记为过期。
+  Windows 磁盘 IO 与时钟偏差没有采集源，页面显示缺失。
+- **链路**（6 类）：
+  - 心跳型：Redis 隧道（观察器每轮读小键的**往返延迟**，含只读代理与隧道，阈值 1 秒）、执行网关、
+    行情网关、QMT⇄网关 IPC（**心跳年龄**）。序列按 5 分钟取最大值，口径在 `series_label` 写明，心跳年龄不冒充网络延迟。
+  - 调用型（无延迟序列，只取最近一次结果）：数据 Gateway（daily-archive 运行记录）、Tushare（tushare-sync 运行记录）、
+    observer 通道（观察器对 Windows 守护任务的最近观测）、企业微信（告警账本的投递失败记录）。
+- **进程**：Linux 常驻进程带 `MemoryCurrent` 与本次启动时刻（`systemctl show --timestamp=unix`），资源上限格式化为 GiB。
+- **安全核验**：root 定时任务 `qsys-security-snapshot`（每小时 :07）写 `var/security-snapshot/security.json`
+  （`root:qsys-observers`，0640），只含结论、不一致项名称与计数：sshd 生效配置对照 #122 受管期望；
+  带受管强制命令的部署 key 必须带 `restrict`（个人 key 不检查）；近 24 小时失败登录与认证前断开次数。
+  密码登录按维护者要求保持不变，不在此判定。结果超过 3 小时视为过期。
+
+### 发布与版本
+- 发布摘要 `release-summary.json` 增加 `recent_releases`（含 failure / rolled_back、清洗后的检查项名称与结果，
+  不含 detail）和 `latest_success.attestation`；旧字段保留，旧读者不受影响。
+- **三方回执**：组件发布与 Windows 发布 workflow 在 Deployment 标记成功后，经受限 SSH 新命令 `attest`
+  写 `github/<run-id>/attestation.json`（workflow 运行号、Deployment 编号、当时 main SHA、白名单 SHA-256）。
+  只接受成功 record、只写一次（同内容重放幂等，不同内容拒绝）；失败不改变已成功的发布结论（`continue-on-error`）。
+  固定入口版本 42，能力 `release-attestation-v1`。
+- 快照据回执给出：组件三方一致、`main_sha` 及取得时刻、节点白名单是否与回执中 main 的白名单一致、
+  超出“current + 回退目标”的旧 release 目录数，以及每次发布的步骤（检查项 → 切换 → 三方核验）。
+  早于本次改动的发布没有回执，三方一致记缺失，不倒推。
+
+### 生产启用顺序（等维护者指示，收盘后）
+1. 合入 main 后从精确 main 重装固定入口、SSH dispatcher 与白名单（新增 `attest`、安全结果目录）。
+2. 发布 health-observer（链路采样新增 `redis_rtt` 行与主机观测）。
+3. 发布 ops-snapshot（新参数；同步更新基础 unit）。
+4. 安装 `qsys-security-snapshot.{service,timer}`，手动试跑一次核对输出无敏感内容后再启用 timer（root 任务，单独确认）。
+5. 发布 Web。
+6. Windows 执行网关升级（代码包需**新增** `src/qsys/agent/host_status.py`，共 38 个文件；只重启网关进程；
+   重启前后核对派发库 unresolved 为 0）。
+7. 下一次任意组件发布后，核对 `attestation.json` 与页面三方一致列。
+
 ## 数据总览“数据盘已用”（偏离原型）
 
 原型 Hero 第四格是“仓库体量”。整盘已用还包含暂存区、测试快照、研究产物等，不能冒充 warehouse
