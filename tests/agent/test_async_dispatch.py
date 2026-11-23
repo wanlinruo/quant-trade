@@ -377,3 +377,41 @@ with open_validation_dispatcher(enabled=True, root=root, transport=t, streams=St
             assert after[field] == before[field]
         assert port.sent == []
         assert t.inner.all_messages(NS + ':' + S.rejects) == []
+
+
+def test_broker_report_settles_attempt_so_restart_does_not_block_new_buys(root):
+    """#718：已在柜台回报的委托不得因网关重启降为 unknown 并阻断后续买入。"""
+    from qsys.agent.fill_tracker import BrokerOrder
+
+    t = ValidationTransport(MemoryTransport(), NS)
+    adapter = FakeAdapter()
+    with open_validation_dispatcher(**options(root, t, Port())) as dispatcher:
+        agent = ExecutionAgent(t, adapter, S, async_dispatcher=dispatcher)
+        t.append(S.orders, command().to_payload())
+        agent.run_once()
+        assert dispatcher.store.read('async-1')['state'] == 'transport_received'
+        adapter.orders.append(BrokerOrder('B1', 'async-1', '600036.SH', 'buy', 100, 100, 56))
+        agent.poll_reports()
+        row = dispatcher.store.read('async-1')
+        assert row['state'] == 'resolved_present' and 'broker_report' in row['reason']
+        assert events(t)[-1].state == 'resolved_present'
+        # 同一回报再次轮询不重复发布状态
+        before = len(events(t))
+        agent.poll_reports()
+        assert len(events(t)) == before
+    with open_validation_dispatcher(**options(root, t, Port())) as dispatcher:
+        assert dispatcher.store.read('async-1')['state'] == 'resolved_present'
+        assert not dispatcher.store.has_unresolved()
+
+
+def test_restart_still_demotes_attempt_without_broker_report(root):
+    """没有柜台回报的已发送尝试，重启后仍须对账（不放宽 unknown 门禁）。"""
+    t = ValidationTransport(MemoryTransport(), NS)
+    with open_validation_dispatcher(**options(root, t, Port())) as dispatcher:
+        agent = ExecutionAgent(t, FakeAdapter(), S, async_dispatcher=dispatcher)
+        t.append(S.orders, command().to_payload())
+        agent.run_once()
+    with open_validation_dispatcher(**options(root, t, Port())) as dispatcher:
+        row = dispatcher.store.read('async-1')
+        assert row['state'] == 'unknown' and row['reason'] == 'gateway_restart_requires_reconciliation'
+        assert dispatcher.store.has_unresolved()

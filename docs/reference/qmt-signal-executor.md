@@ -113,6 +113,10 @@
   - `absent` 只放宽“执行器启动早于指令”这一条；过期 + 宽限、心跳新鲜、当日、无外来备注委托、两次相隔 ≥5 秒的新鲜查询都查不到，这些条件照旧。柜台若能查到该委托，一律按 present 处理并拒绝请求。跨日的 absent 拒绝（`cross_day_requires_trade_evidence`）。
   - `present` 只记录事实，不释放预留。
   - 每个请求生成同名 `.result.json`（applied/refused 及原因），原文件改名为 `.done`，不重放。发往 Core 的 reason 只含 operator 和 evidence 的 SHA-256 前缀，证据原文只留在私有结果文件里。
+- **柜台回报结算派发尝试**（#718）：网关轮询回报时，柜台已有本系统备注且带券商单号的委托，其派发尝试由
+  `transport_received` 结算为 `resolved_present`（只记事实，不释放预留、不改成交）。网关重启时 `recover()`
+  只把仍为 `dispatching` / `transport_received` 的尝试降为 unknown。11-23 之前已成交的尝试停在
+  `transport_received`，一次网关重启就会变成跨日 unknown，自动对账查不到，从而阻断全部新买入（11-23 09:25 拒单）。
 - **同号异内容冲突**（`--conflict-quarantine <文件>`）：先落本地 KILL，再把原消息（id、委托号、payload）fsync 追加到隔离文件，然后确认消息。这样守护进程重启后不会反复读到它而形成重启风暴，落闸状态下仍能卖出和撤单。不给这个参数时，保持原来的抛错行为。
 - **回报归属**：异步通道只把**本网关派发账本**（`dispatch_attempts`，发送前先 claim）里的委托回报转给 Core。授权探针等其他委托即使备注形状相同也不转发，只记 `agent.foreign_order_report_ignored`，以免污染 Core 组合或计入连续拒单熔断。授权探针单仍会让当日 `foreign_orders`/查询结果变复杂，F5 期间不与信号单同日混做。
 - **卖出报价**：Core 只发限价单，卖出价为买一×(1−0.2%)，并以当日直取跌停价托底；执行器用 `prType=11`（指定价），市价单在执行器内拒绝。F0 中 `prType 5` 未成交来自手写探针，不是信号路径。

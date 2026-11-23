@@ -244,6 +244,12 @@ manifest → `HANDOFF.md` → 其他历史文档。
   改隧道目标前要核对主机密钥与已信任的条目一致，保持 StrictHostKeyChecking。live-core 每秒 tick 一次、
   连续 3 次失败即熔断，因此重启隧道须在非交易时段进行，并实测中断时长，3 秒内不通就回退。
 
+- **网关重启前后核对派发库 unresolved**（2026-11-23，#718）：Windows 执行网关启动时会把 `dispatching` /
+  `transport_received` 的派发尝试降为 unknown；只要有一条 unknown，网关就拒绝全部新买入（卖出不受影响）。
+  跨日 unknown 自动对账查不到当日柜台委托，只能人工对账。重启网关前只读统计 `dispatch_attempts` 各状态，
+  重启后 `unknown`/`dispatching` 为 0 才算发布完成；不为 0 时，按 `qmt-signal-executor.md` 的人工对账请求处理
+  （`present` 须有账本成交与券商单号证据），并赶在下一个买入事件前完成。不直接改派发库。
+
 - **结案时归档并清理临时单元的 failed 状态**（2026-11-23，#715）：`qsys-issue*` 临时单元的 failed 状态
   会被健康巡检报为 CRITICAL，并每天出现在日报里；这个状态本身也不是持久证据（journal 会轮转，整机重启后就没了）。
   关闭 Issue 时，先把该 Issue 所留单元的 `systemctl show --all`、`status`、`cat` 和完整 journal 归档到

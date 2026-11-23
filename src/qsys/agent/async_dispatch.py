@@ -108,6 +108,17 @@ class AsyncOrderDispatcher:
                                      at=self._clock())
             self._publish(row)
 
+    def settle_broker_reported(self, client_order_id: str, broker_order_id: str) -> bool:
+        """柜台回报证实委托已在柜台；只结算 transport_received，不释放预留、不改成交（#718）。"""
+        with self._lock:
+            row = self.store.settle_broker_reported(
+                client_order_id, reason=f'broker_report broker_order_id_present={bool(broker_order_id)}',
+                at=self._clock())
+            if row is None:
+                return False
+            self._publish(row)
+            return True
+
     def _publish(self, row: dict) -> None:
         if row['state'] == 'resolved_absent':
             self._transport.append(self._streams.dispatch_status, self.store.event(row).to_payload())

@@ -21,6 +21,11 @@ OWN, PROBE = 'q261111001aaaaaaaaaaaa', 'q261111001bbbbbbbbbbbb'
 class Dispatcher:
     def __init__(self, owned=(), conflict=False):
         self.owned, self.conflict = set(owned), conflict
+        self.settled = []
+
+    def settle_broker_reported(self, cid, broker_order_id):
+        self.settled.append(cid)
+        return True
 
     def matches(self, transport, streams):
         return True
@@ -49,8 +54,10 @@ def test_reports_of_orders_outside_the_dispatch_ledger_are_not_forwarded():
     t, adapter = MemoryTransport(), FakeAdapter()
     adapter.trades = [trade(OWN, 't1'), trade(PROBE, 't2')]
     adapter.orders = [order(OWN), order(PROBE)]
-    agent = ExecutionAgent(t, adapter, S, async_dispatcher=Dispatcher(owned={OWN}))
+    dispatcher = Dispatcher(owned={OWN})
+    agent = ExecutionAgent(t, adapter, S, async_dispatcher=dispatcher)
     agent.poll_reports()
+    assert dispatcher.settled == [OWN]            # 外来委托不结算派发账本（#718）
     fills = [FillEvent.from_payload(m.payload) for m in t.all_messages(S.fills)]
     assert [f.client_order_id for f in fills] == [OWN]
     statuses = [m.payload for m in t.all_messages(S.order_status)]
