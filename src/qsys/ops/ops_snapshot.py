@@ -2,7 +2,7 @@
 
 由独立最小权限账号 ``qsys-ops-snapshot`` 每分钟运行一次，原子写出
 ``nodes.json`` 与 ``releases.json`` 供 Web 只读展示。不 SSH、不读 Redis、不读 journal、
-不读部署记录（部署记录只有 ubuntu 可读，回滚目标与三方证据留待第二步）。
+不读私有部署记录；回滚目标与发布历史来自发布控制面写出的公开摘要 ``release-summary.json``（#697 第二步）。
 
 - Linux 节点：/proc 的 CPU / 内存 / 磁盘繁忙度在一次运行内间隔 1 秒采两次求差（纯派生），
   历史点取上一份快照滚动保留；系统盘与数据盘分别 statvfs，不以一个替代另一个。
@@ -258,22 +258,51 @@ def build_nodes(now: datetime, *, proc: Path, health, previous: dict | None,
     }
 
 
-def build_releases(now: datetime, *, whitelist: Path) -> dict:
+def _read_summary(path: Path | None) -> tuple[dict | None, str | None]:
+    """发布控制面写出的公开摘要（#697 第二步）；读不到返回原因，不回退猜测。"""
+    if path is None:
+        return None, "未配置发布摘要路径"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("schema_version") != 1 or not isinstance(data.get("components"), dict):
+            return None, "发布摘要格式不符"
+        return data["components"], None
+    except FileNotFoundError:
+        return None, "发布摘要尚未生成（下一次生产发布成功后由控制面写出）"
+    except (OSError, ValueError) as exc:
+        return None, f"发布摘要读取失败：{type(exc).__name__}"
+
+
+def _retained(spec: dict) -> int | None:
+    root = spec.get("release_root")
+    if not root:
+        return None
+    try:
+        return sum(1 for p in Path(str(root)).iterdir() if p.is_dir() and not p.is_symlink())
+    except OSError:
+        return None
+
+
+def build_releases(now: datetime, *, whitelist: Path, summary: Path | None = None) -> dict:
     missing = {
         "main_sha": "节点访问不到 GitHub，main 版本未采集",
-        "rollback": "回滚目标与三方证据需发布控制面写出可读摘要（#697 第二步）",
+        "three_way": "节点 record 不含 workflow / Deployment id 且节点访问不到 GitHub，三方一致性未核验",
     }
     try:
         specs = json.loads(whitelist.read_text(encoding="utf-8"))["components"]
     except (OSError, ValueError, KeyError) as exc:
         missing["components"] = f"组件白名单读取失败：{type(exc).__name__}"
         specs = {}
-    rows = []
+    released, why = _read_summary(summary)
+    if released is None:
+        missing["rollback"] = why or "发布摘要不可用"
+    rows, events = [], []
     for name in sorted(specs):
-        current = Path(str(specs[name].get("current", "")))
+        spec = specs[name]
+        current = Path(str(spec.get("current", "")))
         row = {"id": name, "label": name, "current_sha": None, "rollback_sha": None, "released_at": None,
                "state": "unknown", "three_way_consistent": None, "workflow_id": None, "deployment_id": None,
-               "record_id": None, "steps": []}
+               "record_id": None, "retained_releases": _retained(spec), "steps": []}
         try:
             if current.is_symlink():
                 target = Path(os.readlink(current)).name
@@ -288,11 +317,35 @@ def build_releases(now: datetime, *, whitelist: Path) -> dict:
         except (OSError, ValueError) as exc:
             row["steps"] = [{"id": "read", "label": "读取发布记录", "state": "failed", "at": None,
                              "detail": type(exc).__name__}]
+        entry = (released or {}).get(name) if released is not None else None
+        latest = entry.get("latest_success") if isinstance(entry, dict) else None
+        if isinstance(latest, dict):
+            row["record_id"] = latest.get("run_id")
+            row["rollback_sha"] = latest.get("rollback_sha")
+            if latest.get("completed_at"):
+                row["released_at"] = latest["completed_at"]
+            if row["state"] == "ok" and latest.get("source_sha") != row["current_sha"]:
+                row["state"] = "warning"
+                row["steps"].append({"id": "record", "label": "current 与最近成功生产记录一致",
+                                     "state": "warning", "at": latest.get("completed_at"),
+                                     "detail": f"最近成功记录 {str(latest.get('source_sha'))[:7]} ≠ current "
+                                               f"{str(row['current_sha'])[:7]}"})
+            for item in entry.get("recent_successes") or []:
+                if not isinstance(item, dict) or not item.get("run_id") or not item.get("completed_at"):
+                    continue
+                events.append({"id": f"{name}:{item['run_id']}", "component_id": name, "at": item["completed_at"],
+                               "sha": item.get("source_sha"), "state": "ok",
+                               "current": bool(item.get("source_sha")) and item.get("source_sha") == row["current_sha"],
+                               "detail": f"PR #{item['pr_number']}" if item.get("pr_number") else None})
+        elif released is not None and row["current_sha"] is not None:
+            row["steps"].append({"id": "record", "label": "最近成功生产记录", "state": "unknown", "at": None,
+                                 "detail": "发布摘要中没有该组件的成功记录"})
         rows.append(row)
+    events.sort(key=lambda e: e["at"], reverse=True)
     return {
         "schema_version": 1, "enabled": True, "captured_at": _iso(now), "ttl_seconds": FORMAT_TTL_SECONDS,
         "stale": False, "main_sha": None, "consistent_components": None, "component_count": len(rows),
-        "components": rows, "events": [], "missing": missing,
+        "components": rows, "events": events[:60], "missing": missing,
     }
 
 
@@ -327,6 +380,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--health-state", type=Path, default=None)
     parser.add_argument("--whitelist", type=Path, default=Path("/etc/qsys/component-releases.json"))
     parser.add_argument("--proc", type=Path, default=Path("/proc"))
+    parser.add_argument("--release-summary", type=Path, default=None,
+                        help="发布控制面写出的公开摘要 release-summary.json（#697）；不给则回滚目标记缺失")
     args = parser.parse_args(argv)
     from qsys.ops.health import HealthStoreReader
 
@@ -334,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     now = datetime.now(timezone.utc)
     nodes = args.output / "nodes.json"
     write_atomic(nodes, build_nodes(now, proc=args.proc, health=health, previous=_read_previous(nodes)))
-    write_atomic(args.output / "releases.json", build_releases(now, whitelist=args.whitelist))
+    write_atomic(args.output / "releases.json", build_releases(now, whitelist=args.whitelist, summary=args.release_summary))
     return 0
 
 

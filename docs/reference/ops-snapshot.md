@@ -14,6 +14,19 @@
   `free_bytes` 是非特权可用量（`f_bavail`）。两者不能互相推算。
 - `SYSTEMD_ENABLE_ON_INSTALL` 刻意不含本 timer：账号与组件未就绪前自动启用会每分钟失败。
 
+## 发布页第二步：公开发布摘要（#697，2026-11-23 进 test）
+
+- 生产发布固定入口在每次写 record 后刷新 `success-index.json` 的同一处，原子写出
+  `/data/qsys/var-deployments/release-summary.json`（0644）。每个组件包含最近成功 record 的
+  `run_id`、完成时间、`source_sha`、PR 号、`rollback_targets` 中的回滚目标，以及近 30 天的成功列表
+  （最多 20 条）。字段逐项校验格式，不含 repository、actor、配置指纹、节点身份。摘要写失败不影响发布结果。
+- ops-snapshot 以 `--release-summary` 只读这份摘要，填 `rollback_sha`、`record_id`、`events`；current 与最近成功
+  record 的 SHA 不一致时标 warning。保留数按白名单 `release_root` 下的目录计数。
+- `three_way_consistent`、`workflow_id`、`deployment_id`、`main_sha` 仍为 null：record 不含这些 id，节点也访问不到 GitHub。
+- 顶栏 QMT：Web 从同一份 nodes 快照的 agent / executor 链路行组装，带快照采集时刻；快照过期、停用或缺链路行时显示缺失。
+- 生产启用顺序（等维护者指示）：从精确 main 重新安装固定入口与白名单 → 发布 ops-snapshot（新参数）
+  → 发布 Web。摘要要等下一次任意生产发布成功后才首次生成，之前快照如实记为“尚未生成”。
+
 ## 数据总览“数据盘已用”（偏离原型）
 
 原型 Hero 第四格是“仓库体量”。整盘已用还包含暂存区、测试快照、研究产物等，不能冒充 warehouse

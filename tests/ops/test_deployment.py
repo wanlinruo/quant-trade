@@ -3303,8 +3303,58 @@ def test_ops_snapshot_component_is_read_only_and_writes_only_snapshot_dir() -> N
     assert writable == ["ReadWritePaths=/home/ubuntu/qsys/var/ops-snapshots"]
     command = next(line for line in lines if line.startswith("ExecStart=/"))
     assert "--output /home/ubuntu/qsys/var/ops-snapshots" in command
-    for forbidden in ("redis", "ssh", "deploy.toml", "var-deployments"):
+    for forbidden in ("redis", "ssh", "deploy.toml", "var-deployments/github"):
         assert forbidden not in command.lower()
+    # 只读发布控制面写出的公开摘要（#697），不读私有 record
+    assert [a for a in command.split() if "var-deployments" in a] == ["/data/qsys/var-deployments/release-summary.json"]
     # 账号与组件激活前不得自动启用定时任务，否则会每分钟失败
     entrypoint = _production_entrypoint_module()
     assert "qsys-ops-snapshot.timer" not in entrypoint.SYSTEMD_ENABLE_ON_INSTALL
+
+
+def test_release_summary_exposes_only_validated_public_fields(tmp_path) -> None:
+    """#697：发布控制面写出的公开摘要只含白名单字段，畸形值记 null 或跳过，文件 0644。"""
+    entrypoint = _production_entrypoint_module()
+    root = tmp_path / "var-deployments" / "github"
+    now = datetime.now(UTC)
+
+    def record(name, **fields):
+        folder = root / name
+        folder.mkdir(parents=True)
+        (folder / "record.json").write_text(json.dumps(fields), encoding="utf-8")
+
+    record("web-new", run_id="web-new", status="success", completed_at=now.isoformat(),
+           components=["web"], source_sha="b" * 40, pr_number=716,
+           rollback_targets={"web": "a" * 40}, repository="owner/secret-repo", actor="someone",
+           config_fingerprints={"web": "deadbeef"})
+    record("web-old", run_id="web-old", status="success",
+           completed_at=(now - timedelta(days=40)).isoformat(), components=["web"],
+           source_sha="a" * 40, pr_number=700, rollback_targets={})
+    record("web-failed", run_id="web-failed", status="failure", completed_at=now.isoformat(),
+           components=["web"], source_sha="c" * 40)
+    record("bad-sha", run_id="bad-sha", status="success", completed_at=now.isoformat(),
+           components=["ops-snapshot", "not-a-component"], source_sha="xyz", pr_number=True,
+           rollback_targets={"ops-snapshot": "../../etc"})
+    record("bad id", run_id="bad id/../x", status="success", completed_at=now.isoformat(),
+           components=["web"], source_sha="d" * 40)
+    (root / "broken").mkdir()
+    (root / "broken" / "record.json").write_text("{not json", encoding="utf-8")
+
+    summary = entrypoint.release_summary({"production_record_root": str(root)})
+    web = summary["components"]["web"]
+    assert web["latest_success"] == {
+        "run_id": "web-new", "completed_at": web["latest_success"]["completed_at"],
+        "source_sha": "b" * 40, "pr_number": 716, "rollback_sha": "a" * 40}
+    assert [item["run_id"] for item in web["recent_successes"]] == ["web-new"]   # 40 天前的不在近 30 天
+    bad = summary["components"]["ops-snapshot"]["latest_success"]
+    assert bad["source_sha"] is None and bad["pr_number"] is None and bad["rollback_sha"] is None
+    assert set(summary["components"]) == {"web", "ops-snapshot"}
+    text = json.dumps(summary)
+    for secret in ("secret-repo", "someone", "deadbeef", "fingerprint", "record.json"):
+        assert secret not in text
+
+    entrypoint._refresh_success_index({"production_record_root": str(root)})
+    target = root.parent / "release-summary.json"
+    assert json.loads(target.read_text(encoding="utf-8"))["components"]["web"]["latest_success"]["run_id"] == "web-new"
+    assert target.stat().st_mode & 0o777 == 0o644
+    assert (root.parent / "success-index.json").exists()
