@@ -191,6 +191,7 @@ class HealthObservation:
 LINK_RETENTION = timedelta(hours=48)
 KILL_RETENTION = timedelta(days=400)
 ACCOUNT_RETENTION = timedelta(days=60)
+INDEX_RETENTION = timedelta(days=10)
 KILL_SOURCES = ("redis", "linux_local", "windows_gateway")
 
 
@@ -216,6 +217,18 @@ class AccountSample:
     cash: float | None
     market_value: float | None
     total_asset: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class IndexSample:
+    """市场概览快照里一只指数的一次留存（#675）：价格、涨跌幅、成交额与快照自带时刻。"""
+
+    snapshot_at: datetime
+    symbol: str
+    name: str
+    price: float
+    change_pct: float
+    amount: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,6 +343,18 @@ class HealthStore:
                     total_asset REAL
                 );
                 CREATE INDEX IF NOT EXISTS ix_account_time ON account_samples(snapshot_at_utc);
+                CREATE TABLE IF NOT EXISTS market_index_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sampled_at_utc TEXT NOT NULL,
+                    snapshot_at_utc TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    price REAL NOT NULL,
+                    change_pct REAL NOT NULL,
+                    amount REAL,
+                    UNIQUE(snapshot_at_utc, symbol)
+                );
+                CREATE INDEX IF NOT EXISTS ix_index_time ON market_index_samples(snapshot_at_utc);
             """)
 
     @staticmethod
@@ -436,6 +461,39 @@ class HealthStore:
         except (sqlite3.Error, OSError) as exc:
             logging.getLogger(__name__).warning("account sample not recorded: %s", type(exc).__name__)
             return False
+
+    def record_index_samples(self, samples: list[IndexSample], *, now: datetime) -> int:
+        """同一快照时刻、同一指数只记一次；返回新写入条数。失败只记日志，不影响观察器。"""
+        if self.read_only:
+            raise RuntimeError("cannot record into a read-only health store")
+        try:
+            with self._connect() as con:
+                written = 0
+                for s in samples:
+                    written += con.execute(
+                        "INSERT OR IGNORE INTO market_index_samples (sampled_at_utc, snapshot_at_utc, symbol, name,"
+                        " price, change_pct, amount) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (_utc_iso(now), _utc_iso(s.snapshot_at), s.symbol, s.name, s.price, s.change_pct,
+                         s.amount)).rowcount
+                con.execute("DELETE FROM market_index_samples WHERE snapshot_at_utc < ?",
+                            (_utc_iso(now - INDEX_RETENTION),))
+                return written
+        except (sqlite3.Error, OSError) as exc:
+            logging.getLogger(__name__).warning("index samples not recorded: %s", type(exc).__name__)
+            return 0
+
+    def index_samples(self, start: datetime, end: datetime, symbol: str | None = None) -> list[dict]:
+        with self._connect() as con:
+            if not self._has(con, "market_index_samples"):
+                return []
+            sql = ("SELECT snapshot_at_utc, symbol, name, price, change_pct, amount FROM market_index_samples "
+                   "WHERE snapshot_at_utc >= ? AND snapshot_at_utc < ?")
+            args: list = [_utc_iso(start), _utc_iso(end)]
+            if symbol is not None:
+                sql += " AND symbol = ?"
+                args.append(symbol)
+            rows = con.execute(sql + " ORDER BY snapshot_at_utc, symbol", args).fetchall()
+        return [dict(r) for r in rows]
 
     def account_samples(self, start: datetime, end: datetime) -> list[dict]:
         with self._connect() as con:
@@ -691,6 +749,10 @@ class HealthStoreReader(HealthStore):
     def kill_events(self, since: datetime) -> list[dict]:
         unique = {(r["observed_at_utc"], r["source"], r["state"]): r for r in self._read_rows("kill_events", since)}
         return sorted(unique.values(), key=lambda r: r["observed_at_utc"])
+
+    def index_samples(self, start: datetime, end: datetime, symbol: str | None = None) -> list[dict]:
+        unique = {(r["snapshot_at_utc"], r["symbol"]): r for r in self._read_rows("index_samples", start, end, symbol)}
+        return [unique[k] for k in sorted(unique)]
 
     def account_samples(self, start: datetime, end: datetime) -> list[dict]:
         unique = {r["snapshot_at_utc"]: r for r in self._read_rows("account_samples", start, end)}
