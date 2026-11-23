@@ -368,6 +368,7 @@ export interface ComponentRelease {
   deployment_id: string | null
   record_id: string | null
   steps: ReleaseStep[]
+  pr_number: number | null
   retained_releases: number | null
 }
 
@@ -711,6 +712,12 @@ export interface LineageNode {
   status: "red" | "yellow" | "green" | "gray" | null
 }
 
+export interface LinkEvent {
+  at: string
+  state: "ok" | "warning" | "failed" | "running" | "fixed" | "paused" | "unknown" | "not_due"
+  detail: string
+}
+
 export interface LinkInfo {
   id: string
   label: string
@@ -718,6 +725,12 @@ export interface LinkInfo {
   last_ok_at: string | null
   latency_ms: MetricPoint[]
   last_error: string | null
+  series_label: string | null
+  direction: string | null
+  note: string | null
+  method: string | null
+  last_check_at: string | null
+  events: LinkEvent[]
 }
 
 export interface LiveMarket {
@@ -1043,6 +1056,9 @@ export interface ProcessInfo {
   identity: string | null
   resource_limit: string | null
   last_log: string | null
+  memory_bytes: number | null
+  started_at: string | null
+  source: string | null
 }
 
 export interface QmtLink {
@@ -1132,6 +1148,8 @@ export interface ReleaseEvent {
   state: "ok" | "warning" | "failed" | "running" | "fixed" | "paused" | "unknown" | "not_due"
   current: boolean
   detail: string | null
+  run_id: string | null
+  steps: ReleaseStep[]
 }
 
 export interface ReleaseStep {
@@ -1154,6 +1172,9 @@ export interface ReleasesView {
   components: ComponentRelease[]
   events: ReleaseEvent[]
   missing: Record<string, string>
+  main_sha_at: string | null
+  whitelist_consistent: boolean | null
+  pending_prune: number | null
 }
 
 export interface ResearchBoard {

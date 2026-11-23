@@ -1,37 +1,294 @@
-import { Result, Table } from 'antd'
-import { fetchNodes } from '../../api/operations'
-import { Hero } from '../../page/Hero'
+import { Descriptions, Drawer, Result, Table, Timeline } from 'antd'
+import { useMemo, useState, type ReactNode } from 'react'
+import { fetchNodes, type LinkInfo, type NodeInfo, type NodesView, type ProcessInfo } from '../../api/operations'
+import type { DiskInfo, MetricPoint } from '../../api/contracts.gen'
+import { DrawerNav } from '../../page/DrawerNav'
+import { EChart, type EChartsOption } from '../../page/EChart'
+import { pct } from '../../page/format'
+import { Hero, type Kpi } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
-import { dateTime } from '../../shell/time'
-import { Missing } from '../../ui/Missing'
-import { bytes, stateTag } from './common'
+import { axisHm, dateTime, marketParts } from '../../shell/time'
+import { usePalette } from '../../theme/context'
+import type { Palette } from '../../theme/palette'
+import type { Status } from '../../theme/status'
+import { Missing, MissingBlock } from '../../ui/Missing'
+import { Num } from '../../ui/Num'
+import { Spark } from '../../ui/Spark'
+import { bytes, elapsed, memBytes, stateLabel, stateTag, type OpsState } from './common'
+
+/** 节点资源采样约每分钟一点；相邻两点间隔超过 3 分钟视为缺口，断开不连线（§9）。 */
+const NODE_GAP_MS = 3 * 60_000
+const pad = (n: number) => String(n).padStart(2, '0')
+const md = (iso: string) => dateTime(iso).slice(5, 19)
+
+/** 按时间断开：间隔超过 gap 的两点之间插入 null，图表在此断开；值原样保留，不插值。 */
+function withGaps(points: MetricPoint[], gapMs: number, scale = 1): [number, number | null][] {
+  const out: [number, number | null][] = []
+  let last: number | null = null
+  for (const pt of points) {
+    const t = Date.parse(pt.at)
+    if (!Number.isFinite(t)) continue
+    if (last !== null && t - last > gapMs) out.push([last + 1, null])
+    out.push([t, pt.value == null ? null : pt.value * scale])
+    last = t
+  }
+  return out
+}
+
+/** 链路序列的采样间隔不固定：取中位间隔的 3 倍为缺口阈值（至少 3 分钟）。 */
+function linkGap(points: MetricPoint[]) {
+  const ts = points.map((x) => Date.parse(x.at)).filter(Number.isFinite)
+  const diffs = ts.slice(1).map((t, i) => t - ts[i]).sort((a, b) => a - b)
+  const median = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 0
+  return Math.max(NODE_GAP_MS, median * 3)
+}
+
+/** 交易时段灰底：按市场时区钟点 09:15–11:30、13:00–15:00，跳过周六周日；节假日没有日历，不推断。 */
+function sessionAreas(from: number, to: number) {
+  const areas: [{ xAxis: number }, { xAxis: number }][] = []
+  const seen = new Set<string>()
+  for (let t = from; t <= to + 86_400_000; t += 3_600_000) {
+    const p = marketParts(new Date(t))
+    const day = `${p.year}-${pad(p.month)}-${pad(p.day)}`
+    if (seen.has(day)) continue
+    seen.add(day)
+    if (p.weekday === 0 || p.weekday === 6) continue
+    for (const [a, b] of [['09:15', '11:30'], ['13:00', '15:00']]) {
+      const s = Math.max(from, Date.parse(`${day}T${a}:00+08:00`)); const e = Math.min(to, Date.parse(`${day}T${b}:00+08:00`))
+      if (s < e) areas.push([{ xAxis: s }, { xAxis: e }])
+    }
+  }
+  return areas
+}
+
+function smallChart(p: Palette, title: string, points: MetricPoint[], warnAt: number, color: string, capturedAt: string): EChartsOption {
+  const data = withGaps(points, NODE_GAP_MS, 100)
+  const from = data.length ? data[0][0] : Date.parse(capturedAt)
+  // 不画未来：横轴止于最后一个采样与快照时刻中较晚者
+  const to = Math.max(data.length ? data[data.length - 1][0] : from, Date.parse(capturedAt))
+  return {
+    animation: false,
+    title: { text: title, left: 0, top: 0, textStyle: { color: p.muted, fontSize: 11, fontWeight: 'normal' } },
+    grid: { left: 34, right: 8, top: 22, bottom: 20 },
+    tooltip: { trigger: 'axis', valueFormatter: (v) => typeof v === 'number' ? `${v.toFixed(1)}%` : '缺失' },
+    xAxis: { type: 'time', min: from, max: to, axisLabel: { formatter: axisHm, hideOverlap: true }, splitLine: { show: false } },
+    yAxis: { type: 'value', min: 0, max: 100, splitNumber: 2 },
+    series: [{
+      type: 'line', data, showSymbol: false, connectNulls: false, lineStyle: { color, width: 1.4 }, itemStyle: { color }, areaStyle: { color, opacity: 0.12 },
+      markLine: { silent: true, symbol: 'none', label: { show: false }, lineStyle: { color: p.warn, type: 'dashed' }, data: [{ yAxis: warnAt }] },
+      markArea: { silent: true, itemStyle: { color: p.idle, opacity: 0.18 }, label: { show: false }, data: sessionAreas(from, to) },
+    }],
+  }
+}
+
+function DiskBar({ d, p }: { d: DiskInfo; p: Palette }) {
+  const used = d.used_bytes ?? (d.total_bytes != null && d.free_bytes != null ? d.total_bytes - d.free_bytes : null)
+  const tone = d.state === 'failed' ? p.bad : d.state === 'warning' ? p.warn : p.info
+  return <div data-testid="disk-bar" style={{ marginBottom: 12 }}>
+    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12 }}>
+      <span>{d.label} <span style={{ color: p.muted }}>{d.mount}</span></span>
+      <span>{d.free_bytes == null ? <Missing why="快照没有可用空间" /> : <Num color={d.state === 'ok' ? p.text : tone}>余 {bytes(d.free_bytes)}</Num>}
+        <span style={{ color: p.muted }}> / {d.total_bytes == null ? '总量未知' : bytes(d.total_bytes)}</span></span>
+    </div>
+    {d.total_bytes != null && used != null ? <div style={{ position: 'relative', height: 8, background: p.idle, borderRadius: 2, marginTop: 4 }}
+      title={`${d.used_bytes != null ? `已用 ${bytes(used)}（df 口径）` : `总量 − 可用 ${bytes(used)}（纯派生，不是 df 已用口径）`} / 总量 ${bytes(d.total_bytes)}${d.fail_below_bytes != null ? ` · 失败线：余量低于 ${bytes(d.fail_below_bytes)}` : ''}`}>
+      <div style={{ width: `${Math.min(100, used / d.total_bytes * 100)}%`, height: '100%', background: tone, borderRadius: 2 }} />
+      {d.fail_below_bytes != null && <div data-testid="fail-line" style={{ position: 'absolute', left: `${Math.max(0, (d.total_bytes - d.fail_below_bytes) / d.total_bytes * 100)}%`, top: -3, bottom: -3, width: 2, background: p.bad }} />}
+    </div> : <div style={{ marginTop: 4 }}><Missing why="快照没有总量或已用量" /></div>}
+    <div style={{ fontSize: 11, color: p.muted, marginTop: 2 }}>失败线 {d.fail_below_bytes == null ? <Missing why="快照没有失败线" /> : bytes(d.fail_below_bytes)}</div>
+  </div>
+}
+
+function NodePanel({ n, data, p }: { n: NodeInfo; data: NodesView; p: Palette }) {
+  const why = data.missing[`${n.id}_metrics`] ?? data.missing[`${n.platform}_metrics`] ?? '快照没有该节点的资源序列'
+  const hasSeries = n.cpu.length + n.memory.length + n.io.length > 0
+  const chart = (title: string, pts: MetricPoint[], warnAt: number, color: string) => <div style={{ flex: '1 1 200px', minWidth: 0 }}>{pts.length
+    ? <EChart height={130} option={smallChart(p, title, pts, warnAt, color, data.captured_at)} />
+    : <MissingBlock height={130} why={`${title}：${why}`} />}</div>
+  const disks = n.disks.length
+    ? <div><div style={{ color: p.muted, fontSize: 11, marginBottom: 6 }}>磁盘余量（红线＝失败线）</div>{n.disks.map((d) => <DiskBar key={d.id} d={d} p={p} />)}</div>
+    : null
+  return <Panel title={`${n.label} 的资源够用吗？`} extra={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>{stateTag(n.state)}<span style={{ color: p.muted, fontSize: 12 }}>{n.platform}</span></span>}
+    info="USE 方法：使用率（曲线，采样为 0–1 比例 ×100）、饱和度（虚线＝提醒线 CPU 85% / 内存 85% / 磁盘 IO 70%）。灰底＝交易时段（按钟点，不含节假日判断）；相邻采样超过 3 分钟断开，不插值。">
+    {!hasSeries && !disks ? <MissingBlock height={130} why={why} />
+      : <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+        {hasSeries ? <>{chart('CPU %', n.cpu, 85, p.line)}{chart('内存 %', n.memory, 85, p.line2)}{chart('磁盘 IO 忙 %', n.io, 70, p.info)}</>
+          : <div style={{ flex: '3 1 420px', minWidth: 0 }}><MissingBlock height={130} why={why} /></div>}
+        <div style={{ flex: '1.1 1 220px', minWidth: 0 }}>{disks ?? <MissingBlock height={130} why={`磁盘：${data.missing.disks ?? why}`} />}</div>
+      </div>}
+  </Panel>
+}
+
+type Issue = { level: 'failed' | 'warning'; text: string }
+
+function collectIssues(d: NodesView): Issue[] {
+  const out: Issue[] = []
+  const push = (s: OpsState, text: string) => {
+    if (s === 'failed') out.push({ level: 'failed', text })
+    else if (s === 'warning' || s === 'unknown') out.push({ level: 'warning', text: s === 'unknown' ? `${text}（未知）` : text })
+  }
+  for (const n of d.nodes) {
+    const diskIssues = n.disks.filter((x) => x.state !== 'ok')
+    diskIssues.forEach((x) => push(x.state, `${n.label} ${x.label}`))
+    // 节点状态通常由磁盘等子项汇总而来；子项已列出时不重复计数
+    if (!diskIssues.length) push(n.state, n.label)
+  }
+  d.links.forEach((x) => push(x.state, x.label))
+  d.processes.forEach((x) => push(x.state, x.label))
+  d.security.forEach((x) => push(x.state, `安全核验 ${x.label}`))
+  return out
+}
+
+function lastValue(points: MetricPoint[]) {
+  for (let i = points.length - 1; i >= 0; i--) if (points[i].value != null) return points[i]
+  return null
+}
+
+type Sel = { kind: 'link'; id: string } | { kind: 'proc'; id: string }
 
 export function NodesPage() {
+  const p = usePalette()
   const { data, error } = useFetch(fetchNodes, [])
+  const [sel, setSel] = useState<Sel | null>(null)
+  const issues = useMemo(() => data?.enabled ? collectIssues(data) : [], [data])
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="节点与链路快照未配置" subTitle="Web 不回退现场探测。" />
-  const bad = [...data.nodes, ...data.links, ...data.processes, ...data.security].filter((x) => x.state === 'failed').length
+
+  const failed = issues.filter((x) => x.level === 'failed'); const warned = issues.filter((x) => x.level === 'warning')
+  const online = data.nodes.filter((n) => ['ok', 'warning', 'fixed', 'running'].includes(n.state)).length
+  const s: Status = data.stale || failed.length ? 'bad' : warned.length ? 'warn' : 'ok'
+  const summary = [`${online} 个节点在线`, failed.length ? `${failed.length} 项失败` : null, warned.length ? `${warned.length} 项警告` : null,
+    !failed.length && !warned.length ? '无警告' : null].filter(Boolean).join(' · ')
+  const detail = [failed.length ? `失败：${failed.map((x) => x.text).join('、')}` : null, warned.length ? `警告：${warned.map((x) => x.text).join('、')}` : null].filter(Boolean).join(' · ')
+  const title = data.stale ? `快照已过期（采集于 ${dateTime(data.captured_at)}）` : summary
+  const subtitle = [data.stale ? summary : null, detail || null, `快照 ${dateTime(data.captured_at)}`].filter(Boolean).join(' · ')
+
+  const linux = data.nodes.find((n) => n.platform === 'linux')
+  const windows = data.nodes.find((n) => n.platform === 'windows')
+  const linuxWhy = data.missing.linux_metrics ?? '快照没有 Linux 节点'
+  const winWhy = data.missing.windows_metrics ?? '快照没有 Windows 节点磁盘'
+  const diskKpi = (k: string, disk: DiskInfo | undefined, why: string): Kpi => disk && disk.free_bytes != null
+    ? { k, v: bytes(disk.free_bytes), sub: `失败线 ${disk.fail_below_bytes == null ? '未知' : bytes(disk.fail_below_bytes)}`,
+      color: disk.state === 'failed' ? p.bad : disk.state === 'warning' ? p.warn : undefined }
+    : { k, v: <Missing why={why} /> }
+  const mem = linux ? lastValue(linux.memory) : null
+  const kpis: Kpi[] = [
+    diskKpi('Linux 系统盘余量', linux?.disks.find((x) => x.id === 'system'), linuxWhy),
+    diskKpi('Linux 数据盘余量', linux?.disks.find((x) => x.id === 'data'), linuxWhy),
+    diskKpi('Windows C: 余量', windows?.disks.find((x) => /^c:?$/i.test(x.id) || /^C:/i.test(x.mount)), winWhy),
+    mem ? { k: 'Linux 内存', v: pct(mem.value, 0)!, sub: `采样 ${dateTime(mem.at).slice(11, 16)}`, color: mem.value! >= 0.85 ? p.warn : undefined }
+      : { k: 'Linux 内存', v: <Missing why={linuxWhy} /> },
+  ]
+
+  const nodeLabel = new Map(data.nodes.map((n) => [n.id, n.label]))
+  const sharedLabel = [...new Set(data.links.map((x) => x.series_label).filter(Boolean))]
+  const valueHead = sharedLabel.length === 1 ? sharedLabel[0]! : '最近值'
+  const link = sel?.kind === 'link' ? data.links.find((x) => x.id === sel.id) : undefined
+  const proc = sel?.kind === 'proc' ? data.processes.find((x) => x.id === sel.id) : undefined
+
+  const linkTable = data.links.length ? <Table size="small" pagination={false} rowKey="id" dataSource={data.links} className="qs-click" scroll={{ x: 'max-content' }}
+    onRow={(r) => ({ onClick: () => setSel({ kind: 'link', id: r.id }) })} rowClassName={(r) => (link?.id === r.id ? 'qs-row-sel' : '')} columns={[
+      { title: '链路', dataIndex: 'label', render: (v, r) => <div><span style={{ color: p.head }}>{v}</span>
+        {(r.direction || r.note) && <div style={{ color: p.muted, fontSize: 11 }}>{[r.direction, r.note].filter(Boolean).join(' · ')}</div>}</div> },
+      { title: '状态', dataIndex: 'state', width: 90, render: stateTag },
+      { title: valueHead, key: 'value', align: 'right', width: 100, render: (_, r) => { const v = lastValue(r.latency_ms)
+        return v ? <Num>{Math.round(v.value!)} ms</Num> : <Missing why={r.series_label ? '序列没有有效值' : '快照没有该链路的时序（旧快照或未采集）'} /> } },
+      { title: '近 24h', key: 'spark', width: 130, render: (_, r) => { const pts = withGaps(r.latency_ms, linkGap(r.latency_ms)).map((x) => x[1])
+        return pts.filter((x) => x != null).length >= 2 ? <Spark data={pts} color={r.state === 'ok' ? p.line : r.state === 'failed' ? p.bad : p.warn} label={`${r.label} 近 24 小时`} /> : <Missing why="少于两个有效采样" /> } },
+      { title: '最近检查', key: 'check', width: 110, render: (_, r) => { const at = r.last_check_at ?? r.last_ok_at
+        return at ? <span title={r.last_check_at ? '最近检查' : '最近正常（快照未给出最近检查时刻）'}><Num size={12} color={p.muted}>{md(at)}</Num></span> : <Missing why="快照没有检查时刻" /> } },
+    ]} /> : <MissingBlock height={120} why={data.missing.links ?? '快照没有链路记录'} />
+
+  const procTable = data.processes.length ? <Table size="small" pagination={false} rowKey="id" dataSource={data.processes} className="qs-click" scroll={{ x: 'max-content' }}
+    onRow={(r) => ({ onClick: () => setSel({ kind: 'proc', id: r.id }) })} rowClassName={(r) => (proc?.id === r.id ? 'qs-row-sel' : '')} columns={[
+      { title: '进程', dataIndex: 'label', render: (v, r) => <span title={r.id} style={{ color: p.head }}>{v}</span> },
+      { title: '节点', dataIndex: 'node_id', width: 80, render: (v: string) => nodeLabel.get(v)?.replace(/\s*(主|交易)?节点$/, '') ?? v },
+      { title: '状态', dataIndex: 'state', width: 86, render: stateTag },
+      { title: '重启', dataIndex: 'restart_count', align: 'right', width: 56, render: (v: number | null) => v == null ? <Missing why="快照没有重启计数" /> : <Num color={v ? p.warn : p.muted}>{v}</Num> },
+      { title: '内存', dataIndex: 'memory_bytes', align: 'right', width: 80, render: (v: number | null | undefined) => v == null ? <Missing why="快照没有当前内存" /> : <Num>{memBytes(v)}</Num> },
+      { title: '运行', key: 'up', width: 70, render: (_, r) => uptime(r, data.captured_at) },
+    ]} /> : <MissingBlock height={120} why={data.missing.processes ?? '快照没有常驻进程记录'} />
+
+  const security = data.security.length ? <Table size="small" pagination={false} rowKey="id" dataSource={data.security} scroll={{ x: 'max-content' }} columns={[
+    { title: '检查', dataIndex: 'label' }, { title: '状态', dataIndex: 'state', render: stateTag },
+    { title: '不一致项', dataIndex: 'mismatches', render: (v: string[]) => v.length ? v.join('、') : '—' },
+    { title: '失败登录 24h', dataIndex: 'failed_logins_24h', align: 'right', render: (v) => v ?? <Missing why="未采集" /> },
+    { title: '拒绝未认证连接 24h', dataIndex: 'rejected_unauthenticated_24h', align: 'right', render: (v) => v ?? <Missing why="未采集" /> },
+  ]} /> : <MissingBlock height={90} why={data.missing.security ?? '快照没有安全核验结果'} />
+
+  const navRows: Sel[] = sel?.kind === 'link' ? data.links.map((x) => ({ kind: 'link', id: x.id })) : data.processes.map((x) => ({ kind: 'proc', id: x.id }))
   return <>
-    <Hero s={data.stale || bad ? 'bad' : 'ok'} title={data.stale ? '运维快照已过期' : bad ? `${bad} 项失败` : '节点与链路正常'}
-      subtitle={`快照 ${dateTime(data.captured_at)}；页面只读，不提供重启或停用。`} kpis={[{ k: '节点', v: data.nodes.length }, { k: '链路', v: data.links.length }, { k: '进程', v: data.processes.length }]} />
-    <Panel title="节点资源与磁盘余量怎样？" info="系统盘和数据盘分别显示；失败线来自采集快照，不相互替代。">
-      {data.nodes.map((n) => <section key={n.id} style={{ marginBottom: 14 }}><h4>{n.label} {stateTag(n.state)}</h4><Table size="small" pagination={false} rowKey="id" dataSource={n.disks} columns={[
-        { title: '磁盘', dataIndex: 'label' }, { title: '挂载点', dataIndex: 'mount' }, { title: '状态', dataIndex: 'state', render: stateTag },
-        { title: '可用', dataIndex: 'free_bytes', render: bytes }, { title: '总量', dataIndex: 'total_bytes', render: bytes }, { title: '失败线', dataIndex: 'fail_below_bytes', render: bytes },
-      ]} /></section>)}
-      {!data.nodes.length && <Missing why={data.missing.nodes ?? '没有节点快照'} />}
-    </Panel>
-    <Panel title="链路最近是否可用？"><Table size="small" pagination={false} rowKey="id" dataSource={data.links} columns={[
-      { title: '链路', dataIndex: 'label' }, { title: '状态', dataIndex: 'state', render: stateTag }, { title: '最后正常', dataIndex: 'last_ok_at', render: dateTime }, { title: '最近异常', dataIndex: 'last_error', render: (v) => v ?? '—' },
-    ]} /></Panel>
-    <Panel title="常驻进程与 QMT 现在怎样？"><Table size="small" pagination={false} rowKey="id" dataSource={data.processes} scroll={{ x: 'max-content' }} columns={[
-      { title: '进程', dataIndex: 'label' }, { title: '节点', dataIndex: 'node_id' }, { title: '状态', dataIndex: 'state', render: stateTag }, { title: 'PID', dataIndex: 'pid', render: (v) => v ?? '—' },
-      { title: '重启次数', dataIndex: 'restart_count', render: (v) => v ?? '—' }, { title: '身份', dataIndex: 'identity', render: (v) => v ?? '—' }, { title: '资源上限', dataIndex: 'resource_limit', render: (v) => v ?? '—' }, { title: '脱敏日志', dataIndex: 'last_log', render: (v) => v ?? '—' },
-    ]} /></Panel>
-    <Panel title="安全核验结论是什么？" info="只展示结论、项名和计数，不展示 key、指纹、地址或配置原文。"><Table size="small" pagination={false} rowKey="id" dataSource={data.security} columns={[
-      { title: '检查', dataIndex: 'label' }, { title: '状态', dataIndex: 'state', render: stateTag }, { title: '不一致项', dataIndex: 'mismatches', render: (v: string[]) => v.length ? v.join('、') : '—' },
-      { title: '失败登录 24h', dataIndex: 'failed_logins_24h', render: (v) => v ?? <Missing why="未采集" /> }, { title: '拒绝未认证连接 24h', dataIndex: 'rejected_unauthenticated_24h', render: (v) => v ?? <Missing why="未采集" /> },
-    ]} /></Panel>
+    <Hero s={s} title={title} subtitle={subtitle} kpis={kpis} />
+    {data.nodes.map((n) => <NodePanel key={n.id} n={n} data={data} p={p} />)}
+    {!data.nodes.length && <Panel title="节点的资源够用吗？"><MissingBlock height={130} why={data.missing.nodes ?? '快照没有节点记录'} /></Panel>}
+    <div className="qs-grid-32">
+      <Panel flush title="节点之间的链路通吗？" info="状态、序列与检查时刻取自运维快照；最近值为序列最后一个有效点（毫秒），口径见列头 / 抽屉标题。点行看近 24 小时序列与最近异常。">{linkTable}</Panel>
+      <Panel flush title="常驻进程" info="运行时长＝快照采集时刻 − 本次启动时刻（纯派生）。页面只读：重启、停用不在网页提供。">{procTable}</Panel>
+    </div>
+    <Panel title="安全核验结论是什么？" info="只展示结论、项名和计数，不展示 key、指纹、地址或配置原文。">{security}</Panel>
+    {sel && (link || proc) && <Drawer open onClose={() => setSel(null)} width={560} title={link?.label ?? proc?.label}
+      extra={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+        <DrawerNav<Sel> rows={navRows} current={sel} identify={(x) => `${x.kind}:${x.id}`} onPick={(x) => setSel(x)} copyText={sel.id} />{stateTag((link ?? proc)!.state)}</span>}>
+      {link && <LinkDetail l={link} p={p} />}
+      {proc && <ProcDetail r={proc} p={p} node={nodeLabel.get(proc.node_id) ?? proc.node_id} capturedAt={data.captured_at} />}
+    </Drawer>}
+  </>
+}
+
+function uptime(r: ProcessInfo, capturedAt: string): ReactNode {
+  if (!r.started_at) return <Missing why={r.state === 'paused' ? '进程未运行' : '快照没有本次启动时刻'} />
+  return elapsed(r.started_at, capturedAt) ?? <Missing why="启动时刻晚于快照时刻，无法计算" />
+}
+
+const orMissing = (v: ReactNode | null | undefined, why: string) => v == null || v === '' ? <Missing why={why} /> : v
+
+function LinkDetail({ l, p }: { l: LinkInfo; p: Palette }) {
+  const series = withGaps(l.latency_ms, linkGap(l.latency_ms))
+  const label = l.series_label ?? '近 24 小时序列'
+  const option: EChartsOption = {
+    animation: false, grid: { left: 44, right: 10, top: 10, bottom: 22 },
+    tooltip: { trigger: 'axis', valueFormatter: (v) => typeof v === 'number' ? `${Math.round(v)} ms` : '缺失' },
+    xAxis: { type: 'time', axisLabel: { formatter: axisHm, hideOverlap: true }, splitLine: { show: false } },
+    yAxis: { type: 'value', axisLabel: { formatter: (v: number) => `${v}` } },
+    series: [{ type: 'line', data: series, showSymbol: false, connectNulls: false, lineStyle: { width: 1.4 }, areaStyle: { opacity: 0.1 } }],
+  }
+  const events = l.events as LinkInfo['events'] | undefined
+  return <>
+    <Descriptions size="small" column={1} bordered items={[
+      { key: 'dir', label: '方向', children: orMissing(l.direction, '快照没有方向说明') },
+      { key: 'method', label: '检查方式', children: orMissing(l.method, '快照没有检查方式说明') },
+      { key: 'check', label: '最近检查', children: l.last_check_at ? <Num>{dateTime(l.last_check_at)}</Num> : <Missing why="快照没有最近检查时刻" /> },
+      { key: 'ok', label: '最近正常', children: l.last_ok_at ? <Num>{dateTime(l.last_ok_at)}</Num> : <Missing why="快照没有最近正常时刻" /> },
+      { key: 'note', label: '说明', children: l.note || '—' },
+      ...(l.last_error ? [{ key: 'err', label: '最近错误', children: l.last_error }] : []),
+    ]} />
+    <div style={{ color: p.head, fontWeight: 600, margin: '14px 0 4px' }}>近 24 小时 · {label}（ms）</div>
+    {series.filter((x) => x[1] != null).length ? <EChart height={160} option={option} />
+      : <MissingBlock height={120} why={l.series_label ? '序列没有有效值' : '快照没有该链路的时序（旧快照或未采集）'} />}
+    <div style={{ color: p.head, fontWeight: 600, margin: '14px 0 4px' }}>最近异常</div>
+    {events == null ? <Missing why="快照没有异常事件记录（旧快照）" />
+      : events.length ? <Timeline items={events.map((e) => ({ color: e.state === 'failed' ? p.bad : e.state === 'ok' || e.state === 'fixed' ? p.ok : p.warn,
+        content: <span><Num size={12}>{md(e.at)}</Num> {stateLabel(e.state)} · {e.detail}</span> }))} />
+        : <div style={{ color: p.muted }}>近 24 小时没有异常</div>}
+  </>
+}
+
+function ProcDetail({ r, p, node, capturedAt }: { r: ProcessInfo; p: Palette; node: string; capturedAt: string }) {
+  return <>
+    <Descriptions size="small" column={2} bordered items={[
+      { key: 'node', label: '节点', children: node },
+      { key: 'pid', label: 'PID', children: r.pid == null ? <Missing why={r.state === 'paused' ? '进程未运行' : '快照没有 PID'} /> : <Num>{r.pid}</Num> },
+      { key: 'up', label: '已运行', children: uptime(r, capturedAt) },
+      { key: 'rs', label: '重启次数', children: r.restart_count == null ? <Missing why="快照没有重启计数" /> : <Num color={r.restart_count ? p.warn : undefined}>{r.restart_count}</Num> },
+      { key: 'mem', label: '内存', children: r.memory_bytes == null ? <Missing why="快照没有当前内存" /> : <Num>{memBytes(r.memory_bytes)}</Num> },
+      { key: 'lim', label: '资源上限', children: orMissing(r.resource_limit, '快照没有资源上限') },
+      { key: 'id', label: '运行身份', children: r.identity ? <Num size={12}>{r.identity}</Num> : <Missing why="快照没有运行身份" />, span: 2 },
+      { key: 'src', label: '来源', children: orMissing(r.source, '快照没有采集来源说明'), span: 2 },
+    ]} />
+    <div style={{ color: p.head, fontWeight: 600, margin: '14px 0 4px' }}>最近日志（已脱敏）</div>
+    {r.last_log ? <pre style={{ background: p.panel2, border: `1px solid ${p.border}`, borderRadius: 4, padding: 10, fontSize: 11, color: p.text, whiteSpace: 'pre-wrap', margin: 0 }}>{r.last_log}</pre>
+      : <Missing why="快照没有最近日志" />}
+    <div style={{ color: p.muted, fontSize: 12, marginTop: 8 }}>页面只读：重启、停用不在网页提供。</div>
   </>
 }
