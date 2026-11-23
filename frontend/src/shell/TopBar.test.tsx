@@ -39,6 +39,15 @@ test('TopBar shows 缺失 for qmt and alerts when null', () => {
   expect(within(screen.getByTestId('stat-alerts')).getByText('缺失')).toBeInTheDocument()
 })
 
+test('TopBar shows QMT state from the ops snapshot', () => {
+  bar(shellStatus('clear', { qmt: { state: 'failed', label: '离线', captured_at: '2026-11-23T09:30:00+08:00',
+    links: [{ id: 'agent', label: '执行网关心跳', state: 'ok', last_ok_at: null }, { id: 'executor', label: 'QMT 执行器心跳', state: 'failed', last_ok_at: null }] },
+    missing: { alerts_open: '告警汇总待计划 04 接入' } }))
+  const qmt = screen.getByTestId('stat-qmt')
+  expect(within(qmt).getByText('离线')).toBeInTheDocument()
+  expect(within(qmt).queryByText('缺失')).toBeNull()
+})
+
 test('TopBar exposes the global history date picker', () => {
   bar(shellStatus('clear'))
   expect(screen.getByLabelText('全局回看日期')).toBeInTheDocument()

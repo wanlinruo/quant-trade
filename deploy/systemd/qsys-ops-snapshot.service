@@ -11,7 +11,8 @@ WorkingDirectory=/
 ExecStart=/opt/qsys/components/ops-snapshot/current/venv/bin/qsys-ops-snapshot \
           --output /home/ubuntu/qsys/var/ops-snapshots \
           --health-state /home/ubuntu/qsys/var/health-observer/service-health.sqlite3 \
-          --whitelist /etc/qsys/component-releases.json
+          --whitelist /etc/qsys/component-releases.json \
+          --release-summary /data/qsys/var-deployments/release-summary.json
 TimeoutStartSec=50
 MemoryMax=256M
 CPUQuota=20%

@@ -41,6 +41,43 @@ class MarketCoverage(Contract):
     by_market: list[ExchangeCoverage]
 
 
+class ReturnBin(Contract):
+    kind: Literal["limit_down", "range", "flat", "limit_up"]
+    label: str
+    lower: float | None
+    upper: float | None
+    lower_inclusive: bool
+    upper_inclusive: bool
+    count: int
+
+
+class ReturnDistribution(Contract):
+    """行情网关同一次聚合的分档计数（#675）；各档合计 = sample_count = valid_stock_count。"""
+
+    sample_count: int
+    bins: list[ReturnBin]
+
+
+class IndexPoint(Contract):
+    at: Timestamp
+    price: float
+    change_pct: float
+
+
+class IndexIntraday(Contract):
+    """观察器按市场概览快照采样留存的指数分时（#675）：约每 60 秒一点，缺采样即缺口，不插值。
+
+    prev_close 由最新一点的 price / (1 + change_pct) 纯派生（change_pct 本身由直取昨收算出）。
+    """
+
+    symbol: str
+    name: str
+    session: date
+    interval_seconds: int
+    prev_close: float | None
+    points: list[IndexPoint]
+
+
 class MarketSnapshot(Contract):
     session: date
     published_at: Timestamp
@@ -61,6 +98,8 @@ class MarketSnapshot(Contract):
     limit_up_unknown_count: int | None
     limit_down_unknown_count: int | None
     coverage: MarketCoverage | None
+    # 旧网关没有分布时为 null（#675）
+    return_distribution: ReturnDistribution | None = None
 
 
 class LiveMarket(Contract):
@@ -127,6 +166,7 @@ class MarketOverview(Contract):
     schedule: MarketSchedule | None
     limit_check: LimitCheck | None
     regime: list[RegimeDay] | None
+    index_intraday: IndexIntraday | None = None
     missing: dict[str, str]
     errors: dict[str, Literal["读取失败"]]
 

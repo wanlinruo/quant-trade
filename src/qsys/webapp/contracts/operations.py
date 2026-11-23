@@ -172,6 +172,8 @@ class ComponentRelease(Contract):
     deployment_id: str | None
     record_id: str | None
     steps: list[ReleaseStep]
+    # 白名单 release_root 下保留的 release 目录数（#697）；旧快照没有时为 null
+    retained_releases: int | None = None
 
 
 class ReleaseEvent(Contract):

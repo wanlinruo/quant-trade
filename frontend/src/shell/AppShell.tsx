@@ -99,11 +99,11 @@ export function AppShell() {
     children: g.pages.map((x) => {
       const count = x.key === 'alerts' ? status.data?.alerts_open : null
       const bad = status.data?.kill.state === 'stopped' && (x.key === 'live' || x.key === 'recon')
-      const unknown = x.key === 'nodes' && !!status.data?.missing.qmt
+      const unknown = x.key === 'nodes' && (!!status.data?.missing.qmt || (!!status.data?.qmt && status.data.qmt.state !== 'ok'))
       const mark = count != null && count > 0
         ? <Badge count={count} size="small" overflowCount={99}><span>{x.label}</span></Badge>
         : bad || unknown
-          ? <Tooltip title={bad ? '停机闸已触发' : status.data?.missing.qmt}><span>{x.label} <Badge status={bad ? 'error' : 'warning'} /></span></Tooltip>
+          ? <Tooltip title={bad ? '停机闸已触发' : status.data?.missing.qmt ?? `QMT ${status.data?.qmt?.label ?? ''}`}><span>{x.label} <Badge status={bad ? 'error' : 'warning'} /></span></Tooltip>
           : x.label
       return { key: x.key, icon: NAV_ICON[x.key], label: mark }
     }),

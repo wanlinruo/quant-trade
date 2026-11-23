@@ -368,6 +368,7 @@ export interface ComponentRelease {
   deployment_id: string | null
   record_id: string | null
   steps: ReleaseStep[]
+  retained_releases: number | null
 }
 
 export interface ConceptCurve {
@@ -580,6 +581,21 @@ export interface HealthReasonInfo {
   check_id: string | null
 }
 
+export interface IndexIntraday {
+  symbol: string
+  name: string
+  session: string
+  interval_seconds: number
+  prev_close: number | null
+  points: IndexPoint[]
+}
+
+export interface IndexPoint {
+  at: string
+  price: number
+  change_pct: number
+}
+
 export interface IndexQuote {
   symbol: string
   name: string
@@ -756,6 +772,7 @@ export interface MarketOverview {
   schedule: MarketSchedule | null
   limit_check: LimitCheck | null
   regime: RegimeDay[] | null
+  index_intraday: IndexIntraday | null
   missing: Record<string, string>
   errors: Record<string, "读取失败">
 }
@@ -787,6 +804,7 @@ export interface MarketSnapshot {
   limit_up_unknown_count: number | null
   limit_down_unknown_count: number | null
   coverage: MarketCoverage | null
+  return_distribution: ReturnDistribution | null
 }
 
 export interface MetricCheckRow {
@@ -1027,6 +1045,20 @@ export interface ProcessInfo {
   last_log: string | null
 }
 
+export interface QmtLink {
+  id: string
+  label: string
+  state: "ok" | "warning" | "failed" | "unknown"
+  last_ok_at: string | null
+}
+
+export interface QmtStatus {
+  state: "ok" | "warning" | "failed" | "unknown"
+  label: string
+  captured_at: string
+  links: QmtLink[]
+}
+
 export interface QualityRun {
   run_id: string
   checked_at: string | null
@@ -1221,6 +1253,21 @@ export interface Resubmitted {
   schema_version: 1
   id: string
   resubmitted_from: string
+}
+
+export interface ReturnBin {
+  kind: "limit_down" | "range" | "flat" | "limit_up"
+  label: string
+  lower: number | null
+  upper: number | null
+  lower_inclusive: boolean
+  upper_inclusive: boolean
+  count: number
+}
+
+export interface ReturnDistribution {
+  sample_count: number
+  bins: ReturnBin[]
 }
 
 export interface ReturnPoint {
@@ -1469,7 +1516,7 @@ export interface ShellStatus {
   kill: KillStatus
   live: LivePosture
   agent_heartbeat_at: string | null
-  qmt: null
+  qmt: QmtStatus | null
   alerts_open: number | null
   missing: Record<string, string>
 }
@@ -1653,6 +1700,7 @@ export interface TodayView {
   events: TodayEvent[]
   links: TodayLink[]
   sentiment: TodaySentimentPoint[]
+  index_intraday: IndexIntraday | null
   missing: Record<string, string>
 }
 

@@ -678,7 +678,7 @@
         "ExecStart=",
         "ReadWritePaths=",
         "ReadWritePaths=/home/ubuntu/qsys/var/ops-snapshots",
-        "ExecStart=/opt/qsys/components/ops-snapshot/current/venv/bin/qsys-ops-snapshot --output /home/ubuntu/qsys/var/ops-snapshots --health-state /home/ubuntu/qsys/var/health-observer/service-health.sqlite3 --whitelist /etc/qsys/component-releases.json",
+        "ExecStart=/opt/qsys/components/ops-snapshot/current/venv/bin/qsys-ops-snapshot --output /home/ubuntu/qsys/var/ops-snapshots --health-state /home/ubuntu/qsys/var/health-observer/service-health.sqlite3 --whitelist /etc/qsys/component-releases.json --release-summary /data/qsys/var-deployments/release-summary.json",
         "MemoryMax=256M",
         "CPUQuota=20%",
         "Nice=10",

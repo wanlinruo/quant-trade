@@ -117,3 +117,28 @@ test('board height kpi is missing when board snapshot is another day', async () 
   expect(await within(kpi).findByText('缺失')).toBeInTheDocument()
   expect(within(kpi).queryByText(/板$/)).toBeNull()
 })
+
+
+test('distribution uses gateway bins with total equal to valid count (#675)', async () => {
+  const bins = [['limit_down', '跌停', 3], ['range', '−7%以下', 40], ['range', '−7~−5', 90], ['range', '−5~−3', 280], ['range', '−3~0', 1500],
+    ['flat', '平', 438], ['range', '0~3', 2200], ['range', '3~5', 520], ['range', '5~7', 200], ['range', '7%以上', 113], ['limit_up', '涨停', 54]] as const
+  const dist = { sample_count: 5438, bins: bins.map(([kind, label, count]) => ({ kind, label, count, lower: null, upper: null, lower_inclusive: false, upper_inclusive: false })) }
+  mockFetch(payload({ live: { available: true, stale: false, snapshot: snapshot({ return_distribution: dist }) }, missing: {} }))
+  render(<MarketPage />)
+  expect((await screen.findByTestId('dist-total')).textContent).toContain('合计 5,438 只')
+  const bar = options.find((o) => JSON.stringify(o.xAxis).includes('7%以上'))!
+  const data = (bar.series as { data: { value: number }[] }[])[0].data.map((x) => x.value)
+  expect(data.reduce((a, b) => a + b, 0)).toBe(5438)
+})
+
+test('intraday chart renders observer samples and breaks on gaps (#675)', async () => {
+  const points = [['09:30', 3300], ['09:31', 3302], ['09:40', 3290]].map(([t, v]) => ({ at: `2026-11-17T${t}:00+08:00`, price: v as number, change_pct: (v as number) / 3280 - 1 }))
+  mockFetch(payload({ index_intraday: { symbol: '000001.SH', name: '上证指数', session: '2026-11-17', interval_seconds: 60, prev_close: 3280, points } }))
+  render(<MarketPage />)
+  await screen.findByTestId('hero-title')
+  const line = options.find((o) => JSON.stringify(o.series).includes('昨收 3280.00'))!
+  const series = (line.series as { data: [number, number | null][]; connectNulls: boolean }[])[0]
+  expect(series.connectNulls).toBe(false)
+  expect(series.data.map((x) => x[1])).toEqual([3300, 3302, null, 3290])   // 09:31→09:40 超过 3 个间隔，断开
+  expect(screen.queryByText(/上证分时尚未采集/)).toBeNull()
+})

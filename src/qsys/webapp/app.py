@@ -93,7 +93,9 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     from qsys.webapp.routes.today import today_router
     app.include_router(today_router(TodayQuery(
         trading=deps.trading, market=deps.market, alerts=alerts, health=deps.health)))
-    app.include_router(shell_router(ShellQuery(deps.live_kill, alerts=alerts.unhandled_count if alerts else None)))
+    app.include_router(shell_router(ShellQuery(
+        deps.live_kill, alerts=alerts.unhandled_count if alerts else None,
+        nodes=deps.operations.nodes if deps.operations is not None else None)))
     app.include_router(alerts_router(alerts))
     app.include_router(market_router(deps.market))
     app.include_router(ailu_router(deps.shadow, deps.research))

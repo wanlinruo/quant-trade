@@ -99,6 +99,37 @@ def test_market_overview_aggregates_all_a_share_boards():
     assert snapshot.limit_price_missing_count == 0
     assert (snapshot.limit_up_unknown_count, snapshot.limit_down_unknown_count) == (0, 0)
     assert snapshot.indices[0].name == "上证指数"
+    dist = {b.label: b.count for b in snapshot.return_distribution.bins}
+    assert dist["涨停"] == 3 and dist["跌停"] == 2 and sum(dist.values()) == 5
+    assert snapshot.return_distribution.sample_count == snapshot.valid_stock_count
+
+
+def test_return_distribution_boundaries_unknown_seal_and_total():
+    """#675：边界值落唯一一档；封板未知 / 缺直取价按涨跌幅归档，合计 = 有效家数。"""
+    prices = {  # 前收 10：涨跌幅 -8%,-7%,-5%,-3%,-0.1%,0,+0.1%,+3%,+5%,+7%,+9%
+        "600101.SH": 9.2, "600102.SH": 9.3, "600103.SH": 9.5, "600104.SH": 9.7, "600105.SH": 9.99,
+        "600106.SH": 10.0, "600107.SH": 10.01, "600108.SH": 10.3, "600109.SH": 10.5, "600110.SH": 10.7,
+        "600111.SH": 10.9}
+    quotes = {s: _quote(s, v) for s, v in prices.items()}
+    quotes["600112.SH"] = _quote("600112.SH", 11, high=11)            # 涨停价但两侧无量：封板未知
+    quotes["600113.SH"] = _quote("600113.SH", 11, high=11, bid1_volume=5)  # 封板涨停
+    quotes["600114.SH"] = _quote("600114.SH", 9, bid1=8.99, ask1_volume=0, bid1_volume=0)  # 缺直取价
+    limits = {"600112.SH": (11, 9), "600113.SH": (11, 9)}
+    snap = build_market_overview(quotes, limits=limits, now=datetime(2026, 9, 16, 10, 30))
+    dist = {b.label: b.count for b in snap.return_distribution.bins}
+    assert dist == {"跌停": 0, "−7%以下": 2, "−7~−5": 1, "−5~−3": 1, "−3~0": 2, "平": 1, "0~3": 1,
+                    "3~5": 1, "5~7": 1, "7%以上": 3, "涨停": 1}
+    # −7%、−5%、−3%、+3%、+5%、+7% 恰在档界：各落含该下界的一档；−10%（缺直取价）落 −7%以下
+    assert sum(dist.values()) == snap.valid_stock_count == snap.return_distribution.sample_count == 14
+    assert dist["涨停"] == snap.limit_up_count
+    flat = next(b for b in snap.return_distribution.bins if b.kind == "flat")
+    assert (flat.lower, flat.upper, flat.lower_inclusive, flat.upper_inclusive) == (0.0, 0.0, True, True)
+
+
+def test_old_snapshot_without_distribution_parses_as_none():
+    raw = build_market_overview({"600101.SH": _quote("600101.SH", 10.1)}, now=datetime(2026, 9, 16, 10)
+                                ).model_dump(exclude={"return_distribution"})
+    assert MarketOverviewSnapshot.model_validate(raw).return_distribution is None
 
 
 def test_market_overview_without_order_book_is_seal_unknown_not_limit_up():
