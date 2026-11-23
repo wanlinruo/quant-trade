@@ -38,7 +38,7 @@ ALLOWED_WINDOWS_COMPONENTS = frozenset({
     "windows-agent", "windows-gateway", "windows-control",
 })
 WINDOWS_COORDINATOR_PATH = "deploy/linux/qsys-windows-deploy-coordinator.py"
-ENTRYPOINT_VERSION = 41
+ENTRYPOINT_VERSION = 42
 ENTRYPOINT_CAPABILITIES = (
     "systemd-apply-v1",
     "systemd-component-boundary-v1",
@@ -49,6 +49,7 @@ ENTRYPOINT_CAPABILITIES = (
     "release-checklist-v1",
     "controlled-failure-injection-v1",
     "successful-release-index-v1",
+    "release-attestation-v1",
     "windows-baseline-plan-v1",
     "systemd-enable-state-v1",
     "monitor-shadow-state-v1",
@@ -507,15 +508,42 @@ def deployment_history(config: dict[str, object]) -> dict[str, object]:
 
 
 RELEASE_SUMMARY_HISTORY = 20
+RELEASE_SUMMARY_EVENTS = 60
 _RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+_CHECK_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_DIGITS = re.compile(r"^[0-9]{1,20}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+ATTESTATION_NAME = "attestation.json"
+
+
+def _read_attestation(folder: Path) -> dict[str, object] | None:
+    """workflow 写回的三方回执（#697）；格式不符一律当作没有，不猜。"""
+    try:
+        data = json.loads((folder / ATTESTATION_NAME).read_text(encoding="utf-8"))
+        attested = datetime.fromisoformat(str(data["attested_at"]))
+    except (KeyError, OSError, ValueError, json.JSONDecodeError):
+        return None
+    ok = (_DIGITS.fullmatch(str(data.get("workflow_run_id", "")))
+          and _DIGITS.fullmatch(str(data.get("deployment_id", "")))
+          and SHA_PATTERN.fullmatch(str(data.get("main_sha", "")))
+          and _SHA256.fullmatch(str(data.get("whitelist_sha256", "")))
+          and data.get("deployment_state") == "success" and attested.tzinfo is not None)
+    if not ok:
+        return None
+    return {key: str(data[key]) for key in
+            ("workflow_run_id", "deployment_id", "main_sha", "whitelist_sha256", "deployment_state")} | {
+        "attested_at": attested.astimezone(UTC).isoformat()}
 
 
 def release_summary(config: dict[str, object]) -> dict[str, object]:
     """Public, non-secret per-component release summary for the read-only ops snapshot (#697).
 
     Only whitelisted, format-validated fields leave the private records: run id, completion
-    time, source SHA, PR number and the recorded rollback target. No repository, actor,
-    config fingerprints or node identities. Anything malformed becomes null or is skipped.
+    time, status, source SHA, PR number, the recorded rollback target, check names/results
+    and the workflow attestation (run / Deployment ids, main SHA, whitelist digest). No
+    repository, actor, check details, config fingerprints or node identities. Anything
+    malformed becomes null or is skipped. Failed and rolled-back releases are kept so the
+    page can show them; ``latest_success`` / ``recent_successes`` stay for older readers.
     """
     root = Path(str(config["production_record_root"]))
     cutoff = datetime.now(UTC) - timedelta(days=30)
@@ -526,7 +554,8 @@ def release_summary(config: dict[str, object]) -> dict[str, object]:
             completed = datetime.fromisoformat(str(record["completed_at"]))
         except (KeyError, OSError, ValueError, json.JSONDecodeError):
             continue
-        if record.get("status") != "success" or completed.tzinfo is None:
+        status = record.get("status")
+        if status not in ("success", "failure", "rolled_back") or completed.tzinfo is None:
             continue
         run_id = str(record.get("run_id", ""))
         components = record.get("components")
@@ -535,31 +564,86 @@ def release_summary(config: dict[str, object]) -> dict[str, object]:
         sha = str(record.get("source_sha", ""))
         pr = record.get("pr_number")
         targets = record.get("rollback_targets") if isinstance(record.get("rollback_targets"), dict) else {}
+        checks = [{"name": str(c["name"]), "status": str(c["status"])}
+                  for c in record.get("checks") or [] if isinstance(c, dict)
+                  and _CHECK_NAME.fullmatch(str(c.get("name", "")))
+                  and c.get("status") in ("passed", "failed", "skipped")]
+        attestation = _read_attestation(path.parent) if status == "success" else None
         for component in components:
             if component not in COMPONENT_RELEASES:
                 continue
             rollback = str(targets.get(component, ""))
             per.setdefault(component, []).append({
                 "run_id": run_id,
+                "status": status,
                 "completed_at": completed.astimezone(UTC).isoformat(),
                 "source_sha": sha if SHA_PATTERN.fullmatch(sha) else None,
                 "pr_number": pr if isinstance(pr, int) and not isinstance(pr, bool) and pr > 0 else None,
                 "rollback_sha": rollback if SHA_PATTERN.fullmatch(rollback) else None,
+                "checks": checks,
+                "attestation": attestation,
             })
     components_out: dict[str, object] = {}
     for component, items in sorted(per.items()):
         items.sort(key=lambda item: str(item["completed_at"]), reverse=True)
         recent = [item for item in items
                   if datetime.fromisoformat(str(item["completed_at"])) >= cutoff]
-        components_out[component] = {
-            "latest_success": items[0],
-            "recent_successes": recent[:RELEASE_SUMMARY_HISTORY],
+        successes = [item for item in items if item["status"] == "success"]
+        legacy = lambda item: {k: item[k] for k in  # noqa: E731
+                               ("run_id", "completed_at", "source_sha", "pr_number", "rollback_sha")}
+        entry: dict[str, object] = {
+            "recent_successes": [legacy(i) for i in recent if i["status"] == "success"][:RELEASE_SUMMARY_HISTORY],
+            "recent_releases": recent[:RELEASE_SUMMARY_EVENTS],
         }
+        if successes:
+            entry["latest_success"] = legacy(successes[0]) | {
+                "checks": successes[0]["checks"], "attestation": successes[0]["attestation"]}
+        components_out[component] = entry
     return {
         "schema_version": 1,
         "generated_at": datetime.now(UTC).isoformat(),
         "components": components_out,
     }
+
+
+def attest_release(args: argparse.Namespace, config: dict[str, object]) -> dict[str, object]:
+    """Record the workflow's view of a successful release next to its node record (#697).
+
+    Only after the workflow has marked the GitHub Deployment successful.  The node cannot
+    reach GitHub, so the record + this attestation is the three-way evidence the read-only
+    snapshot shows.  Refuses unknown or non-successful records and never overwrites a
+    different attestation.
+    """
+    if not RUN_ID_PATTERN.fullmatch(args.run_id):
+        raise ValueError("run-id contains unsupported characters")
+    for value, name in ((args.workflow_run_id, "workflow-run-id"), (args.deployment_id, "deployment-id")):
+        if not _DIGITS.fullmatch(value):
+            raise ValueError(f"{name} must be digits")
+    if not SHA_PATTERN.fullmatch(args.main_sha):
+        raise ValueError("main-sha must be a full lowercase SHA")
+    if not _SHA256.fullmatch(args.whitelist_sha256):
+        raise ValueError("whitelist-sha256 must be a lowercase SHA-256")
+    folder = Path(str(config["production_record_root"])) / args.run_id
+    record = json.loads((folder / "record.json").read_text(encoding="utf-8"))
+    if record.get("run_id") != args.run_id or record.get("status") != "success":
+        raise ValueError("only a successful production record can be attested")
+    payload = {
+        "schema_version": 1, "run_id": args.run_id, "workflow_run_id": args.workflow_run_id,
+        "deployment_id": args.deployment_id, "deployment_state": "success",
+        "main_sha": args.main_sha, "whitelist_sha256": args.whitelist_sha256,
+        "attested_at": datetime.now(UTC).isoformat(),
+    }
+    target = folder / ATTESTATION_NAME
+    if target.exists():
+        existing = json.loads(target.read_text(encoding="utf-8"))
+        same = {k: existing.get(k) for k in payload if k != "attested_at"} == {
+            k: v for k, v in payload.items() if k != "attested_at"}
+        if not same:
+            raise ValueError("a different attestation already exists for this run")
+        return {"ok": True, "unchanged": True}
+    _write_public_json(target, payload)
+    _refresh_success_index(config)
+    return {"ok": True, "path": str(target)}
 
 
 def _write_public_json(target: Path, payload: dict[str, object]) -> None:
@@ -2353,6 +2437,12 @@ def build_parser() -> argparse.ArgumentParser:
     windows_parser.add_argument("--drill-confirmation", default="")
     record_parser = commands.add_parser("record")
     record_parser.add_argument("--run-id", required=True)
+    attest_parser = commands.add_parser("attest")
+    attest_parser.add_argument("--run-id", required=True)
+    attest_parser.add_argument("--workflow-run-id", required=True)
+    attest_parser.add_argument("--deployment-id", required=True)
+    attest_parser.add_argument("--main-sha", required=True)
+    attest_parser.add_argument("--whitelist-sha256", required=True)
     commands.add_parser("history")
     return parser
 
@@ -2366,6 +2456,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "record":
             print(json.dumps(read_record(config, args.run_id), ensure_ascii=False))
+            return 0
+        if args.command == "attest":
+            print(json.dumps(attest_release(args, config)))
             return 0
         if args.command == "history":
             print(json.dumps(deployment_history(config), ensure_ascii=False))

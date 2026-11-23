@@ -1461,12 +1461,13 @@ def test_production_status_declares_fixed_entrypoint_capabilities(monkeypatch, t
 
     state = entrypoint.status({"production_repo": str(tmp_path)})
 
-    assert state["entrypoint_version"] == 41
+    assert state["entrypoint_version"] == 42
     assert set(state["capabilities"]) == {
         "systemd-apply-v1", "systemd-component-boundary-v1", "systemd-changed-artifacts-v1",
         "systemd-preview-v1", "systemd-runtime-paths-v1", "systemd-rollback-v1",
         "release-checklist-v1", "controlled-failure-injection-v1",
         "successful-release-index-v1",
+        "release-attestation-v1",
         "windows-baseline-plan-v1",
         "systemd-enable-state-v1",
         "monitor-shadow-state-v1",
@@ -3296,7 +3297,9 @@ def test_ops_snapshot_component_is_read_only_and_writes_only_snapshot_dir() -> N
     assert spec["scan_roots"] == ["src/qsys/ops"]
     assert spec["state_directories"] == [{
         "path": "/home/ubuntu/qsys/var/ops-snapshots", "owner": "qsys-ops-snapshot",
-        "group": "qsys-observers", "mode": "0750"}]
+        "group": "qsys-observers", "mode": "0750"}, {
+        "path": "/home/ubuntu/qsys/var/security-snapshot", "owner": "root",
+        "group": "qsys-observers", "mode": "0750"}]   # root 定时任务写安全结论（#697），快照账号只读
     lines = spec["dropin_lines"]
     assert "User=qsys-ops-snapshot" in lines and "Group=qsys-ops-snapshot" in lines
     writable = [line for line in lines if line.startswith("ReadWritePaths=") and line != "ReadWritePaths="]
@@ -3310,6 +3313,7 @@ def test_ops_snapshot_component_is_read_only_and_writes_only_snapshot_dir() -> N
     # 账号与组件激活前不得自动启用定时任务，否则会每分钟失败
     entrypoint = _production_entrypoint_module()
     assert "qsys-ops-snapshot.timer" not in entrypoint.SYSTEMD_ENABLE_ON_INSTALL
+    assert "qsys-security-snapshot.timer" not in entrypoint.SYSTEMD_ENABLE_ON_INSTALL   # root 任务须单独授权启用
 
 
 def test_release_summary_exposes_only_validated_public_fields(tmp_path) -> None:
@@ -3344,7 +3348,11 @@ def test_release_summary_exposes_only_validated_public_fields(tmp_path) -> None:
     web = summary["components"]["web"]
     assert web["latest_success"] == {
         "run_id": "web-new", "completed_at": web["latest_success"]["completed_at"],
-        "source_sha": "b" * 40, "pr_number": 716, "rollback_sha": "a" * 40}
+        "source_sha": "b" * 40, "pr_number": 716, "rollback_sha": "a" * 40,
+        "checks": [], "attestation": None}
+    # 失败发布保留在 recent_releases（#697），旧读者用的 recent_successes 不含失败
+    assert [(i["run_id"], i["status"]) for i in web["recent_releases"]] in (
+        [("web-new", "success"), ("web-failed", "failure")], [("web-failed", "failure"), ("web-new", "success")])
     assert [item["run_id"] for item in web["recent_successes"]] == ["web-new"]   # 40 天前的不在近 30 天
     bad = summary["components"]["ops-snapshot"]["latest_success"]
     assert bad["source_sha"] is None and bad["pr_number"] is None and bad["rollback_sha"] is None
@@ -3365,3 +3373,43 @@ def test_deleted_legacy_web_paths_stay_classified_as_linux_web() -> None:
     manifest = DeploymentManifest.load(MANIFEST)
     plan = manifest.plan(["src/qsys/web/app.py", "src/qsys/web/templates/services.html"], environment="production")
     assert plan.unknown_paths == () and "linux-web" in plan.components
+
+
+def test_attestation_is_validated_written_once_and_exposed(tmp_path) -> None:
+    """#697：workflow 回执只给成功 record 写一次；摘要里带出回执与清洗后的检查项。"""
+    import argparse
+    entrypoint = _production_entrypoint_module()
+    root = tmp_path / "var-deployments" / "github"
+    folder = root / "web-r1"
+    folder.mkdir(parents=True)
+    now = datetime.now(UTC)
+    (folder / "record.json").write_text(json.dumps({
+        "run_id": "web-r1", "status": "success", "completed_at": now.isoformat(), "components": ["web"],
+        "source_sha": "c" * 40, "checks": [
+            {"name": "test-tree-evidence", "status": "passed", "detail": "/secret/path run=1"},
+            {"name": "bad name with spaces", "status": "passed"}]}), encoding="utf-8")
+    failed = root / "web-r0"
+    failed.mkdir()
+    (failed / "record.json").write_text(json.dumps({"run_id": "web-r0", "status": "failure",
+        "completed_at": now.isoformat(), "components": ["web"], "source_sha": "d" * 40}), encoding="utf-8")
+    config = {"production_record_root": str(root)}
+
+    def ns(**kw):
+        base = dict(run_id="web-r1", workflow_run_id="45140574847", deployment_id="7994114972",
+                    main_sha="c" * 40, whitelist_sha256="e" * 64)
+        return argparse.Namespace(**(base | kw))
+
+    for bad in (dict(workflow_run_id="12x"), dict(main_sha="C" * 40), dict(whitelist_sha256="e" * 63)):
+        with pytest.raises(ValueError):
+            entrypoint.attest_release(ns(**bad), config)
+    with pytest.raises(ValueError, match="successful"):
+        entrypoint.attest_release(ns(run_id="web-r0"), config)
+    assert entrypoint.attest_release(ns(), config)["ok"] is True
+    assert entrypoint.attest_release(ns(), config)["unchanged"] is True      # 同内容重放幂等
+    with pytest.raises(ValueError, match="different"):
+        entrypoint.attest_release(ns(deployment_id="1"), config)
+    summary = json.loads((root.parent / "release-summary.json").read_text(encoding="utf-8"))
+    latest = summary["components"]["web"]["latest_success"]
+    assert latest["attestation"]["deployment_id"] == "7994114972" and latest["attestation"]["main_sha"] == "c" * 40
+    assert latest["checks"] == [{"name": "test-tree-evidence", "status": "passed"}]   # 不带 detail
+    assert "/secret/path" not in json.dumps(summary)
