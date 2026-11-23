@@ -3358,3 +3358,10 @@ def test_release_summary_exposes_only_validated_public_fields(tmp_path) -> None:
     assert json.loads(target.read_text(encoding="utf-8"))["components"]["web"]["latest_success"]["run_id"] == "web-new"
     assert target.stat().st_mode & 0o777 == 0o644
     assert (root.parent / "success-index.json").exists()
+
+
+def test_deleted_legacy_web_paths_stay_classified_as_linux_web() -> None:
+    """#662 删除 src/qsys/web 后，跨越该提交的计划（11-23 Windows 发布）不得把删除记录判为 unknown。"""
+    manifest = DeploymentManifest.load(MANIFEST)
+    plan = manifest.plan(["src/qsys/web/app.py", "src/qsys/web/templates/services.html"], environment="production")
+    assert plan.unknown_paths == () and "linux-web" in plan.components

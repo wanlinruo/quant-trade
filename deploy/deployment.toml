@@ -110,6 +110,8 @@ paths = [
   "src/qsys/markets/**",
   "src/qsys/strategy/**",
   "src/qsys/webapp/**",
+  # 旧版 Web 包已在 #662 删除；保留原分类，跨越删除提交的发布计划（如 Windows 发布）才不会把删除记录判为 unknown
+  "src/qsys/web/**",
   "src/qsys/research/__init__.py",
   "src/qsys/research/job_console.py",
   "src/qsys/research/limit_up_research_store.py",
