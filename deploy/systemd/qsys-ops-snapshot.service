@@ -12,7 +12,10 @@ ExecStart=/opt/qsys/components/ops-snapshot/current/venv/bin/qsys-ops-snapshot \
           --output /home/ubuntu/qsys/var/ops-snapshots \
           --health-state /home/ubuntu/qsys/var/health-observer/service-health.sqlite3 \
           --whitelist /etc/qsys/component-releases.json \
-          --release-summary /data/qsys/var-deployments/release-summary.json
+          --release-summary /data/qsys/var-deployments/release-summary.json \
+          --service-runs /home/ubuntu/qsys/var/service-runs \
+          --alert-root /home/ubuntu/qsys/var/alerts \
+          --security /home/ubuntu/qsys/var/security-snapshot/security.json
 TimeoutStartSec=50
 MemoryMax=256M
 CPUQuota=20%

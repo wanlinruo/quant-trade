@@ -65,7 +65,7 @@ def test_nodes_validate_and_record_disks_processes_and_missing(tmp_path):
     assert {d.used_bytes for d in linux.disks} == {80 * GIB}
     procs = {p.id: p for p in view.processes}
     assert procs["qsys-live-core"].state == "ok" and procs["qsys-live-core"].pid == 4242
-    assert procs["qsys-live-core"].resource_limit == "内存 1073741824 · CPU 500ms/s"
+    assert procs["qsys-live-core"].resource_limit == "内存 1.0 GiB · CPU 500ms/s"
     assert procs["qsys-shadow-core"].state == "paused"
     assert procs["qsys-paper"].state == "failed" and procs["qsys-paper"].restart_count == 3
     assert procs["shadow-agent"].state == "unknown" and view.nodes[1].state == "unknown"
@@ -80,9 +80,12 @@ def test_history_rolls_from_previous_snapshot(tmp_path):
         previous = snap.build_nodes(NOW + timedelta(minutes=i), proc=tmp_path / "proc", health=None,
                                     previous=previous, statvfs=statvfs(50), show=show, sleep=lambda _s: write(1))
     assert len(previous["nodes"][0]["cpu"]) == 3
-    late = snap.build_nodes(NOW + timedelta(hours=2), proc=tmp_path / "proc", health=None, previous=previous,
+    kept = snap.build_nodes(NOW + timedelta(hours=2), proc=tmp_path / "proc", health=None, previous=previous,
                             statvfs=statvfs(50), show=show, sleep=lambda _s: None)
-    assert len(late["nodes"][0]["cpu"]) == 1                                   # 超过 1 小时的点丢弃
+    assert len(kept["nodes"][0]["cpu"]) == 4                                   # 24 小时内的点都保留（#697）
+    late = snap.build_nodes(NOW + timedelta(hours=27), proc=tmp_path / "proc", health=None, previous=kept,
+                            statvfs=statvfs(50), show=show, sleep=lambda _s: None)
+    assert len(late["nodes"][0]["cpu"]) == 1                                   # 超过 24 小时的点丢弃
 
 
 def test_disk_read_failure_is_unknown_not_ok(tmp_path):
@@ -110,11 +113,13 @@ def test_windows_and_links_from_health_store(tmp_path):
     reader = HealthStoreReader((path,))
     rows, node, _ = snap.windows_rows(reader)
     assert node == "warning" and {r["id"]: r["state"] for r in rows}["market-gateway"] == "warning"
-    links, missing = snap.link_rows(reader, NOW)
-    by = {r["id"]: r for r in links}
+    samples, missing = snap.read_samples(reader, NOW)
+    by = {r["id"]: r for r in snap.heartbeat_links(samples, NOW)}
     assert by["agent"]["state"] == "ok" and by["agent"]["last_ok_at"] is not None
+    assert by["agent"]["series_label"] == "心跳年龄" and by["agent"]["latency_ms"][-1]["value"] == 2000.0
     assert by["market"]["state"] == "failed" and "62s" in by["market"]["last_error"]
-    assert by["executor"]["state"] == "unknown" and "links" not in missing
+    assert by["market"]["events"][0]["state"] == "failed"
+    assert by["executor"]["state"] == "unknown" and by["redis_rtt"]["state"] == "unknown" and not missing
 
 
 def test_releases_from_managed_whitelist_and_pointer_check(tmp_path):
@@ -195,3 +200,101 @@ def test_releases_missing_or_corrupt_summary_is_reported(tmp_path):
     bad.write_text("{oops")
     view = ReleasesView.model_validate(snap.build_releases(NOW, whitelist=whitelist, summary=bad))
     assert "读取失败" in view.missing["rollback"]
+
+
+def test_process_memory_start_and_windows_host_from_heartbeat(tmp_path):
+    """#697：Linux 进程带当前内存与启动时刻；Windows 节点与 QMT / Redis 进程来自网关心跳主机观测。"""
+    row = snap.process_row("qsys-x.service", "x", {"ActiveState": "active", "MainPID": "7", "LoadState": "loaded",
+                                                   "MemoryCurrent": "2147483648", "ActiveEnterTimestamp": "@1794485692"})
+    assert row["memory_bytes"] == 2 * GIB and row["started_at"].startswith("2026-")
+    stopped = snap.process_row("qsys-y.service", "y", {"ActiveState": "inactive", "LoadState": "loaded",
+                                                       "MemoryCurrent": "123", "ActiveEnterTimestamp": "@1"})
+    assert stopped["memory_bytes"] is None and stopped["started_at"] is None
+
+    host = lambda at, cpu, qmt_pid: {"sampled_at": at, "cpu_ratio": cpu, "memory_ratio": 0.6, "disk_mount": "C:\\",
+                                     "disk_free_bytes": 8 * GIB, "disk_total_bytes": 100 * GIB, "error": None,
+                                     "processes": [{"name": "QMT 客户端", "pid": qmt_pid, "memory_bytes": GIB},
+                                                   {"name": "Redis", "pid": 1676, "memory_bytes": 2 * GIB}]}
+    samples = [{"source": "agent", "details": {"host": host("2026-11-22T15:58:00", 0.2, 972)}},
+               {"source": "agent", "details": {"host": host("2026-11-22T15:59:00", None, None)}},
+               {"source": "market", "details": {}}]
+    node, procs, missing = snap.windows_host(samples, NOW)       # NOW = 16:00 上海
+    assert [p["value"] for p in node["cpu"]] == [0.2, None]
+    assert node["disks"][0]["state"] == "failed" and node["state"] == "failed"   # C: 余 8 GiB < 10 GiB
+    assert {p["label"]: p["state"] for p in procs} == {"QMT 客户端": "failed", "Redis": "ok"}
+    assert "windows_metrics" not in missing and "windows_io" in missing
+    stale, stale_procs, stale_missing = snap.windows_host(samples, NOW + timedelta(minutes=30))
+    assert stale["state"] == "unknown" and stale_procs == [] and "已过期" in stale_missing["windows_metrics"]
+    empty, _, empty_missing = snap.windows_host([], NOW)
+    assert empty["cpu"] == [] and "未升级" in empty_missing["windows_metrics"]
+
+
+def test_call_links_from_service_runs_and_alert_ledger(tmp_path):
+    from qsys.ops.alert_events import AlertEventLog
+    from qsys.ops.alerts import AlertEvent, Severity
+    runs = tmp_path / "runs" / "2026" / "11" / "22"
+    runs.mkdir(parents=True)
+    (runs / "a.json").write_text(json.dumps({"run_id": "a", "service": "daily-archive", "status": "failed",
+        "started_at": "2026-11-22T15:40:00+08:00", "finished_at": "2026-11-22T15:58:00+08:00"}))
+    (runs / "b.json").write_text(json.dumps({"run_id": "b", "service": "tushare-sync", "status": "succeeded",
+        "started_at": "2026-11-21T17:00:00+08:00", "finished_at": "2026-11-21T17:05:00+08:00"}))
+    gw = snap._run_link(tmp_path / "runs", "daily-archive", "g", "d", "n", NOW)
+    assert gw["state"] == "failed" and gw["latency_ms"] == [] and "failed" in gw["last_error"]
+    ts = snap._run_link(tmp_path / "runs", "tushare-sync", "t", "d", "n", NOW)
+    assert ts["state"] == "ok" and ts["last_ok_at"] is not None
+    assert snap._run_link(None, "x", "x", "d", "n", NOW)["state"] == "unknown"
+
+    log = AlertEventLog(tmp_path / "alerts")
+    for failed in ((), ("WebhookAlertSink",)):
+        log.append(AlertEvent(event_id=f"e{len(failed)}", key="k", source="s", subject="", severity=Severity.WARNING,
+                              state="firing", title="t", detail="", occurred_at=NOW - timedelta(minutes=5),
+                              delivered=1, failed=failed))
+    wx = snap.notify_link(tmp_path / "alerts", NOW)
+    assert wx["state"] == "warning" and "失败 1 次" in wx["last_error"] and wx["events"]
+    assert snap.notify_link(tmp_path / "empty", NOW)["state"] == "unknown"
+
+
+def test_security_result_read_with_staleness(tmp_path):
+    path = tmp_path / "security.json"
+    checks = [{"id": "sshd", "label": "sshd 生效配置", "state": "ok", "mismatches": [],
+               "failed_logins_24h": None, "rejected_unauthenticated_24h": None}]
+    path.write_text(json.dumps({"captured_at": NOW.isoformat(), "checks": checks}))
+    assert snap.security_rows(path, NOW) == (checks, {})
+    rows, missing = snap.security_rows(path, NOW + timedelta(hours=4))
+    assert rows == [] and "过期" in missing["security"]
+    assert "尚未生成" in snap.security_rows(tmp_path / "none.json", NOW)[1]["security"]
+
+
+def test_releases_include_failures_steps_attestation_and_prune_count(tmp_path):
+    a, b, c = "a" * 40, "b" * 40, "c" * 40
+    root = tmp_path / "web" / "releases"
+    for s in (a, b, c):
+        (root / s).mkdir(parents=True)
+        (root / s / "release.json").write_text(json.dumps({"source_sha": s}))
+    (tmp_path / "web" / "current").symlink_to(root / b)
+    whitelist = tmp_path / "w.json"
+    whitelist.write_text(json.dumps({"schema_version": 1, "components": {
+        "web": {"current": str(tmp_path / "web" / "current"), "release_root": str(root)}}}))
+    import hashlib
+    digest = hashlib.sha256(whitelist.read_bytes()).hexdigest()
+    att = {"workflow_run_id": "1", "deployment_id": "2", "main_sha": c, "whitelist_sha256": digest,
+           "deployment_state": "success", "attested_at": "2026-11-22T07:00:00+00:00"}
+    summary = tmp_path / "s.json"
+    summary.write_text(json.dumps({"schema_version": 1, "components": {"web": {
+        "latest_success": {"run_id": "r2", "completed_at": "2026-11-22T06:00:00+00:00", "source_sha": b,
+                           "pr_number": 7, "rollback_sha": a, "checks": [{"name": "test-tree-evidence", "status": "passed"}],
+                           "attestation": att},
+        "recent_releases": [
+            {"run_id": "r2", "status": "success", "completed_at": "2026-11-22T06:00:00+00:00", "source_sha": b,
+             "checks": [], "attestation": att},
+            {"run_id": "r1", "status": "rolled_back", "completed_at": "2026-11-21T06:00:00+00:00", "source_sha": c,
+             "checks": [{"name": "restart-window", "status": "failed"}], "attestation": None}]}}}))
+    view = ReleasesView.model_validate(snap.build_releases(NOW, whitelist=whitelist, summary=summary))
+    web = view.components[0]
+    assert web.three_way_consistent is True and web.deployment_id == "2" and web.pr_number == 7
+    assert [s.id for s in web.steps] == ["test-tree-evidence", "switch", "three-way"]
+    assert view.main_sha == c and view.whitelist_consistent is True and view.consistent_components == 1
+    assert view.pending_prune == 1                                   # c 既不是 current 也不是回退目标
+    failed = next(e for e in view.events if e.run_id == "r1")
+    assert failed.state == "failed" and failed.current is False and failed.steps[0].state == "failed"
+    assert "main_sha" not in view.missing and "three_way" not in view.missing
