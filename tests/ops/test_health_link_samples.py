@@ -34,7 +34,9 @@ def by_source(rows):
 
 def test_link_rows_from_heartbeats():
     rows = by_source(link_rows(transport(), PREFIX, NOW))
-    assert set(rows) == {"agent", "market", "executor"}
+    assert set(rows) == {"agent", "market", "executor", "redis_rtt"}
+    r = rows["redis_rtt"]   # 小键 GET 往返（#697）：内存传输几乎为 0，阈值 1 秒
+    assert r.age_s is not None and r.age_s < 1 and r.fresh is True and r.threshold_s == 1.0 and r.beat_at is None
     a, m = rows["agent"], rows["market"]
     assert (a.age_s, a.fresh, a.threshold_s) == (1.0, True, 10.0)
     assert a.details == {"trading_mode": "live", "local_kill_engaged": False}
@@ -58,11 +60,13 @@ def test_redis_down_records_unknown_rows():
         def get_key(self, key):
             raise ConnectionError("tunnel down")
     rows = link_rows(Down(), PREFIX, NOW)
-    assert [r.source for r in rows] == ["agent", "market", "executor"]
+    assert [r.source for r in rows] == ["agent", "market", "executor", "redis_rtt"]
     assert all(r.age_s is None and r.fresh is None and r.beat_at is None for r in rows)
     assert rows[0].details == {"error": "ConnectionError"}
     missing = by_source(link_rows(MemoryTransport(), PREFIX, NOW))
-    assert all(r.fresh is None for r in missing.values())
+    # 心跳键不存在但 Redis 可达：心跳记未知，往返时间仍是有效测量
+    assert all(r.fresh is None for k, r in missing.items() if k != "redis_rtt")
+    assert missing["redis_rtt"].fresh is True
 
 
 def test_store_records_and_prunes_48h(tmp_path):
@@ -71,10 +75,10 @@ def test_store_records_and_prunes_48h(tmp_path):
     store.record_link_samples(link_rows(transport(), PREFIX, old), now=old)
     store.record_link_samples(link_rows(transport(), PREFIX, NOW), now=NOW)
     rows = store.link_samples(since=NOW - timedelta(days=7))
-    assert len(rows) == 3 and {r["source"] for r in rows} == {"agent", "market", "executor"}
+    assert len(rows) == 4 and {r["source"] for r in rows} == {"agent", "market", "executor", "redis_rtt"}
     assert rows[0]["sampled_at_utc"] == "2026-11-18T02:00:00+00:00"  # 无时区按上海时间解释
     reader = HealthStoreReader((tmp_path / "h.sqlite3",))
-    assert len(reader.link_samples(since=NOW - timedelta(hours=1))) == 3
+    assert len(reader.link_samples(since=NOW - timedelta(hours=1))) == 4
 
 
 def test_reader_on_old_db_returns_empty(tmp_path):
@@ -99,3 +103,12 @@ def test_observer_loop_records_link_samples_each_cycle():
     from qsys.ops import health_observer_cli
     source = inspect.getsource(health_observer_cli.main)
     assert "store.record_link_samples(link_rows(transport, deploy.streams.heartbeat, now), now=now)" in source
+
+
+def test_agent_host_status_is_kept_in_details():
+    from qsys.live.messages import HostProcess, HostStatus
+    host = HostStatus(sampled_at=NOW, cpu_ratio=0.2, memory_ratio=0.6, disk_mount="C:\\",
+                      disk_free_bytes=30 * 2**30, disk_total_bytes=100 * 2**30,
+                      processes=[HostProcess(name="QMT 客户端", pid=972, memory_bytes=1)])
+    a = by_source(link_rows(transport(host=host), PREFIX, NOW))["agent"]
+    assert a.details["host"]["cpu_ratio"] == 0.2 and a.details["host"]["processes"][0]["pid"] == 972

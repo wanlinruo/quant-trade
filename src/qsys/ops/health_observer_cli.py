@@ -279,6 +279,9 @@ def ops_sinks(deploy) -> list:
     return sinks
 
 
+REDIS_RTT_WARN_S = 1.0  # 小键往返超过 1 秒即视为隧道拥塞（#666 时期 1.2–1.9 秒）
+
+
 def link_rows(transport, prefix: str, now: datetime) -> list[LinkSample]:
     """一轮链路采样（#662 计划 03b）：只读 agent、market 两个小心跳键，派生执行器一行。
 
@@ -290,14 +293,20 @@ def link_rows(transport, prefix: str, now: datetime) -> list[LinkSample]:
     from qsys.live.preflight_cli import heartbeat_freshness
 
     beats: dict[str, Heartbeat | None] = {}
+    rtt: float | None = None
     try:
         for source in ("agent", "market"):
+            started = time.monotonic()
             raw = transport.get_key(f"{prefix}:{source}")
+            if source == "agent":
+                # 一次小键 GET 的往返（只读代理 + Linux⇄Windows 隧道 + Redis），#697 链路延迟
+                rtt = time.monotonic() - started
             beats[source] = Heartbeat.model_validate_json(raw) if raw else None
     except Exception as exc:  # noqa: BLE001 —— 采样失败不能影响观察循环
         error = {"error": type(exc).__name__}
-        return [LinkSample(s, None, None, None, None, dict(error)) for s in ("agent", "market", "executor")]
-    rows = []
+        return [LinkSample(s, None, None, None, None, dict(error))
+                for s in ("agent", "market", "executor", "redis_rtt")]
+    rows = [LinkSample("redis_rtt", None, round(rtt, 4), REDIS_RTT_WARN_S, rtt <= REDIS_RTT_WARN_S, {})]
     for source in ("agent", "market"):
         beat = beats[source]
         if beat is None:
@@ -306,6 +315,9 @@ def link_rows(transport, prefix: str, now: datetime) -> list[LinkSample]:
         fresh, age, threshold = heartbeat_freshness(beat, now)
         details = ({"trading_mode": beat.trading_mode, "local_kill_engaged": beat.local_kill_engaged}
                    if source == "agent" else {"order_book_ratio": beat.order_book_ratio})
+        if source == "agent" and beat.host is not None:
+            # Windows 主机资源与 QMT / Redis 进程（#697）：随链路采样留存，供运维快照画 Windows 节点
+            details["host"] = beat.host.model_dump(mode="json")
         rows.append(LinkSample(source, beat.at, round(age, 3), threshold, fresh, details))
     agent = beats["agent"]
     if agent is None or agent.executor_heartbeat_at is None:
