@@ -114,7 +114,7 @@ for (const width of [390, 1280, 1600]) {
   test(`operations pages have no horizontal overflow at ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 })
     const pages: [string, string][] = [
-      ['services', '定时任务全部正常'], ['nodes', '节点与链路正常'], ['releases', '1/1 个组件三方一致'],
+      ['services', '定时任务全部正常'], ['nodes', '个节点在线'], ['releases', '个组件三方一致'],
     ]
     for (const [path, text] of pages) {
       await page.goto(`/app/${path}`)

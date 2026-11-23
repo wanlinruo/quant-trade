@@ -139,6 +139,32 @@ export const BASELINE: Record<string, PageBaseline> = {
       [{ title: '服务清单', span: 1, el: ['table:服务|计划|最近结果|30 日完成率|耗时趋势|平均耗时|版本'] }],
     ],
   },
+  nodes: {
+    path: '/app/nodes', hero: 4,
+    rows: [
+      // 每个节点一个面板；Windows 资源未采集时整块显示缺失 + 原因（MissingBlock）
+      [{ title: /^Linux.* 的资源够用吗？$/, span: 1, el: ['chart'] }],
+      [{ title: /^Windows.* 的资源够用吗？$/, span: 1, el: ['chart'] }],
+      [{ title: '节点之间的链路通吗？', span: F3, el: ['table:链路|状态|近 24h|最近检查'] }, { title: '常驻进程', span: F2, el: ['table:进程|节点|状态|重启|内存|运行'] }],
+      [{ title: '安全核验结论是什么？', span: 1, el: ['table:检查|状态|不一致项'] }],
+    ],
+    deviations: [
+      '原型 KPI“时钟偏差”没有数据源，换成“Linux 数据盘余量”（系统盘与数据盘分开，#126）',
+      '链路“延迟”列头按快照 series_label 显示（心跳年龄 / 往返延迟），口径不统一时为“最近值”',
+      '原型没有安全核验面板；按设计文档 §8.15 / §13.3 增加，只给结论与计数',
+    ],
+  },
+  releases: {
+    path: '/app/releases', hero: 4,
+    rows: [
+      [{ title: '最近 30 天每个组件发布了什么？', span: 1, el: ['chart'] }],
+      [{ title: '组件当前版本', span: 1, el: ['table:组件|当前|回退目标|发布时间|PR|三方一致|保留'] }],
+    ],
+    deviations: [
+      '原型 workflow / Deployment / 节点 record 三列合并为“三方一致”一列，逐项证据在抽屉；快照未核验时显示缺失 + 原因',
+      '散点横轴为截止快照当天的近 30 个自然日（时间轴），不是交易日类目',
+    ],
+  },
 }
 
 /** 尚在整改的页面：结构测试预期失败（test.fail）。改好一页即移出；生产发布前必须清空。 */

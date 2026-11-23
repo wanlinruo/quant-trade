@@ -5,13 +5,17 @@ import { NodesPage } from './NodesPage'
 import { ReleasesPage } from './ReleasesPage'
 
 // 输出矩阵/时间线的 y 轴类目，便于断言哪些服务进入了图表
-vi.mock('../../page/EChart', () => ({ EChart: ({ option }: { option: { yAxis?: { data?: string[] } } }) =>
-  <div data-testid="echart">{JSON.stringify(option.yAxis?.data ?? [])}</div> }))
+const charts: Record<string, unknown>[] = []
+vi.mock('../../page/EChart', () => ({ EChart: ({ option, onClick }: { option: { yAxis?: { data?: string[] } }; onClick?: (q: unknown) => void }) => {
+  charts.push(option as Record<string, unknown>)
+  const first = ((option as { series?: { data?: unknown[] }[] }).series?.[0]?.data ?? [])[0]
+  return <div data-testid="echart" onClick={() => onClick?.({ data: first })}>{JSON.stringify(option.yAxis?.data ?? [])}</div>
+} }))
 
 const wrap = (node: React.ReactNode) => render(<ThemeProvider>{node}</ThemeProvider>)
 const days = Array.from({ length: 30 }, (_, i) => `2026-10-${String(21 + i).padStart(2, '0')}`)
 let payload: unknown
-beforeEach(() => { history.replaceState(null, '', '/app/services'); vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 }))) })
+beforeEach(() => { charts.length = 0; history.replaceState(null, '', '/app/services'); vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 }))) })
 afterEach(() => vi.unstubAllGlobals())
 
 test('services keeps historical failure visible and has no rerun control', async () => {
@@ -100,21 +104,129 @@ test('hero reason comes from the failing step of the run, not invented', async (
   expect(screen.getAllByTitle('常驻进程不按次运行，不适用')).toHaveLength(2)
 })
 
-test('nodes keeps system and data disks separate and exposes only security counts', async () => {
-  payload = { schema_version: 1, enabled: true, captured_at: '2026-11-19T14:00:00+08:00', ttl_seconds: 300, stale: false,
-    nodes: [{ id: 'linux', label: 'Linux', platform: 'linux', state: 'ok', cpu: [], memory: [], io: [], disks: [
-      { id: 'system', label: '系统盘', mount: '/opt', free_bytes: 20e9, total_bytes: 50e9, fail_below_bytes: 10e9, state: 'ok' },
-      { id: 'data', label: '数据盘', mount: '/data', free_bytes: 15e9, total_bytes: 100e9, fail_below_bytes: 10e9, state: 'ok' }] }],
-    links: [], processes: [], security: [{ id: 'ssh', label: 'SSH', state: 'ok', mismatches: [], failed_logins_24h: 2, rejected_unauthenticated_24h: 3 }], missing: {} }
+const CAP = '2026-11-19T14:00:00+08:00'
+const pts = (n: number, v: number) => Array.from({ length: n }, (_, i) => ({ at: new Date(Date.parse(CAP) - (n - 1 - i) * 60_000).toISOString(), value: v }))
+const disk = (id: string, label: string, free: number, state = 'ok') => ({ id, label, mount: id === 'system' ? '/' : '/data', free_bytes: free, total_bytes: 100 * 2 ** 30, used_bytes: 100 * 2 ** 30 - free, fail_below_bytes: 10 * 2 ** 30, state })
+const nodesPayload = (over: Record<string, unknown> = {}) => ({ schema_version: 1, enabled: true, captured_at: CAP, ttl_seconds: 300, stale: false,
+  nodes: [{ id: 'linux', label: 'Linux 主节点', platform: 'linux', state: 'warning', cpu: pts(10, 0.2), memory: pts(10, 0.58), io: pts(10, 0.05),
+    disks: [disk('system', '系统盘', 20 * 2 ** 30), disk('data', '数据盘', 15 * 2 ** 30, 'warning')] },
+  { id: 'windows', label: 'Windows 交易节点', platform: 'windows', state: 'ok', cpu: [], memory: [], io: [], disks: [] }],
+  links: [{ id: 'agent', label: '执行网关心跳', state: 'unknown', last_ok_at: CAP, latency_ms: pts(5, 1200), last_error: null, series_label: '心跳年龄',
+    direction: 'Windows → Linux', note: 'live-core 依赖', method: '读取心跳键', last_check_at: CAP, events: [] }],
+  processes: [{ id: 'core', label: 'live-core', node_id: 'linux', state: 'ok', pid: 42, restart_count: 0, identity: 'qsys-live-core', resource_limit: '内存 2G',
+    last_log: 'heartbeat ok', memory_bytes: 400 * 2 ** 20, started_at: '2026-11-14T10:00:00+08:00', source: 'systemd show' }],
+  security: [], missing: { windows_metrics: 'Windows 节点的 CPU / 内存 / 磁盘未采集（快照不 SSH）', security: '安全核验尚未接入运维快照' }, ...over })
+
+test('nodes hero counts warnings and names them; windows without series shows the reason', async () => {
+  payload = nodesPayload()
   wrap(<NodesPage />)
-  expect(await screen.findByText('系统盘')).toBeInTheDocument(); expect(screen.getByText('数据盘')).toBeInTheDocument()
-  expect(screen.getByText('2')).toBeInTheDocument(); expect(screen.queryByText(/fingerprint|ssh-rsa/)).toBeNull()
+  expect((await screen.findByTestId('hero-title')).textContent).toBe('2 个节点在线 · 2 项警告')
+  expect(screen.getByRole('img', { name: '警告' })).toBeInTheDocument()
+  const sub = screen.getByTestId('hero-subtitle').textContent!
+  expect(sub).toContain('Linux 主节点 数据盘'); expect(sub).toContain('执行网关心跳（未知）')
+  const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
+  expect(kpis).toHaveLength(4)
+  expect(kpis[0]).toContain('20.0 GiB'); expect(kpis[0]).toContain('失败线 10.0 GiB')
+  expect(kpis[2]).toContain('缺失'); expect(kpis[3]).toContain('58%')
+  expect(screen.queryByText(/时钟偏差/)).toBeNull()
+  // Linux 三张小图（百分比、0–100、交易时段灰底），Windows 不画空图
+  expect(charts).toHaveLength(3)
+  const s0 = (charts[0].series as { data: [number, number][]; markArea: { data: unknown[] } }[])[0]
+  expect(s0.data[0][1]).toBeCloseTo(20); expect(s0.markArea.data.length).toBeGreaterThan(0)
+  expect(screen.getByText('Windows 交易节点 的资源够用吗？')).toBeInTheDocument()
+  expect(screen.getAllByText(/快照不 SSH/).length).toBeGreaterThan(0)
+  expect(screen.getAllByTestId('disk-bar')).toHaveLength(2)
+  // 安全核验为空：缺失 + 原因，不出现 antd 的“暂无数据”
+  expect(screen.getByText('安全核验尚未接入运维快照')).toBeInTheDocument()
+  expect(screen.queryByText('暂无数据')).toBeNull()
+  // 进程：内存与运行时长（快照时刻 − 启动时刻）
+  expect(screen.getByText('400 MiB')).toBeInTheDocument(); expect(screen.getByText('5 天')).toBeInTheDocument()
+  expect(screen.getByText('1200 ms')).toBeInTheDocument()
 })
 
+test('nodes series gaps longer than 3 minutes break the line', async () => {
+  const gapped = [...pts(3, 0.1), { at: new Date(Date.parse(CAP) + 10 * 60_000).toISOString(), value: 0.2 }]
+  payload = nodesPayload({ captured_at: new Date(Date.parse(CAP) + 10 * 60_000).toISOString(),
+    nodes: [{ id: 'linux', label: 'Linux', platform: 'linux', state: 'ok', cpu: gapped, memory: [], io: [], disks: [] }] })
+  wrap(<NodesPage />)
+  await screen.findByTestId('hero-title')
+  const data = (charts[0].series as { data: [number, number | null][] }[])[0].data
+  expect(data.map((x) => x[1])).toEqual([10, 10, 10, null, 20])
+})
+
+test('stale nodes snapshot keeps content and turns the hero red', async () => {
+  payload = nodesPayload({ stale: true })
+  wrap(<NodesPage />)
+  expect((await screen.findByTestId('hero-title')).textContent).toBe('快照已过期（采集于 2026-11-19 14:00:00）')
+  expect(screen.getByRole('img', { name: '失败' })).toBeInTheDocument()
+  expect(screen.getByText('节点之间的链路通吗？')).toBeInTheDocument()
+})
+
+test('link and process drawers show details and stay read-only', async () => {
+  payload = nodesPayload()
+  wrap(<NodesPage />)
+  fireEvent.click(await screen.findByText('执行网关心跳'))
+  expect(await screen.findByText('读取心跳键')).toBeInTheDocument()
+  expect(screen.getByText(/近 24 小时 · 心跳年龄/)).toBeInTheDocument()
+  expect(screen.getByText('近 24 小时没有异常')).toBeInTheDocument()
+  fireEvent.click(screen.getAllByText('live-core')[0])
+  expect(await screen.findByText('systemd show')).toBeInTheDocument()
+  expect(screen.getByText('heartbeat ok')).toBeInTheDocument()
+  expect(screen.getByText('页面只读：重启、停用不在网页提供。')).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /重启|停用/ })).toBeNull()
+})
+
+const SHA = 'abcdef0123456789abcdef0123456789abcdef01'
+const comp = (over: Record<string, unknown> = {}) => ({ id: 'web', label: 'web', current_sha: SHA, rollback_sha: null, released_at: '2026-11-18T18:00:00+08:00', state: 'ok',
+  three_way_consistent: null, workflow_id: null, deployment_id: null, record_id: 'web-r1', steps: [], pr_number: 722, retained_releases: 2, ...over })
+const relPayload = (over: Record<string, unknown> = {}) => ({ schema_version: 1, enabled: true, captured_at: CAP, ttl_seconds: 300, stale: false,
+  main_sha: null, consistent_components: null, component_count: 1, components: [comp()],
+  events: [
+    { id: 'e2', component_id: 'web', at: '2026-11-18T18:00:00+08:00', sha: SHA, state: 'ok', current: true, detail: 'PR #722', run_id: 'web-r1',
+      steps: [{ id: 'ci', label: 'CI（精确 SHA）', state: 'ok', at: null, detail: null }, { id: 'sw', label: '切换 current', state: 'failed', at: null, detail: '已补偿' }] },
+    { id: 'e1', component_id: 'web', at: '2026-11-17T18:00:00+08:00', sha: '1111111222', state: 'failed', current: false, detail: null },
+    { id: 'old', component_id: 'web', at: '2026-10-01T18:00:00+08:00', sha: '2222222333', state: 'ok', current: false, detail: null }],
+  missing: { main_sha: '节点访问不到 GitHub，main 版本未采集', three_way: '节点 record 不含 workflow / Deployment id' }, ...over })
+
 test('releases does not claim consistency when evidence is incomplete', async () => {
-  payload = { schema_version: 1, enabled: true, captured_at: '2026-11-19T14:00:00+08:00', ttl_seconds: 300, stale: false,
-    main_sha: 'abc', consistent_components: null, component_count: 1, components: [{ id: 'web', label: 'Web', current_sha: 'abc', rollback_sha: null, released_at: null, state: 'unknown', three_way_consistent: null, workflow_id: null, deployment_id: null, record_id: null, steps: [] }], events: [], missing: {} }
+  payload = relPayload()
   wrap(<ReleasesPage />)
-  expect(await screen.findByText('三方一致性未知')).toBeInTheDocument()
-  expect(screen.getAllByText('缺失').length).toBeGreaterThan(0)
+  expect((await screen.findByTestId('hero-title')).textContent).toBe('三方一致性未知')
+  const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
+  expect(kpis).toHaveLength(4)
+  expect(kpis[0]).toContain('2'); expect(kpis[0]).toContain('失败 1') // 10-01 不在近 30 日
+  expect(kpis[1]).toContain('0 / 1'); expect(kpis[2]).toContain('缺失'); expect(kpis[3]).toContain('缺失')
+  expect(screen.getByText('abcdef0')).toBeInTheDocument()
+  expect(screen.getByText('abcdef0').closest('[title]')?.getAttribute('title')).toBe(SHA)
+  expect(screen.queryByText('近 30 日发布发生了什么？')).toBeNull()
+})
+
+test('releases headline uses short main sha and whitelist state', async () => {
+  payload = relPayload({ main_sha: SHA, consistent_components: 1, component_count: 1, main_sha_at: '2026-11-18T18:20:00+08:00', whitelist_consistent: false, pending_prune: 3,
+    components: [comp({ three_way_consistent: true, rollback_sha: '9999999888' })] })
+  wrap(<ReleasesPage />)
+  expect((await screen.findByTestId('hero-title')).textContent).toBe('main abcdef0 · 1/1 个组件三方一致')
+  expect(screen.getByTestId('hero-subtitle').textContent).toContain('main 取得于 2026-11-18 18:20:00')
+  const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
+  expect(kpis[2]).toContain('3'); expect(kpis[3]).toContain('不一致')
+})
+
+test('release scatter marks failed with triangles, outlines current and opens step drawer', async () => {
+  payload = relPayload()
+  wrap(<ReleasesPage />)
+  await screen.findByTestId('hero-title')
+  const scatter = charts.find((c) => (c.series as { type: string }[])[0].type === 'scatter')!
+  const data = (scatter.series as { data: { symbol: string; id: string; itemStyle: { borderWidth: number } }[] }[])[0].data
+  expect(data.map((x) => x.id)).toEqual(['e2', 'e1'])
+  expect(data.find((x) => x.id === 'e1')!.symbol).toBe('triangle')
+  expect(data.find((x) => x.id === 'e2')!.itemStyle.borderWidth).toBeGreaterThan(0)
+  expect(data.find((x) => x.id === 'e1')!.itemStyle.borderWidth).toBe(0)
+  expect((scatter.xAxis as { max: number }).max).toBe(Date.parse(CAP))
+  fireEvent.click(screen.getByTestId('echart'))
+  expect(await screen.findByText('web · abcdef0')).toBeInTheDocument()
+  expect(screen.getByText('切换 current')).toBeInTheDocument()
+  expect(document.querySelector('.ant-steps-item-error')).not.toBeNull()
+  // 组件抽屉没有步骤明细：显示缺失原因
+  fireEvent.click(screen.getAllByText('web')[0])
+  expect(await screen.findByText('target SHA')).toBeInTheDocument()
 })

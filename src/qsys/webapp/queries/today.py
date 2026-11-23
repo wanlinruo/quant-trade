@@ -12,6 +12,9 @@ from qsys.webapp.contracts.today import (
 from qsys.webapp.contracts.trading import LiveTradingOverview, TradingOrders, TradingRuns
 
 
+TODAY_LINKS = ("agent", "market", "executor")
+
+
 class TodayQuery:
     def __init__(self, *, trading=None, market=None, alerts=None, health=None,
                  clock=lambda: datetime.now(SHANGHAI)) -> None:
@@ -71,6 +74,8 @@ class TodayQuery:
             return []
         grouped: dict[str, list[TodayLinkPoint]] = {}
         for r in rows:
+            if r.get("source") not in TODAY_LINKS:
+                continue   # 今日页只看心跳；redis_rtt 等往返时间在节点与链路页（#697）
             # 健康库存的是 UTC ISO 字符串（HealthStore.link_samples 原样返回），不是 datetime
             raw = r["sampled_at_utc"]
             at = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw))
