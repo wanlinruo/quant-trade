@@ -67,6 +67,7 @@ class ExecutionAgent:
         async_dispatcher: AsyncOrderDispatcher | None = None,
         cycle_hook: Callable[[bool], None] | None = None,
         conflict_quarantine: Path | None = None,
+        host_status: Callable[[], object] | None = None,
     ) -> None:
         self._t = transport
         self._adapter = adapter
@@ -80,6 +81,7 @@ class ExecutionAgent:
         self._async_dispatcher = async_dispatcher
         self._cycle_hook = cycle_hook
         self._quarantine = conflict_quarantine
+        self._host_status = host_status   # 主机资源观测（#697）：只读缓存，读不到为 None
         self._foreign_logged: set[str] = set()
         if async_dispatcher is not None and not async_dispatcher.matches(transport, streams):
             raise ValueError("async dispatcher transport/streams must match the agent")
@@ -418,6 +420,16 @@ class ExecutionAgent:
                 "executor_started_at": status.started_at, "executor_latest_seq": status.latest_seq,
                 "executor_ring_full": status.ring_full}
 
+    def _host_fields(self) -> dict:
+        if self._host_status is None:
+            return {}
+        try:
+            value = self._host_status()
+        except Exception as exc:  # noqa: BLE001 —— 主机观测失败绝不影响心跳
+            log.warning("agent.host_status_unavailable", error_type=type(exc).__name__)
+            return {}
+        return {} if value is None else {"host": value}
+
     def beat(self) -> None:
         safety = self._safety
         self._t.set_key(
@@ -438,6 +450,7 @@ class ExecutionAgent:
                     read_commissioning_lease(self._t) is not None
                 ),
                 **self._executor_fields(),
+                **self._host_fields(),
             ).model_dump_json(),
         )
 

@@ -157,6 +157,27 @@ class ControlCommand(Message):
     reason: str = ""
 
 
+class HostProcess(BaseModel):
+    """Windows 节点上一个被关注进程的只读观测（#697）：不存在时 pid 为 None。"""
+
+    name: str
+    pid: int | None = None
+    memory_bytes: int | None = None
+
+
+class HostStatus(BaseModel):
+    """执行网关所在 Windows 主机的资源观测（#697）。各项读不到为 None，不填默认值。"""
+
+    sampled_at: datetime
+    cpu_ratio: float | None = Field(default=None, ge=0, le=1)
+    memory_ratio: float | None = Field(default=None, ge=0, le=1)
+    disk_mount: str | None = None
+    disk_free_bytes: int | None = None
+    disk_total_bytes: int | None = None
+    processes: list[HostProcess] = []
+    error: str | None = None
+
+
 class Heartbeat(Message):
     source: str
     at: datetime
@@ -191,6 +212,8 @@ class Heartbeat(Message):
     executor_started_at: datetime | None = None
     executor_latest_seq: int | None = None
     executor_ring_full: bool | None = None
+    # 执行网关所在主机的资源与关注进程（#697）；后台线程每 60 秒采一次，读不到为 None。
+    host: HostStatus | None = None
 
 
 class QuoteRequest(Message):
