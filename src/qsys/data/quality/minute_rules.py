@@ -52,9 +52,11 @@ class MinuteIssue:
 
 
 # 精确到证券、交易日和规则。这里不是容差白名单：任何其它证券、日期或规则的
-# 差异仍会阻断。D-24 的证据与处置见 deferred-corrections.md。
+# 差异仍会阻断。D-24 与 #724 的证据分别见 deferred-corrections.md 和
+# issue724-minute-high-source-review.md；后续问题必须另取独立证据，不能复用形状。
 _KNOWN_SOURCE_DIFFERENCES = {
     ("920055.BJ", date(2026, 9, 21), "high_vs_daily"): "D-24",
+    ("920289.BJ", date(2026, 11, 23), "high_vs_daily"): "#724",
 }
 
 

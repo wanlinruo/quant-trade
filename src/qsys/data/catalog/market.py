@@ -383,8 +383,11 @@ def _minute_metrics() -> list[Metric]:
             status=metric.status,
             meaning=metric.meaning,
             lineage=metric.lineage,
-            checks=metric.checks + ("A3.minute_known_source_difference",),
-            known_issues=("D-24",),
+            checks=metric.checks + (
+                "A3.minute_known_source_difference",
+                "A3.minute_known_source_difference_issue724",
+            ),
+            known_issues=("D-24", "#724"),
         ) if metric.id == "minute_bars.high" else metric
         for metric in out
     ]

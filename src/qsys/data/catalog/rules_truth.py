@@ -460,8 +460,10 @@ register(Check(
 ))
 
 
-def _minute_known_source_difference(ctx: CheckContext) -> CheckResult:
-    """D-24：仅报告已逐项登记的 QMT 源差异，不能吞掉新异常。"""
+def _known_minute_source_difference(
+    ctx: CheckContext, known_issue: str,
+) -> CheckResult:
+    """仅报告一个已逐项登记的 QMT 源差异，不能吞掉新异常。"""
     rows: list[dict[str, object]] = []
     checked = 0
     day = ctx.start
@@ -474,14 +476,19 @@ def _minute_known_source_difference(ctx: CheckContext) -> CheckResult:
             "rule": issue.rule,
             "detail": issue.detail,
             "known_issue": issue.known_issue,
-        } for issue in issues if issue.known_issue == "D-24")
+        } for issue in issues if issue.known_issue == known_issue)
         day += timedelta(days=1)
     return CheckResult(
         len(rows), max(checked, len(rows)),
-        f"{len(rows)} 个已登记的 QMT 分钟源差异（D-24）",
+        f"{len(rows)} 个已登记的 QMT 分钟源差异（{known_issue}）",
         pl.DataFrame(rows) if rows else None,
         applicable=bool(checked),
     )
+
+
+def _minute_known_source_difference(ctx: CheckContext) -> CheckResult:
+    """D-24：920055.BJ 的精确源差异。"""
+    return _known_minute_source_difference(ctx, "D-24")
 
 
 register(Check(
@@ -489,6 +496,19 @@ register(Check(
     ("minute_bars.high",), ("D-24",),
     "精确登记的 QMT 分钟源差异保持可见，但不放宽其它差异的门禁",
     _minute_known_source_difference,
+))
+
+
+def _minute_known_source_difference_issue724(ctx: CheckContext) -> CheckResult:
+    """#724：920289.BJ 的精确源差异。"""
+    return _known_minute_source_difference(ctx, "#724")
+
+
+register(Check(
+    "A3.minute_known_source_difference_issue724", Category.TRUTHFULNESS, Scope.INCREMENTAL,
+    ("minute_bars.high",), ("#724",),
+    "#724 精确登记的 QMT 分钟源差异保持可见，但不放宽其它差异的门禁",
+    _minute_known_source_difference_issue724,
 ))
 
 

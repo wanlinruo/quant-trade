@@ -1,0 +1,20 @@
+{
+  "daily_response_sha256": "56b81e1361a71ab4d9e7cbfcf000f4729f3191e4de28d43e79180578df3a410a",
+  "daily_rows": [
+    "2026-11-23,18.84,19.33,19.72,18.50,11806,22617350.26,6.49,2.87,0.54,8.17"
+  ],
+  "day": "2026-11-23",
+  "minute_max_row": {
+    "amount": "4468.00",
+    "at": "2026-11-23 13:52",
+    "close": "19.58",
+    "high": "19.72",
+    "low": "19.58",
+    "open": "19.72",
+    "volume": "2"
+  },
+  "minute_response_sha256": "6df42841298e705f61d9fab1eb0db0afa5edf7aff1cfbde8e261118d727ee2d2",
+  "minute_rows": 240,
+  "source": "eastmoney.push2his",
+  "symbol": "920289.BJ"
+}
