@@ -17,6 +17,8 @@ from qsys.live.messages import (
     MarketQuote,
     MarketSchedule,
     QuoteRequest,
+    ReturnBin,
+    ReturnDistribution,
     QuoteSnapshot,
 )
 from qsys.live.order_book import order_book_counts
@@ -355,6 +357,8 @@ def build_market_overview(
     # 五档恒为 0，#651），记为封板未知，不计入涨停/跌停，也不算炸板（#647）。
     up_states = [_limit_state(q, upper, side="up") for (upper, _), q in priced]
     down_states = [_limit_state(q, lower, side="down") for (_, lower), q in priced]
+    sealed_up = {q.symbol for q, s in zip((q for _, q in priced), up_states, strict=True) if s == "sealed"}
+    sealed_down = {q.symbol for q, s in zip((q for _, q in priced), down_states, strict=True) if s == "sealed"}
     limit_up = up_states.count("sealed")
     limit_down = down_states.count("sealed")
     touched = sum(q.high >= upper - 1e-6 for (upper, _), q in priced)
@@ -377,7 +381,62 @@ def build_market_overview(
         limit_up_unknown_count=up_states.count("unknown"),
         limit_down_unknown_count=down_states.count("unknown"),
         coverage=coverage,
+        return_distribution=return_distribution(
+            returns, [q.symbol in sealed_up for q in stocks], [q.symbol in sealed_down for q in stocks]),
     )
+
+
+# 涨跌幅分布档位（#675，与 Web 原型一致）。数值档：(kind, label, lower, upper, lower_inc, upper_inc)。
+RETURN_RANGES: tuple[tuple[str, str, float | None, float | None, bool, bool], ...] = (
+    ("range", "−7%以下", None, -0.07, False, False),
+    ("range", "−7~−5", -0.07, -0.05, True, False),
+    ("range", "−5~−3", -0.05, -0.03, True, False),
+    ("range", "−3~0", -0.03, 0.0, True, False),
+    ("flat", "平", 0.0, 0.0, True, True),
+    ("range", "0~3", 0.0, 0.03, False, False),
+    ("range", "3~5", 0.03, 0.05, True, False),
+    ("range", "5~7", 0.05, 0.07, True, False),
+    ("range", "7%以上", 0.07, None, True, False),
+)
+
+
+def _in_range(value: float, lower, upper, lower_inc: bool, upper_inc: bool) -> bool:
+    if lower is not None and (value < lower or (value == lower and not lower_inc)):
+        return False
+    if upper is not None and (value > upper or (value == upper and not upper_inc)):
+        return False
+    return True
+
+
+def return_distribution(returns: Sequence[float], sealed_up: Sequence[bool],
+                        sealed_down: Sequence[bool]) -> ReturnDistribution:
+    """有效股票分档计数（直取价的纯派生）。封板涨停 / 跌停单列；其余按涨跌幅落入唯一数值档。"""
+    counts = [0] * len(RETURN_RANGES)
+    up = down = 0
+    for value, is_up, is_down in zip(returns, sealed_up, sealed_down, strict=True):
+        if is_up:
+            up += 1
+            continue
+        if is_down:
+            down += 1
+            continue
+        # 价格以分计，price/prev_close−1 的浮点表示误差会让恰在档界的值（如 9.5/10−1）越界；
+        # 先舍入到 1e-10 再判档，这是确定性算术，不改变任何非边界值的归属。
+        value = round(value, 10)
+        hits = [i for i, (_, _, lo, hi, li, ui) in enumerate(RETURN_RANGES) if _in_range(value, lo, hi, li, ui)]
+        if len(hits) != 1:
+            raise ValueError(f"return {value!r} does not fall in exactly one bin")
+        counts[hits[0]] += 1
+    bins = [ReturnBin(kind="limit_down", label="跌停", lower=None, upper=None,
+                      lower_inclusive=False, upper_inclusive=False, count=down)]
+    bins += [ReturnBin(kind=k, label=label, lower=lo, upper=hi, lower_inclusive=li, upper_inclusive=ui, count=n)
+             for (k, label, lo, hi, li, ui), n in zip(RETURN_RANGES, counts, strict=True)]
+    bins.append(ReturnBin(kind="limit_up", label="涨停", lower=None, upper=None,
+                          lower_inclusive=False, upper_inclusive=False, count=up))
+    total = sum(b.count for b in bins)
+    if total != len(returns):
+        raise ValueError("distribution total differs from sample count")
+    return ReturnDistribution(sample_count=total, bins=bins)
 
 
 def _limit_state(quote: MarketQuote, price: float, *, side: str) -> str:

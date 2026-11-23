@@ -272,6 +272,25 @@ class MarketCoverage(BaseModel):
     by_market: list[ExchangeCoverage]
 
 
+class ReturnBin(BaseModel):
+    """涨跌幅分布的一档。数值档区间写明开闭；涨停 / 跌停档只计封板证据成立的标的（#675）。"""
+
+    kind: Literal["limit_down", "range", "flat", "limit_up"]
+    label: str
+    lower: float | None
+    upper: float | None
+    lower_inclusive: bool
+    upper_inclusive: bool
+    count: int = Field(ge=0)
+
+
+class ReturnDistribution(BaseModel):
+    """同一次聚合的有效股票按 price/prev_close−1 分档计数；各档合计 = sample_count = valid_stock_count。"""
+
+    sample_count: int = Field(ge=0)
+    bins: list[ReturnBin]
+
+
 class MarketOverviewSnapshot(Message):
     """Atomic market-wide snapshot published by the read-only QMT gateway."""
 
@@ -298,6 +317,8 @@ class MarketOverviewSnapshot(Message):
     limit_down_unknown_count: int | None = None
     # 旧生产者没有绑定覆盖信息时保持None，不能由当前状态补写历史。
     coverage: MarketCoverage | None = None
+    # 涨跌幅分布（#675）；旧生产者没有时为 None，读者不得由涨跌家数反推。
+    return_distribution: ReturnDistribution | None = None
 
 
 class MarketSchedule(Message):
