@@ -122,7 +122,7 @@ def test_stream_execution_authentication_or_timeout_errors_are_never_replayed(mo
     assert len(calls) == 1
 
 
-def test_preauth_retry_limit_is_three_attempts(monkeypatch):
+def test_preauth_retry_limit_is_five_attempts(monkeypatch):
     from types import SimpleNamespace
     from qsys.data import windows_data_transport as module
     client = WindowsDataTransport('host', 'key', component='tushare-sync', known_hosts='pinned')
@@ -130,7 +130,7 @@ def test_preauth_retry_limit_is_three_attempts(monkeypatch):
     monkeypatch.setattr(module.time, 'sleep', sleeps.append)
     result = SimpleNamespace(returncode=255, output=PREAUTH.decode(), error='')
     assert client.run_download(['ssh'], runner=lambda *a,**kw:calls.append(kw) or result, timeout=120) is result
-    assert len(calls)==3 and sleeps==[2,5]
+    assert len(calls)==5 and sleeps==[2,5,10,15]
 
 
 @pytest.mark.parametrize('failure', ['partial', 'timeout', 'auth', 'session-reset'])
@@ -168,7 +168,7 @@ def test_rpc_preauth_limit_remains_bounded(monkeypatch, tmp_path, kind):
         else:
             with (tmp_path/'output').open('w+b') as output:
                 client._run_ssh(['ssh'],stdout=output,timeout=120,check=True)
-    assert len(calls)==3 and sleeps==[2,5]
+    assert len(calls)==5 and sleeps==[2,5,10,15]
 
 
 def test_stream_retry_does_not_reset_total_timeout_budget(monkeypatch):
@@ -218,3 +218,61 @@ def test_stale_probe_response_is_rejected_without_replay(monkeypatch, op, fields
     with pytest.raises(ValueError, match='response does not match'):
         client._json(op, **fields)
     assert len(calls) == 1
+
+
+CLOSED = b'kex_exchange_identification: Connection closed by remote host\r\nConnection closed by 192.0.2.1 port 22\r\n'
+
+
+@pytest.mark.parametrize('stderr', [CLOSED, b''])
+def test_rpc_retries_kex_close_and_silent_255_before_any_output(monkeypatch, stderr):
+    """#723：sshd 被公网扫描占满时，kex 阶段关闭或完全无输出的 255 都在认证前，RPC 可有限重试。"""
+    from qsys.data import windows_data_transport as module
+    client = WindowsDataTransport('host', 'key', component='tushare-sync', known_hosts='pinned')
+    sleeps = []; calls = []
+    monkeypatch.setattr(module.time, 'sleep', sleeps.append)
+    def execute(command, **kwargs):
+        calls.append(kwargs)
+        if len(calls) < 3:
+            raise subprocess.CalledProcessError(255, command, output=b'', stderr=stderr)
+        return subprocess.CompletedProcess(command, 0, stdout=b'{"uploaded": 7}')
+    monkeypatch.setattr(module.subprocess, 'run', execute)
+    assert client._json('put', job='dividend_20261123_x', size=7, sha256='0' * 64) == {'uploaded': 7}
+    assert len(calls) == 3 and sleeps == [2, 5]
+
+
+@pytest.mark.parametrize('stdout,stderr,code', [
+    (b'{"partial', b'', 255),                       # 已有业务输出：可能已执行，不重放
+    (b'', b'data gateway refused: ValueError: x', 1),  # 网关明确拒绝
+    (b'', b'', 1),                                  # 非 255
+    (b'', b'Connection to host closed by remote host.', 255),  # 会话建立后断开
+    (b'', b'Connection closed by 192.0.2.1 port 22', 255),     # 无 kex 前缀：阶段不明，不重放
+])
+def test_rpc_never_replays_when_execution_is_possible(monkeypatch, stdout, stderr, code):
+    from qsys.data import windows_data_transport as module
+    client = WindowsDataTransport('host', 'key', component='tushare-sync', known_hosts='pinned')
+    monkeypatch.setattr(module.time, 'sleep', lambda *a: pytest.fail('unsafe retry'))
+    calls = []
+    def execute(command, **kwargs):
+        calls.append(kwargs)
+        raise subprocess.CalledProcessError(code, command, output=stdout, stderr=stderr)
+    monkeypatch.setattr(module.subprocess, 'run', execute)
+    with pytest.raises(subprocess.CalledProcessError):
+        client._json('put', job='dividend_20261123_x', size=7, sha256='0' * 64)
+    assert len(calls) == 1
+
+
+def test_silent_255_is_not_retried_for_downloader_streams(monkeypatch):
+    """下载器（run）可能以任意退出码结束，静默 255 不视为认证前失败。"""
+    from types import SimpleNamespace
+    from qsys.data import windows_data_transport as module
+    client = WindowsDataTransport('host', 'key', component='tushare-sync', known_hosts='pinned')
+    monkeypatch.setattr(module.time, 'sleep', lambda *a: pytest.fail('unsafe retry'))
+    result = SimpleNamespace(returncode=255, output='', error='')
+    calls = []
+    assert client.run_download(['ssh'], runner=lambda *a, **kw: calls.append(kw) or result, timeout=120) is result
+    assert len(calls) == 1
+    closed = SimpleNamespace(returncode=255, output=CLOSED.decode(), error='')
+    monkeypatch.setattr(module.time, 'sleep', lambda *a: None)
+    calls.clear()
+    assert client.run_download(['ssh'], runner=lambda *a, **kw: calls.append(kw) or closed, timeout=120) is closed
+    assert len(calls) == 5                            # kex 阶段关闭在下载器路径同样可重试
