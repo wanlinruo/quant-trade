@@ -368,6 +368,7 @@ export interface ComponentRelease {
   deployment_id: string | null
   record_id: string | null
   steps: ReleaseStep[]
+  retained_releases: number | null
 }
 
 export interface ConceptCurve {
@@ -1027,6 +1028,20 @@ export interface ProcessInfo {
   last_log: string | null
 }
 
+export interface QmtLink {
+  id: string
+  label: string
+  state: "ok" | "warning" | "failed" | "unknown"
+  last_ok_at: string | null
+}
+
+export interface QmtStatus {
+  state: "ok" | "warning" | "failed" | "unknown"
+  label: string
+  captured_at: string
+  links: QmtLink[]
+}
+
 export interface QualityRun {
   run_id: string
   checked_at: string | null
@@ -1469,7 +1484,7 @@ export interface ShellStatus {
   kill: KillStatus
   live: LivePosture
   agent_heartbeat_at: string | null
-  qmt: null
+  qmt: QmtStatus | null
   alerts_open: number | null
   missing: Record<string, string>
 }

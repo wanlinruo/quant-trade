@@ -66,6 +66,11 @@ const KILL = {
   unknown: { ok: false, text: '停机状态未知' },
 } as const
 
+function qmtTip(q: ShellStatus['qmt']): string {
+  const at = q ? parseLocal(q.captured_at) : null
+  return q && at ? `执行网关 / QMT 执行器心跳（运维快照 ${hms(at).slice(0, 8)} 采集）· 点击看节点与链路` : 'QMT 执行端在线状态 · 点击看节点与链路'
+}
+
 export function TopBar({ status, error, collapsed = false, onOpenSearch, onOpenHelp }: {
   status: ShellStatus | null; error: string | null; collapsed?: boolean; onOpenSearch(): void; onOpenHelp(): void
 }) {
@@ -89,8 +94,11 @@ export function TopBar({ status, error, collapsed = false, onOpenSearch, onOpenH
       <Pill testId="live-pill" ok={liveState === 'trading'} text={liveText} to="live"
         tip={status ? (liveState === 'reduce_only' ? '停机闸已触发：禁止自动开仓' : liveState === 'trading' ? '三处停机闸均未生效 · 点击打开实盘总览' : status.kill.message) : unavailable} />
       <Pill testId="kill-pill" ok={kill.ok} text={kill.text} to="recon" tip={status ? status.kill.message : unavailable} />
-      <Stat testId="stat-qmt" k="QMT" to="nodes" tip="QMT 执行端在线状态 · 点击看节点与链路">
-        <Missing why={status?.missing.qmt ?? unavailable} />
+      <Stat testId="stat-qmt" k="QMT" to="nodes"
+        tip={qmtTip(status?.qmt ?? null)}>
+        {status?.qmt
+          ? <span style={{ color: status.qmt.state === 'ok' ? p.ok : status.qmt.state === 'unknown' ? p.muted : status.qmt.state === 'warning' ? p.warn : p.bad, fontSize: 12 }}>{status.qmt.label}</span>
+          : <Missing why={status?.missing.qmt ?? unavailable} />}
       </Stat>
       <Stat testId="stat-heartbeat" k="心跳" to="live" tip="Windows 实盘 agent 最近一次心跳距今">
         {status ? <Heartbeat at={status.agent_heartbeat_at} /> : <Missing why={unavailable} />}

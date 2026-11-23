@@ -19,7 +19,8 @@ export function ReleasesPage() {
       subtitle="三方＝workflow、GitHub Deployment、节点 record；缺任一项不算一致。" kpis={[{ k: 'main', v: data.main_sha ?? <Missing why={data.missing.main_sha ?? '未采集'} /> }, { k: '当前组件', v: all ?? '—' }]} />
     <Panel title="各组件当前版本与回退目标是什么？"><Table size="small" pagination={false} rowKey="id" dataSource={data.components} onRow={(r) => ({ onClick: () => setComponent(r), style: { cursor: 'pointer' } })} scroll={{ x: 'max-content' }} columns={[
       { title: '组件', dataIndex: 'label' }, { title: '状态', dataIndex: 'state', render: stateTag }, { title: '当前版本', dataIndex: 'current_sha', render: (v) => v ?? <Missing why="未采集" /> }, { title: '回退目标', dataIndex: 'rollback_sha', render: (v) => v ?? <Missing why="未采集" /> },
-      { title: '发布时间', dataIndex: 'released_at', render: dateTime }, { title: '三方一致', dataIndex: 'three_way_consistent', render: (v) => v == null ? <Missing why="证据不完整" /> : v ? '是' : '否' },
+      { title: '发布时间', dataIndex: 'released_at', render: dateTime }, { title: '三方一致', dataIndex: 'three_way_consistent', render: (v) => v == null ? <Missing why={data.missing.three_way ?? '证据不完整'} /> : v ? '是' : '否' },
+      { title: '保留', dataIndex: 'retained_releases', render: (v) => v == null ? <Missing why="未采集" /> : `${v} 个` },
     ]} /></Panel>
     <Panel title="近 30 日发布发生了什么？"><Table size="small" pagination={false} rowKey="id" dataSource={data.events} columns={[
       { title: '时间', dataIndex: 'at', render: dateTime }, { title: '组件', dataIndex: 'component_id' }, { title: '版本', dataIndex: 'sha', render: (v) => v ?? '—' }, { title: '结果', dataIndex: 'state', render: stateTag }, { title: '当前', dataIndex: 'current', render: (v) => v ? '是' : '否' }, { title: '说明', dataIndex: 'detail', render: (v) => v ?? '—' },
