@@ -30,10 +30,10 @@ function Pill({ ok, text, to, tip, testId }: { ok: boolean; text: string; to: st
   )
 }
 
-function Stat({ k, children, to, tip, testId }: { k: string; children: ReactNode; to: string; tip: ReactNode; testId: string }) {
+function Stat({ k, children, to, tip, testId, always = false }: { k: string; children: ReactNode; to: string; tip: ReactNode; testId: string; always?: boolean }) {
   const p = usePalette()
   return (
-    <span data-testid={testId} className="qs-stat qs-h-opt" style={{ color: p.muted, fontSize: 12, display: 'inline-flex', gap: 4 }}>
+    <span data-testid={testId} className={always ? 'qs-stat' : 'qs-stat qs-h-opt'} style={{ color: p.muted, fontSize: 12, display: 'inline-flex', gap: 4 }}>
       <Tooltip title={tip}><Link to={to} style={{ color: p.muted }}>{k}</Link></Tooltip>{children}
     </span>
   )
@@ -94,7 +94,7 @@ export function TopBar({ status, error, collapsed = false, onOpenSearch, onOpenH
       <Pill testId="live-pill" ok={liveState === 'trading'} text={liveText} to="live"
         tip={status ? (liveState === 'reduce_only' ? '停机闸已触发：禁止自动开仓' : liveState === 'trading' ? '三处停机闸均未生效 · 点击打开实盘总览' : status.kill.message) : unavailable} />
       <Pill testId="kill-pill" ok={kill.ok} text={kill.text} to="recon" tip={status ? status.kill.message : unavailable} />
-      <Stat testId="stat-qmt" k="QMT" to="nodes"
+      <Stat testId="stat-qmt" k="QMT" to="nodes" always
         tip={qmtTip(status?.qmt ?? null)}>
         {status?.qmt
           ? <span style={{ color: status.qmt.state === 'ok' ? p.ok : status.qmt.state === 'unknown' ? p.muted : status.qmt.state === 'warning' ? p.warn : p.bad, fontSize: 12 }}>{status.qmt.label}</span>

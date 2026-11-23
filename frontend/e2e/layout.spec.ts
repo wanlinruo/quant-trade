@@ -36,12 +36,14 @@ for (const width of [390, 1280, 1600]) {
   })
 }
 
-test('secondary stats collapse below 1560px and stay visible above', async ({ page }) => {
+test('secondary stats collapse below 1560px; QMT always stays visible (11-23)', async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 800 })
   await page.goto('/app/today')
-  await expect(page.getByTestId('stat-qmt')).toBeVisible()
+  for (const id of ['stat-qmt', 'stat-heartbeat', 'stat-alerts']) await expect(page.getByTestId(id)).toBeVisible()
   await page.setViewportSize({ width: 1500, height: 800 })
-  await expect(page.getByTestId('stat-qmt')).toBeHidden()
+  await expect(page.getByTestId('stat-heartbeat')).toBeHidden()
+  await expect(page.getByTestId('stat-alerts')).toBeHidden()
+  await expect(page.getByTestId('stat-qmt')).toBeVisible()
 })
 
 test('deep link renders the page and nav switches routes', async ({ page }) => {

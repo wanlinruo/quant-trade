@@ -1,5 +1,19 @@
 # 项目交接入口
 
+## 11-23 收盘后：#718 执行网关、#697 第二步、#675 已发布生产（main `5cf8870`，以本节为准）
+
+- **范围**（维护者 11-23 授权收盘后执行，Claude Code 代行）：Windows 执行网关 `976791f`→`c087a1d`（#718）；可信控制面重装；
+  ops-snapshot、health-observer、Web → `5cf8870`；Redis 只读代理给 UID 987 追加 `state:market_overview`；Windows 行情网关
+  `paper_app` `3bb6a46`→`5cf8870`。live-core、Paper、backtest-worker 全程 PID/NRestarts 不变，三道闸 clear。
+- **证据**：Deployment ops-snapshot `7993076551`、health-observer `7993166511`、Web `7993246491`、Windows `7993377550`
+  均 success。执行记录 `/data/qsys/var-deployments/issue697-675-release-20261123-r1/`；执行网关日志与回退副本
+  `f5-edc5d4fc\c718-gateway-swap-20261123-153419.log`、`code.bak-976791f-20261123-153419`。
+- **控制面修复**（PR #721）：#662 删除旧 Web 包时丢了 `src/qsys/web/**` 的分类，Windows 发布被判 unknown；已恢复。
+  退役 `live_app` 的版本记录停在 `43f3f81`，会把 `windows-control` 带进计划，Windows 发布需同时列出该组件（实际只切换 `paper_app`）。
+- **派发库**：执行网关切换后 unknown/dispatching 为 0。活动委托 1 笔为维护者手工申购新债。
+- **11-24 待核**：09:25 买入不被拦（#718）；分时采样与涨跌幅分布合计（#675）；账户分时与隧道超时（#666，15:10 汇总在
+  `issue666-tunnel-private-20261123-r1/intraday-summary-2026-11-23.txt`）。
+
 ## 11-23 06:35：Redis 隧道改走内网（#666 根因修复，以本节为准）
 
 - **根因**：`qsys-redis-tunnel` 原来连 Windows 公网地址，带宽约 12 Mbps，读一次 1.8 MB 行情快照要 1.2–1.5 秒，
