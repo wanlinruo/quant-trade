@@ -1,5 +1,18 @@
 # 项目交接入口
 
+## 11-23 晚：数据补跑与 #697 第三步上生产（main `8503035`，以本节为准）
+
+- **数据**：19:00 tushare-sync 在 QMT 送配写入 Windows 时 SSH 被丢（Windows sshd 被公网扫描占满，#723），
+  未重算涨停标志，catalog-verify / service-checks 失败。21:03 补跑成功并按序补跑下游；剩 920289.BJ 分钟 vs 日线
+  1 条阻断（#724，保留红项）。影子榜单为不可变快照未重写，688787 不在前 20。记录
+  `/data/qsys/var-deployments/issue723-rerun-20261123-r1/`。
+- **发布**（维护者授权“全部发布”）：控制面 v42（`attest` 三方回执）、health-observer、ops-snapshot、Web 均为
+  `8503035`，四方回执 success；root 定时任务 `qsys-security-snapshot` 已启用（每小时 :07，只出结论与计数）；
+  Windows 执行网关 `c087a1d`→`8503035`（心跳带主机观测），回退副本 `code.bak-c087a1d-20261123-215329`，
+  派发库无 unknown。live-core、Paper 全程未重启。记录 `/data/qsys/var-deployments/issue697-pages-release-20261123-r1/`。
+- **11-24 待核**：17:00 tushare-sync 仍可能被 #723 打断（未处理前注意补跑）；09:25 买入不被拦（#718）；
+  涨跌幅分布与指数分时首个交易日数据（#675）；隧道 tick_failed（#666，11-23 为 2 次、最多连续 2 次）。
+
 ## 11-23 收盘后：#718 执行网关、#697 第二步、#675 已发布生产（main `5cf8870`，以本节为准）
 
 - **范围**（维护者 11-23 授权收盘后执行，Claude Code 代行）：Windows 执行网关 `976791f`→`c087a1d`（#718）；可信控制面重装；
