@@ -17,7 +17,13 @@ import structlog
 PROTOCOL = 1
 MAX_FILE = 256 * 1024 * 1024
 NAME = re.compile(r"(?:[A-Za-z0-9_.-]{1,100}\.(?:parquet|json)|(?:done|failed)\.csv)")
-PREAUTH_DELAYS = (2, 5)
+# 认证前失败的有限重试间隔（秒）。Windows sshd 被公网扫描占满时约三分之一的新连接在认证前被丢（#723），
+# 4 次重试把单次操作失败概率从约 4% 降到约 0.4%；仍受调用方的总超时约束。
+PREAUTH_DELAYS = (2, 5, 10, 15)
+_KEX_FIRST_LINES = (
+    'kex_exchange_identification: read: Connection reset by peer',
+    'kex_exchange_identification: Connection closed by remote host',
+)
 log = structlog.get_logger('windows_data_transport')
 
 
@@ -30,9 +36,19 @@ def preauthentication_reset(returncode: int, output: bytes | str, *, error: str 
         return False
     text = output.decode('utf-8', errors='replace') if isinstance(output, bytes) else output
     lines = text.strip().splitlines()
-    return bool(lines and lines[0] == 'kex_exchange_identification: read: Connection reset by peer'
-                and all(re.fullmatch(r'Connection reset by [A-Za-z0-9.:_-]+ port [0-9]+', line)
+    return bool(lines and lines[0] in _KEX_FIRST_LINES
+                and all(re.fullmatch(r'Connection (reset|closed) by [A-Za-z0-9.:_-]+ port [0-9]+', line)
                         for line in lines[1:]))
+
+
+def silent_rpc_drop(returncode: int, stdout: bytes, stderr: bytes) -> bool:
+    """RPC 专用：255 且 stdout、stderr 全空（#723）。
+
+    网关 RPC（probe / prepare / put / list）只以 0 或 1 退出，拒绝时必写 stderr；会话建立后被断开，
+    ssh 客户端也会写 “Connection to … closed”。所以完全静默的 255 只可能是 ssh 在认证前被丢。
+    下载器（run）可能以任意退出码结束，不适用本规则。
+    """
+    return returncode == 255 and not stdout and not (stderr or b'').strip()
 
 
 class WindowsDataTransport:
@@ -87,7 +103,9 @@ class WindowsDataTransport:
                 return subprocess.run(command, **{**kwargs, 'timeout': max(1, math.ceil(deadline-time.monotonic()))})
             except subprocess.CalledProcessError as exc:
                 no_output = not exc.stdout and (stream is None or stream.tell() == start_position)
-                if (not no_output or not preauthentication_reset(exc.returncode, exc.stderr or b'')
+                preauth = (preauthentication_reset(exc.returncode, exc.stderr or b'')
+                           or silent_rpc_drop(exc.returncode, exc.stdout or b'', exc.stderr or b''))
+                if (not no_output or not preauth
                         or attempt == len(PREAUTH_DELAYS) or deadline-time.monotonic() <= PREAUTH_DELAYS[attempt]):
                     raise
                 delay = PREAUTH_DELAYS[attempt]
