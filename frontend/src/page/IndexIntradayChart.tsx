@@ -9,7 +9,11 @@ const GAP_FACTOR = 3
  * 指数分时：观察器按市场概览快照采样（约每 60 秒一点）。虚线为昨收（最新一点 price/(1+涨跌幅) 纯派生），
  * 昨收之上红、之下绿；缺采样处断开。
  */
-export function IndexIntradayChart({ data, height = 260 }: { data: IndexIntraday; height?: number }) {
+export function IndexIntradayChart({ data, height = 260, events = [] }: {
+  data: IndexIntraday
+  height?: number
+  events?: { at: string; label: string }[]
+}) {
   const p = usePalette()
   const gap = data.interval_seconds * GAP_FACTOR * 1000
   const series: [number, number | null][] = []
@@ -24,7 +28,7 @@ export function IndexIntradayChart({ data, height = 260 }: { data: IndexIntraday
   const day = data.session
   const line = (name: string, values: [number, number | null][], color: string) => ({
     type: 'line' as const, name, showSymbol: false, connectNulls: false, data: values,
-    lineStyle: { width: 1.5, color }, itemStyle: { color },
+    lineStyle: { width: 1.5, color }, itemStyle: { color }, areaStyle: { color, opacity: 0.08 },
   })
   const splitLines = base == null
     ? [line(data.name, series, p.line)]
@@ -32,11 +36,16 @@ export function IndexIntradayChart({ data, height = 260 }: { data: IndexIntraday
         line(`${data.name} · 昨收以上`, series.map(([at, price]) => [at, price != null && price >= base ? price : null]), p.up),
         line(`${data.name} · 昨收以下`, series.map(([at, price]) => [at, price != null && price <= base ? price : null]), p.down),
       ].filter((item) => item.data.some(([, price]) => price != null))
-  const lines = base != null && splitLines.length ? splitLines.map((item, index) => index ? item : ({
+  const marks = [
+    ...(base == null ? [] : [{ yAxis: base, name: `昨收 ${base.toFixed(2)}`, label: { formatter: `昨收 ${base.toFixed(2)}` } }]),
+    ...events.map((event) => ({ xAxis: new Date(event.at).getTime(), name: event.label,
+      label: { formatter: event.label, position: 'insideEndTop' as const }, lineStyle: { type: 'solid' as const, color: p.info, opacity: 0.55 } })),
+  ]
+  const lines = splitLines.map((item, index) => index || !marks.length ? item : ({
     ...item,
-    markLine: { symbol: 'none', silent: true, label: { formatter: `昨收 ${base.toFixed(2)}`, color: p.muted, fontSize: 10 },
-      lineStyle: { type: 'dashed', color: p.muted }, data: [{ yAxis: base }] },
-  })) : splitLines
+    markLine: { symbol: 'none', silent: false, label: { color: p.muted, fontSize: 10 },
+      lineStyle: { type: 'dashed' as const, color: p.muted }, data: marks },
+  }))
   const option: EChartsOption = {
     grid: { left: 56, right: 56, top: 16, bottom: 24 },
     tooltip: { trigger: 'axis', valueFormatter: (v) => (typeof v === 'number' ? v.toFixed(2) : '—') },

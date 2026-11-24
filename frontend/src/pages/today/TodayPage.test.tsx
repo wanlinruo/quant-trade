@@ -1,10 +1,14 @@
 import { render, screen } from '@testing-library/react'
+import { PAGE_HEAD_SLOT } from '../../page/PageHead'
 import { ThemeProvider } from '../../shell/ThemeProvider'
 import { TodayPage } from './TodayPage'
 
 vi.mock('../../page/EChart', () => ({ EChart: () => <div data-testid="echart" /> }))
 beforeEach(() => {
   history.replaceState(null, '', '/app/today')
+  const slot = document.createElement('span')
+  slot.id = PAGE_HEAD_SLOT
+  document.body.append(slot)
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
     schema_version: 1, enabled: true, day: '2026-11-19', days: ['2026-11-19'], state: 'running', title: '运行中', kill: null,
     concerns: [], kpis: { account_total: 100000, account_at: '2026-11-19T10:00:00+08:00', index_name: '上证指数', index_price: 3400, index_change_ratio: .01, limit_up: 10, limit_down: 2, seal_ratio: .8, link_max_age_seconds: 1, link_fresh: 1, link_total: 1 },
@@ -15,13 +19,18 @@ beforeEach(() => {
     missing: { index_intraday: '上证 1 分钟分时尚未采集，由 #675 承接；不从当前价生成曲线' },
   }), { status: 200 })))
 })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  document.getElementById(PAGE_HEAD_SLOT)?.remove()
+  vi.unstubAllGlobals()
+})
 
 test('today shows direct account value and does not fake intraday', async () => {
   render(<ThemeProvider><TodayPage /></ThemeProvider>)
   expect(await screen.findByText('¥100,000.00')).toBeInTheDocument()
   expect(screen.getByTestId('hero-title')).toHaveTextContent('运行中')
   expect(screen.getByText(/不从当前价生成曲线/)).toBeInTheDocument()
+  expect(await screen.findByRole('button', { name: '暂停' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '刷新' })).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: /下单|解除|重启|补跑/ })).toBeNull()
 })
 
@@ -39,14 +48,16 @@ test('concerns live in the hero, phases show real completion, sentiment uses dir
   }), { status: 200 })))
   render(<ThemeProvider><TodayPage /></ThemeProvider>)
   expect((await screen.findByTestId('hero-title')).textContent).toBe('已收盘 · 1 项需要留意')
+  expect(screen.getByTestId('hero-status')).toHaveAccessibleName('警告')
   expect(screen.getByTestId('hero-concerns').textContent).toContain('▲ 市场快照已过期')
   expect(screen.queryByText('现在需要留意什么？')).toBeNull()
   expect(screen.getByRole('progressbar', { name: '晚间任务 完成 3/4' }).getAttribute('aria-valuenow')).toBe('75')
   const rows = screen.getAllByTestId('sentiment-row').map((x) => x.textContent)
   expect(rows).toHaveLength(4)
   expect(rows[0]).toContain('30')
-  expect(rows[0]).toContain('昨 25')
+  expect(rows[0]).toContain('11-18 25')
   expect(rows[2]).toContain('炸板率—')  // 当日缺值显示“—”，不沿用昨日
+  expect(screen.getByText(/截至 11-19 定版/)).toBeInTheDocument()
   expect(screen.queryByText(/情绪温度/)).not.toBeInTheDocument()
   expect(screen.queryByTestId('link-timeline')).toBeNull()
 })

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
-from types import SimpleNamespace
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI
@@ -9,6 +8,8 @@ from fastapi.testclient import TestClient
 
 from qsys.webapp.contracts.market import MarketOverview
 from qsys.webapp.contracts.trading import LiveTradingOverview, TradingOrders, TradingRuns
+from qsys.webapp.contracts.today import TodayLinkPoint
+from qsys.webapp.queries.operations import OperationsQuery
 from qsys.webapp.queries.today import TodayQuery
 from qsys.webapp.routes.today import today_router
 
@@ -42,7 +43,7 @@ class Trading:
 class Market:
     def overview(self):
         return MarketOverview.model_validate({"live": {"available": True, "stale": False, "snapshot": {
-            "session": str(DAY), "published_at": NOW.isoformat(), "indices": [{"symbol": "000001.SH", "name": "上证指数", "price": 3400, "change_pct": 1, "amount": 1}],
+            "session": str(DAY), "published_at": NOW.isoformat(), "indices": [{"symbol": "000001.SH", "name": "上证指数", "price": 3400, "change_pct": .01, "amount": 1}],
             "valid_stock_count": 1, "advance_count": 1, "decline_count": 0, "flat_count": 0,
             "limit_up_count": 10, "limit_down_count": 2, "touched_limit_up_count": 12, "broken_board_count": 2,
             "broken_board_rate": 1 / 6, "market_advance_ratio": 1, "market_median_return_1d": .01,
@@ -68,6 +69,77 @@ def test_today_combines_direct_facts_without_inventing_intraday():
     assert got.events[0].state == "completed"
     assert got.index_intraday is None and "index_intraday" in got.missing
     assert got.links[0].points[0].fresh is True
+
+
+def test_today_does_not_warn_that_market_snapshot_is_stale_after_close():
+    closed = datetime(2026, 11, 19, 16, 0, tzinfo=TZ)
+
+    class ClosedMarket(Market):
+        def overview(self):
+            value = super().overview()
+            return value.model_copy(update={
+                "live": value.live.model_copy(update={"stale": True}),
+                "schedule": value.schedule.model_copy(update={"is_open": False}),
+            })
+
+    got = TodayQuery(trading=Trading(), market=ClosedMarket(), health=Health(), clock=lambda: closed).overview(DAY)
+    assert got.state == "closed"
+    assert "market:stale" not in {item.id for item in got.concerns}
+
+
+def test_today_keeps_stale_market_warning_while_market_is_open():
+    class StaleMarket(Market):
+        def overview(self):
+            value = super().overview()
+            return value.model_copy(update={"live": value.live.model_copy(update={"stale": True})})
+
+    got = TodayQuery(trading=Trading(), market=StaleMarket(), health=Health(), clock=lambda: NOW).overview(DAY)
+    assert "market:stale" in {item.id for item in got.concerns}
+
+
+def test_empty_current_phase_is_unknown_instead_of_fake_zero_of_zero_progress():
+    phases = TodayQuery._phases(DAY, datetime(2026, 11, 19, 20, 0, tzinfo=TZ), [])
+    evening = next(item for item in phases if item.id == "evening")
+    assert (evening.state, evening.completed, evening.recorded) == ("unknown", 0, 0)
+
+
+def test_evening_phase_uses_managed_service_plan_and_marks_overdue_missing_run_unknown(tmp_path):
+    operations = OperationsQuery(
+        tmp_path / "service-runs", now=lambda: datetime(2026, 11, 19, 20, 40, tzinfo=TZ),
+        trading_days=lambda start, end: {DAY: True},
+    )
+    services = operations.services(DAY)
+    phases = TodayQuery._phases(DAY, datetime(2026, 11, 19, 20, 40, tzinfo=TZ), [], services)
+    evening = next(item for item in phases if item.id == "evening")
+    assert evening.recorded == 6  # 5 个交易日晚间 timer + 每日汇报；月度任务当日不应运行
+    assert evening.completed == 0
+    assert evening.state == "unknown"  # 已过 due 仍无 ServiceRun，不能显示“进行中”
+
+
+def test_link_points_are_thinned_but_keep_state_transitions_and_last_sample():
+    points = [TodayLinkPoint(
+        sampled_at=NOW + timedelta(seconds=30 * i), age_seconds=1, threshold_seconds=10,
+        fresh=False if i == 3 else True,
+    ) for i in range(10)]
+    got = TodayQuery._thin_link_points(points)
+    assert [point.fresh for point in got] == [True, False, True, True, True]
+    assert got[-1].sampled_at == points[-1].sampled_at
+
+
+def test_today_link_timeline_combines_four_transport_samples_and_two_service_histories():
+    class FullHealth:
+        def link_samples(self, since):
+            return [{"sampled_at_utc": NOW.isoformat(), "source": source,
+                     "age_s": 1.0, "threshold_s": 10.0, "fresh": True}
+                    for source in ("agent", "market", "executor", "redis_rtt")]
+
+        def history(self, start, end, service_id):
+            return [{"observed_at_utc": NOW, "state": "healthy"}]
+
+    links = TodayQuery(health=FullHealth())._links(DAY)
+    assert {link.source for link in links} == {
+        "agent", "market", "executor", "redis_rtt", "live-core", "watchdog",
+    }
 
 
 def test_today_keeps_independent_sources_available_when_one_fails():
