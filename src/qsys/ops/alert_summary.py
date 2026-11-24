@@ -16,6 +16,7 @@ from typing import Literal
 
 from qsys.ops.alert_events import SHANGHAI, AlertEvent, AlertEventLog, Severity
 from qsys.ops.alert_keys import lookup
+from qsys.ops.services import SERVICE_BY_ID
 
 UNREGISTERED = "unregistered:"
 _RANK = {Severity.INFO: 0, Severity.WARNING: 1, Severity.CRITICAL: 2}
@@ -55,10 +56,25 @@ def _kind(key: str) -> str:
     return spec.kind if spec is not None else "unregistered"
 
 
+def _group_key(event: AlertEvent) -> tuple[str, str]:
+    """将定时任务的基础设施失败并入调度失败，避免同一故障显示两次。
+
+    两类原始事件都会保留在详情时间线中；这里只改变展示归并键。
+    非定时单元不做猜测，继续按原稳定键单独展示。
+    """
+    if event.key != "infra.unit.failed" or not event.subject.endswith(".service"):
+        return event.key, event.subject
+    unit = event.subject.removesuffix(".service")
+    spec = next((s for s in SERVICE_BY_ID.values() if s.unit == unit), None)
+    if spec is not None and spec.kind == "timer":
+        return "observer.schedule.failed", spec.id
+    return event.key, event.subject
+
+
 def summarize(events: Iterable[AlertEvent]) -> list[AlertIncident]:
     groups: dict[tuple[str, str], list[AlertEvent]] = {}
     for e in sorted(events, key=lambda e: e.occurred_at):
-        groups.setdefault((e.key, e.subject), []).append(e)
+        groups.setdefault(_group_key(e), []).append(e)
     out = []
     for (key, subject), items in groups.items():
         happened = [e for e in items if e.state != "resolved"] or items
