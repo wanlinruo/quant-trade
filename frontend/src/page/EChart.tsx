@@ -11,10 +11,17 @@ echarts.use([LineChart, BarChart, CustomChart, GraphChart, HeatmapChart, Scatter
 export type { EChartsOption }
 
 /** 图表容器：按需注册组件，跟随容器尺寸与主题。缺口靠调用方保留 null 并设 connectNulls:false。 */
-export function EChart({ option, height = 240, onClick }: { option: EChartsOption; height?: number; onClick?: (params: unknown) => void }) {
+export function EChart({ option, height = 240, onClick, animateOnce = false }: {
+  option: EChartsOption
+  height?: number
+  onClick?: (params: unknown) => void
+  /** 首次挂载播放动画，后续轮询或主题更新不再重播。 */
+  animateOnce?: boolean
+}) {
   const p = usePalette()
   const el = useRef<HTMLDivElement>(null)
   const chart = useRef<echarts.ECharts | null>(null)
+  const rendered = useRef(false)
 
   useEffect(() => {
     if (!el.current) return
@@ -44,12 +51,14 @@ export function EChart({ option, height = 240, onClick }: { option: EChartsOptio
       textStyle: { color: p.text, fontSize: 11 },
       color: [p.line, p.line2, p.up, p.down, p.accent],
       ...option,
+      ...(animateOnce ? { animation: !rendered.current, animationDurationUpdate: 0 } : {}),
       ...(o.xAxis ? { xAxis: axis(o.xAxis) } : {}),
       ...(o.yAxis ? { yAxis: axis(o.yAxis) } : {}),
       ...(tip && !Array.isArray(tip) ? { tooltip: { confine: true, transitionDuration: 0, backgroundColor: p.panel2, borderColor: p.border,
         textStyle: { color: p.text, fontSize: 12 }, extraCssText: 'box-shadow:0 6px 18px rgba(0,0,0,.35);border-radius:4px', ...(tip as object) } } : {}),
     }, { notMerge: true })
-  }, [option, p])
+    rendered.current = true
+  }, [animateOnce, option, p])
 
   useEffect(() => {
     const c = chart.current
