@@ -14,7 +14,7 @@ for (const width of [390, 1280, 1600]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/app/today')
     await expect(page.getByTestId('hero-title')).toContainText('已收盘')
-    await expect(page.getByText(/不从当前价生成曲线/)).toBeVisible()
+    await expect(page.locator('canvas').first()).toBeVisible()
     await noOverflow(page)
   })
 

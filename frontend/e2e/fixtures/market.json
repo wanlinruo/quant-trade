@@ -1212,8 +1212,8 @@
    "index_ma20_slope_5d": 0.6000000000000001
   }
  ],
+ "index_intraday": {"symbol": "000001.SH", "name": "上证指数", "session": "2026-11-19", "interval_seconds": 60, "prev_close": 3400.0, "points": [{"at": "2026-11-19T09:30:02+08:00", "price": 3398.0, "change_pct": -0.0005882353}, {"at": "2026-11-19T09:31:02+08:00", "price": 3402.0, "change_pct": 0.0005882353}, {"at": "2026-11-19T09:40:02+08:00", "price": 3410.0, "change_pct": 0.0029411765}]},
  "missing": {
-  "index_intraday": "行情快照只保存当前值，没有指数分时序列；需采集器保存（见 #675）",
   "return_distribution": "行情快照没有涨跌幅分布；需采集器提供（见 #675）"
  },
  "errors": {},
