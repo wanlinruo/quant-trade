@@ -138,7 +138,7 @@ export function TodayPage() {
           spark: ageSeries.length > 1 ? ageSeries : undefined, sparkColor: p.ok }]} />
     <PhaseStrip phases={d.phases} />
     <div className="qs-grid-21">
-      <Panel title="大盘今天怎么走的？" info="上证指数分时：按行情快照约每 60 秒采样，缺采样处断开；虚线为昨收，竖线为真实策略事件时刻。缺失时不从当前价生成曲线。"
+      <Panel title="大盘今天怎么走的？" info="上证指数分时：按行情快照约每 60 秒采样，交易时间轴折叠午休，真实缺采样处断开；虚线为昨收，竖线为真实策略事件时刻。缺失时不从当前价生成曲线。"
         extra={lastIndex ? <span style={{ color: p.muted, fontSize: 12 }}>{hhmm(lastIndex.at)} · <Num size={12} weight={600} color={p.head}>{lastIndex.price.toFixed(3)}</Num> · <span style={{ color: lastIndex.change_pct >= 0 ? p.up : p.down }}>{pct(lastIndex.change_pct)}</span></span> : undefined}>
         {d.index_intraday
           ? <IndexIntradayChart data={d.index_intraday} height={290} events={d.events.flatMap((event) => {
