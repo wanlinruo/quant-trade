@@ -16,6 +16,7 @@ import { DrawerNav } from '../../page/DrawerNav'
 import { navigate } from '../../shell/router'
 
 const NODE_NAME: Record<string, string> = { core: 'live-core', redis_rtt: 'Redis 隧道', agent: '执行网关', executor: 'QMT 执行器' }
+const CHAIN_SOURCES = ['core', 'redis_rtt', 'agent', 'executor'] as const
 const signed = (v: number) => `${v >= 0 ? '+' : ''}${v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 const hm = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Shanghai' })
 const inAccountSession = (at: number, day: string) => {
@@ -99,7 +100,12 @@ export function LivePage() {
   if (!data.enabled) return <Result status="info" title="实盘查询未启用" />
   const d = data
   // 兼容尚未刷新到新契约的测试节点：行情心跳不是委托链路，不能展示在下单拓扑中。
-  const chainHeartbeats = d.heartbeats.filter((x) => x.source !== 'market')
+  const observedHeartbeats = new Map(d.heartbeats.filter((x) => x.source !== 'market').map((x) => [x.source, x]))
+  // 拓扑是固定的四段架构；旧版生产 API 未提供的心跳显示为未知，不删除节点也不补造健康状态。
+  const chainHeartbeats = CHAIN_SOURCES.map((source) => observedHeartbeats.get(source) ?? {
+    source, at: null, age_seconds: null, threshold_seconds: null, fresh: null,
+    detail: `生产 API 尚未提供${NODE_NAME[source]}心跳`, version: null,
+  })
   const posture = d.posture === 'trading' ? 'ok' : d.posture === 'reduce_only' ? 'bad' : 'idle'
   const total = d.observation.total_value
   const mv = d.observation.market_value
@@ -132,7 +138,6 @@ export function LivePage() {
               <Num size={11} color={p.muted}>{x.age_seconds == null ? '年龄未知' : `心跳 ${x.age_seconds.toFixed(1)}s · 阈值 ${x.threshold_seconds?.toFixed(0) ?? '—'}s`}</Num>
             </div>
           </div>)}
-          {!chainHeartbeats.length && <Missing why="没有链路心跳记录" />}
         </div>
         <div data-region="link-stats" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', borderTop: `1px solid ${p.border}` }}>
           {[{ k: '今日断线', v: d.link_faults == null ? <Missing why={d.missing.link_faults ?? '告警存储不可读'} /> : `${d.link_faults} 次`,
