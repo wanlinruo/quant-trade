@@ -13,17 +13,7 @@ Environment=QSYS_WEB_SPA_ROOT=/data/qsys-test/var/web-releases/current/spa_dist
 ExecStart=/home/ubuntu/qsys-test/.venv/bin/python scripts/run_monitor.py \
           --host 127.0.0.1 \
           --port 8421 \
-          --warehouse /data/qsys-test/warehouse-current \
-          --workspace /data/qsys-test/var/workbench \
-          --state /data/qsys-test/var/shadow-state.sqlite3 \
-          --health-state /data/qsys-test/web-ops-snapshot-store/current/service-health.sqlite3 \
-          --limit-up-shadow-state /data/qsys-test/var/limit-up-shadow.sqlite3 \
-          --limit-up-research-run /data/qsys/research/issue-210/run-20261010 \
-          --limit-up-board-state /data/qsys-test/web-ops-snapshot-store/current/limit-up-board \
-          --runs /data/qsys-test/var/runs \
-          --service-runs /data/qsys-test/web-ops-snapshot-store/current/service-runs \
-          --alert-root /data/qsys-test/web-ops-snapshot-store/current/alerts/production \
-          --tushare-config /data/qsys-test/var/tushare-only.toml
+          --read-only-api-upstream http://127.0.0.1:8420
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
@@ -32,9 +22,17 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadOnlyPaths=/data/qsys-test/warehouse-current /data/qsys/research/issue-210/run-20261010
-ReadOnlyPaths=-/data/qsys-test/web-ops-snapshot-store/current
+# /data/qsys-test 实际指向 /data/qsys/test-env，不能屏蔽整个 /data/qsys；逐个隐藏
+# 生产数据根，同时保留旧控制器要求的测试快照只读/测试 var 可写属性以完成 N-1 bootstrap。
+InaccessiblePaths=/home/ubuntu/qsys
+InaccessiblePaths=/data/qsys/backups /data/qsys/baidupan /data/qsys/catalog-verify-state
+InaccessiblePaths=/data/qsys/minute-rebuild /data/qsys/research /data/qsys/var-deployments
+InaccessiblePaths=/data/qsys/var-prod /data/qsys/warehouse
+InaccessiblePaths=-/etc/qsys -/run/qsys-redis-reader.sock
+ReadOnlyPaths=/data/qsys-test/var/web-releases /data/qsys-test/warehouse-current
 ReadWritePaths=/data/qsys-test/var
+IPAddressDeny=any
+IPAddressAllow=127.0.0.0/8 ::1/128
 
 [Install]
 WantedBy=multi-user.target

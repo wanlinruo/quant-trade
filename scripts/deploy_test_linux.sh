@@ -111,7 +111,10 @@ sudo -n systemctl daemon-reload
 sudo -n systemctl restart qsys-web-test.service
 
 attempt=0
-until curl --fail --silent --show-error http://127.0.0.1:8421/healthz >/dev/null \
+until curl --fail --silent --show-error http://127.0.0.1:8421/healthz \
+        | "$repo/.venv/bin/python" -c \
+            'import json, sys; value = json.load(sys.stdin); raise SystemExit(0 if value.get("mode") == "production-read-only-preview" and value.get("candidate_sha") == sys.argv[1] else 1)' \
+            "$target_sha" \
     && { [ "$artifact_mode" != true ] \
         || curl --fail --silent --show-error http://127.0.0.1:8421/app/today >/dev/null; }; do
     attempt=$((attempt + 1))

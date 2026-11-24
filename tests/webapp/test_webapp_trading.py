@@ -64,7 +64,9 @@ def test_live_keeps_return_missing_and_uses_direct_market_value(warehouse, tmp_p
     assert got.observation.return_ratio is None
     assert got.positions[0].market_value == 10_000
     assert "资金变动流水" in got.missing["return_ratio"]
-    assert {h.source: h.fresh for h in got.heartbeats} == {"core": True, "agent": True, "market": True}
+    assert {h.source: h.fresh for h in got.heartbeats} == {
+        "core": True, "redis_rtt": None, "agent": True, "executor": None,
+    }
 
 
 def test_orders_do_not_infer_broker_acceptance_and_unknown_is_not_retried(warehouse, tmp_path):
@@ -264,3 +266,34 @@ def test_live_intraday_and_recon_kill_events_from_health_store(warehouse, tmp_pa
     events = q.reconciliation(DAY).kill_events
     assert [(e.state, e.baseline) for e in events] == [("engaged", False), ("clear", True)]
     assert events[0].reason == "拒单熔断" and events[0].stamp is not None
+
+
+def test_live_history_never_substitutes_current_account_and_uses_recorded_chain(warehouse, tmp_path):
+    from qsys.ops.health import AccountSample, HealthStore, HealthStoreReader, LinkSample
+
+    q, _, _ = query(warehouse, tmp_path)
+    previous = DAY - timedelta(days=1)
+    at = NOW - timedelta(days=1)
+    path = tmp_path / "history.sqlite3"
+    store = HealthStore(path)
+    store.record_account_sample(AccountSample(at, 80_000, 12_000, 92_000), now=at)
+    store.record_link_samples([
+        LinkSample("redis_rtt", None, 0.02, 1.0, True, {}),
+        LinkSample("agent", at, 0.2, 3.0, True, {}),
+        LinkSample("executor", at, 0.03, 5.0, True, {"epoch": "abc123def456"}),
+        LinkSample("market", at, 0.1, 3.0, True, {}),
+    ], now=at)
+    q.health = HealthStoreReader((path,))
+
+    got = q.live(previous)
+
+    assert got.historical is True
+    assert got.observation.total_value == 92_000
+    assert got.observation.at.date() == previous
+    assert got.positions == []
+    assert got.kill.state == "unknown"
+    assert got.missing["positions"].endswith("不以当前持仓替代")
+    assert [h.source for h in got.heartbeats] == ["core", "redis_rtt", "agent", "executor"]
+    assert got.heartbeats[-1].version == "abc123def456"
+    assert got.risks[0].value is None  # 没有历史持仓明细，不能计算最大单票占比
+    assert got.risks[1].value == 12_000 / 92_000

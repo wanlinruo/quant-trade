@@ -257,3 +257,27 @@ test('live account panel prefers intraday samples and falls back to daily closes
   wrap(<LivePage />)
   expect(await screen.findByText(/该日没有分时样本.*近 2 个交易日收盘观测/)).toBeInTheDocument()
 })
+
+test('historical live view labels missing current-only facts instead of showing current positions', async () => {
+  payload = {
+    schema_version: 1, enabled: true, historical: true,
+    day: { selected: '2026-11-18', available: ['2026-11-18'] }, posture: 'unknown', posture_label: '历史账户快照',
+    observation: { at: '2026-11-18T15:00:00+08:00', cash: 90000, market_value: 10000, total_value: 100000, return_ratio: null },
+    positions: [], heartbeats: [
+      { source: 'core', at: null, age_seconds: null, threshold_seconds: null, fresh: null, detail: null, version: null },
+      { source: 'redis_rtt', at: null, age_seconds: null, threshold_seconds: null, fresh: null, detail: null, version: null },
+      { source: 'agent', at: null, age_seconds: null, threshold_seconds: null, fresh: null, detail: null, version: null },
+      { source: 'executor', at: null, age_seconds: null, threshold_seconds: null, fresh: null, detail: null, version: 'abc123def456' },
+    ], kill: { state: 'unknown', label: '历史停机状态缺失', message: 'missing', sources: [] }, risks: [
+      { id: 'max_position_weight', label: '单票占比', value: null, limit: .05, ratio: null, unit: 'ratio', state: 'unknown' },
+      { id: 'max_gross_exposure', label: '总敞口', value: .1, limit: .1, ratio: 1, unit: 'ratio', state: 'warning' },
+      { id: 'max_daily_loss', label: '单日亏损', value: null, limit: .02, ratio: null, unit: 'ratio', state: 'unknown' },
+      { id: 'max_order_value', label: '单笔委托', value: 0, limit: 10000, ratio: 0, unit: 'yuan', state: 'ok' },
+    ], equity: [], intraday: [], order_count: 0, link_faults: 0,
+    missing: { positions: '所选交易日未留存持仓明细（#736），不以当前持仓替代', kill: '历史状态未留存', return_ratio: '缺少流水' },
+  }
+  wrap(<LivePage />)
+  expect(await screen.findByText('历史账户快照')).toBeInTheDocument()
+  expect(screen.getByText(/所选交易日未留存持仓明细/)).toBeInTheDocument()
+  expect(screen.getByText('abc123d')).toBeInTheDocument()
+})

@@ -138,15 +138,16 @@ test('intraday chart renders observer samples and breaks on gaps (#675)', async 
   await screen.findByTestId('hero-title')
   const line = options.find((o) => JSON.stringify(o.series).includes('昨收 3280.00'))!
   expect(line.visualMap).toBeUndefined()  // ECharts 6.1.0 真实分时会在 visualMap 内部读取空 coord（#728）
-  const series = line.series as { name: string; data: [number, number | null][]; connectNulls: boolean }[]
+  const series = line.series as { name: string; data: [string, number | null][]; connectNulls: boolean }[]
   expect(series.map((x) => x.name)).toEqual(['上证指数 · 昨收以上', '上证指数 · 昨收以下'])
   expect(series.every((x) => x.connectNulls === false)).toBe(true)
-  expect(series[0].data.map((x) => x[1])).toEqual([3300, 3302, null, null])
-  expect(series[1].data.map((x) => x[1])).toEqual([null, null, null, 3270]) // 不插值填补跨昨收区间
+  expect(series[0].data.filter((x) => x[1] != null).map((x) => x[1])).toEqual([3300, 3302])
+  expect(series[1].data.filter((x) => x[1] != null).map((x) => x[1])).toEqual([3270])
+  expect(series[0].data.filter((x) => x[1] == null).length).toBeGreaterThanOrEqual(8) // 不插值填补缺失分钟
   expect(screen.queryByText(/上证分时尚未采集/)).toBeNull()
 })
 
-test('intraday connects the scheduled lunch break but keeps abnormal gaps visible (#732)', async () => {
+test('intraday folds the scheduled lunch out of the time axis but keeps abnormal gaps visible (#732)', async () => {
   const points = [
     ['11:29', 3300],
     ['11:30', 3301],
@@ -159,7 +160,11 @@ test('intraday connects the scheduled lunch break but keeps abnormal gaps visibl
   await screen.findByTestId('hero-title')
 
   const line = options.find((o) => JSON.stringify(o.series).includes('昨收 3280.00'))!
-  const series = line.series as { data: [number, number | null][] }[]
-  const values = series[0].data.map((x) => x[1])
-  expect(values).toEqual([3300, 3301, 3302, 3303, null, 3299])
+  const series = line.series as { data: [string, number | null][] }[]
+  const xAxis = line.xAxis as { type: string; data: string[]; axisLabel: { formatter: (v: string) => string } }
+  expect(xAxis.type).toBe('category')
+  expect(xAxis.data.filter((x) => x > '11:30:00' && x < '13:00:00')).toEqual([])
+  expect(xAxis.data.indexOf('13:00:00') - xAxis.data.indexOf('11:30:00')).toBe(1)
+  expect(xAxis.axisLabel.formatter('13:00:00')).toBe('13:00')
+  expect(series[0].data.some(([at, value]) => at === '13:02:00' && value == null)).toBe(true)
 })

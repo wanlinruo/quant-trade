@@ -1279,10 +1279,16 @@ def test_test_web_data_refresh_is_manual_allowlisted_and_rollback_capable() -> N
     assert "_activate_snapshot_pointer" in entrypoint
     assert "_restore_symlink" in entrypoint
     assert '"test-web-data"' in entrypoint
-    assert "web-ops-snapshot-store/current/service-runs" in unit
-    assert "web-ops-snapshot-store/current/service-health.sqlite3" in unit
-    assert "web-ops-snapshot-store/current/limit-up-board" in unit
-    assert "web-ops-snapshot-store/current/alerts/production" in unit
+    # 默认人工验收入口已切为候选 SPA + 生产只读 API；历史快照仍可生成，但不挂载进预览服务。
+    assert "web-ops-snapshot-store" not in unit
+    assert "--read-only-api-upstream http://127.0.0.1:8420" in unit
+    assert "InaccessiblePaths=/home/ubuntu/qsys" in unit
+    assert "/data/qsys/warehouse" in unit
+    assert "/data/qsys/var-prod" in unit
+    assert "InaccessiblePaths=/data/qsys\n" not in unit
+    assert "ReadOnlyPaths=/data/qsys-test/var/web-releases /data/qsys-test/warehouse-current" in unit
+    assert "ReadWritePaths=/data/qsys-test/var" in unit
+    assert "IPAddressAllow=127.0.0.0/8 ::1/128" in unit
 
 
 def test_test_web_snapshot_pointer_can_be_activated_and_restored(tmp_path: Path) -> None:
@@ -2802,6 +2808,8 @@ def test_test_deployment_verifies_web_release_and_supports_control_plane_bootstr
     assert '"$web_release/spa_dist/build-info.json"' in script
     assert "test deployment already at target" not in script
     assert "http://127.0.0.1:8421/app/today" in script
+    assert 'value.get("mode") == "production-read-only-preview"' in script
+    assert 'value.get("candidate_sha") == sys.argv[1]' in script
 
 
 def test_test_deployment_switches_to_the_verified_exact_sha() -> None:
@@ -2827,6 +2835,9 @@ def test_test_deployment_installs_and_rolls_back_its_web_unit() -> None:
     assert "trap 'exit 143' TERM" in script
     unit = Path("deploy/systemd/qsys-web-test.service").read_text(encoding="utf-8")
     assert "QSYS_WEB_SPA_ROOT=/data/qsys-test/var/web-releases/current/spa_dist" in unit
+    assert "--read-only-api-upstream http://127.0.0.1:8420" in unit
+    entrypoint = Path("deploy/linux/qsys-deploy-entrypoint.py").read_text(encoding="utf-8")
+    assert 'required_inaccessible.issubset(set(inaccessible))' in entrypoint
 
 
 def test_test_plan_never_targets_windows() -> None:

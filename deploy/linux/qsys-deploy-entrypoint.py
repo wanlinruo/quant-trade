@@ -130,10 +130,20 @@ def _isolated(config: dict[str, object], repo: Path) -> bool:
     working = property_value("WorkingDirectory")
     read_only = property_value("ReadOnlyPaths").split()
     read_write = property_value("ReadWritePaths").split()
+    inaccessible = property_value("InaccessiblePaths").split()
+    required_inaccessible = {
+        "/home/ubuntu/qsys", "/data/qsys/backups", "/data/qsys/baidupan",
+        "/data/qsys/catalog-verify-state", "/data/qsys/minute-rebuild",
+        "/data/qsys/research", "/data/qsys/var-deployments", "/data/qsys/var-prod",
+        "/data/qsys/warehouse", "/etc/qsys", "/run/qsys-redis-reader.sock",
+    }
     return (
         working == "/home/ubuntu/qsys-test"
+        and "/data/qsys-test/var/web-releases" in read_only
+        # N-1 可信控制器仍要求下面两项；它们只暴露测试快照/测试状态，不是生产数据。
         and "/data/qsys-test/warehouse-current" in read_only
         and "/data/qsys-test/var" in read_write
+        and required_inaccessible.issubset(set(inaccessible))
         and all(path != "/data/qsys" and not path.startswith("/data/qsys/") for path in read_write)
     )
 
@@ -546,7 +556,7 @@ def deploy(args: argparse.Namespace, config: dict[str, object]) -> int:
             {"name": "deploy-command", "status": "passed" if completed_returncode == 0 else "failed", "detail": f"exit {completed_returncode}"},
             {"name": "web-artifact", "status": "passed" if artifact_ok else "failed", "detail": f"sha256={args.artifact_sha256}" + (f"; {error}" if error else "")},
             {"name": "test-web-health", "status": "passed" if final_health else "failed", "detail": "service active and HTTP 200 required"},
-            {"name": "test-storage-isolation", "status": "passed" if final_isolation else "failed", "detail": "test worktree, read-only warehouse and test-only write path required"},
+            {"name": "test-storage-isolation", "status": "passed" if final_isolation else "failed", "detail": "candidate SPA, production roots hidden and test-only write path required"},
         ],
         "rollback_targets": {"linux": before, "test-web-release": before_web},
         "migration_summary": "none",

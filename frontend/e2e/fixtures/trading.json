@@ -5,7 +5,7 @@
     "posture": "trading", "posture_label": "可下单",
     "observation": { "at": "2026-11-19T14:00:00+08:00", "cash": 90000, "market_value": 10000, "total_value": 100000, "return_ratio": null },
     "positions": [{ "symbol": "600000.SH", "name": "浦发银行", "total_qty": 1000, "available_qty": 1000, "avg_cost": 10, "last_price": null, "market_value": 10000, "reserved_qty": 0, "pre_close": 9.8, "pre_close_day": "2026-11-19" }],
-    "heartbeats": [{ "source": "agent", "at": "2026-11-19T14:00:00+08:00", "age_seconds": 0.2, "threshold_seconds": 15, "fresh": true, "detail": "live" }],
+    "heartbeats": [{ "source": "core", "at": "2026-11-19T14:00:00+08:00", "age_seconds": 0.1, "threshold_seconds": 15, "fresh": true, "detail": "live" }, { "source": "redis_rtt", "at": "2026-11-19T14:00:00+08:00", "age_seconds": 0.1, "threshold_seconds": 15, "fresh": true, "detail": "live" }, { "source": "agent", "at": "2026-11-19T14:00:00+08:00", "age_seconds": 0.2, "threshold_seconds": 15, "fresh": true, "detail": "live" }, { "source": "executor", "at": "2026-11-19T14:00:00+08:00", "age_seconds": 0.2, "threshold_seconds": 15, "fresh": true, "detail": "live", "version": "abc123def456" }],
     "kill": { "state": "clear", "label": "停机闸已解除", "message": "只表示三道闸未生效", "sources": [] },
     "risks": [{ "id": "max_gross_exposure", "label": "总敞口", "value": 0.1, "limit": 0.1, "ratio": 1, "unit": "ratio", "state": "ok" }],
     "equity": [{ "day": "2026-11-19", "total_value": 100000 }], "intraday": [{ "at": "2026-11-19T09:30:00+08:00", "total_value": 100000, "cash": 90000, "market_value": 10000 }, { "at": "2026-11-19T14:00:00+08:00", "total_value": 100120, "cash": 90000, "market_value": 10120 }], "order_count": 0, "link_faults": 0,
