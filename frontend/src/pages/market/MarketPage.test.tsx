@@ -145,3 +145,21 @@ test('intraday chart renders observer samples and breaks on gaps (#675)', async 
   expect(series[1].data.map((x) => x[1])).toEqual([null, null, null, 3270]) // 不插值填补跨昨收区间
   expect(screen.queryByText(/上证分时尚未采集/)).toBeNull()
 })
+
+test('intraday connects the scheduled lunch break but keeps abnormal gaps visible (#732)', async () => {
+  const points = [
+    ['11:29', 3300],
+    ['11:30', 3301],
+    ['13:00', 3302],
+    ['13:01', 3303],
+    ['13:10', 3299],
+  ].map(([t, v]) => ({ at: `2026-11-17T${t}:00+08:00`, price: v as number, change_pct: (v as number) / 3280 - 1 }))
+  mockFetch(payload({ index_intraday: { symbol: '000001.SH', name: '上证指数', session: '2026-11-17', interval_seconds: 60, prev_close: 3280, points } }))
+  render(<MarketPage />)
+  await screen.findByTestId('hero-title')
+
+  const line = options.find((o) => JSON.stringify(o.series).includes('昨收 3280.00'))!
+  const series = line.series as { data: [number, number | null][] }[]
+  const values = series[0].data.map((x) => x[1])
+  expect(values).toEqual([3300, 3301, 3302, 3303, null, 3299])
+})
