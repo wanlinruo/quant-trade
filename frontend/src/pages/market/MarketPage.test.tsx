@@ -132,13 +132,16 @@ test('distribution uses gateway bins with total equal to valid count (#675)', as
 })
 
 test('intraday chart renders observer samples and breaks on gaps (#675)', async () => {
-  const points = [['09:30', 3300], ['09:31', 3302], ['09:40', 3290]].map(([t, v]) => ({ at: `2026-11-17T${t}:00+08:00`, price: v as number, change_pct: (v as number) / 3280 - 1 }))
+  const points = [['09:30', 3300], ['09:31', 3302], ['09:40', 3270]].map(([t, v]) => ({ at: `2026-11-17T${t}:00+08:00`, price: v as number, change_pct: (v as number) / 3280 - 1 }))
   mockFetch(payload({ index_intraday: { symbol: '000001.SH', name: '上证指数', session: '2026-11-17', interval_seconds: 60, prev_close: 3280, points } }))
   render(<MarketPage />)
   await screen.findByTestId('hero-title')
   const line = options.find((o) => JSON.stringify(o.series).includes('昨收 3280.00'))!
-  const series = (line.series as { data: [number, number | null][]; connectNulls: boolean }[])[0]
-  expect(series.connectNulls).toBe(false)
-  expect(series.data.map((x) => x[1])).toEqual([3300, 3302, null, 3290])   // 09:31→09:40 超过 3 个间隔，断开
+  expect(line.visualMap).toBeUndefined()  // ECharts 6.1.0 真实分时会在 visualMap 内部读取空 coord（#728）
+  const series = line.series as { name: string; data: [number, number | null][]; connectNulls: boolean }[]
+  expect(series.map((x) => x.name)).toEqual(['上证指数 · 昨收以上', '上证指数 · 昨收以下'])
+  expect(series.every((x) => x.connectNulls === false)).toBe(true)
+  expect(series[0].data.map((x) => x[1])).toEqual([3300, 3302, null, null])
+  expect(series[1].data.map((x) => x[1])).toEqual([null, null, null, 3270]) // 不插值填补跨昨收区间
   expect(screen.queryByText(/上证分时尚未采集/)).toBeNull()
 })
