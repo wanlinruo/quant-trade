@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Badge, Layout, Menu, Modal, Tooltip } from 'antd'
 import { useShellStatus } from '../api/shell'
+import { usePreviewInfo } from '../api/preview'
 import { usePalette } from '../theme/context'
 import { KillBanner } from './KillBanner'
 import { NAV, pageByKey, DEFAULT_PAGE } from './nav'
@@ -49,6 +50,7 @@ export function AppShell() {
   const page = pageByKey(route) ?? pageByKey(DEFAULT_PAGE)!
   const PageComponent = PAGE_COMPONENTS[page.key]
   const status = useShellStatus()
+  const preview = usePreviewInfo()
   // 宽屏用保存的偏好；窄屏（< 992px，antd lg 断点）自动收起，手动展开只在本次窄屏期间生效。
   // antd 在断点变化时会以 'responsive' 类型回调 onCollapse，不能写进用户偏好。
   const [pref, setPref] = useState(() => localStorage.getItem(SIDER_KEY) === '1')
@@ -116,6 +118,10 @@ export function AppShell() {
           <TopBar status={status.data} error={status.error} collapsed={collapsed} onOpenSearch={() => setSearch(true)} onOpenHelp={() => setHelp(true)} />
         </Layout.Header>
         <KillBanner status={status.data} />
+        {preview && <div role="status" data-testid="preview-banner" style={{ background: `${p.info}20`, borderBottom: `1px solid ${p.info}66`, color: p.info, padding: '6px 16px', fontSize: 12 }}>
+          <b>生产数据只读预览</b>
+          <span style={{ color: p.muted, marginLeft: 8 }}>候选版本 {preview.candidate_sha?.slice(0, 7) ?? '未知'} · 页面读取生产实时数据，所有写操作由网关拒绝。</span>
+        </div>}
         {day && <div role="status" className="qs-history-banner" style={{ background: `${p.warn}20`, borderBottom: `1px solid ${p.warn}66`, color: p.warn, padding: '6px 16px', fontSize: 12 }}>
         <b>正在回看 {day} · 只读</b><span style={{ color: p.muted, marginLeft: 8 }}>页面不改变任何实时或交易状态。</span>
           <button onClick={() => setQuery({ day: null })} style={{ marginLeft: 12, color: p.warn, background: 'transparent', border: `1px solid ${p.warn}66`, cursor: 'pointer' }}>回到今天</button>

@@ -251,7 +251,7 @@ GitHub 官方依据：
 | 环境 | Git 分支 | Linux 目录 | 应用监听 | 访问方式 |
 |---|---|---|---|---|
 | 生产 | `main` | `/home/ubuntu/qsys` | `127.0.0.1:8420` | `https://wanlinruo.cn:8443/` |
-| 测试 | `test` | `/home/ubuntu/qsys-test` | `127.0.0.1:8421` | 仅 Mac SSH 隧道 `127.0.0.1:18421` |
+| 测试 / Web 预览 | `test` | `/home/ubuntu/qsys-test` | `127.0.0.1:8421` | 仅 Mac SSH 隧道 `127.0.0.1:18421` |
 
 现有 443 已由另一套站点使用，不能改写；qsys 新建独立的 Nginx TLS listener 8443。
 8420/8421 永远只绑定 loopback，不直接暴露公网。测试环境不配置公网 Nginx location。
@@ -301,8 +301,11 @@ Nginx 在 8443 复用 `wanlinruo.cn` 证书，反向代理到 `127.0.0.1:8420`�
 | warehouse | `/data/qsys/warehouse` | 只读快照 `/data/qsys-test/warehouse` |
 | 券商订单 | 可由生产安全配置启用 | 永久 disabled，禁止真实账户 |
 
-测试不得通过软链接写生产 warehouse。需要真实数据时，从生产生成带日期和 hash 的只读
-快照；测试完成后按保留策略清理。
+测试不得通过软链接写生产 warehouse。自动化后端/数据契约需要真实数据时，从生产生成带日期
+和 hash 的只读快照；测试完成后按保留策略清理。维护者 2026-11-24 授权的全页面人工验收例外
+见 [生产数据只读 Web 预览](reference/web-readonly-preview.md)：候选进程只提供 SPA，API 只把
+GET/HEAD 转发到生产 Web 回环端口，写方法在网关内拒绝，且候选进程不得读取生产文件、配置或
+Redis socket。该例外不扩展到其他测试服务、自动化任务或任何写请求。
 
 同一节点内存有限，测试环境默认只运行 Web/回测工作台，不复制生产数据同步器、行情代理、
 影子核心或实盘核心。重负载回测仍使用独立 worker，并设置内存/CPU 限制。
@@ -325,8 +328,10 @@ Nginx 在 8443 复用 `wanlinruo.cn` 证书，反向代理到 `127.0.0.1:8420`�
 5. GitHub CI 执行 `uv sync --locked`；Linux 因使用腾讯云 PyPI 镜像而执行
    `uv sync --frozen`，精确使用 CI 已验证且入库的 lock，不在节点重写 registry URL；
 6. 运行配置检查与 smoke tests；
-7. 重启 `qsys-web-test.service`；
-8. 检查 `127.0.0.1:8421/healthz`；
+7. 重启 `qsys-web-test.service`；默认人工验收模式只加载候选 SPA，并通过回环网关读取生产
+   Web 的 GET/HEAD API；
+8. 检查 `127.0.0.1:8421/healthz` 的 `mode=production-read-only-preview`、候选 SHA，负例确认
+   写方法返回 405 且没有送达生产；
 9. 通过 Mac 隧道进行人工验收；
 10. 以同一 run ID 写节点 `record.json`，校验后回写 GitHub deployment 状态。
 

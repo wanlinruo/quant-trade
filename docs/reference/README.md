@@ -1,5 +1,10 @@
 # 参考资料
 
+## Web 候选只读预览（#735）
+
+[生产数据只读 Web 预览](web-readonly-preview.md)定义候选 SPA + 生产 GET/HEAD API 的同机预览、
+回环/文件/方法隔离、SSH 访问、发布证据和回滚边界。它不允许测试代码打开生产文件或转发写请求。
+
 ## 外部策略与大QMT薄执行器（#601，2026-11-05正式采用）
 
 [唯一主线实施方案](qmt-external-execution-mainline.md)记录江海新版停用外部`xtquant`后的最终

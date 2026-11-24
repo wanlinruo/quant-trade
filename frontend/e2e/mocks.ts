@@ -34,6 +34,7 @@ const CLEAR = {
 
 /** 所有页面接口的生产形状夹具；e2e 用例共用。 */
 export async function mockApi(page: Page) {
+  await page.route('**/healthz', (r) => r.fulfill({ json: { status: 'ok' } }))
   await page.route('**/api/app/shell/status', (r) => r.fulfill({ json: CLEAR }))
   await page.route('**/api/app/market', (r) => r.fulfill({ json: market }))
   await page.route('**/api/app/ailu/shadow*', (r) => r.fulfill({ json: shadow }))

@@ -22,6 +22,7 @@ from qsys.ops.journal import SessionJournal
 from qsys.ops.health import HealthStoreReader
 from qsys.live.store import LiveStore
 from qsys.webapp.config import WebConfig
+from qsys.webapp.preview import create_readonly_preview_app
 from qsys.webapp.activation import paper_activation
 from qsys.webapp.app import WebappDeps, create_app
 from qsys.webapp.queries.board_reader import LimitUpBoardReader
@@ -314,6 +315,11 @@ def main() -> int:
                         help="实盘 Linux 停机标记的明确路径；未配置时显示未知")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--read-only-api-upstream",
+        default=None,
+        help="候选 SPA 的生产只读 API 回环上游；启用后不打开本地业务存储，写方法一律拒绝",
+    )
     parser.add_argument("--warehouse", default="warehouse")
     parser.add_argument("--config", default=None)
     parser.add_argument("--workspace", default="var/workbench",
@@ -383,22 +389,29 @@ def main() -> int:
         )
 
     config = WebConfig(host=args.host, port=args.port)
-    app = build_app(
-        Path(args.warehouse), config, args.config,
-        Path(args.runs), Path(args.workspace), Path(args.service_runs),
-        args.tushare_config, Path(args.state), Path(args.health_state),
-        Path(args.limit_up_shadow_state), Path(args.limit_up_research_run),
-        Path(args.research_jobs) if args.research_jobs else None,
-        Path(args.research_release) if args.research_release else None,
-        Path(args.research_snapshots) if args.research_snapshots else None,
-        Path(args.strategies), args.live_kill_path,
-        limit_up_board_root=Path(args.limit_up_board_state),
-        alert_roots=tuple(Path(p) for p in (args.alert_root or ["var/alerts"])),
-        alert_acks=Path(args.alert_acks) if args.alert_acks else None,
-        kill_review_path=Path(args.kill_review_record) if args.kill_review_record else None,
-        ops_snapshot_root=Path(args.ops_snapshot_root) if args.ops_snapshot_root else None,
-        spa_root=_spa_root_from_environment(),
-    )
+    spa_root = _spa_root_from_environment()
+    if args.read_only_api_upstream:
+        app = create_readonly_preview_app(
+            spa_root or Path(__file__).resolve().parent / "spa_dist",
+            args.read_only_api_upstream,
+        )
+    else:
+        app = build_app(
+            Path(args.warehouse), config, args.config,
+            Path(args.runs), Path(args.workspace), Path(args.service_runs),
+            args.tushare_config, Path(args.state), Path(args.health_state),
+            Path(args.limit_up_shadow_state), Path(args.limit_up_research_run),
+            Path(args.research_jobs) if args.research_jobs else None,
+            Path(args.research_release) if args.research_release else None,
+            Path(args.research_snapshots) if args.research_snapshots else None,
+            Path(args.strategies), args.live_kill_path,
+            limit_up_board_root=Path(args.limit_up_board_state),
+            alert_roots=tuple(Path(p) for p in (args.alert_root or ["var/alerts"])),
+            alert_acks=Path(args.alert_acks) if args.alert_acks else None,
+            kill_review_path=Path(args.kill_review_record) if args.kill_review_record else None,
+            ops_snapshot_root=Path(args.ops_snapshot_root) if args.ops_snapshot_root else None,
+            spa_root=spa_root,
+        )
     log.info("monitor.started", host=args.host, port=args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     return 0
