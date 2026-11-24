@@ -26,6 +26,7 @@ export const BASELINE: Record<string, PageBaseline> = {
       [{ title: /^大盘(今天怎么走的|此刻怎么样)？$/, span: T, el: ['chart'] }, { title: '策略事件按时完成了吗？', span: O, el: ['table'] }],
       [{ title: '交易链路一直在线吗？', span: T, el: ['chart'] }, { title: '短线情绪热不热？', span: O, el: ['spark'] }],
     ],
+    deviations: ['短线情绪保留可由现有真实数据证明的涨停、跌停、炸板率、昨涨停今日四项，并明确标注定版日期；不合成原型中的情绪温度、连板高度或亏钱效应（#732）'],
   },
   alerts: {
     path: '/app/alerts', hero: 4,
