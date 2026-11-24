@@ -86,9 +86,11 @@ class AlertCenterQuery:
         if len(readable) < len(self._roots):
             missing["alerts_partial"] = f"{len(self._roots) - len(readable)} 个告警目录不可读"
         unhandled = [i for i in items if i.status == "unhandled"]
+        unhandled_critical = sum(i.severity == "CRITICAL" for i in unhandled)
+        state = "critical" if unhandled_critical else "warning" if unhandled else "ok"
         return AlertCenter(
-            state="ok", day=end, window_start=start, window_end=end, unhandled=len(unhandled),
-            unhandled_critical=sum(i.severity == "CRITICAL" for i in unhandled),
+            state=state, day=end, window_start=start, window_end=end, unhandled=len(unhandled),
+            unhandled_critical=unhandled_critical,
             acknowledged=sum(i.status == "acknowledged" for i in items),
             notices=sum(i.status == "notice" for i in items), items=items,
             trend=[AlertTrendDay(day=t.day, critical=t.critical, warning=t.warning, info=t.info, resolved=t.resolved)

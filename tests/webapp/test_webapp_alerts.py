@@ -74,7 +74,7 @@ def test_center_counts_and_statuses(tmp_path):
     st = {k: i.status for k, i in items(c).items()}
     assert st == {("observer.process.down", "paper"): "unhandled", ("observer.process.down", "web"): "resolved",
                   ("infra.disk.data", ""): "unhandled", ("strategy.run.report", "A"): "notice"}
-    assert (c.state, c.unhandled, c.unhandled_critical, c.acknowledged, c.notices) == ("ok", 2, 1, 0, 1)
+    assert (c.state, c.unhandled, c.unhandled_critical, c.acknowledged, c.notices) == ("critical", 2, 1, 0, 1)
     assert items(c)[("observer.process.down", "paper")].description == "服务进程停止"
 
 

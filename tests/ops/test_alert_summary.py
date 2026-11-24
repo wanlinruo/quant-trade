@@ -93,6 +93,26 @@ def test_sort_open_first_then_severity_then_recency():
     assert order == ["c", "b", "infra.disk.data", "a"]
 
 
+def test_timer_unit_failure_is_grouped_with_schedule_failure():
+    b, _ = bus()
+    schedule = b.emit(
+        "observer.schedule.failed", subject="catalog-verify",
+        params={"title": "指标字典验证最近执行失败"}, severity=Severity.CRITICAL,
+    )
+    unit = b.emit(
+        "infra.unit.failed", subject="qsys-catalog-verify.service",
+        params={"title": "定时任务执行失败：qsys-catalog-verify.service"},
+        severity=Severity.CRITICAL,
+    )
+    [incident] = summarize([schedule, unit])
+    assert (incident.key, incident.subject, incident.count) == (
+        "observer.schedule.failed", "catalog-verify", 2,
+    )
+    assert {event.key for event in incident.events} == {
+        "observer.schedule.failed", "infra.unit.failed",
+    }
+
+
 def test_summary_reads_multiple_roots_and_namespaces(tmp_path):
     shared, live = tmp_path / "alerts", tmp_path / "live-alerts"
     b1, _ = bus(AlertEventLog(shared / "health-observer"))

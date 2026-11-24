@@ -51,7 +51,8 @@ class AlertTrendDay(Contract):
 class AlertCenter(Contract):
     schema_version: Literal[1] = 1
     enabled: Literal[True] = True
-    state: Literal["ok", "unknown"]
+    # ``ok`` 只表示没有未处理项；有未处理告警时必须反映最高严重度。
+    state: Literal["ok", "warning", "critical", "unknown"]
     day: date
     window_start: date
     window_end: date

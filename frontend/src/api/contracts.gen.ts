@@ -21,7 +21,7 @@ export interface AckResult {
 export interface AlertCenter {
   schema_version: 1
   enabled: true
-  state: "ok" | "unknown"
+  state: "ok" | "warning" | "critical" | "unknown"
   day: string
   window_start: string
   window_end: string
