@@ -22,8 +22,9 @@ Mac 浏览器 ──SSH 隧道──> 127.0.0.1:8421 qsys-web-test
 - 只转发 `GET` / `HEAD`，`POST` / `PUT` / `PATCH` / `DELETE` 在网关内返回
   `preview_read_only`，请求体不读取、不转发；`OPTIONS` 只在本地应答。
 - 只转发必要的缓存、范围和内容头，不转发 Cookie、Authorization、Host 或 Set-Cookie。
-- test unit 只允许回环 IP，隐藏 `/home/ubuntu/qsys`、`/data/qsys`、`/etc/qsys` 和 Redis reader
-  socket；候选进程没有生产文件权限，也没有生产配置。
+- test unit 只允许回环 IP，隐藏生产 checkout、`/data/qsys` 下除 `test-env` 外的各生产数据根、
+  `/etc/qsys` 和 Redis reader socket；候选进程没有生产文件权限，也没有生产配置。节点上的
+  `/data/qsys-test` 实际指向 `/data/qsys/test-env`，因此不能屏蔽其共同父目录 `/data/qsys`。
 - 预览仅监听 `127.0.0.1:8421`，不增加 Nginx location 或公网端口。访问必须使用既有 SSH 隧道。
 - 顶部固定显示“生产数据只读预览”、候选 SHA 和写入拒绝说明；生产 `8420/8443` 不显示该横幅。
 

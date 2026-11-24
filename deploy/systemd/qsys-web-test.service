@@ -22,9 +22,15 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-InaccessiblePaths=/home/ubuntu/qsys /data/qsys
+# /data/qsys-test 实际指向 /data/qsys/test-env，不能屏蔽整个 /data/qsys；逐个隐藏
+# 生产数据根，同时保留旧控制器要求的测试快照只读/测试 var 可写属性以完成 N-1 bootstrap。
+InaccessiblePaths=/home/ubuntu/qsys
+InaccessiblePaths=/data/qsys/backups /data/qsys/baidupan /data/qsys/catalog-verify-state
+InaccessiblePaths=/data/qsys/minute-rebuild /data/qsys/research /data/qsys/var-deployments
+InaccessiblePaths=/data/qsys/var-prod /data/qsys/warehouse
 InaccessiblePaths=-/etc/qsys -/run/qsys-redis-reader.sock
-ReadOnlyPaths=/data/qsys-test/var/web-releases
+ReadOnlyPaths=/data/qsys-test/var/web-releases /data/qsys-test/warehouse-current
+ReadWritePaths=/data/qsys-test/var
 IPAddressDeny=any
 IPAddressAllow=127.0.0.0/8 ::1/128
 
