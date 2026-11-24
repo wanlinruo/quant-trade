@@ -63,6 +63,11 @@ for (const [name, base] of Object.entries(BASELINE)) {
     await page.waitForTimeout(600)
     const inv = await inventory(page)
     const problems: string[] = []
+    if (name === 'live') {
+      const chain = await page.locator('[data-region="topology"] b').allTextContents()
+      expect(chain, '实盘委托链路顺序').toEqual(['live-core', 'Redis 隧道', '执行网关', 'QMT 执行器'])
+      expect(chain, '委托链路不得包含行情节点').not.toContain('行情')
+    }
     if (base.hero === null) { if (inv.hero) problems.push('原型没有结论条，生产有') }
     else if (inv.kpis !== base.hero) problems.push(`结论条 KPI ${inv.kpis} 格，原型 ${base.hero} 格`)
     for (const s of base.strips ?? []) if (!inv.strips.includes(s)) problems.push(`缺少区块 ${s}`)

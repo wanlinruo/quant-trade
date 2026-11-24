@@ -54,6 +54,7 @@ class TradingHeartbeat(Contract):
     threshold_seconds: float | None
     fresh: bool | None
     detail: str | None
+    version: str | None = None
 
 
 class RiskLimit(Contract):
@@ -82,6 +83,7 @@ class AccountPoint(Contract):
 class LiveTradingOverview(Contract):
     schema_version: Literal[1] = 1
     enabled: Literal[True] = True
+    historical: bool = False
     day: TradingDayInfo
     posture: Literal["trading", "reduce_only", "closed", "unknown"]
     posture_label: str

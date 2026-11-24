@@ -747,6 +747,7 @@ export interface LivePosture {
 export interface LiveTradingOverview {
   schema_version: 1
   enabled: true
+  historical: boolean
   day: TradingDayInfo
   posture: "trading" | "reduce_only" | "closed" | "unknown"
   posture_label: string
@@ -1754,6 +1755,7 @@ export interface TradingHeartbeat {
   threshold_seconds: number | null
   fresh: boolean | null
   detail: string | null
+  version: string | null
 }
 
 export interface TradingOrder {

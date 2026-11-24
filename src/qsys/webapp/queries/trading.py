@@ -155,6 +155,112 @@ class TradingQuery:
                                          detail=beat.phase))
         return rows
 
+    def _chain_heartbeats(self, day: date) -> list[TradingHeartbeat]:
+        """委托链四段；历史日只用观察库留存，不拿当前心跳冒充历史。"""
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Asia/Shanghai")
+        start = datetime.combine(day, datetime.min.time(), tz)
+        end = start + timedelta(days=1)
+        samples: list[dict[str, Any]] = []
+        if self.health is not None:
+            try:
+                samples = [r for r in self.health.link_samples(start)
+                           if _parse_time(r.get("sampled_at_utc")) is not None
+                           and _local_day(_parse_time(r["sampled_at_utc"])) == day
+                           and r.get("source") in {"redis_rtt", "agent", "executor"}]
+            except Exception as exc:  # noqa: BLE001
+                log.info("webapp.trading.link_samples_unavailable", error_type=type(exc).__name__)
+        latest = {source: next((r for r in reversed(samples) if r.get("source") == source), None)
+                  for source in ("redis_rtt", "agent", "executor")}
+
+        core: TradingHeartbeat | None = None
+        if self.health is not None:
+            try:
+                history = self.health.history(start, end, "live-core")
+                if history:
+                    row = history[-1]
+                    observed = _parse_time(row.get("observed_at_utc"))
+                    beat = _parse_time(row.get("last_beat_at_utc"))
+                    age = ((observed - beat).total_seconds()
+                           if observed is not None and beat is not None else None)
+                    core = TradingHeartbeat(
+                        source="core", at=beat or observed, age_seconds=age,
+                        threshold_seconds=row.get("down_after_s"),
+                        fresh=True if row.get("state") == "healthy" else
+                              False if row.get("state") in {"degraded", "down"} else None,
+                        detail=str(row.get("reason_code") or "") or None)
+            except Exception as exc:  # noqa: BLE001
+                log.info("webapp.trading.core_history_unavailable", error_type=type(exc).__name__)
+        if core is None and day == _local_day(self.clock()):
+            core = next((r for r in self._heartbeats() if r.source == "core"), None)
+        if core is None:
+            core = TradingHeartbeat(source="core", at=None, age_seconds=None,
+                                    threshold_seconds=None, fresh=None, detail="该日没有核心心跳留存")
+
+        rows = [core]
+        for source in ("redis_rtt", "agent", "executor"):
+            row = latest[source]
+            if row is None:
+                if day == _local_day(self.clock()) and source in {"agent", "executor"}:
+                    agent = self._heartbeat("agent")
+                    if agent is not None:
+                        if source == "agent":
+                            try:
+                                age = (self.clock() - agent.at).total_seconds()
+                            except TypeError:
+                                age = (self.clock().replace(tzinfo=None) - agent.at.replace(tzinfo=None)).total_seconds()
+                            threshold = (agent.expected_interval_s * 3
+                                         if agent.expected_interval_s else self.heartbeat_max_age)
+                            rows.append(TradingHeartbeat(
+                                source=source, at=agent.at, age_seconds=round(age, 3),
+                                threshold_seconds=threshold, fresh=-1 <= age <= threshold,
+                                detail=agent.phase))
+                            continue
+                        if agent.executor_heartbeat_at is not None:
+                            from qsys.agent.qmt.port import EXECUTOR_FRESH_MS
+                            age = (agent.at - agent.executor_heartbeat_at).total_seconds()
+                            threshold = EXECUTOR_FRESH_MS / 1000
+                            rows.append(TradingHeartbeat(
+                                source=source, at=agent.executor_heartbeat_at,
+                                age_seconds=round(age, 3), threshold_seconds=threshold,
+                                fresh=-1 <= age <= threshold, detail=None,
+                                version=agent.executor_epoch))
+                            continue
+                rows.append(TradingHeartbeat(source=source, at=None, age_seconds=None,
+                                             threshold_seconds=None, fresh=None,
+                                             detail="该日没有链路采样"))
+                continue
+            details = row.get("details") or {}
+            rows.append(TradingHeartbeat(
+                source=source, at=_parse_time(row.get("beat_at_utc")),
+                age_seconds=row.get("age_s"), threshold_seconds=row.get("threshold_s"),
+                fresh=row.get("fresh"), detail=None,
+                version=(str(details.get("epoch")) if source == "executor" and details.get("epoch") else None)))
+        return rows
+
+    def _historical_risks(self, point: AccountPoint | None,
+                          orders: list[dict[str, Any]]) -> list[RiskLimit]:
+        """历史只展示能由留存总额和当日委托确定的两项；持仓/日亏损保持未知。"""
+        total = point.total_value if point else None
+        gross = (point.market_value / total
+                 if point and point.market_value is not None and total else None)
+        order_values = [int(o["qty"]) * float(o["limit_price"])
+                        for o in orders if o.get("limit_price") is not None]
+        maximum_order = max(order_values) if order_values else (0.0 if not orders else None)
+
+        def row(id: str, label: str, value: float | None, limit: float, unit: str) -> RiskLimit:
+            ratio = value / limit if value is not None and limit else None
+            state = ("unknown" if value is None else "blocked" if value > limit else
+                     "warning" if ratio is not None and ratio >= .7 else "ok")
+            return RiskLimit(id=id, label=label, value=value, limit=limit, ratio=ratio,
+                             unit=unit, state=state)  # type: ignore[arg-type]
+        return [
+            row("max_position_weight", "单票占比", None, self.risk.max_position_weight, "ratio"),
+            row("max_gross_exposure", "总敞口", gross, self.risk.max_gross_exposure, "ratio"),
+            row("max_daily_loss", "单日亏损", None, self.risk.max_daily_loss, "ratio"),
+            row("max_order_value", "单笔委托", maximum_order, self.risk.max_order_value, "yuan"),
+        ]
+
     def _risk_rows(self, account: AccountSnapshot | None, positions: list[TradingPosition],
                    orders: list[dict[str, Any]]) -> list[RiskLimit]:
         total = account.total_asset if account else None
@@ -214,10 +320,15 @@ class TradingQuery:
         if not self.live_mode or (self.journal is None and self.transport is None and self.store is None):
             return TradingDisabled()
         days = self._days(selected)
+        target = days.selected or _local_day(self.clock())
+        historical = target != _local_day(self.clock())
+        missing: dict[str, str] = {"return_ratio": "缺少完整资金变动流水，不从总资产跳变计算收益"}
+        intraday = self._intraday(target, missing)
         account = self._account()
         state = self._live_rows("state")
         positions_raw = self._live_rows("positions")
         orders = self._live_rows("orders")
+        selected_orders = [o for o in orders if _day(o.get("created_at")) == target]
         pending_sell: dict[str, int] = defaultdict(int)
         for o in orders:
             if o.get("side") == "sell" and int(o.get("remaining_qty") or 0) > 0:
@@ -254,25 +365,39 @@ class TradingQuery:
         )
         kill = self._kill()
         posture = "reduce_only" if kill.state == "stopped" else "trading" if kill.state == "clear" else "unknown"
+        if historical:
+            last = intraday[-1] if intraday else None
+            observation = MoneyObservation(
+                at=last.at if last else None, cash=last.cash if last else None,
+                market_value=last.market_value if last else None,
+                total_value=last.total_value if last else None)
+            positions = []
+            missing["positions"] = "所选交易日未留存持仓明细（#736），不以当前持仓替代"
+            missing["kill"] = "所选交易日未留存可还原的三道停机闸完整快照（#736）"
+            kill = KillStatus(state="unknown", label="历史停机状态缺失",
+                              message=missing["kill"], sources=[])
+            posture = "unknown"
         equity = []
-        missing: dict[str, str] = {"return_ratio": "缺少完整资金变动流水，不从总资产跳变计算收益"}
         try:
             equity = [EquityPoint(day=r["dt"], total_value=r["total_value"])
                       for r in self.journal.equity().iter_rows(named=True)] if self.journal else []
         except Exception:  # noqa: BLE001
             missing["equity"] = "实盘总资产历史不可读"
-        if account is None:
+        if account is None and not historical:
             missing["account"] = "券商账户快照不可读"
         if any(p.pre_close is None for p in positions):
             missing["pre_close"] = ("当日昨收随 17:00 日线同步入库；盘前 stk_limit 不含昨收，"
                                     "盘中不以前一日收盘价代替（除权日两者不同）")
         return LiveTradingOverview(
-            day=days, posture=posture, posture_label={"trading": "可下单", "reduce_only": "仅允许减仓",
-                                                       "unknown": "交易状态未知"}[posture],
-            observation=observation, positions=positions, heartbeats=self._heartbeats(), kill=kill,
-            risks=self._risk_rows(account, positions, orders), equity=equity,
-            order_count=account.active_order_count if account else None,
-            intraday=self._intraday(days.selected, missing),
+            historical=historical, day=days, posture=posture,
+            posture_label=("历史账户快照" if historical else
+                           {"trading": "可下单", "reduce_only": "仅允许减仓",
+                            "unknown": "交易状态未知"}[posture]),
+            observation=observation, positions=positions, heartbeats=self._chain_heartbeats(target), kill=kill,
+            risks=(self._historical_risks(intraday[-1] if intraday else None, selected_orders)
+                   if historical else self._risk_rows(account, positions, orders)), equity=equity,
+            order_count=(len(selected_orders) if historical else account.active_order_count if account else None),
+            intraday=intraday,
             link_faults=self._link_faults(days.selected or self.clock().date(), missing), missing=missing)
 
     def _link_faults(self, day: date, missing: dict[str, str]) -> int | None:
