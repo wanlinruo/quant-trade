@@ -82,7 +82,7 @@ export function LivePage() {
     return {
       grid: { left: 64, right: 68, top: 28, bottom: 24 }, tooltip: { trigger: 'axis' },
       xAxis: { type: 'category', boundaryGap: false, data: categories }, yAxis: { type: 'value', scale: true },
-      series: [{ name: '总资产（券商快照）', type: 'line', data: categories.map((x) => values.get(x) ?? null), connectNulls: false, showSymbol: false,
+      series: [{ name: '总资产（券商快照）', type: 'line', data: categories.map((x) => values.get(x) ?? null), connectNulls: true, showSymbol: false,
         lineStyle: { color: p.line }, areaStyle: { color: p.line, opacity: 0.08 },
         markLine: { symbol: 'none', data: markLines, label: { color: p.muted, fontSize: 10 }, lineStyle: { color: p.muted, type: 'dashed' } },
         markPoint: last && last.total_value != null ? { symbol: 'circle', symbolSize: 7, data: [{ name: '最新', coord: [hm(Date.parse(last.at)), last.total_value], value: last.total_value,
@@ -98,6 +98,8 @@ export function LivePage() {
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="实盘查询未启用" />
   const d = data
+  // 兼容尚未刷新到新契约的测试节点：行情心跳不是委托链路，不能展示在下单拓扑中。
+  const chainHeartbeats = d.heartbeats.filter((x) => x.source !== 'market')
   const posture = d.posture === 'trading' ? 'ok' : d.posture === 'reduce_only' ? 'bad' : 'idle'
   const total = d.observation.total_value
   const mv = d.observation.market_value
@@ -122,7 +124,7 @@ export function LivePage() {
     <div className="qs-grid-21">
       <Panel title="链路每一段现在通吗？" info="从决策到下单的各环节，按数据流从左到右；框内是最近一次直取心跳的年龄 / 阈值。读不到为未知。">
         <div data-region="topology" style={{ display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', padding: '6px 0 12px' }}>
-          {d.heartbeats.map((x, i) => <div key={x.source} style={{ display: 'contents' }}>
+          {chainHeartbeats.map((x, i) => <div key={x.source} style={{ display: 'contents' }}>
             {i > 0 && <span aria-hidden style={{ color: p.muted, whiteSpace: 'nowrap', fontSize: 11 }}>──→</span>}
             <div data-chain-node={x.source} title={x.at ? `最后心跳 ${dateTime(x.at)}` : '没有心跳记录'} style={{ minWidth: 150, padding: '8px 10px', border: `1px solid ${x.fresh === true ? p.ok : x.fresh === false ? p.bad : p.border}`, background: p.panel2, borderRadius: 4 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}><b style={{ color: p.head }}>{NODE_NAME[x.source] ?? x.source}</b>
@@ -130,7 +132,7 @@ export function LivePage() {
               <Num size={11} color={p.muted}>{x.age_seconds == null ? '年龄未知' : `心跳 ${x.age_seconds.toFixed(1)}s · 阈值 ${x.threshold_seconds?.toFixed(0) ?? '—'}s`}</Num>
             </div>
           </div>)}
-          {!d.heartbeats.length && <Missing why="没有链路心跳记录" />}
+          {!chainHeartbeats.length && <Missing why="没有链路心跳记录" />}
         </div>
         <div data-region="link-stats" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', borderTop: `1px solid ${p.border}` }}>
           {[{ k: '今日断线', v: d.link_faults == null ? <Missing why={d.missing.link_faults ?? '告警存储不可读'} /> : `${d.link_faults} 次`,
@@ -138,7 +140,7 @@ export function LivePage() {
             { k: '下单往返 中位', v: ack == null ? <Missing why={orders.error ?? '委托数据加载中'} />
               : ack.median == null ? <Missing why="当日没有同时记录意图与券商受理时刻的委托" /> : `${ack.median.toFixed(2)}s`,
               sub: ack?.median == null ? '意图 → 券商受理' : `意图 → 券商受理 · ${ack.samples} 笔`, c: p.head },
-            { k: '执行器版本', v: d.heartbeats.find((x) => x.source === 'executor')?.version?.slice(0, 7) ?? <Missing why="所选日期没有执行器版本留存（#736）" />, sub: 'QMT 执行器 epoch', c: p.head }].map((x, i) => (
+            { k: '执行器版本', v: chainHeartbeats.find((x) => x.source === 'executor')?.version?.slice(0, 7) ?? <Missing why="所选日期没有执行器版本留存（#736）" />, sub: 'QMT 执行器 epoch', c: p.head }].map((x, i) => (
             <div key={x.k} style={{ padding: '8px 10px', borderLeft: i ? `1px solid ${p.border}` : 'none' }}>
               <div style={{ color: p.muted, fontSize: 11 }}>{x.k}</div><Num color={x.c} weight={600}>{x.v}</Num><div style={{ color: p.muted, fontSize: 11 }}>{x.sub}</div>
             </div>))}
