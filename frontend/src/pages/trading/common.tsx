@@ -28,6 +28,13 @@ export const label = (s: string) => ({ buy: '买入', sell: '卖出', limit: '�
   // 策略事件阶段（qsys.core.clock.Phase）
   session_start: '盘前', auction: '竞价', checkpoint: '盘中检查', bar: '收盘', session_end: '收盘后' } as Record<string, string>)[s] ?? s
 
+const RISK_REASON_LABELS: Record<string, string> = {
+  'unresolved dispatch blocks new opening intents': '未完成派发，阻断新的开仓委托',
+}
+
+/** 风控原始原因保留在 title 中，页面主文案使用稳定的维护者语义。 */
+export const riskReasonLabel = (reason: string) => RISK_REASON_LABELS[reason] ?? reason
+
 /** 意图 → 券商受理：只用两端都有记录时刻的委托，取中位数（秒，纯派生，不补缺）。 */
 export function ackMedian(orders: { stages: { state: string; at: string | null }[] }[]): { median: number | null; samples: number } {
   const lags = orders.flatMap((o) => {
