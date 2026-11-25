@@ -21,14 +21,14 @@ const ICON: Record<Status, ReactNode> = {
 
 /** 结论条：左边状态图标 + 一句话结论，右边 3–5 个关键数分栏（设计文档 §6.1，原型 common.tsx）。
  *  状态由不同形状的图标表达（并带可读标签），不单靠颜色（§7）。 */
-export function Hero({ s, statusText, title, subtitle, kpis = [] }: {
-  s: Status; statusText?: string; title: ReactNode; subtitle?: ReactNode; kpis?: Kpi[]
+export function Hero({ s, statusText, title, subtitle, kpis = [], className }: {
+  s: Status; statusText?: string; title: ReactNode; subtitle?: ReactNode; kpis?: Kpi[]; className?: string
 }) {
   const p = usePalette()
   const accent = s === 'idle' || s === 'closed' ? p.muted : (s === 'ok' ? p.ok : s === 'warn' ? p.warn : s === 'bad' ? p.bad : p.running)
   const label = statusText ?? STATUS_TEXT[s]
   return (
-    <section className="qs-hero" style={{ display: 'flex', flexWrap: 'wrap', marginBottom: 12, background: p.panel, border: `1px solid ${p.border}`, borderLeft: `3px solid ${accent}`, borderRadius: 4 }}>
+    <section className={`qs-hero${className ? ` ${className}` : ''}`} style={{ display: 'flex', flexWrap: 'wrap', marginBottom: 12, background: p.panel, border: `1px solid ${p.border}`, borderLeft: `3px solid ${accent}`, borderRadius: 4 }}>
       <div style={{ flex: kpis.length ? '1 1 360px' : '1 1 auto', maxWidth: kpis.length ? 560 : undefined, minWidth: 0, padding: '12px 18px', display: 'flex', alignItems: 'center', gap: 10 }}>
         <span role="img" aria-label={label} title={label} data-testid="hero-status" style={{ color: accent, fontSize: 24, display: 'flex', flex: 'none' }}>{ICON[s]}</span>
         <div style={{ minWidth: 0 }}>
@@ -51,7 +51,7 @@ export function Hero({ s, statusText, title, subtitle, kpis = [] }: {
           {/* 长文本值（如模型 ID、费用说明）不按大号数字排，避免把格子撑高 */}
           {typeof x.v === 'string' && x.v.length > 14
             ? <div title={x.v} style={{ fontSize: 12, color: x.color ?? p.head, overflowWrap: 'anywhere', lineHeight: 1.4 }}>{x.v}</div>
-            : <Num size={18} weight={600} color={x.color ?? p.head}>{x.v}</Num>}
+            : <div className="qs-kpi-value"><Num size={18} weight={600} color={x.color ?? p.head}>{x.v}</Num></div>}
           {x.sub !== undefined && <div style={{ fontSize: 11, color: p.muted }}>{x.sub}</div>}
           {x.spark && <div style={{ marginTop: 4 }}><Spark data={x.spark} color={x.sparkColor ?? p.line} label={`${x.k}走势`} /></div>}
         </div>

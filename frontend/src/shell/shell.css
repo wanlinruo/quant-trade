@@ -54,6 +54,16 @@ html[data-mode="dark"] ::-webkit-scrollbar-thumb { background: #2c3235; border-r
 /* 原型 3:2 两栏 */
 .qs-grid-32 { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 10px; align-items: start; }
 @media (max-width: 1100px) { .qs-grid-32 { grid-template-columns: minmax(0, 1fr); } }
+.qs-recon-grid { align-items: stretch; }
+/* 结论条在宽屏保持单行；KPI 内容不得把停机闸等状态撑高。 */
+.qs-recon-hero { display: grid !important; grid-template-columns: minmax(320px, 1.55fr) repeat(6, minmax(112px, 1fr)); flex-wrap: nowrap !important; }
+.qs-recon-hero > .qs-kpi-value { min-width: 0; }
+.qs-recon-hero .qs-kpi-value { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 1250px) {
+  .qs-recon-hero { grid-template-columns: minmax(280px, 1.3fr) repeat(6, minmax(96px, 1fr)); }
+  .qs-recon-hero > div { padding-left: 9px !important; padding-right: 9px !important; }
+}
+@media (max-width: 900px) { .qs-recon-hero { display: flex !important; flex-wrap: wrap !important; } .qs-recon-hero > div:first-child { flex-basis: 100% !important; max-width: none !important; } .qs-recon-hero .qs-kpi-value { white-space: normal; } }
 /* 原型回测：月度 1 : 交易明细 1.4 */
 .qs-grid-1-14 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 10px; align-items: start; }
 @media (max-width: 1100px) { .qs-grid-1-14 { grid-template-columns: minmax(0, 1fr); } }

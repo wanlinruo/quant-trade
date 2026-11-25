@@ -79,7 +79,7 @@ export function ReconciliationPage() {
   const pick = (dt: string) => { setSearch({ day: dt }); setDrawerDay(dt) }
 
   return <>
-    <Hero s={failed ? 'bad' : reviewState} title={failed ? `${failed} 次对账不一致` : dayTitle}
+    <Hero className="qs-recon-hero" s={failed ? 'bad' : reviewState} title={failed ? `${failed} 次对账不一致` : dayTitle}
       subtitle={`${dayNote(d.day)} · 页面只读，不提供解除入口；解除必须走受管入口。`}
       kpis={[
         ...LAYERS.map((layer) => {
@@ -89,7 +89,7 @@ export function ReconciliationPage() {
         }),
         { k: '近 30 日不一致', v: `${badDays} 天`, color: badDays ? p.warn : p.ok, sub: `共 ${days.length} 个有记录交易日` },
         { k: '下一次对账', v: '15:30', sub: '每个交易日收盘后自动运行', color: p.muted },
-        { k: '停机闸', v: d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => document.getElementById('kill-log')?.scrollIntoView({ behavior: 'smooth' }) },
+        { k: '停机闸', v: d.kill.state === 'stopped' ? '已触发' : d.kill.state === 'clear' ? '已解除' : '未知', sub: d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => document.getElementById('kill-log')?.scrollIntoView({ behavior: 'smooth' }) },
       ]} />
     {showReview && <Panel title="解除停机闸前还差什么？" info="读取 kill.py review live --record 的机器可读输出；记录过期也不能当通过。" extra={<Tag color="error">只读 · 解除走受管入口</Tag>}>
       {!d.review ? <Missing why={d.missing.kill_review ?? '核对记录缺失'} /> : <>
@@ -110,7 +110,7 @@ export function ReconciliationPage() {
         onClick={(raw) => { const x = (raw as { data?: { day?: string } }).data; if (x?.day) pick(x.day) }} /></div>
         : <Missing why="近 30 日没有对账记录" />}
     </Panel>
-    <div className="qs-grid-32">
+    <div className="qs-grid-32 qs-recon-grid">
       <Panel title="风控门禁都在吗？" flush info="只读配置与当前可计算值；修改走配置发布。" extra={<Tag>只读 · 修改走配置发布</Tag>}>
         <Table size="small" pagination={false} rowKey="id" dataSource={d.risks} columns={[
           { title: '规则', dataIndex: 'label', render: (v) => <span style={{ color: p.head }}>{v}</span> },
@@ -118,6 +118,9 @@ export function ReconciliationPage() {
           { title: '当前', key: 'v', align: 'right', render: (_, r) => r.value == null ? <Missing why="当前事实不足" /> : <Num>{r.unit === 'ratio' ? pct(r.value) : yuan(r.value)}</Num> },
           { title: '状态', dataIndex: 'state', width: 100, render: (v) => <StatusTag s={v === 'blocked' ? 'bad' : v === 'warning' ? 'warn' : v === 'ok' ? 'ok' : 'idle'} text={{ blocked: '阻断', warning: '接近上限', ok: '正常', unknown: '无数据' }[v as string]} /> },
         ]} />
+        <div style={{ padding: '6px 12px 8px', color: p.muted, fontSize: 11, lineHeight: 1.45 }}>
+          当前表格展示接口已提供的四项组合限额；交易时段、价格偏离、换手、委托频率、流动性、北交所买入禁令及停机闸属于独立交易前/安全门禁，不以缺失的当前用量冒充正常。当前无法计算的项目会显示“无数据”。
+        </div>
       </Panel>
       <Panel title="急停记录" region="kill-log" info="页面只展示状态与历史；清除急停走受管入口，不在网页上提供按钮。" extra={<Tag>只读 · 清除走受管入口</Tag>}>
         <span id="kill-log" style={{ scrollMarginTop: 60 }} />
@@ -133,13 +136,13 @@ export function ReconciliationPage() {
             </div>
           })}
         </div> : <Missing why="没有读到各闸来源" />}
-        <div data-region="kill-history" style={{ marginTop: 10, borderTop: `1px solid ${p.border}`, paddingTop: 8 }}>
+        <div data-region="kill-history" style={{ marginTop: 10, borderTop: `1px solid ${p.border}`, paddingTop: 8, minWidth: 0 }}>
           <div style={{ fontSize: 12, color: p.muted, marginBottom: 4 }}>近 30 天状态变化（健康观察留存；落闸时刻取写入方记录，解除只有“观测到”的时刻）</div>
           {d.kill_events == null ? <Missing why={d.missing.kill_events ?? '急停事件不可读'} />
             : !d.kill_events.some((e) => !e.baseline) ? <span style={{ fontSize: 12, color: p.muted }}>近 30 天没有落闸或解除{d.kill_events.length ? '（只有观察器启动时记下的初始状态）' : ''}</span>
-            : <div style={{ display: 'grid', gap: 4 }}>{d.kill_events.filter((e) => !e.baseline).map((e, i) => {
+            : <div style={{ display: 'grid', gap: 4, maxHeight: 220, overflowY: 'auto', overflowX: 'hidden', paddingRight: 4 }}>{d.kill_events.filter((e) => !e.baseline).map((e, i) => {
               const tone = e.state === 'engaged' ? p.bad : e.state === 'clear' ? p.ok : p.muted
-              return <div key={i} data-testid="kill-event" style={{ fontSize: 12 }}>
+              return <div key={i} data-testid="kill-event" style={{ fontSize: 12, minWidth: 0, overflowWrap: 'anywhere', lineHeight: 1.45 }}>
                 <Num size={12} color={p.muted}>{dateTime(e.stamp ?? e.observed_at)}</Num>{' '}
                 <b style={{ color: p.head, fontWeight: 500 }}>{KILL_SOURCE[e.source]}</b>{' '}
                 <span style={{ color: tone }}>{e.state === 'engaged' ? '落闸' : e.state === 'clear' ? '观测到解除' : '状态未知'}</span>
