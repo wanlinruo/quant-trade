@@ -6,6 +6,7 @@ import { laneOf, OrdersPage } from './OrdersPage'
 import { ReconciliationPage } from './ReconciliationPage'
 import { RunsPage } from './RunsPage'
 import { PaperPage } from './PaperPage'
+import { riskReasonLabel } from './common'
 
 vi.mock('../../page/EChart', () => ({ EChart: () => <div data-testid="echart" /> }))
 const wrap = (page: React.ReactNode) => render(<ThemeProvider>{page}</ThemeProvider>)
@@ -117,6 +118,24 @@ test('orders map live_orders terminal/pending to labels and summarise in hero KP
   expect(kpis[3]).toMatch(/风控拦截.*1/)
   // 页面内不再有重复的交易日下拉（全局日期在顶栏）
   expect(screen.queryByLabelText('交易日')).toBeNull()
+})
+
+test('orders and risk rejects are presented in chronological order with semantic rule labels', async () => {
+  const order = (id: string, created_at: string, symbol: string) => ({ id, event_key: 'auction', symbol, side: 'buy', qty: 100, remaining_qty: 0,
+    order_type: 'limit', limit_price: 10, status: 'terminal', created_at, updated_at: null,
+    broker_order_id: 'b1', broker_accepted_at: null, unknown_no_retry: false, stages: [] })
+  payload = { schema_version: 1, enabled: true, day, missing: {},
+    orders: [order('o-late', '2026-11-19T14:25:00+08:00', '600002.SH'), order('o-early', '2026-11-19T09:25:00+08:00', '600001.SH')],
+    fills: [], rejects: [{ order_id: 'r1', symbol: '600003.SH', side: 'buy', qty: 100,
+      reason: 'unresolved dispatch blocks new opening intents', at: '2026-11-19T09:25:15+08:00' }] }
+  wrap(<OrdersPage />)
+  await screen.findByText('o-early')
+  const rows = screen.getAllByRole('row')
+  const early = rows.findIndex((row) => row.textContent?.includes('o-early'))
+  const late = rows.findIndex((row) => row.textContent?.includes('o-late'))
+  expect(early).toBeGreaterThan(-1)
+  expect(late).toBeGreaterThan(early)
+  expect(riskReasonLabel('unresolved dispatch blocks new opening intents')).toBe('未完成派发，阻断新的开仓委托')
 })
 
 test('reconciliation hero shows each layer of the selected day and never counts unknown as consistent', async () => {

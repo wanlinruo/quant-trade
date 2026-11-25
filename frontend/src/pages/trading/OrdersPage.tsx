@@ -10,7 +10,7 @@ import { usePalette } from '../../theme/context'
 import { Missing } from '../../ui/Missing'
 import { MONO, Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
-import { ackMedian, dayNote, label, useTradingDay, yuan } from './common'
+import { ackMedian, dayNote, label, riskReasonLabel, useTradingDay, yuan } from './common'
 import { DrawerNav } from '../../page/DrawerNav'
 
 function Lifecycle({ order, rows, close, onPick }: { order: TradingOrder; rows: TradingOrder[]; close(): void; onPick(row: TradingOrder): void }) {
@@ -106,16 +106,20 @@ export function OrdersPage() {
   const { data, error } = useFetch((s) => fetchOrders(day, s), [day])
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="委托查询未启用" />
-  const d = data; const unknown = d.orders.filter((o) => o.unknown_no_retry).length
-  const pending = d.orders.filter((o) => !o.unknown_no_retry && isOpen(o)).length
+  const d = data
+  // API 兼容旧节点的 DESC 读取顺序；页面始终按委托发生时间正序呈现。
+  const chronologicalOrders = [...d.orders].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+  const chronologicalRejects = [...d.rejects].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+  const unknown = chronologicalOrders.filter((o) => o.unknown_no_retry).length
+  const pending = chronologicalOrders.filter((o) => !o.unknown_no_retry && isOpen(o)).length
   const fillsOf = (id: string) => d.fills.filter((f) => f.order_id === id)
-  const filled = d.orders.filter((o) => o.status === 'terminal' && o.remaining_qty === 0 && fillsOf(o.id).length > 0).length
-  const title = !d.orders.length ? '当日没有委托'
-    : unknown ? `${d.orders.length} 笔委托，${unknown} 笔状态未知`
-      : pending ? `${d.orders.length} 笔委托，${pending} 笔未终结` : `${d.orders.length} 笔委托，全部终态`
-  const rows = scope === 'all' ? d.orders : d.orders.filter(isOpen)
+  const filled = chronologicalOrders.filter((o) => o.status === 'terminal' && o.remaining_qty === 0 && fillsOf(o.id).length > 0).length
+  const title = !chronologicalOrders.length ? '当日没有委托'
+    : unknown ? `${chronologicalOrders.length} 笔委托，${unknown} 笔状态未知`
+      : pending ? `${chronologicalOrders.length} 笔委托，${pending} 笔未终结` : `${chronologicalOrders.length} 笔委托，全部终态`
+  const rows = scope === 'all' ? chronologicalOrders : chronologicalOrders.filter(isOpen)
   // 意图 → 券商受理：只用两端都有记录时刻的委托，取中位数（纯派生，不补缺）
-  const { median: ackMid, samples: ackSamples } = ackMedian(d.orders)
+  const { median: ackMid, samples: ackSamples } = ackMedian(chronologicalOrders)
   return <>
     <Hero s={unknown ? 'bad' : pending ? 'running' : d.orders.length ? 'ok' : 'idle'} title={title}
       subtitle={`${dayNote(d.day)} · ${unknown ? `${unknown} 笔状态未知，均不自动重发` : '生命周期只画真实记录节点；未记录的券商事实保持缺失。'}`}
@@ -129,7 +133,7 @@ export function OrdersPage() {
           sub: ackMid == null ? undefined : `${ackSamples} 笔有记录` },
       ]} />
     <Panel title="每笔委托走到哪一步了？" info="每行一笔，依次经过：意图生成 → 风控通过 → 已发送 → 券商受理 → 成交 / 终态。横轴为距意图的耗时（对数）；同一时刻的阶段合成一点；journal 没记时刻的环节不画点，不推算。状态未知以红色虚线延伸并明确不重发。">
-      <LifecycleLanes rows={d.orders} onPick={setPicked} />
+      <LifecycleLanes rows={chronologicalOrders} onPick={setPicked} />
     </Panel>
     <Panel title="委托" flush info="展开行看该笔的成交事实（价格、费用、券商成交号）；点击行看完整生命周期。券商单号缺失时显示缺失，不编造。"
       extra={<Segmented size="small" value={scope} onChange={(v) => setScope(v as 'all' | 'open')} options={[{ label: '全部', value: 'all' }, { label: `只看未决（${pending + unknown}）`, value: 'open' }]} />}>
@@ -158,11 +162,11 @@ export function OrdersPage() {
     </Panel>
     <Panel title="被风控拦下的" region="order-rejects" info="意图在发送前被规则拦截，没有到达网关；不计入委托。" flush>
       <span id="order-rejects" style={{ scrollMarginTop: 60 }} />
-      <Table size="small" pagination={false} rowKey={(r) => `${r.order_id}-${r.at}-${r.reason}`} dataSource={d.rejects} scroll={{ x: 'max-content' }}
+      <Table size="small" pagination={false} rowKey={(r) => `${r.order_id}-${r.at}-${r.reason}`} dataSource={chronologicalRejects} scroll={{ x: 'max-content' }}
         locale={{ emptyText: '当日没有被风控拦下的意图' }} columns={[
           { title: '时间', dataIndex: 'at', render: (v) => <Num>{dateTime(v).slice(11)}</Num> }, { title: '代码', dataIndex: 'symbol', render: (v) => <Num>{v}</Num> },
           { title: '数量', dataIndex: 'qty', align: 'right', render: (v) => <Num>{v}</Num> },
-          { title: '规则', dataIndex: 'reason', render: (v) => <StatusTag s="bad" text={v} /> },
+          { title: '规则', dataIndex: 'reason', render: (v) => <span title={v}><StatusTag s="bad" text={riskReasonLabel(v)} /></span> },
           { title: '说明', key: 'n', render: (_, r) => <span style={{ color: p.muted }}>{label(r.side)} · {r.order_id}</span> },
         ]} />
     </Panel>

@@ -472,6 +472,12 @@ class TradingQuery:
                     for r in self.journal.rejects(target).iter_rows(named=True)]
             except Exception:  # noqa: BLE001
                 pass
+        # 交易页按事实发生时间正序阅读：先看到最早的意图，再看到后续委托/拦截。
+        # 底层 live_store 为读取窗口使用 DESC，这里在 API 边界恢复页面语义，避免
+        # 泳道与明细表把最新委托放在最前而逆着生命周期阅读。
+        orders.sort(key=lambda row: row.created_at)
+        fills.sort(key=lambda row: row.filled_at)
+        rejects.sort(key=lambda row: row.at)
         missing = {"broker_accepted_at": "券商受理时刻未记录时保持缺失，不用成交时刻反推"}
         if self.store is None:
             missing["live_store"] = "实盘状态库未配置"
