@@ -52,6 +52,7 @@ def create(deps):
             deps.feed, deps.market, deps.query,
             require_auction_volume=bool(require_auction_volume),
             gate_enabled=bool(params.get("gate_enabled", True)),
+            capture_candidate_traces=True,
         ),
         calendar=deps.calendar,
     )

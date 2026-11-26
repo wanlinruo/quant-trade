@@ -234,6 +234,7 @@ class StrategyRunInfo(Contract):
     error: str
     event_status: str | None
     event_detail: str | None
+    details: list[dict[str, JsonValue]] = []
 
 
 class RunBinding(Contract):

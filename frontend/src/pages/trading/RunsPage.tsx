@@ -116,7 +116,13 @@ export function RunsPage() {
         { key: 'h', label: '事件', span: 2, children: <Num size={12}>{sel.event_key}</Num> },
       ]} />
       <div style={{ margin: '14px 0 6px', color: p.head, fontWeight: 600 }}>候选如何被过滤？</div>
-      {Object.keys(sel.reasons).length ? <Table size="small" pagination={false} rowKey="k" dataSource={Object.entries(sel.reasons).map(([k, n]) => ({ k, n }))}
+      {sel.details?.length ? <Table size="small" pagination={{ pageSize: 20, showSizeChanger: false }} rowKey={(r) => `${r.symbol}-${r.step}-${r.reason}`} dataSource={sel.details}
+        columns={[{ title: '代码', dataIndex: 'symbol', render: (v, r) => <span>{r.name ? `${r.name} ` : ''}{v || '—'}</span> },
+          { title: '步骤', dataIndex: 'step', render: (v) => ({ excluded: '候选池', input: '入档前', route: '入档前', gate: '闸门', allowed: '闸门通过' } as Record<string, string>)[v] ?? v ?? '—' },
+          { title: '原因', dataIndex: 'reason', render: (v, r) => v === 'allowed' ? '闸门通过' : (v || (r.step === 'allowed' ? '闸门通过' : '—')) },
+          { title: '产出', render: (_, r) => r.order_id ? `${r.qty ?? '—'} 股 · 委托 ${r.order_id}` : '—' }]}
+        locale={{ emptyText: '逐标的证据为空' }} />
+        : Object.keys(sel.reasons).length ? <Table size="small" pagination={false} rowKey="k" dataSource={Object.entries(sel.reasons).map(([k, n]) => ({ k, n }))}
         columns={[{ title: '过滤原因', dataIndex: 'k' }, { title: '只数', dataIndex: 'n', align: 'right', render: (v) => <Num>{v}</Num> }]} />
         : <span style={{ color: p.muted }}>这一步没有过滤记录</span>}
       {(sel.note || sel.error) && <div style={{ marginTop: 10, color: sel.error ? p.bad : p.muted }}>{sel.error || sel.note}</div>}

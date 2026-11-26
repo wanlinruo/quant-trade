@@ -1613,6 +1613,7 @@ export interface StrategyRunInfo {
   error: string
   event_status: string | null
   event_detail: string | null
+  details: Record<string, JsonValue>[]
 }
 
 export interface StrategyVersion {
