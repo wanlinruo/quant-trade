@@ -31,6 +31,7 @@ class RunReport:
         self._passed: int | None = None
         self._reasons: dict[str, int] = {}
         self._note = ""
+        self._details: list[dict[str, Any]] = []
 
     def report(
         self,
@@ -39,6 +40,7 @@ class RunReport:
         reasons: Mapping[str, int] | None = None,
         note: str | None = None,
         routed: int | None = None,
+        details: list[Mapping[str, Any]] | None = None,
     ) -> None:
         """`routed` 是"入档"数：池子里通过价格带与竞价量、真正进到闸门的那些。"""
         if candidates is not None:
@@ -51,6 +53,8 @@ class RunReport:
             self._reasons[key] = self._reasons.get(key, 0) + int(count)
         if note is not None:
             self._note = note
+        if details is not None:
+            self._details = [dict(item) for item in details]
 
     @property
     def candidates(self) -> int | None:
@@ -71,6 +75,10 @@ class RunReport:
     @property
     def note(self) -> str:
         return self._note
+
+    @property
+    def details(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._details]
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +102,7 @@ class RunRecord:
     reasons: dict[str, int] = field(default_factory=dict)
     note: str = ""
     error: str = ""
+    details: list[dict[str, Any]] = field(default_factory=list)
 
 
 RUN_COLUMNS: tuple[str, ...] = (
@@ -116,6 +125,7 @@ RUN_COLUMNS: tuple[str, ...] = (
     "reasons_json",
     "note",
     "error",
+    "details_json",
 )
 
 
@@ -177,6 +187,7 @@ def build_record(
         reasons=report.reasons,
         note=report.note,
         error=error,
+        details=report.details,
     )
 
 
@@ -202,6 +213,7 @@ def run_values(record: RunRecord) -> tuple[Any, ...]:
         json.dumps(record.reasons, ensure_ascii=False),
         record.note,
         record.error,
+        json.dumps(record.details, ensure_ascii=False),
     )
 
 
@@ -209,4 +221,5 @@ def decode_run(row: Any) -> dict[str, Any]:
     """将 sqlite 行转换成页面使用的字典，并解析原因 JSON。"""
     decoded = dict(row)
     decoded["reasons"] = json.loads(decoded.pop("reasons_json") or "{}")
+    decoded["details"] = json.loads(decoded.pop("details_json", "[]") or "[]")
     return decoded

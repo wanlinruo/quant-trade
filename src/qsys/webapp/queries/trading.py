@@ -583,7 +583,32 @@ class TradingQuery:
             summary=str(row.get("summary") or ""), reasons=dict(row.get("reasons") or {}),
             note=str(row.get("note") or ""), error=str(row.get("error") or ""),
             event_status=str(event.get("status")) if event else None,
-            event_detail=str(event.get("detail") or "") or None if event else None)
+            event_detail=str(event.get("detail") or "") or None if event else None,
+            details=list(row.get("details") or []))
+
+    def _run_details(self, row: dict[str, Any], day: date | None,
+                     orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """把逐标的证据与已有委托事实精确连接，不从汇总反推。"""
+        details = [dict(item) for item in (row.get("details") or [])]
+        if not details:
+            return []
+        order_by_symbol = {
+            str(order.get("symbol")): order for order in orders
+            if str(order.get("event_key")) == str(row.get("event_key"))
+        }
+        for item in details:
+            symbol = str(item.get("symbol") or "")
+            if self.names is not None and day is not None and symbol:
+                try:
+                    item["name"] = self.names(symbol, day) or None
+                except Exception:
+                    item["name"] = None
+            order = order_by_symbol.get(symbol)
+            if order is not None:
+                item["order_id"] = str(order.get("order_id") or "") or None
+                item["qty"] = order.get("qty")
+                item["limit_price"] = order.get("limit_price")
+        return details
 
     def runs(self, selected: date | None) -> TradingRuns | TradingDisabled:
         if not self.live_mode or self.journal is None:
@@ -599,6 +624,7 @@ class TradingQuery:
         else:
             missing["runs"] = "实盘状态库未配置"
         report = None
+        order_rows = self._live_rows("orders")
         if target in self._sessions():
             try:
                 report = build_daily_report(self.journal, target).as_text()
@@ -609,7 +635,8 @@ class TradingQuery:
         events = {str(e["event_key"]): e for e in self._live_rows("events")
                   if _day(e.get("scheduled_at")) == target}
         binding = self._binding(missing)
-        return TradingRuns(day=days, runs=[self._run(r, events.get(str(r["event_key"]))) for r in rows],
+        enriched = [dict(r, details=self._run_details(r, target, order_rows)) for r in rows]
+        return TradingRuns(day=days, runs=[self._run(r, events.get(str(r["event_key"]))) for r in enriched],
                            binding=binding, report_text=report, missing=missing)
 
     def _binding(self, missing: dict[str, str]) -> RunBinding:

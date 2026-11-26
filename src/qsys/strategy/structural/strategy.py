@@ -57,6 +57,26 @@ CHECKPOINTS = (time(11, 25), time(14, 25), time(14, 50))
 _MA_BARS = 4
 _MA_LOOKBACK_DAYS = 30
 
+_TRACE_REASON_LABELS = {
+    "authoritative_suspension": "权威确认停牌",
+    "missing_history": "缺历史日线",
+    "missing_open": "缺当日开盘价",
+    "history_has_nulls": "历史日线有空值",
+    "low_auction_volume_low": "低开·竞价量不足",
+    "low_auction_volume_missing": "低开·缺竞价量",
+    "high_auction_volume_missing": "高开·缺竞价量",
+    "route_not_matched": "不在低开/高开价格带",
+    "allowed": "闸门通过",
+    "gate_disabled": "闸门已关闭（按配置放行）",
+    "gate_disabled_tag": "该策略分支闸门已关闭（按配置放行）",
+}
+
+
+def _trace_reason(value: object) -> str:
+    """把候选判定的内部键转成页面可审计的语义，不改变原始汇总事实。"""
+    text = str(value or "")
+    return _TRACE_REASON_LABELS.get(text, text)
+
 
 def auction_time(value) -> time:
     """参数里的竞价时刻；不给时为 09:30。早于 09:25:05 撮合结果不可见，拒绝。"""
@@ -130,6 +150,13 @@ class StructuralStrategy(Strategy):
                 routed=funnel.routed,
                 passed=funnel.allowed,
                 reasons=reasons,
+                details=[{
+                    "symbol": str(item.get("symbol") or ""),
+                    "step": str(item.get("terminal_stage") or "unknown"),
+                    "reason": _trace_reason(item.get("terminal_reason")),
+                    "routed_tag": item.get("routed_tag"),
+                    "gate_allow": item.get("gate_allow"),
+                } for item in getattr(self._selection, "traces", ())],
             )
         if not picks:
             return

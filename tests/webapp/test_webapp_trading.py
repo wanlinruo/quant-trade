@@ -15,6 +15,7 @@ from qsys.live.messages import AccountSnapshot, DispatchStatusEvent, Heartbeat, 
 from qsys.live.store import LiveStore
 from qsys.live.transport import MemoryTransport
 from qsys.ops.journal import SessionJournal
+from qsys.ops.strategy_log import RunReport, build_record
 from qsys.webapp.live_kill_status import KillSource, LiveKillStatus
 from qsys.webapp.queries.trading import TradingQuery
 from qsys.webapp.routes.trading import trading_router
@@ -72,7 +73,7 @@ def test_live_keeps_return_missing_and_uses_direct_market_value(warehouse, tmp_p
 def test_orders_do_not_infer_broker_acceptance_and_unknown_is_not_retried(warehouse, tmp_path):
     q, store, journal = query(warehouse, tmp_path)
     order = Order("o1", SYM, Side.BUY, 100, OrderType.LIMIT, 10.0, NOW)
-    store.record_orders("auction", [order])
+    store.record_orders(f"{DAY}:auction:09:30:00", [order])
     dispatch = DispatchStatusEvent(client_order_id="o1", strategy_id="s", session_id=str(DAY),
                                    attempt_id="1" * 32, session_nonce="2" * 32,
                                    command_sha256="3" * 64, state="unknown", at=NOW, reason="timeout")
@@ -221,6 +222,27 @@ def test_runs_binding_missing_sources_are_null_with_reasons(warehouse, tmp_path)
     assert got.binding.version_id is None and got.binding.release_sha is None
     assert got.binding.released_at is None
     assert got.missing["binding_version"] and got.missing["binding_release"]
+
+
+def test_runs_expose_symbol_details_names_and_exact_order_binding(warehouse, tmp_path):
+    q, store, _ = query(warehouse, tmp_path)
+    report = RunReport()
+    report.report(candidates=2, routed=1, passed=1, details=[
+        {"symbol": "600000.SH", "step": "allowed", "reason": "闸门通过"},
+        {"symbol": "000001.SZ", "step": "route", "reason": "不在低开/高开价格带"},
+    ])
+    store.record_run(build_record(
+        report, event_key=f"{DAY}:auction:09:30:00", session=DAY, phase="auction",
+        started_at=NOW, finished_at=NOW, cash=90_000, market_value=10_000,
+        position_count=1, orders=1, rejects=0,
+    ))
+    order = Order("o-run", SYM, Side.BUY, 100, OrderType.LIMIT, 10.0, NOW)
+    store.record_orders(f"{DAY}:auction:09:30:00", [order])
+    q.names = lambda symbol, day: "浦发银行" if symbol == "600000.SH" else None
+    got = q.runs(DAY).runs[0].details
+    assert got[0]["name"] == "浦发银行"
+    assert got[0]["order_id"] == "o-run" and got[0]["qty"] == 100
+    assert got[1]["name"] is None and "order_id" not in got[1]
 
 
 def test_live_link_faults_count_only_link_down_events_of_the_day(warehouse, tmp_path):

@@ -78,7 +78,8 @@ class LiveStore:
                     candidates INTEGER, routed INTEGER, passed INTEGER,
                     orders INTEGER NOT NULL, rejects INTEGER NOT NULL,
                     summary TEXT NOT NULL, reasons_json TEXT NOT NULL DEFAULT '{}',
-                    note TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT ''
+                    note TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+                    details_json TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE INDEX IF NOT EXISTS live_runs_session
                     ON live_strategy_runs(session, started_at);
@@ -87,6 +88,8 @@ class LiveStore:
             runs = {row[1] for row in con.execute("PRAGMA table_info(live_strategy_runs)")}
             if "routed" not in runs:
                 con.execute("ALTER TABLE live_strategy_runs ADD COLUMN routed INTEGER")
+            if "details_json" not in runs:
+                con.execute("ALTER TABLE live_strategy_runs ADD COLUMN details_json TEXT NOT NULL DEFAULT '[]'")
             columns = {row[1] for row in con.execute("PRAGMA table_info(live_runtime_fills)")}
             if "broker_order_id" not in columns:
                 con.execute("ALTER TABLE live_runtime_fills ADD COLUMN broker_order_id TEXT")

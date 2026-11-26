@@ -152,6 +152,7 @@ class PaperStore:
                     orders INTEGER NOT NULL, rejects INTEGER NOT NULL,
                     summary TEXT NOT NULL, reasons_json TEXT NOT NULL DEFAULT '{}',
                     note TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+                    details_json TEXT NOT NULL DEFAULT '[]',
                     PRIMARY KEY(account_id, event_key)
                 );
                 CREATE INDEX IF NOT EXISTS paper_runs_session
@@ -161,6 +162,8 @@ class PaperStore:
             runs = {row[1] for row in con.execute("PRAGMA table_info(paper_strategy_runs)")}
             if "routed" not in runs:
                 con.execute("ALTER TABLE paper_strategy_runs ADD COLUMN routed INTEGER")
+            if "details_json" not in runs:
+                con.execute("ALTER TABLE paper_strategy_runs ADD COLUMN details_json TEXT NOT NULL DEFAULT '[]'")
 
     def record_run(self, ident: str, record: RunRecord) -> None:
         columns = ("account_id", *RUN_COLUMNS)

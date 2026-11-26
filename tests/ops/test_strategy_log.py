@@ -2,7 +2,7 @@
 
 from datetime import date, datetime
 
-from qsys.ops.strategy_log import PHASE_LABELS, RunReport, build_record
+from qsys.ops.strategy_log import PHASE_LABELS, RunReport, build_record, decode_run, run_values
 
 
 DAY = date(2026, 9, 18)
@@ -94,3 +94,17 @@ def test_phase_labels_cover_every_phase():
         "bar": "收盘撮合",
         "session_end": "收盘对账",
     }
+
+
+def test_details_are_preserved_as_json_and_legacy_rows_decode_empty():
+    report = _funnel(candidates=1, details=[{"symbol": "600000.SH", "step": "allowed"}])
+    record = _record(report)
+    assert record.details == [{"symbol": "600000.SH", "step": "allowed"}]
+    decoded = decode_run(dict(zip((
+        "event_key", "session", "phase", "started_at", "finished_at", "duration_ms",
+        "cash", "market_value", "total_value", "position_count", "candidates", "routed",
+        "passed", "orders", "rejects", "summary", "reasons_json", "note", "error",
+        "details_json",
+    ), run_values(record))))
+    assert decoded["details"] == record.details
+    assert decode_run({"reasons_json": "{}"})["details"] == []
