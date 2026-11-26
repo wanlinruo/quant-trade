@@ -99,6 +99,19 @@ def test_each_event_discards_the_previous_protected_price_quote(warehouse, tmp_p
     assert runtime._latest_quotes == {}
 
 
+def test_after_session_end_does_not_request_qmt_quotes(warehouse, tmp_path, monkeypatch):
+    """收盘后 QMT 停发行情不能被 live-core 误判为连续故障（#741）。"""
+    from unittest.mock import Mock
+
+    runtime, _ = _runtime_with_store(warehouse, tmp_path)
+    refresh = Mock()
+    monkeypatch.setattr(runtime, "_refresh_quotes", refresh)
+
+    runtime.tick(datetime.combine(date.today(), time(16, 0)))
+
+    refresh.assert_not_called()
+
+
 def test_live_runtime_honors_explicit_canonical_facade(
     warehouse, tmp_path, monkeypatch
 ):
