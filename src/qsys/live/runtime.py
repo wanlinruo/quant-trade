@@ -62,6 +62,10 @@ class LiveRuntime:
     ACCOUNT_MAX_AGE = 5.0
     HEARTBEAT_MAX_AGE = 10.0
     EVENT_TIMEOUT_SECONDS = 30.0
+    # 收盘对账事件完成后不再向 QMT 请求即时行情。收盘后的轮询仍需维持
+    # 心跳、回报和状态收敛，但继续请求持仓报价会在 QMT 行情源停发后把
+    # 正常收盘误判成连续故障并触发实盘熔断（#741）。
+    MARKET_REFRESH_END = time(15, 30)
 
     def __init__(
         self,
@@ -423,7 +427,11 @@ class LiveRuntime:
                 )
                 continue
             self._run_event(key, moment, phase, skip_strategy=late)
-        self._refresh_quotes(now)
+        # 收盘后不再发起新的 QMT 行情请求。收盘前的最后一次 tick（含
+        # 15:30 session_end）仍刷新行情，保证收盘对账使用最后可得价格；
+        # 收盘后的循环只保留心跳、回报和状态处理，不把行情源停发当故障。
+        if now.time() <= self.MARKET_REFRESH_END:
+            self._refresh_quotes(now)
 
     def _run_event(
         self, key: str, moment: datetime, phase: Phase, *, skip_strategy: bool
