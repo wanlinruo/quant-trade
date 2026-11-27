@@ -1365,6 +1365,13 @@ def test_production_dispatcher_rejects_shell_commands(monkeypatch) -> None:
     assert dispatcher.command_from_environment()[:2] == [
         "/usr/local/libexec/qsys-production-deploy-entrypoint", "component-deploy",
     ]
+    monkeypatch.setenv(
+        "SSH_ORIGINAL_COMMAND", "review-live --run-id issue745-r1",
+    )
+    assert dispatcher.command_from_environment() == [
+        "/usr/local/libexec/qsys-production-deploy-entrypoint", "review-live",
+        "--run-id", "issue745-r1",
+    ]
 
 
 def test_production_requires_exact_planned_linux_components() -> None:
