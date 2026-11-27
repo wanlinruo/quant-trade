@@ -82,4 +82,5 @@ uv run python scripts/kill.py review live --json --confirmed-by <维护者> # �
 - 只读：不写 Redis、不改 KILL、不发控制指令；冷库（live-core 已停、无 WAL）以 immutable 读取，
   不在状态目录创建辅助文件。
 - 解除顺序仍按 AGENTS.md §2.1（#670）：旧版 live-core 仍运行时先解闸、确认三道闸与心跳正常，再发布。
-- `resume` 目前不以 `review` 结论为硬门槛（是否改为硬门槛待维护者决定）。
+- `resume live` 现在必须绑定 review 生成的 `ready` 回执，且回执不得超过 5 分钟：
+  `uv run python scripts/kill.py resume live --review-record <review.json>`。

@@ -23,7 +23,7 @@ Stream 名称，且不得连接该实盘账户发单。
 ```bash
 uv run python scripts/kill.py stop "manual stop"   # 实盘核心与影子核心一起停
 uv run python scripts/kill.py status               # 两个都报
-uv run python scripts/kill.py resume live          # 恢复必须指名
+uv run python scripts/kill.py resume live --review-record <review.json>  # 必须绑定刚通过的 review 回执
 ```
 
 该命令让核心停止开仓，通知 Windows 撤销活动委托，并落下远端/本地停止闸；

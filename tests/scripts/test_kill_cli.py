@@ -86,6 +86,17 @@ def test_resume_rejects_an_unknown_target(at, monkeypatch):
     assert _run(monkeypatch, "resume", "paper") == 2
 
 
+def test_live_resume_requires_review_record(at, monkeypatch, capsys):
+    tmp_path, transport = at
+    (tmp_path / "KILL").write_text("stopped")
+    transport.set_key("control:kill", "stopped")
+
+    assert _run(monkeypatch, "resume", "live") == 1
+    assert transport.get_key("control:kill") == "stopped"
+    assert (tmp_path / "KILL").exists()
+    assert "复核回执" in capsys.readouterr().err
+
+
 def test_isolated_shadow_local_stop_status_and_resume_without_redis(at, monkeypatch, capsys):
     from qsys.live.kill_switch import KillSwitch
 

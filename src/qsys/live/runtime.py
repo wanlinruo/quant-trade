@@ -544,11 +544,18 @@ class LiveRuntime:
                 self.journal.record_equity(
                     moment.date(), cash=self.portfolio.cash, market_value=market_value,
                 )
-                daily_report = build_daily_report(self.journal, moment.date())
-                publish = (
-                    self.alerts.info if daily_report.is_healthy else self.alerts.critical
-                )
-                publish(daily_report.headline, daily_report.as_text())
+                # 日报通知不是收盘对账的提交条件。通知失败不能让 session_end
+                # 重试整笔收盘事件，否则会重复 cancel_all/对账并最终触发核心熔断。
+                try:
+                    daily_report = build_daily_report(self.journal, moment.date())
+                    self.alerts.emit(
+                        "strategy.run.report" if daily_report.is_healthy else "strategy.run.error",
+                        subject=self._mode,
+                        params={"title": daily_report.headline},
+                        detail=daily_report.as_text(),
+                    )
+                except Exception as exc:  # noqa: BLE001 — 通知失败不回滚交易事实
+                    log.error("strategy.session_end_report_failed", error=str(exc))
             self.store.commit_event(
                 key, self.portfolio, self.state, self.last_prices, at=moment
             )
@@ -648,17 +655,23 @@ class LiveRuntime:
         orders = []
         for intent in api.drain():
             quote = self._quote(intent.symbol)
-            protected = protected_limit_price(
-                quote, intent.side, limits=self._limits.on(moment.date()).get(str(intent.symbol)),
-                now=datetime.now(),
-                source_not_before=(
-                    datetime.combine(moment.date(), time(9, 25))
-                    if (
-                        phase is Phase.AUCTION
-                        and time(9, 25) <= moment.time() < time(9, 30)
-                    ) else None
-                ),
-            )
+            try:
+                protected = protected_limit_price(
+                    quote, intent.side, limits=self._limits.on(moment.date()).get(str(intent.symbol)),
+                    now=datetime.now(),
+                    source_not_before=(
+                        datetime.combine(moment.date(), time(9, 25))
+                        if (
+                            phase is Phase.AUCTION
+                            and time(9, 25) <= moment.time() < time(9, 30)
+                        ) else None
+                    ),
+                )
+            except QuoteError as exc:
+                if exc.code == "STALE_QUOTE":
+                    log.warning("live.stale_quote", code=exc.code, detail=exc.detail,
+                                **exc.evidence)
+                raise
             if intent.limit_price is not None:
                 protected = (
                     min(protected, intent.limit_price) if intent.side is Side.BUY
