@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Literal
@@ -99,7 +100,10 @@ def _heartbeat(id: str, label: str, beat: Heartbeat | None, redis_ok: bool, now:
                  age_s=round(age, 1), threshold_s=threshold)
 
 
-def review(inputs: ReviewInputs, *, confirmed_by: str | None, now: datetime) -> KillReview:
+def review(
+    inputs: ReviewInputs, *, confirmed_by: str | None, now: datetime,
+    run_id: str | None = None,
+) -> KillReview:
     if now.tzinfo is None:
         raise ValueError("now 必须带时区")
     i = inputs
@@ -214,9 +218,11 @@ def review(inputs: ReviewInputs, *, confirmed_by: str | None, now: datetime) -> 
     fingerprint = hashlib.sha256(
         json.dumps(evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    if run_id is not None and not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", run_id):
+        raise ValueError("run_id 格式无效")
     return KillReview(
         reviewed_at=now, overall=overall, engaged=engaged, items=ordered,
-        run_id=uuid.uuid4().hex, input_fingerprint=fingerprint,
+        run_id=run_id or uuid.uuid4().hex, input_fingerprint=fingerprint,
     )
 
 
