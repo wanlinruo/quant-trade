@@ -14,6 +14,7 @@
   uv run python scripts/kill.py stop "原因" shadow   # 只停影子
   uv run python scripts/kill.py status
   uv run python scripts/kill.py resume live
+  uv run python scripts/kill.py resume live --review-record PATH
   uv run python scripts/kill.py resume shadow
   uv run python scripts/kill.py review live [--json] [--confirmed-by 维护者] [--record PATH] [--state PATH]
 
@@ -159,6 +160,33 @@ def main() -> int:
         if name not in TARGETS:
             print(f"resume 必须指明恢复哪一个：{' / '.join(TARGETS)}", file=sys.stderr)
             return 2
+        if name == "live":
+            # 实盘解除停机必须绑定刚刚完成的只读复核回执，防止仅凭服务在线或
+            # 人工口述绕过账户、委托和三方闸核对。shadow 保持原有紧急恢复语义。
+            import argparse
+            import json
+            from datetime import datetime, timezone
+            from qsys.live.kill_review import KillReview
+
+            parser = argparse.ArgumentParser(prog="kill.py resume live")
+            parser.add_argument("--review-record", type=Path)
+            try:
+                args = parser.parse_args(argv[2:])
+                if args.review_record is None:
+                    raise ValueError("必须提供 --review-record")
+                record = args.review_record
+                review = KillReview.model_validate(json.loads(record.read_text(encoding="utf-8")))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                print(f"缺少或无效的实盘复核回执：{exc}", file=sys.stderr)
+                return 1
+            if review.overall != "ready":
+                print(f"实盘复核结论为 {review.overall}，拒绝解除停机", file=sys.stderr)
+                return 1
+            reviewed_at = review.reviewed_at
+            age = (datetime.now(timezone.utc) - reviewed_at.astimezone(timezone.utc)).total_seconds()
+            if age < -5 or age > 300:
+                print(f"实盘复核回执已过期或来自未来（{age:.1f}s），拒绝解除停机", file=sys.stderr)
+                return 1
         transport, cfg = _transport()
         try:
             switch = _switch(name, transport, require_local_write=True)
