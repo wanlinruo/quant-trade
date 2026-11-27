@@ -112,6 +112,23 @@ def test_after_session_end_does_not_request_qmt_quotes(warehouse, tmp_path, monk
     refresh.assert_not_called()
 
 
+def test_session_end_report_failure_does_not_retry_close_side_effects(warehouse, tmp_path, monkeypatch):
+    """日报告警契约故障不能让收盘事件重复撤单/对账并触发熔断。"""
+    from qsys.ops.alerts import AlertBus
+
+    runtime, store = _runtime_with_store(warehouse, tmp_path)
+    runtime.alerts = AlertBus([], source="test")
+    monkeypatch.setattr(runtime, "_remote_account", lambda: AccountSnapshot(
+        at=datetime.now(), cash=runtime.portfolio.cash, total_asset=runtime.portfolio.cash,
+        positions={}, active_order_count=0,
+    ))
+    runtime.tick(datetime.combine(date.today(), time(15, 30)))
+
+    row = [r for r in store.strategy_runs(date.today()) if r["phase"] == "session_end"][-1]
+    assert row["error"] == ""
+    assert runtime.kill_switch.is_engaged() is False
+
+
 def test_live_runtime_honors_explicit_canonical_facade(
     warehouse, tmp_path, monkeypatch
 ):
