@@ -33,7 +33,7 @@ def inputs(**over) -> ReviewInputs:
                               total_asset=91_000.0, active_order_count=0)
     base = dict(local_kill_reason="heartbeat timeout: agent", redis_kill_reason="heartbeat timeout: agent",
                 redis_ok=True, agent=agent(), market=beat("market"), account=account, portfolio=pf,
-                own_pending=0, state_error=None)
+                own_pending=0, dispatch_counts={}, state_error=None)
     return ReviewInputs(**(base | over))
 
 
@@ -46,7 +46,7 @@ def test_item_ids_stable_and_ordered():
     assert [i.id for i in r.items] == list(ITEM_IDS) == [
         "gates.state", "trigger.cleared", "link.agent_heartbeat", "link.market_heartbeat", "link.agent_posture",
         "account.snapshot", "reconcile.positions_cash", "orders.own_pending", "orders.broker_vs_own",
-        "maintainer.confirmation"]
+        "orders.dispatch_attempts", "maintainer.confirmation"]
     assert r.schema_version == 1 and r.target == "live" and r.reviewed_at == NOW
 
 
@@ -54,6 +54,15 @@ def test_all_clear_with_confirmation_is_ready():
     r = review(inputs(), confirmed_by="维护者", now=NOW)
     assert r.overall == "ready" and r.engaged is True
     assert all(i.state in ("pass", "info") for i in r.items), [(i.id, i.state) for i in r.items]
+    assert len(r.run_id) == 32
+    assert len(r.input_fingerprint) == 64
+
+
+def test_review_run_id_changes_but_input_fingerprint_is_reproducible():
+    first = review(inputs(), confirmed_by="维护者", now=NOW)
+    second = review(inputs(), confirmed_by="维护者", now=NOW)
+    assert first.run_id != second.run_id
+    assert first.input_fingerprint == second.input_fingerprint
 
 
 def test_without_confirmation_needs_confirmation():
