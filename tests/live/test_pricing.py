@@ -29,8 +29,11 @@ def test_sell_uses_bid_with_protection():
 
 
 def test_stale_quote_is_rejected():
-    with pytest.raises(QuoteError, match="STALE_QUOTE"):
+    with pytest.raises(QuoteError, match="STALE_QUOTE") as caught:
         protected_limit_price(quote(), Side.BUY, limits=LIMITS, now=T + timedelta(seconds=4))
+    assert caught.value.evidence["symbol"] == "600036.SH"
+    assert caught.value.evidence["source_age_s"] == 4.0
+    assert caught.value.evidence["max_age_s"] == 3.0
 
 
 def test_freshly_requested_final_auction_quote_is_accepted():

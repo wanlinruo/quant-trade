@@ -648,17 +648,23 @@ class LiveRuntime:
         orders = []
         for intent in api.drain():
             quote = self._quote(intent.symbol)
-            protected = protected_limit_price(
-                quote, intent.side, limits=self._limits.on(moment.date()).get(str(intent.symbol)),
-                now=datetime.now(),
-                source_not_before=(
-                    datetime.combine(moment.date(), time(9, 25))
-                    if (
-                        phase is Phase.AUCTION
-                        and time(9, 25) <= moment.time() < time(9, 30)
-                    ) else None
-                ),
-            )
+            try:
+                protected = protected_limit_price(
+                    quote, intent.side, limits=self._limits.on(moment.date()).get(str(intent.symbol)),
+                    now=datetime.now(),
+                    source_not_before=(
+                        datetime.combine(moment.date(), time(9, 25))
+                        if (
+                            phase is Phase.AUCTION
+                            and time(9, 25) <= moment.time() < time(9, 30)
+                        ) else None
+                    ),
+                )
+            except QuoteError as exc:
+                if exc.code == "STALE_QUOTE":
+                    log.warning("live.stale_quote", code=exc.code, detail=exc.detail,
+                                **exc.evidence)
+                raise
             if intent.limit_price is not None:
                 protected = (
                     min(protected, intent.limit_price) if intent.side is Side.BUY
