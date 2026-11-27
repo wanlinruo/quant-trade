@@ -37,6 +37,7 @@ ALLOWED_COMPONENTS = frozenset({
 ALLOWED_WINDOWS_COMPONENTS = frozenset({
     "windows-agent", "windows-gateway", "windows-control",
 })
+REVIEW_EXIT_CODES = frozenset({0, 1, 3})
 WINDOWS_COORDINATOR_PATH = "deploy/linux/qsys-windows-deploy-coordinator.py"
 ENTRYPOINT_VERSION = 42
 ENTRYPOINT_CAPABILITIES = (
@@ -2402,6 +2403,53 @@ def read_record(config: dict[str, object], run_id: str) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def review_live(args: argparse.Namespace, config: dict[str, object]) -> int:
+    """Run the production live review through a read-only, fixed command.
+
+    The review itself may conclude ``blocked`` or ``needs_confirmation``; those
+    are valid evidence states, not dispatcher failures.  Only an inability to
+    execute the fixed entrypoint or to read its record is an operational error.
+    """
+    if not RUN_ID_PATTERN.fullmatch(args.run_id):
+        raise ValueError("run-id contains unsupported characters")
+    repo = Path(str(config["production_repo"])).resolve(strict=True)
+    if _run(["git", "branch", "--show-current"], cwd=repo).stdout.strip() != "main":
+        raise ValueError("production checkout must be on main")
+    if _run(["git", "status", "--porcelain"], cwd=repo).stdout:
+        raise ValueError("production checkout must be clean")
+    root = Path(str(config["production_record_root"])).resolve(strict=True)
+    folder = root / args.run_id
+    if folder.exists():
+        raise ValueError("review run-id already exists")
+    folder.mkdir(mode=0o750)
+    record = folder / "live-kill-review.json"
+    completed = _run(
+        [str(config["uv_bin"]), "run", "python", "scripts/kill.py", "review", "live",
+         "--json", "--record", str(record)],
+        cwd=repo,
+        check=False,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    if completed.returncode not in REVIEW_EXIT_CODES:
+        raise RuntimeError(
+            f"live review command failed with exit {completed.returncode}: "
+            f"{(completed.stderr or completed.stdout).strip()[:500]}"
+        )
+    if not record.is_file():
+        raise RuntimeError("live review did not produce a record")
+    payload = json.loads(record.read_text(encoding="utf-8"))
+    if payload.get("run_id") != args.run_id or not payload.get("input_fingerprint"):
+        raise ValueError("live review record lacks run binding or input fingerprint")
+    print(json.dumps({
+        "ok": True,
+        "run_id": args.run_id,
+        "record": str(record),
+        "overall": payload.get("overall"),
+        "review": payload,
+    }, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -2437,6 +2485,8 @@ def build_parser() -> argparse.ArgumentParser:
     windows_parser.add_argument("--drill-confirmation", default="")
     record_parser = commands.add_parser("record")
     record_parser.add_argument("--run-id", required=True)
+    review_parser = commands.add_parser("review-live")
+    review_parser.add_argument("--run-id", required=True)
     attest_parser = commands.add_parser("attest")
     attest_parser.add_argument("--run-id", required=True)
     attest_parser.add_argument("--workflow-run-id", required=True)
@@ -2457,6 +2507,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "record":
             print(json.dumps(read_record(config, args.run_id), ensure_ascii=False))
             return 0
+        if args.command == "review-live":
+            return review_live(args, config)
         if args.command == "attest":
             print(json.dumps(attest_release(args, config)))
             return 0

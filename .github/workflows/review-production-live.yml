@@ -1,0 +1,80 @@
+name: Review production live
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Unique review run ID
+        required: true
+        type: string
+      confirmation:
+        description: Type REVIEW_PRODUCTION_LIVE
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-production-live
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    environment: production
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+      DEPLOY_HOST: ${{ vars.PRODUCTION_DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.PRODUCTION_DEPLOY_USER }}
+    steps:
+      - name: Check out trusted production controller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Install dedicated production SSH identity
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          root = Path.home() / ".ssh"
+          root.mkdir(mode=0o700, exist_ok=True)
+          key = root / "production-deploy"
+          key.write_text(os.environ["SSH_PRIVATE_KEY"].rstrip() + "\n", encoding="utf-8")
+          key.chmod(0o600)
+          known = root / "known_hosts"
+          known.write_text(os.environ["SSH_KNOWN_HOSTS"].rstrip() + "\n", encoding="utf-8")
+          known.chmod(0o600)
+          PY
+
+      - name: Execute read-only live review
+        run: |
+          set -eu
+          test "$CONFIRMATION" = REVIEW_PRODUCTION_LIVE
+          printf '%s' "$RUN_ID" | grep -Eq '^[A-Za-z0-9._-]{1,128}$'
+          ssh -i ~/.ssh/production-deploy -o BatchMode=yes \
+            "$DEPLOY_USER@$DEPLOY_HOST" "review-live --run-id $RUN_ID" | tee review.json
+          jq -e --arg run "$RUN_ID" \
+            '.ok == true and .run_id == $run and (.review.run_id == $run) and (.review.input_fingerprint | length > 0)' \
+            review.json >/dev/null
+
+      - name: Write review summary
+        if: always()
+        run: |
+          {
+            echo "## Production live review"
+            echo "- Run ID: \`$RUN_ID\`"
+            if [ -f review.json ]; then
+              echo "- Overall: \`$(jq -r .overall review.json)\`"
+              echo "- Record: \`$(jq -r .record review.json)\`"
+              echo "- Input fingerprint: \`$(jq -r .review.input_fingerprint review.json)\`"
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
