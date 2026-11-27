@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import json
@@ -78,7 +78,7 @@ class ReviewInputs:
     account: AccountSnapshot | None
     portfolio: object | None           # qsys.core.portfolio.Portfolio
     own_pending: int | None
-    dispatch_counts: dict[str, int] | None = None
+    dispatch_counts: dict[str, int] | None = field(default_factory=dict)
     dispatch_error: str | None = None
     state_error: str | None = None
 
