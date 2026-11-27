@@ -65,6 +65,11 @@ def test_review_run_id_changes_but_input_fingerprint_is_reproducible():
     assert first.input_fingerprint == second.input_fingerprint
 
 
+def test_review_accepts_bound_run_id():
+    result = review(inputs(), confirmed_by=None, now=NOW, run_id="issue745-review-r1")
+    assert result.run_id == "issue745-review-r1"
+
+
 def test_without_confirmation_needs_confirmation():
     r = review(inputs(), confirmed_by=None, now=NOW)
     assert r.overall == "needs_confirmation" and items(r)["maintainer.confirmation"].state == "confirm"

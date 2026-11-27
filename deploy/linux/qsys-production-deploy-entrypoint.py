@@ -2425,7 +2425,7 @@ def review_live(args: argparse.Namespace, config: dict[str, object]) -> int:
     record = folder / "live-kill-review.json"
     completed = _run(
         [str(config["uv_bin"]), "run", "python", "scripts/kill.py", "review", "live",
-         "--json", "--record", str(record)],
+         "--json", "--run-id", args.run_id, "--record", str(record)],
         cwd=repo,
         check=False,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},

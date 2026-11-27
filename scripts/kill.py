@@ -100,6 +100,7 @@ def _review(argv: list[str]) -> int:
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--confirmed-by", default=None)
     parser.add_argument("--record", type=Path, default=None)
+    parser.add_argument("--run-id", default=None)
     parser.add_argument("--state", type=Path, default=Path("var/live-state.sqlite3"))
     args = parser.parse_args(argv[1:])
 
@@ -119,7 +120,10 @@ def _review(argv: list[str]) -> int:
         heartbeat_prefix=cfg.streams.heartbeat if cfg else "state:heartbeat",
         account_key=cfg.streams.account if cfg else "state:account",
         kill_key=key, local_kill=local, state=state)
-    result = review(inputs, confirmed_by=args.confirmed_by, now=datetime.now(ZoneInfo("Asia/Shanghai")))
+    result = review(
+        inputs, confirmed_by=args.confirmed_by,
+        now=datetime.now(ZoneInfo("Asia/Shanghai")), run_id=args.run_id,
+    )
     text = json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2)
     if args.record is not None:
         tmp = args.record.with_name(args.record.name + ".tmp")
