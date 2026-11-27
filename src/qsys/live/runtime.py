@@ -544,11 +544,18 @@ class LiveRuntime:
                 self.journal.record_equity(
                     moment.date(), cash=self.portfolio.cash, market_value=market_value,
                 )
-                daily_report = build_daily_report(self.journal, moment.date())
-                publish = (
-                    self.alerts.info if daily_report.is_healthy else self.alerts.critical
-                )
-                publish(daily_report.headline, daily_report.as_text())
+                # 日报通知不是收盘对账的提交条件。通知失败不能让 session_end
+                # 重试整笔收盘事件，否则会重复 cancel_all/对账并最终触发核心熔断。
+                try:
+                    daily_report = build_daily_report(self.journal, moment.date())
+                    self.alerts.emit(
+                        "strategy.run.report" if daily_report.is_healthy else "strategy.run.error",
+                        subject=self._mode,
+                        params={"title": daily_report.headline},
+                        detail=daily_report.as_text(),
+                    )
+                except Exception as exc:  # noqa: BLE001 — 通知失败不回滚交易事实
+                    log.error("strategy.session_end_report_failed", error=str(exc))
             self.store.commit_event(
                 key, self.portfolio, self.state, self.last_prices, at=moment
             )
