@@ -6,11 +6,13 @@ import argparse
 import sys
 import time
 from contextlib import ExitStack, closing
+from datetime import datetime
 from pathlib import Path
 
 import structlog
 
 from qsys.live.config import load_deploy_config
+from qsys.live.degradation import UNCLASSIFIED_REASON, Degradation
 from qsys.live.redis_transport import RedisTransport
 from qsys.live.runtime import LiveRuntime
 from qsys.live.store import LiveStore
@@ -63,6 +65,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default=None)
     parser.add_argument("--poll", type=float, default=1.0)
     parser.add_argument("--lock", default="var/live-core.lock")
+    parser.add_argument("--graded-fuse", action="store_true",
+                        help="分级熔断（#746）：按故障类别与持续时间落闸；缺省关闭，"
+                             "生产启用须维护者授权")
     add_facade_argument(parser)
     args = parser.parse_args(argv)
     apply_facade_argument(args.market_data_facade)
@@ -97,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
             journal_warehouse=Path(args.journal_warehouse) if args.journal_warehouse else None,
             alerts=AlertBus(sinks, ledger(args.alert_ledger), source="live-core"),
             shadow=False, dispatch_tracking=config.safety.dispatch_tracking,
+            graded_fuse=args.graded_fuse,
             risk=config.risk, params=dict(source.params),
         )
         with runtime.heartbeats:
@@ -104,16 +110,31 @@ def main(argv: list[str] | None = None) -> int:
                      follows=source.paper_account_id or None)
             consecutive_errors = 0
             cancel_retry_at: float | None = None
+            # 分级熔断（#746）：开启后由状态机按故障类别与持续时间决定落闸；
+            # 关闭时保持“连续 3 次即落闸”。
+            degradation = Degradation() if args.graded_fuse else None
             while True:
                 try:
                     runtime.tick()
                     consecutive_errors = 0
+                    if degradation is not None:
+                        if degradation.state != "trading":
+                            log.info("live_core.degradation_recovered",
+                                     previous=degradation.state)
+                        degradation.record_success(_now())
                 except Exception as exc:
                     consecutive_errors += 1
                     log.error("live_core.tick_failed", error=str(exc),
                               consecutive_errors=consecutive_errors)
-                    if consecutive_errors == 3:
-                        cancel_retry_at = _fuse(runtime, exc)
+                    if degradation is None:
+                        if consecutive_errors == 3:
+                            cancel_retry_at = _fuse(runtime, exc)
+                    else:
+                        decision = degradation.record_failure(exc, _now())
+                        log.warning("live_core.degraded", state=degradation.state,
+                                    consecutive_errors=consecutive_errors)
+                        if decision is not None:
+                            cancel_retry_at = _fuse(runtime, exc, reason=decision.reason)
                 if cancel_retry_at is not None and time.monotonic() >= cancel_retry_at:
                     if _cancel_all(runtime):
                         cancel_retry_at = None
@@ -143,7 +164,11 @@ def _alert(runtime, key: str, detail: str) -> None:
         log.error("live_core.fuse_alert_failed", key=key, error=str(exc))
 
 
-def _fuse(runtime, exc: Exception) -> float | None:
+def _now() -> datetime:
+    return datetime.now()
+
+
+def _fuse(runtime, exc: Exception, *, reason: str = UNCLASSIFIED_REASON) -> float | None:
     """连续故障熔断：先落 KILL，再撤单，再告警；任何一步失败都不让进程退出。
 
     10-24 现场：熔断分支里 cancel_all 再次 Redis 超时，异常冲出主循环，进程退出后
@@ -151,7 +176,6 @@ def _fuse(runtime, exc: Exception) -> float | None:
     撤单未确认时按 CANCEL_RETRY_SECONDS 重试，直到投递成功；撤单本身可重复，无副作用。
     返回下一次撤单重试的单调时钟时刻，已投递则返回 None。
     """
-    reason = "three consecutive live-core loop failures"
     notes = []
     try:
         runtime.kill_switch.engage(reason)
@@ -161,7 +185,8 @@ def _fuse(runtime, exc: Exception) -> float | None:
     cancelled = _cancel_all(runtime)
     if not cancelled:
         notes.append(f"撤单未确认，将每 {CANCEL_RETRY_SECONDS:.0f} 秒重试")
-    _alert(runtime, "live.core.fuse", "；".join([f"{reason}: {exc}", *notes]))
+    head = f"{reason}: {exc}" if reason == UNCLASSIFIED_REASON else reason
+    _alert(runtime, "live.core.fuse", "；".join([head, *notes]))
     return None if cancelled else time.monotonic() + CANCEL_RETRY_SECONDS
 
 

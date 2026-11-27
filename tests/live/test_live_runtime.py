@@ -708,3 +708,146 @@ def test_a_live_buy_reaches_the_intent_stream(warehouse, tmp_path):
     sent = runtime.transport.all_messages(runtime.streams.orders)
     assert len(sent) == 1
     assert "q-e2e-1" in str(sent[0])
+
+
+# ---- #746：两阶段定价、逐笔落库、重试去重、过期买入隔离 ----
+
+class _Api:
+    def __init__(self, intents):
+        self.intents = list(intents)
+
+    def drain(self):
+        out, self.intents = self.intents, []
+        return out
+
+
+class _Broker:
+    def __init__(self, fail_on=None):
+        self.sent, self.fail_on = [], fail_on
+
+    def submit(self, order):
+        if self.fail_on is not None and len(self.sent) == self.fail_on:
+            raise RuntimeError("redis timeout while sending")
+        self.sent.append(order)
+
+    def remaining(self, order_id):
+        return next((o.qty for o in self.sent if o.order_id == order_id), 0)
+
+    def pending(self):
+        return list(self.sent)
+
+
+def _quote(symbol, age):
+    at = datetime.now() - timedelta(seconds=age)
+    return MarketQuote(symbol=symbol, at=at, price=10, open=10, high=10, low=10,
+                       prev_close=10, bid1=9.99, ask1=10.01)
+
+
+def _flush_setup(warehouse, tmp_path, ages, *, graded=False, fail_on=None):
+    runtime, store = _runtime_with_store(warehouse, tmp_path)
+    runtime.graded_fuse = graded
+    runtime.broker = _Broker(fail_on)
+    runtime._limits = _Limits({s: (11.0, 9.0) for s in ages})
+    runtime._latest_quotes.update({s: _quote(s, age) for s, age in ages.items()})
+    return runtime, store
+
+
+def _intent(symbol, side, qty=100):
+    from qsys.core.trading import OrderIntent, OrderType, Side
+    from qsys.core.types import Symbol
+
+    # 限价放在保护价之外，不改变保护价
+    limit = 11.0 if side == "buy" else 9.0
+    return OrderIntent(Symbol.parse(symbol), Side(side), qty, OrderType.LIMIT, limit)
+
+
+MOMENT = datetime.combine(date.today(), time(11, 25))
+KEY = f"{date.today()}:checkpoint:11:25:00"
+
+
+def test_one_stale_quote_submits_nothing_in_the_batch(warehouse, tmp_path):
+    # 11-27 11:25：第一笔卖单已发出后第二笔行情过期，事件重试又发第一笔
+    from qsys.live.pricing import QuoteError
+
+    runtime, store = _flush_setup(warehouse, tmp_path, {"002275.SZ": 0, "300290.SZ": 10})
+    api = _Api([_intent("002275.SZ", "sell"), _intent("300290.SZ", "sell")])
+    with pytest.raises(QuoteError, match="STALE_QUOTE"):
+        runtime._flush(api, KEY, MOMENT)
+    assert runtime.broker.sent == []
+    assert store.event_order_counts(KEY) == {}
+
+
+def test_orders_sent_before_a_submit_failure_are_recorded(warehouse, tmp_path):
+    runtime, store = _flush_setup(
+        warehouse, tmp_path, {"002275.SZ": 0, "300290.SZ": 0}, fail_on=1)
+    api = _Api([_intent("002275.SZ", "sell"), _intent("300290.SZ", "sell")])
+    with pytest.raises(RuntimeError, match="redis timeout"):
+        runtime._flush(api, KEY, MOMENT)
+    assert store.event_order_counts(KEY) == {("002275.SZ", "sell"): 1}
+
+
+def test_a_retried_event_does_not_resubmit_what_it_already_sent(warehouse, tmp_path):
+    runtime, store = _flush_setup(
+        warehouse, tmp_path, {"002275.SZ": 0, "300290.SZ": 0}, fail_on=1)
+    with pytest.raises(RuntimeError):
+        runtime._flush(_Api([_intent("002275.SZ", "sell"), _intent("300290.SZ", "sell")]),
+                       KEY, MOMENT)
+    runtime.broker.fail_on = None
+    sent = runtime._flush(
+        _Api([_intent("002275.SZ", "sell"), _intent("300290.SZ", "sell")]), KEY, MOMENT)
+    assert sent == 1
+    assert [str(o.symbol) for o in runtime.broker.sent] == ["002275.SZ", "300290.SZ"]
+
+
+def test_retry_dedup_matches_symbol_and_side_not_quantity(warehouse, tmp_path):
+    # 买入数量随价格重算；同一事件同一标的同方向已发过就不再发
+    runtime, store = _flush_setup(warehouse, tmp_path, {"600036.SH": 0})
+    runtime._flush(_Api([_intent("600036.SH", "buy", 200)]), KEY, MOMENT)
+    assert runtime._flush(_Api([_intent("600036.SH", "buy", 100)]), KEY, MOMENT) == 0
+    # 同一事件内两笔同向委托（分批）各自计数
+    other = f"{date.today()}:checkpoint:14:00:00"
+    runtime._flush(_Api([_intent("600036.SH", "sell")]), other, MOMENT)
+    assert runtime._flush(
+        _Api([_intent("600036.SH", "sell"), _intent("600036.SH", "sell")]), other, MOMENT) == 1
+
+
+def test_graded_fuse_isolates_a_stale_buy_and_keeps_fresh_buys(warehouse, tmp_path):
+    runtime, store = _flush_setup(
+        warehouse, tmp_path, {"600036.SH": 0, "000001.SZ": 10}, graded=True)
+    sent = runtime._flush(
+        _Api([_intent("000001.SZ", "buy"), _intent("600036.SH", "buy")]), KEY, MOMENT)
+    assert sent == 1
+    assert [str(o.symbol) for o in runtime.broker.sent] == ["600036.SH"]
+
+
+def test_graded_fuse_sends_fresh_sells_and_retries_only_the_stale_one(warehouse, tmp_path):
+    from qsys.live.pricing import QuoteError
+
+    runtime, store = _flush_setup(
+        warehouse, tmp_path, {"002275.SZ": 0, "300290.SZ": 10}, graded=True)
+    intents = lambda: [_intent("002275.SZ", "sell"), _intent("300290.SZ", "sell")]
+    with pytest.raises(QuoteError, match="STALE_QUOTE"):
+        runtime._flush(_Api(intents()), KEY, MOMENT)
+    assert [str(o.symbol) for o in runtime.broker.sent] == ["002275.SZ"]
+    runtime._latest_quotes["300290.SZ"] = _quote("300290.SZ", 0)
+    assert runtime._flush(_Api(intents()), KEY, MOMENT) == 1
+    assert [str(o.symbol) for o in runtime.broker.sent] == ["002275.SZ", "300290.SZ"]
+
+
+def test_without_graded_fuse_a_stale_buy_still_fails_the_event(warehouse, tmp_path):
+    from qsys.live.pricing import QuoteError
+
+    runtime, _ = _flush_setup(warehouse, tmp_path, {"600036.SH": 0, "000001.SZ": 10})
+    with pytest.raises(QuoteError):
+        runtime._flush(
+            _Api([_intent("600036.SH", "buy"), _intent("000001.SZ", "buy")]), KEY, MOMENT)
+    assert runtime.broker.sent == []
+
+
+def test_non_stale_quote_errors_are_never_isolated(warehouse, tmp_path):
+    from qsys.live.pricing import QuoteError
+
+    runtime, _ = _flush_setup(warehouse, tmp_path, {"600036.SH": 0}, graded=True)
+    runtime._limits = _Limits({})  # 缺直取涨跌停价：NO_PRICE_LIMIT
+    with pytest.raises(QuoteError, match="NO_PRICE_LIMIT"):
+        runtime._flush(_Api([_intent("600036.SH", "buy")]), KEY, MOMENT)
