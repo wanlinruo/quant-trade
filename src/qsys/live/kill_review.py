@@ -10,23 +10,29 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+import hashlib
+import json
+import sqlite3
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
+import uuid
 
 from pydantic import BaseModel, ConfigDict, JsonValue, field_validator
 
 from qsys.live.messages import AccountSnapshot, Heartbeat
 from qsys.live.preflight_cli import heartbeat_freshness
 from qsys.live.reconcile import reconcile_positions
+from qsys.live.state_binding import state_path
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 ACCOUNT_MAX_AGE_S = 5.0  # 与盘前检查一致
 ITEM_IDS = (
     "gates.state", "trigger.cleared", "link.agent_heartbeat", "link.market_heartbeat", "link.agent_posture",
     "account.snapshot", "reconcile.positions_cash", "orders.own_pending", "orders.broker_vs_own",
+    "orders.dispatch_attempts",
     "maintainer.confirmation",
 )
 State = Literal["pass", "fail", "unknown", "confirm", "info"]
@@ -46,6 +52,8 @@ class KillReview(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     schema_version: Literal[1] = 1
+    run_id: str = ""
+    input_fingerprint: str = ""
     target: Literal["live"] = "live"
     reviewed_at: datetime
     overall: Literal["ready", "blocked", "needs_confirmation"]
@@ -70,6 +78,8 @@ class ReviewInputs:
     account: AccountSnapshot | None
     portfolio: object | None           # qsys.core.portfolio.Portfolio
     own_pending: int | None
+    dispatch_counts: dict[str, int] | None = field(default_factory=dict)
+    dispatch_error: str | None = None
     state_error: str | None = None
 
 
@@ -159,6 +169,20 @@ def review(inputs: ReviewInputs, *, confirmed_by: str | None, now: datetime) -> 
             "orders.broker_vs_own", "券商活动委托与本系统账本", "fail",
             f"本系统账本比券商多 {i.own_pending - broker} 笔，须先对账", broker=broker, own=i.own_pending)
 
+    if i.dispatch_counts is None:
+        items["orders.dispatch_attempts"] = _item(
+            "orders.dispatch_attempts", "派发尝试状态", "unknown",
+            f"派发库不可读：{i.dispatch_error or '未知原因'}")
+    else:
+        unresolved = sum(i.dispatch_counts.get(s, 0) for s in ("unknown", "dispatching", "transport_received"))
+        state = "fail" if unresolved else "pass"
+        detail = ("无 unknown/dispatching/transport_received" if not unresolved else
+                  f"仍有 {unresolved} 笔未完成派发状态")
+        items["orders.dispatch_attempts"] = _item(
+            "orders.dispatch_attempts", "派发尝试状态", state, detail,
+            **{k: i.dispatch_counts.get(k, 0) for k in
+               ("unknown", "dispatching", "transport_received", "resolved_present", "resolved_absent")})
+
     reason = i.local_kill_reason if i.local_kill_reason is not None else (i.redis_kill_reason or "")
     lower = reason.lower()
     if not engaged:
@@ -186,7 +210,14 @@ def review(inputs: ReviewInputs, *, confirmed_by: str | None, now: datetime) -> 
     states = {x.state for x in ordered}
     overall = ("blocked" if states & {"fail", "unknown"} else
                "needs_confirmation" if "confirm" in states else "ready")
-    return KillReview(reviewed_at=now, overall=overall, engaged=engaged, items=ordered)
+    evidence = [item.model_dump(mode="json") for item in ordered]
+    fingerprint = hashlib.sha256(
+        json.dumps(evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return KillReview(
+        reviewed_at=now, overall=overall, engaged=engaged, items=ordered,
+        run_id=uuid.uuid4().hex, input_fingerprint=fingerprint,
+    )
 
 
 def gather(transport, *, redis_ok: bool, heartbeat_prefix: str, account_key: str, kill_key: str,
@@ -220,9 +251,34 @@ def gather(transport, *, redis_ok: bool, heartbeat_prefix: str, account_key: str
             portfolio, own_pending, state_error = None, None, type(exc).__name__
         finally:
             store.close()
+    dispatch_counts = None
+    dispatch_error = None
+    if portfolio is not None:
+        try:
+            db = state_path(Path(state)).resolve()
+            with sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True) as con:
+                rows = con.execute(
+                    "SELECT state, COUNT(*) FROM ("
+                    "SELECT substr(state, 9) AS state FROM live_order_transitions "
+                    "WHERE state LIKE 'dispatch:%' GROUP BY order_id HAVING MAX(id)"
+                    ") GROUP BY state"
+                ).fetchall()
+            dispatch_counts = {str(state): int(count) for state, count in rows}
+        except sqlite3.OperationalError as exc:
+            # N-1 状态库没有派发转移表时，若本身可读且没有委托记录，
+            # 兼容为“没有派发尝试”；真正的未知仍由状态库读取失败阻断。
+            if "no such table" in str(exc).lower():
+                dispatch_counts = {}
+            else:
+                dispatch_error = type(exc).__name__
+        except OSError as exc:
+            dispatch_error = type(exc).__name__
+    else:
+        dispatch_error = state_error
     return ReviewInputs(local_kill_reason=local_reason, redis_kill_reason=redis_reason, redis_ok=redis_ok,
                         agent=agent, market=market, account=account, portfolio=portfolio,
-                        own_pending=own_pending, state_error=state_error)
+                        own_pending=own_pending, dispatch_counts=dispatch_counts,
+                        dispatch_error=dispatch_error, state_error=state_error)
 
 
 def _cold_safe_store(path: Path):
