@@ -12,7 +12,8 @@ from pathlib import Path
 import structlog
 
 from qsys.live.config import load_deploy_config
-from qsys.live.degradation import UNCLASSIFIED_REASON, Degradation
+from qsys.live.degradation import UNCLASSIFIED_REASON, Degradation, FailureClass
+from qsys.ops.alert_events import Severity
 from qsys.live.redis_transport import RedisTransport
 from qsys.live.runtime import LiveRuntime
 from qsys.live.store import LiveStore
@@ -113,6 +114,7 @@ def main(argv: list[str] | None = None) -> int:
             # 分级熔断（#746）：开启后由状态机按故障类别与持续时间决定落闸；
             # 关闭时保持“连续 3 次即落闸”。
             degradation = Degradation() if args.graded_fuse else None
+            degraded_alert: str | None = None  # 已发出 firing 的降级类别
             while True:
                 try:
                     runtime.tick()
@@ -121,7 +123,15 @@ def main(argv: list[str] | None = None) -> int:
                         if degradation.state != "trading":
                             log.info("live_core.degradation_recovered",
                                      previous=degradation.state)
-                        degradation.record_success(_now())
+                        if degraded_alert is not None and not degradation.fused:
+                            _alert(runtime, "live.core.degraded", "已恢复正常 tick，未落闸",
+                                   subject=degraded_alert, state="resolved",
+                                   severity=Severity.INFO)
+                        degraded_alert = None
+                        now = _now()
+                        if degradation.streak_started_at is not None and not degradation.fused:
+                            _record_degradation(store, degradation, now, "recovered", "")
+                        degradation.record_success(now)
                 except Exception as exc:
                     consecutive_errors += 1
                     log.error("live_core.tick_failed", error=str(exc),
@@ -130,11 +140,17 @@ def main(argv: list[str] | None = None) -> int:
                         if consecutive_errors == 3:
                             cancel_retry_at = _fuse(runtime, exc)
                     else:
-                        decision = degradation.record_failure(exc, _now())
+                        now = _now()
+                        decision = degradation.record_failure(exc, now)
                         log.warning("live_core.degraded", state=degradation.state,
                                     consecutive_errors=consecutive_errors)
                         if decision is not None:
                             cancel_retry_at = _fuse(runtime, exc, reason=decision.reason)
+                            _record_degradation(store, degradation, now, "fused",
+                                                decision.reason, exc)
+                        else:
+                            degraded_alert = _degraded_alert(
+                                runtime, degradation, exc, now, degraded_alert)
                 if cancel_retry_at is not None and time.monotonic() >= cancel_retry_at:
                     if _cancel_all(runtime):
                         cancel_retry_at = None
@@ -157,9 +173,45 @@ def _cancel_all(runtime) -> bool:
         return False
 
 
-def _alert(runtime, key: str, detail: str) -> None:
+DEGRADED_ALERT_AFTER_SECONDS = 10.0
+
+
+def _record_degradation(store, degradation, now, outcome, reason, exc=None) -> None:
+    """一段故障流的稳定性记录（#747）；写入失败只记日志，不影响主循环。"""
     try:
-        runtime.alerts.emit(key, detail=detail)
+        kind = degradation.current_class
+        store.record_degradation(
+            started_at=degradation.streak_started_at, ended_at=now,
+            failure_class=kind.value if kind is not None else "unclassified",
+            failures=degradation.failures, outcome=outcome, reason=reason,
+            last_error=str(exc) if exc is not None else "",
+        )
+    except Exception as record_exc:
+        log.error("live_core.degradation_record_failed", error=str(record_exc))
+
+
+def _degraded_alert(runtime, degradation, exc, now, sent: str | None) -> str | None:
+    """降级持续满 10s 且尚未落闸时发一次 WARNING（#745）；类别变化（如转为账户类）再发一次。
+
+    1～3 秒的单次抖动只写日志，不打扰维护者；落闸由 live.core.fuse 告警。
+    """
+    kind = degradation.current_class
+    if kind is None or kind is FailureClass.UNCLASSIFIED or degradation.fused:
+        return sent
+    held = degradation.held_seconds(now)
+    if held < DEGRADED_ALERT_AFTER_SECONDS or sent == kind.value:
+        return sent
+    limit = degradation.account_escalate if kind is FailureClass.ACCOUNT else degradation.quote_escalate
+    _alert(runtime, "live.core.degraded",
+           f"{kind.value} 类故障已持续 {held:.0f}s，未落闸；持续 {limit:.0f}s 将落闸：{exc}",
+           subject=kind.value, state="firing", severity=Severity.WARNING,
+           evidence=dict(getattr(exc, "evidence", {}) or {}, held_s=round(held, 1)))
+    return kind.value
+
+
+def _alert(runtime, key: str, detail: str, **kw) -> None:
+    try:
+        runtime.alerts.emit(key, detail=detail, **kw)
     except Exception as exc:  # 告警失败不能让熔断后的进程退出
         log.error("live_core.fuse_alert_failed", key=key, error=str(exc))
 

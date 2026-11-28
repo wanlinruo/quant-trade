@@ -282,3 +282,21 @@ def test_a_position_without_a_market_value_blocks_the_starting_value(tmp_path):
                     total_qty=500, available_qty=500, avg_cost=10.0),
             },
         ))
+
+
+def test_degradation_events_round_trip_and_n_minus_1_upgrade(tmp_path):
+    import sqlite3
+    from datetime import date, datetime
+
+    path = tmp_path / "live.sqlite3"
+    with sqlite3.connect(path) as con:  # N-1 库：没有该表
+        con.execute("CREATE TABLE live_state (id INTEGER PRIMARY KEY CHECK(id=1), cash REAL NOT NULL,"
+                    " initial_value REAL NOT NULL, state_json TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    store = LiveStore(path)
+    store.record_degradation(started_at=datetime(2026, 11, 30, 11, 25, 1),
+                             ended_at=datetime(2026, 11, 30, 11, 25, 7), failure_class="quote",
+                             failures=3, outcome="recovered", last_error="x" * 900)
+    rows = store.degradation_events(date(2026, 11, 30))
+    assert rows[0]["held_s"] == 6.0 and rows[0]["outcome"] == "recovered"
+    assert len(rows[0]["last_error"]) == 500
+    assert store.degradation_events(date(2026, 12, 1)) == []

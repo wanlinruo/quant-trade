@@ -1,5 +1,34 @@
 # 项目交接入口
 
+## 11-28（周六）：#746 上线并启用分级熔断，#757 保留策略、`/opt` 清理（以本节为准）
+
+全部由维护者 11-28 授权、Claude Code 代行；每一步的证据在对应 Issue 评论里。
+
+- **`/opt` 旧制品清理（#126）**：按确认清单 `409506cd…` 删除 10 个（live-core 4、web 6），系统盘实际释放
+  8.13 GiB，`identity unchanged`。记录在 `/data/qsys/var-deployments/issue126-prune-20261128-r1/`。数据盘
+  暂不扩容（维护者裁决，先观察）。
+- **#757**：打板看板 `series` 只保留 14 个自然日。limit-up-board 与 web 组件已发布 `147c3e2`。首次清理在
+  11-30 15:10 收盘压缩之后，会删除 11-16 的分时。库文件不会立刻变小，会稳定在约两周的体量。
+- **live-core（#746 A 部分）**：PR #758、#759，发布前遇到两道门禁，都已按规则修复，没有绕过：
+  1. `prepare_live_core_release.py --check-only` 把私有配置缺少的默认关闭新字段判为不一致（#603 类缺陷）；
+     私有策略停在 `b858804` 版（缺 #740 的诊断 trace）。修复后：未显式配置的默认关闭项不纳入预期；私有策略
+     只接受已提交的历史版本，并在停机绑定时同步、备份。实盘实际加载的是承袭 Paper 的策略快照，不是这份私有文件。
+  2. Linux 控制面发布报“当前 SHA 不是已记录的成功回退目标”：11-27 的 bootstrap 把 checkout 切到 `22f66e1`，
+     没有留下 Linux record。#757 的组件 record 写入 `after.linux=22f66e1` 后，满足门禁原有条件，用新 run-id
+     r3 发布成功。**以后用 bootstrap 改动 checkout 时要注意：它不会产生回退记录。**
+- **分级熔断已启用（#746 B 部分）**：隔离演练回执在
+  `/data/qsys/var-deployments/issue746-graded-fuse-drill-20261128-r3/`（r1、r2 两次失败记录保留）。PR #760 在
+  白名单的 live-core ExecStart 中加上 `--graded-fuse`。随后从精确 main `3c4fa9d` 做控制面 bootstrap：
+  文件放在 `issue746-control-plane-bootstrap-20261128-r2/`，备份在
+  `bootstrap-backups/production-entrypoint-20261128T115226Z`。live-core 发布后，PID `880471` 的命令行
+  带有该参数。**回退**：从白名单中去掉该参数，按同样流程 bootstrap 并发布组件即可。
+- **#745 / #747 增量**（随本节同一次发布）：stale 证据加入行情时间链；新增降级告警 `live.core.degraded`
+  （持续 10s 才发，恢复时 resolved）和隔离告警 `live.quote.buy_isolated`；每段故障流写入
+  `live_degradation_events`。新增只读日报 `scripts/live_stability_report.py` 和受管演练
+  `scripts/drill_live_graded_fuse.py`。未完成项及原因见 `docs/plans/live-channel-resilience.md`。
+- **11-30（周一）重点**：在 #745 观察清单之外再核对：降级告警是否只在持续 10s 以上时出现；
+  `live_stability_report.py` 的输出与日志是否一致；15:10 之后看板清理（#757）是否执行。
+
 ## 11-26～11-28：三次实盘停机均已恢复，`review live` 受管入口已上线（main `22f66e1`，以本节为准）
 
 - **当前状态（11-28 01:15 只读核对）**：`qsys-live-core` active，PID `493847`，NRestarts=0。11-28 00:50

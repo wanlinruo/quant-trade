@@ -78,7 +78,27 @@ class Degradation:
         self._streak_at: datetime | None = None
         self._account_at: datetime | None = None
         self._unclassified = 0
+        self._last: FailureClass | None = None
+        self.failures = 0
         self._fused: FuseDecision | None = None
+
+    @property
+    def fused(self) -> bool:
+        return self._fused is not None
+
+    @property
+    def current_class(self) -> FailureClass | None:
+        """本段故障流的类别：出现过账户类即为账户类，否则取最近一次失败的类别。"""
+        if self._account_at is not None:
+            return FailureClass.ACCOUNT
+        return self._last
+
+    @property
+    def streak_started_at(self) -> datetime | None:
+        return self._streak_at
+
+    def held_seconds(self, now: datetime) -> float:
+        return 0.0 if self._streak_at is None else (now - self._streak_at).total_seconds()
 
     @property
     def state(self) -> str:
@@ -96,6 +116,8 @@ class Degradation:
     def record_failure(self, exc: BaseException, now: datetime) -> FuseDecision | None:
         """记录一次失败；需要落闸时返回决定（同一故障流只返回一次）。"""
         kind = classify(exc)
+        self._last = kind
+        self.failures += 1
         if self._streak_at is None:
             self._streak_at = now
         if kind is FailureClass.ACCOUNT and self._account_at is None:

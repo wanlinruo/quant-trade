@@ -851,3 +851,61 @@ def test_non_stale_quote_errors_are_never_isolated(warehouse, tmp_path):
     runtime._limits = _Limits({})  # 缺直取涨跌停价：NO_PRICE_LIMIT
     with pytest.raises(QuoteError, match="NO_PRICE_LIMIT"):
         runtime._flush(_Api([_intent("600036.SH", "buy")]), KEY, MOMENT)
+
+
+# ---- #745 时间链证据与隔离告警 ----
+
+class _TimedMarket:
+    def __init__(self, lag):
+        self.lag = lag
+
+    def get(self, symbols):
+        received = datetime.now() - timedelta(seconds=self.lag)
+        return {s: MarketQuote(symbol=s, at=received, received_at=received, price=10, open=10,
+                               high=10, low=10, prev_close=10, bid1=9.99, ask1=10.01)
+                for s in symbols}
+
+
+def test_quote_requests_record_the_time_chain(warehouse, tmp_path):
+    from qsys.core.types import Symbol
+
+    runtime, _ = _runtime_with_store(warehouse, tmp_path)
+    runtime.market = _TimedMarket(0.0)
+    runtime._quote(Symbol.parse("600036.SH"))
+    timing = runtime._quote_timing["600036.SH"]
+    assert set(timing) >= {"feed", "request_started_at", "request_completed_at", "round_trip_s",
+                           "request_symbols", "gateway_lag_s", "transport_lag_s"}
+    assert timing["request_symbols"] == 1 and timing["round_trip_s"] >= 0
+
+
+def test_stale_quote_log_carries_the_time_chain(warehouse, tmp_path):
+    from structlog.testing import capture_logs
+    from qsys.live.pricing import QuoteError
+
+    runtime, _ = _flush_setup(warehouse, tmp_path, {})
+    runtime.market = _TimedMarket(10.0)
+    runtime._limits = _Limits({"300290.SZ": (11.0, 9.0)})
+    with capture_logs() as logs, pytest.raises(QuoteError):
+        runtime._flush(_Api([_intent("300290.SZ", "sell")]), KEY, MOMENT)
+    stale = [e for e in logs if e["event"] == "live.stale_quote"]
+    assert stale and stale[0]["symbol"] == "300290.SZ"
+    assert stale[0]["feed"] == "qmt-gateway:on-demand" and "transport_lag_s" in stale[0]
+
+
+def test_isolated_stale_buy_raises_a_warning_alert(warehouse, tmp_path):
+    from unittest.mock import Mock
+
+    runtime, _ = _flush_setup(warehouse, tmp_path, {"000001.SZ": 10}, graded=True)
+    runtime.alerts = Mock()
+    assert runtime._flush(_Api([_intent("000001.SZ", "buy")]), KEY, MOMENT) == 0
+    call = runtime.alerts.emit.call_args
+    assert call.args[0] == "live.quote.buy_isolated" and call.kwargs["subject"] == "000001.SZ"
+
+
+def test_an_alert_failure_never_blocks_isolation(warehouse, tmp_path):
+    from unittest.mock import Mock
+
+    runtime, _ = _flush_setup(warehouse, tmp_path, {"000001.SZ": 10, "600036.SH": 0}, graded=True)
+    runtime.alerts = Mock(emit=Mock(side_effect=RuntimeError("webhook down")))
+    assert runtime._flush(
+        _Api([_intent("000001.SZ", "buy"), _intent("600036.SH", "buy")]), KEY, MOMENT) == 1

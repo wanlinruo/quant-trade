@@ -312,7 +312,8 @@ def test_graded_fuse_engages_when_quotes_stay_stale_for_the_window(monkeypatch, 
     kill, cancel, emit, _ = _run_plan(monkeypatch, tmp_path, plan)
     assert "live-core fuse[quote]" in kill
     cancel.assert_called_once()
-    assert emit.call_args_list[0].args[0] == "live.core.fuse"
+    # 落闸前持续 10s 已先发出降级告警（#745）
+    assert [c.args[0] for c in emit.call_args_list] == ["live.core.degraded", "live.core.fuse"]
 
 
 def test_graded_fuse_engages_when_the_account_stays_unconfirmed(monkeypatch, tmp_path):
@@ -328,3 +329,80 @@ def test_graded_fuse_keeps_three_strikes_for_unclassified_failures(monkeypatch, 
     kill, cancel, emit, _ = _run_plan(monkeypatch, tmp_path, plan)
     assert "three consecutive live-core loop failures" in kill
     cancel.assert_called_once()
+
+
+# ---- #745 降级告警：持续 10s 才发，恢复时 resolved ----
+
+def _emits(emit):
+    return [(c.args[0], c.kwargs.get("state"), c.kwargs.get("severity"), c.kwargs.get("subject"))
+            for c in emit.call_args_list]
+
+
+def test_short_degradation_only_logs(monkeypatch, tmp_path):
+    plan = [(0, _stale()), (2, _stale()), (3, _stale()), (5, _account()), (6, None)]
+    _, _, emit, _ = _run_plan(monkeypatch, tmp_path, plan)
+    assert emit.call_args_list == []
+
+
+def test_lasting_quote_degradation_fires_then_resolves(monkeypatch, tmp_path):
+    from qsys.ops.alert_events import Severity
+
+    plan = [(s, _stale()) for s in range(0, 13)] + [(13, None)]
+    kill, cancel, emit, _ = _run_plan(monkeypatch, tmp_path, plan)
+    assert kill is None
+    cancel.assert_not_called()
+    assert _emits(emit) == [
+        ("live.core.degraded", "firing", Severity.WARNING, "quote"),
+        ("live.core.degraded", "resolved", Severity.INFO, "quote"),
+    ]
+    assert "STALE_QUOTE" in emit.call_args_list[0].kwargs["detail"]
+
+
+def test_account_degradation_alert_uses_its_own_subject(monkeypatch, tmp_path):
+    from qsys.live.degradation import Degradation
+
+    monkeypatch.setattr(core_cli, "Degradation", lambda: Degradation(account_escalate=60))
+    plan = [(s, _account()) for s in range(0, 12)] + [(12, None)]
+    _, _, emit, _ = _run_plan(monkeypatch, tmp_path, plan)
+    assert [e[3] for e in _emits(emit)] == ["account", "account"]
+
+
+def test_fuse_does_not_also_emit_a_degraded_resolution(monkeypatch, tmp_path):
+    plan = [(s, _stale()) for s in range(0, 61)] + [(62, None)]
+    kill, _, emit, _ = _run_plan(monkeypatch, tmp_path, plan)
+    assert "live-core fuse[quote]" in kill
+    keys = [e[0] for e in _emits(emit)]
+    assert keys == ["live.core.degraded", "live.core.fuse"]
+
+
+# ---- #747 降级事件持久化 ----
+
+def _degradation_rows(tmp_path):
+    import sqlite3
+    con = sqlite3.connect(tmp_path / "isolated/state.sqlite3")
+    return con.execute("SELECT failure_class, outcome, failures, held_s, reason "
+                       "FROM live_degradation_events ORDER BY id").fetchall()
+
+
+def test_each_streak_is_recorded_once(monkeypatch, tmp_path):
+    plan = ([(0, _stale()), (2, _stale()), (3, _stale()), (5, _account()), (6, None)]
+            + [(100 + s, _stale()) for s in range(0, 61)])
+    _run_plan(monkeypatch, tmp_path, plan)
+    rows = _degradation_rows(tmp_path)
+    assert rows[0][:4] == ("account", "recovered", 4, 6.0)
+    assert rows[1][:2] == ("quote", "fused") and rows[1][4].startswith("live-core fuse[quote]")
+    assert len(rows) == 2
+
+
+def test_a_store_failure_never_breaks_the_loop(monkeypatch, tmp_path):
+    from qsys.live.store import LiveStore
+
+    monkeypatch.setattr(LiveStore, "record_degradation",
+                        lambda self, **kw: (_ for _ in ()).throw(RuntimeError("disk full")))
+    kill, cancel, _, _ = _run_plan(monkeypatch, tmp_path, [(0, _stale()), (1, None)])
+    assert kill is None
+
+
+def test_without_graded_fuse_nothing_is_recorded(monkeypatch, tmp_path):
+    _run_plan(monkeypatch, tmp_path, [(0, _stale()), (1, None)], graded=False)
+    assert _degradation_rows(tmp_path) == []
