@@ -2,6 +2,11 @@
 
 父 Issue：#744。关联事故：#741（11-26）、11-27 11:25 `STALE_QUOTE`、#749（11-27 15:30）。
 
+## 0. 状态（11-28）
+
+- A 部分（整批定价、逐笔落库、重试去重）随 #758 上线；B 部分 `--graded-fuse` 经隔离演练后，于 11-28 在生产启用（#760）。
+- 降级告警 `live.core.degraded`、隔离告警 `live.quote.buy_isolated`、故障流记录 `live_degradation_events` 见 `docs/plans/live-channel-resilience.md`。
+
 ## 1. 现状与 11-27 11:25 复盘
 
 `core_cli` 主循环对 `runtime.tick()` 的**任何**异常一视同仁：连续 3 次即 `_fuse`（落本地闸与 Redis

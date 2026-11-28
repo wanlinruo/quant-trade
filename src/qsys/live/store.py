@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -83,6 +84,16 @@ class LiveStore:
                 );
                 CREATE INDEX IF NOT EXISTS live_runs_session
                     ON live_strategy_runs(session, started_at);
+                -- 分级熔断的每段故障流（#747 稳定性指标）：恢复或落闸时各写一行
+                CREATE TABLE IF NOT EXISTS live_degradation_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL,
+                    ended_at TEXT NOT NULL, failure_class TEXT NOT NULL,
+                    held_s REAL NOT NULL, failures INTEGER NOT NULL,
+                    outcome TEXT NOT NULL CHECK(outcome IN ('recovered','fused')),
+                    reason TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS live_degradation_started
+                    ON live_degradation_events(started_at);
             """)
             # 已有库补列：入档数（池子 → 入档 → 闸门通过的中间一段）
             runs = {row[1] for row in con.execute("PRAGMA table_info(live_strategy_runs)")}
@@ -543,6 +554,27 @@ class LiveStore:
                     "WHERE order_id=?",
                     (status.remaining_qty, status.status, now, status.client_order_id),
                 )
+
+    def record_degradation(
+        self, *, started_at: datetime, ended_at: datetime, failure_class: str,
+        failures: int, outcome: str, reason: str = "", last_error: str = "",
+    ) -> None:
+        # 新增方法确定性关闭连接（#539），不依赖 GC
+        with closing(self._connect()) as con, con:
+            con.execute(
+                "INSERT INTO live_degradation_events(started_at,ended_at,failure_class,held_s,"
+                "failures,outcome,reason,last_error) VALUES (?,?,?,?,?,?,?,?)",
+                (started_at.isoformat(), ended_at.isoformat(), failure_class,
+                 round((ended_at - started_at).total_seconds(), 3), failures, outcome,
+                 reason, last_error[:500]),
+            )
+
+    def degradation_events(self, day: date) -> list[dict]:
+        with closing(self._connect()) as con:
+            rows = con.execute(
+                "SELECT * FROM live_degradation_events WHERE substr(started_at,1,10)=? "
+                "ORDER BY started_at", (day.isoformat(),)).fetchall()
+        return [dict(row) for row in rows]
 
     def event_order_counts(self, event_key: str) -> dict[tuple[str, str], int]:
         """本事件键已写入的委托，按 (标的, 方向) 计数；事件重试据此去重（#746）。"""

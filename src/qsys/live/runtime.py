@@ -94,6 +94,7 @@ class LiveRuntime:
         self.calendar, self.params = calendar, dict(params or {})
         # 分级熔断（#746）：缺省关闭，行为与此前一致。
         self.graded_fuse = graded_fuse
+        self._quote_timing: dict[str, dict[str, object]] = {}
         risk = risk or RiskConfig()
         self.risk_config = risk
         self._fixed_position_budget = "max_position_value" in self.params
@@ -309,11 +310,37 @@ class LiveRuntime:
             raise LivePreflightError(f"heartbeat timeout: {','.join(dead)}")
         self._assert_reconciled(self._remote_account())
 
+    QUOTE_FEED = "qmt-gateway:on-demand"
+
+    def _market_get(self, symbols: list[str]) -> dict[str, MarketQuote]:
+        """按需请求实时行情，并记下这次请求的时间链（#745）。
+
+        ``gateway_lag_s`` = 网关发布响应 − 请求发出；``transport_lag_s`` = 核心读到 − 网关发布，
+        即 Redis/隧道与轮询耗时。网关时间来自 Windows 时钟，两段之和才与本机往返一致。
+        """
+        started = datetime.now()
+        quotes = self.market.get(symbols)
+        done = datetime.now()
+        for key, quote in quotes.items():
+            received = quote.received_at
+            self._quote_timing[key] = {
+                "feed": self.QUOTE_FEED,
+                "request_started_at": started.isoformat(),
+                "request_completed_at": done.isoformat(),
+                "round_trip_s": round((done - started).total_seconds(), 3),
+                "request_symbols": len(symbols),
+                "gateway_lag_s": (round((received - started).total_seconds(), 3)
+                                  if received else None),
+                "transport_lag_s": (round((done - received).total_seconds(), 3)
+                                    if received else None),
+            }
+        return quotes
+
     def _quote(self, symbol: Symbol) -> MarketQuote:
         key = str(symbol)
         quote = self._latest_quotes.get(key)
         if quote is None:
-            got = self.market.get([key])
+            got = self._market_get([key])
             self._latest_quotes.update(got)
             quote = got.get(key)
         if quote is None:
@@ -454,6 +481,7 @@ class LiveRuntime:
         # 事件保留，上一轮的 received_at 会让新请求语义失真，也可能把早先
         # 的盘口用于后续委托。
         self._latest_quotes.clear()
+        self._quote_timing.clear()
         try:
             if phase is Phase.SESSION_START:
                 self.turnover_today = 0.0
@@ -684,13 +712,18 @@ class LiveRuntime:
             except QuoteError as exc:
                 if exc.code != "STALE_QUOTE":
                     raise
-                log.warning("live.stale_quote", code=exc.code, detail=exc.detail,
-                            **exc.evidence)
+                evidence = {**self._quote_timing.get(side_key[0], {}), **exc.evidence}
+                log.warning("live.stale_quote", code=exc.code, detail=exc.detail, **evidence)
                 if not self.graded_fuse:
                     raise
                 if intent.side is Side.BUY:
                     log.warning("live.stale_quote.buy_isolated", event_key=event_key,
                                 symbol=side_key[0], detail=exc.detail)
+                    try:
+                        self.alerts.emit("live.quote.buy_isolated", subject=side_key[0],
+                                         detail=f"{event_key}：{exc.detail}", evidence=evidence)
+                    except Exception as alert_exc:  # 告警失败不影响隔离
+                        log.error("live.stale_quote.alert_failed", error=str(alert_exc))
                     continue
                 deferred = deferred or exc
                 continue
@@ -805,7 +838,7 @@ class LiveRuntime:
             )
             self.store.save(self.portfolio, self.state, self.last_prices, at=now)
             return
-        quotes = self.market.get(sorted(symbols))
+        quotes = self._market_get(sorted(symbols))
         self._latest_quotes.update(quotes)
         for raw, quote in quotes.items():
             if quote.price > 0:

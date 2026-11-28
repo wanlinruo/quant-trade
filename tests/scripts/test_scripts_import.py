@@ -17,6 +17,8 @@ SCRIPTS = [
     "replay_public_minute_prefix",
     "known_warnings_baseline",
     "prune_component_releases",
+    "live_stability_report",
+    "drill_live_graded_fuse",
     "prepare_qmt_authorized_order",
     "prepare_qmt_signal_executor",
     "run_qmt_agent",

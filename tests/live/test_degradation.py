@@ -139,3 +139,14 @@ def test_a_fused_streak_does_not_fuse_again_until_it_recovers():
 def test_windows_must_be_positive():
     with pytest.raises(ValueError):
         Degradation(quote_escalate=0)
+
+
+def test_held_seconds_and_class():
+    machine = Degradation()
+    assert machine.held_seconds(_at(0)) == 0.0 and machine.current_class is None
+    machine.record_failure(QuoteError("STALE_QUOTE", "x"), _at(0))
+    assert machine.held_seconds(_at(7)) == 7.0
+    assert machine.current_class is FailureClass.QUOTE
+    machine.record_failure(AccountSnapshotError("a"), _at(8))
+    assert machine.current_class is FailureClass.ACCOUNT
+    assert machine.fused is False
