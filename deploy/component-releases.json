@@ -858,7 +858,7 @@
         "ReadWritePaths=/data/qsys/warehouse/live_equity /data/qsys/warehouse/live_fills /data/qsys/warehouse/live_rejects /data/qsys/warehouse/live_recon",
         "ReadOnlyPaths=/home/ubuntu/qsys/var/workbench /etc/qsys/components/live-core",
         "InaccessiblePaths=/home/ubuntu/qsys/config",
-        "ExecStart=/opt/qsys/components/live-core/current/venv/bin/qsys-live-core --config /etc/qsys/components/live-core/deploy.toml --warehouse /data/qsys/warehouse --workspace /home/ubuntu/qsys/var/live-core/var/live --state /home/ubuntu/qsys/var/live-core/var/live-state.sqlite3 --lock /home/ubuntu/qsys/var/live-core/var/live-core.lock --kill-switch /home/ubuntu/qsys/var/live-core/var/KILL --journal-warehouse /data/qsys/warehouse --alert-ledger /home/ubuntu/qsys/var/live-core/alerts",
+        "ExecStart=/opt/qsys/components/live-core/current/venv/bin/qsys-live-core --config /etc/qsys/components/live-core/deploy.toml --warehouse /data/qsys/warehouse --workspace /home/ubuntu/qsys/var/live-core/var/live --state /home/ubuntu/qsys/var/live-core/var/live-state.sqlite3 --lock /home/ubuntu/qsys/var/live-core/var/live-core.lock --kill-switch /home/ubuntu/qsys/var/live-core/var/KILL --journal-warehouse /data/qsys/warehouse --alert-ledger /home/ubuntu/qsys/var/live-core/alerts --graded-fuse",
         "MemoryHigh=1G",
         "MemoryMax=2G",
         "MemorySwapMax=512M",
