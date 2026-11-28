@@ -237,3 +237,94 @@ def test_held_instance_lock_prevents_all_runtime_initialization(monkeypatch, tmp
         with pytest.raises(AlreadyRunning):
             core_cli.main(["--lock", str(lock)])
     forbidden.assert_not_called()
+
+
+# ---- #746 分级熔断 ----
+
+
+
+def _scripted_runtime(plan, clock, cancel, emit, seen):
+    """plan：[(秒, 异常或 None), ...]；用尽后抛 Stop。"""
+    from datetime import datetime, timedelta
+
+    start = datetime(2026, 11, 27, 11, 25, 1)
+
+    def runtime(*args, **kwargs):
+        seen.append(kwargs)
+
+        def tick():
+            if not plan:
+                raise Stop()
+            second, exc = plan.pop(0)
+            clock["now"] = start + timedelta(seconds=second)
+            if exc is not None:
+                raise exc
+
+        return SimpleNamespace(
+            heartbeats=nullcontext(), tick=tick,
+            kill_switch=KillSwitch(args[4], key="control:kill",
+                                   local_path=kwargs["local_kill_path"]),
+            broker=SimpleNamespace(cancel_all=cancel), alerts=SimpleNamespace(emit=emit),
+        )
+
+    return runtime
+
+
+def _run_plan(monkeypatch, tmp_path, plan, *, graded=True):
+    raw = setup_entry(monkeypatch, tmp_path)
+    clock, cancel, emit, seen = {}, Mock(), Mock(), []
+    monkeypatch.setattr(core_cli, "_now", lambda: clock["now"])
+    monkeypatch.setattr(core_cli, "LiveRuntime",
+                        _scripted_runtime(plan, clock, cancel, emit, seen))
+    with pytest.raises(Stop):
+        core_cli.main(isolated_args(tmp_path) + (["--graded-fuse"] if graded else []))
+    return raw.get_key(PREFIX + ":control:kill"), cancel, emit, seen
+
+
+def _stale():
+    from qsys.live.pricing import QuoteError
+    return QuoteError("STALE_QUOTE", "行情年龄 4.348s")
+
+
+def _account():
+    from qsys.live.runtime import AccountSnapshotError
+    return AccountSnapshotError("券商账户快照已过期: 5.1s")
+
+
+def test_graded_fuse_rides_out_the_11_27_sequence(monkeypatch, tmp_path):
+    plan = [(0, _stale()), (2, _stale()), (3, _stale()), (5, _account()), (6, None)]
+    kill, cancel, emit, seen = _run_plan(monkeypatch, tmp_path, plan)
+    assert kill is None
+    cancel.assert_not_called()
+    assert seen[0]["graded_fuse"] is True
+
+
+def test_without_graded_fuse_the_11_27_sequence_still_fuses(monkeypatch, tmp_path):
+    plan = [(0, _stale()), (2, _stale()), (3, _stale()), (5, _account()), (6, None)]
+    kill, cancel, emit, seen = _run_plan(monkeypatch, tmp_path, plan, graded=False)
+    assert "three consecutive live-core loop failures" in kill
+    cancel.assert_called_once()
+    assert seen[0]["graded_fuse"] is False
+
+
+def test_graded_fuse_engages_when_quotes_stay_stale_for_the_window(monkeypatch, tmp_path):
+    plan = [(second, _stale()) for second in range(0, 61, 1)]
+    kill, cancel, emit, _ = _run_plan(monkeypatch, tmp_path, plan)
+    assert "live-core fuse[quote]" in kill
+    cancel.assert_called_once()
+    assert emit.call_args_list[0].args[0] == "live.core.fuse"
+
+
+def test_graded_fuse_engages_when_the_account_stays_unconfirmed(monkeypatch, tmp_path):
+    plan = [(second, _account()) for second in range(0, 16)]
+    kill, cancel, _, _ = _run_plan(monkeypatch, tmp_path, plan)
+    assert "live-core fuse[account]" in kill
+    cancel.assert_called_once()
+
+
+def test_graded_fuse_keeps_three_strikes_for_unclassified_failures(monkeypatch, tmp_path):
+    bug = AttributeError("'AlertBus' object has no attribute 'info'")
+    plan = [(0, bug), (1, bug), (2, bug)]
+    kill, cancel, emit, _ = _run_plan(monkeypatch, tmp_path, plan)
+    assert "three consecutive live-core loop failures" in kill
+    cancel.assert_called_once()

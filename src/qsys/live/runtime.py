@@ -54,6 +54,10 @@ class LivePreflightError(RuntimeError):
     pass
 
 
+class AccountSnapshotError(LivePreflightError):
+    """券商账户快照缺失或过期。分级熔断按类型识别（#746），不匹配消息文本。"""
+
+
 class LiveRuntime:
     # 事件超过宽限期就不再补跑。09:30 前后行情拥塞可能让一次请求超时，30 秒来不及
     # 重试就把当天的竞价事件判过期（2026-09-21 实测）；120 秒仍在 09:30 连续竞价
@@ -84,9 +88,12 @@ class LiveRuntime:
         risk: RiskConfig | None = None,
         shadow: bool = False,
         dispatch_tracking: bool = False,
+        graded_fuse: bool = False,
     ) -> None:
         self.transport, self.streams, self.store = transport, streams, store
         self.calendar, self.params = calendar, dict(params or {})
+        # 分级熔断（#746）：缺省关闭，行为与此前一致。
+        self.graded_fuse = graded_fuse
         risk = risk or RiskConfig()
         self.risk_config = risk
         self._fixed_position_budget = "max_position_value" in self.params
@@ -185,11 +192,11 @@ class LiveRuntime:
     def _remote_account(self) -> AccountSnapshot:
         raw = self.transport.get_key(self.streams.account)
         if raw is None:
-            raise LivePreflightError("券商账户快照不存在")
+            raise AccountSnapshotError("券商账户快照不存在")
         snapshot = AccountSnapshot.model_validate_json(raw)
         age = (datetime.now() - snapshot.at).total_seconds()
         if age < -1 or age > self.ACCOUNT_MAX_AGE:
-            raise LivePreflightError(f"券商账户快照已过期: {age:.1f}s")
+            raise AccountSnapshotError(f"券商账户快照已过期: {age:.1f}s")
         return snapshot
 
     def _on_event_timeout(self, event_key: str) -> None:
@@ -652,31 +659,44 @@ class LiveRuntime:
         self, api: OrderApi, event_key: str, moment: datetime,
         *, phase: Phase | None = None,
     ) -> int:
-        orders = []
+        """先为整批意图定价，再逐笔提交并立即落库（#746）。
+
+        11-27 11:25：逐笔“定价→提交”时第二笔行情过期，第一笔已发出却未落库，
+        事件重试又把第一笔发了一遍。现在：
+        - 定价全部通过后才提交，行情问题不会让一批委托只发出一半；
+        - 每笔提交后立即写 ``live_orders``，提交中途失败也不丢已发事实；
+        - 重试时按 (标的, 方向) 扣除本事件已有委托，不重复下单。
+        ``graded_fuse`` 开启后：行情过期的买入只隔离该笔；过期的卖出先发出其余
+        新鲜委托，再抛出让事件重试，由去重保证不重复。
+        """
+        already = self.store.event_order_counts(event_key)
+        priced: list[tuple[OrderIntent, float]] = []
+        deferred: QuoteError | None = None
         for intent in api.drain():
-            quote = self._quote(intent.symbol)
+            side_key = (str(intent.symbol), intent.side.value)
+            if already.get(side_key, 0) > 0:
+                already[side_key] -= 1
+                log.info("live.intent_already_submitted", event_key=event_key,
+                         symbol=side_key[0], side=side_key[1])
+                continue
             try:
-                protected = protected_limit_price(
-                    quote, intent.side, limits=self._limits.on(moment.date()).get(str(intent.symbol)),
-                    now=datetime.now(),
-                    source_not_before=(
-                        datetime.combine(moment.date(), time(9, 25))
-                        if (
-                            phase is Phase.AUCTION
-                            and time(9, 25) <= moment.time() < time(9, 30)
-                        ) else None
-                    ),
-                )
+                protected = self._protected_price(intent, moment, phase)
             except QuoteError as exc:
-                if exc.code == "STALE_QUOTE":
-                    log.warning("live.stale_quote", code=exc.code, detail=exc.detail,
-                                **exc.evidence)
-                raise
-            if intent.limit_price is not None:
-                protected = (
-                    min(protected, intent.limit_price) if intent.side is Side.BUY
-                    else max(protected, intent.limit_price)
-                )
+                if exc.code != "STALE_QUOTE":
+                    raise
+                log.warning("live.stale_quote", code=exc.code, detail=exc.detail,
+                            **exc.evidence)
+                if not self.graded_fuse:
+                    raise
+                if intent.side is Side.BUY:
+                    log.warning("live.stale_quote.buy_isolated", event_key=event_key,
+                                symbol=side_key[0], detail=exc.detail)
+                    continue
+                deferred = deferred or exc
+                continue
+            priced.append((intent, protected))
+        orders = []
+        for intent, protected in priced:
             index = self.order_seq.get(event_key, 0) + 1
             self.order_seq[event_key] = index
             order = Order(
@@ -692,15 +712,39 @@ class LiveRuntime:
             sent = next(
                 (item for item in self.broker.pending()
                  if item.order_id == order.order_id),
-                order,
+                None,
             )
-            orders.append(sent)
-        self._event_orders.extend(orders)
-        self.store.record_orders(
-            event_key, orders,
-            sent_ids=frozenset(order.order_id for order in self.broker.pending()),
-        )
+            self.store.record_orders(
+                event_key, [sent or order],
+                sent_ids=frozenset({order.order_id}) if sent is not None else frozenset(),
+            )
+            orders.append(sent or order)
+            self._event_orders.append(sent or order)
+        if deferred is not None:
+            raise deferred
         return len(orders)
+
+    def _protected_price(
+        self, intent: OrderIntent, moment: datetime, phase: Phase | None
+    ) -> float:
+        quote = self._quote(intent.symbol)
+        protected = protected_limit_price(
+            quote, intent.side, limits=self._limits.on(moment.date()).get(str(intent.symbol)),
+            now=datetime.now(),
+            source_not_before=(
+                datetime.combine(moment.date(), time(9, 25))
+                if (
+                    phase is Phase.AUCTION
+                    and time(9, 25) <= moment.time() < time(9, 30)
+                ) else None
+            ),
+        )
+        if intent.limit_price is not None:
+            protected = (
+                min(protected, intent.limit_price) if intent.side is Side.BUY
+                else max(protected, intent.limit_price)
+            )
+        return protected
 
     def _record_results(self) -> int:
         dispatches = (

@@ -544,6 +544,16 @@ class LiveStore:
                     (status.remaining_qty, status.status, now, status.client_order_id),
                 )
 
+    def event_order_counts(self, event_key: str) -> dict[tuple[str, str], int]:
+        """本事件键已写入的委托，按 (标的, 方向) 计数；事件重试据此去重（#746）。"""
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT symbol, side, COUNT(*) AS n FROM live_orders "
+                "WHERE event_key=? GROUP BY symbol, side",
+                (event_key,),
+            ).fetchall()
+        return {(row["symbol"], row["side"]): row["n"] for row in rows}
+
     def pending_orders(self) -> tuple[tuple[Order, int], ...]:
         from qsys.core.trading import OrderType, Side
 

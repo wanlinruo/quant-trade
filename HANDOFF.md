@@ -1,5 +1,34 @@
 # 项目交接入口
 
+## 11-26～11-28：三次实盘停机均已恢复，`review live` 受管入口已上线（main `22f66e1`，以本节为准）
+
+- **当前状态（11-28 01:15 只读核对）**：`qsys-live-core` active，PID `493847`，NRestarts=0。11-28 00:50
+  受管只读复核 `issue745-review-20261128-r3`：三道闸 clear、执行端 live/orders_enabled，资金持仓一致，
+  未终结委托与券商活动委托均为 0，`unknown/dispatching/transport_received` 为 0。生产 checkout `22f66e1` clean。
+- **三次停机**（都是 live-core 连续 3 次 loop failure 触发全局 KILL，进入 reduce_only）：
+  1. 11-26 16:00（#741）：15:30 收盘后仍每秒请求 QMT 行情，QMT 停止响应后超时。已修复为 15:30 后不再请求，
+     live-core `e06e866`，当晚恢复。
+  2. 11-27 11:25（#744）：行情快照短时过期，连续 3 次 `STALE_QUOTE`，QMT 并未离线。经核对后 12:00:02 恢复。
+     根本改进是把“任意 3 次失败即全局 KILL”改成分级状态机，由 #746 承接。
+  3. 11-27 15:30（#749）：收盘日报调用不存在的 `AlertBus.info`。已修复为 `emit` 并隔离日报失败，
+     release `live-core-20261127-urgent-05`；维护者确认后 21:57 恢复。
+- **#745 恢复门禁**：`resume live` 必须带 ready 的 `--review-record`（不超过 5 分钟）。回执含 `run_id`、
+  `input_fingerprint` 和派发三态。生产 dispatcher 新增 `review-live` 能力，通过 `Review production live`
+  workflow 只读执行；控制面 bootstrap 备份在
+  `bootstrap-backups/production-entrypoint-20261127T164956Z`。生产只读 `uv` 命令一律
+  `uv run --locked --no-sync`（AGENTS §2.1）。
+- **Actions 制品配额**：账号 Actions storage 在 11-27 用满（0.5 GB），12-01 重置。仓库只保留每个组件最近两份
+  制品。12-01 前如果 package 上传失败，不要用旧制品或离线制品替代（#751 结论：不绕过生产门禁）。
+- **test 分支被误删已恢复**：11-27 16:49 合并发布 PR 时 `test` 被删，`Align test after main` 失败。11-28 先按精确
+  旧 SHA `033972d` 恢复，再重跑对齐，run `46036827294` 成功，`test` 与 `main` 均为 `22f66e1`。
+  以后合并发布 PR 时**不要勾选删除分支**。
+- **容量（#126 / #757）**：`/data` 空闲 12.86 GiB，距 10 GiB 失败线约 2.9 GiB。主要增量是打板看板
+  `board.sqlite3`：没有保留策略，11-27 单日约 0.6 GiB。保留策略等维护者裁决（#757）。旧制品清理计划
+  `plan_sha256=409506cd…` 可释放 8.09 GiB，但全部在 `/opt` 系统盘，等确认后才 apply。盘点记录在
+  `/data/qsys/var-deployments/issue126-capacity-20261128-r1/`。
+- **11-30（周一）待核**：按 #745 观察清单逐项取证（09:25 派发链路、tick_failed、15:30 session_end 与日报、
+  15:30 后无行情请求），通过后由维护者确认结案。#746 分级熔断在 test 推进，生产发布等维护者指示。
+
 ## 11-23 晚：数据补跑与 #697 第三步上生产（main `8503035`，以本节为准）
 
 - **数据**：19:00 tushare-sync 在 QMT 送配写入 Windows 时 SSH 被丢（Windows sshd 被公网扫描占满，#723），
