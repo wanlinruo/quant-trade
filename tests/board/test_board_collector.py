@@ -133,6 +133,9 @@ def test_full_day_prepare_collect_compact_reconcile(tmp_path):
     assert not c.store.raw_path(DAY).exists()
     assert con.execute("SELECT COUNT(*) FROM series").fetchone()[0] == 4
     assert con.execute("SELECT compact_error FROM day_meta").fetchone()[0] is None
+    # 收盘压缩后同时执行分时保留清理（#757）；当日在保留期内
+    assert not c.store.series_pruned(DAY)
+    assert con.execute("SELECT COUNT(*) FROM series_retention").fetchone()[0] == 0
 
     c.query.direct_today = pl.DataFrame({
         "symbol": ["A.SH", "B.SZ"], "limit_type": ["U", "U"], "limit_times": [2, 1],

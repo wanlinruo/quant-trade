@@ -267,6 +267,12 @@ class Collector:
             error = self.store.compact(day, now)
             if error:
                 log.error("board.compact_failed", day=str(day), error=error)
+            try:
+                pruned = self.store.prune_series(day, now)
+                if pruned:
+                    log.info("board.series_pruned", day=str(day), days=pruned)
+            except Exception as exc:  # 保留清理失败不影响采集与对账
+                log.error("board.series_prune_failed", day=str(day), error=str(exc))
         elif RECONCILE_FROM <= clock <= RECONCILE_UNTIL and not self.store.reconciled(day):
             self.status["phase"] = "reconciling"
             if self.next_reconcile is None or now >= self.next_reconcile:
