@@ -28,6 +28,9 @@ else:
 CONFIG_ROOT = Path('/etc/qsys/components/live-core')
 PRIVATE_CONFIG = CONFIG_ROOT / 'deploy.toml'
 PRIVATE_STRATEGY = CONFIG_ROOT / 'strategy.py'
+# 后加的默认关闭可选项：源配置没有显式写出时不进入预期私有配置（AGENTS §2.1 #603）。
+# 否则旧版安装的私有配置会因 dataclass 新默认值被误判为“与源事实不一致”（11-28 实测）。
+OPTIONAL_DEFAULT_OFF = {'safety': ('dispatch_tracking',), 'streams': ('dispatch_status',)}
 JOURNAL_TABLES = ('live_equity', 'live_fills', 'live_rejects', 'live_recon')
 JOURNAL_ROOT = Path('/data/qsys/warehouse')
 
@@ -132,7 +135,50 @@ def expected_config(repo):
     values['strategy'] = strategy
     values['agent'] = {'consumer_group': cfg.consumer_group, 'consumer_name': cfg.consumer_name}
     values['tushare'] = raw['tushare']
+    for section, keys in OPTIONAL_DEFAULT_OFF.items():
+        for key in keys:
+            if key not in raw.get(section, {}):
+                values[section].pop(key, None)
     return dump_toml(values).encode(), (repo / cfg.strategy.file).resolve().read_bytes()
+
+
+def strategy_relative(repo):
+    return load_deploy_config(str(repo / 'config/deploy.local.toml')).strategy.file
+
+
+def strategy_status(repo, relative, source, private_sha):
+    """私有策略须为当前源码，或源码路径上某个已提交版本（随发布同步）；其他内容一律拒绝。"""
+    if private_sha == hashlib.sha256(source).hexdigest():
+        return 'current'
+    commits = run('git', '-C', str(repo), 'log', '--format=%H', '--', relative).stdout.split()
+    for commit in commits:
+        shown = subprocess.run(['git', '-C', str(repo), 'show', f'{commit}:{relative}'],
+                               capture_output=True)
+        if shown.returncode == 0 and hashlib.sha256(shown.stdout).hexdigest() == private_sha:
+            return 'historical'
+    raise ValueError('private strategy is not a committed version of the source strategy')
+
+
+def _private_strategy_sha():
+    return sudo('-u', 'qsys-live-core', 'sha256sum', str(PRIVATE_STRATEGY)).stdout.split()[0]
+
+
+def sync_strategy(source, audit_root):
+    """Live 停止后把已提交的历史版私有策略同步为当前源码；原文件备份到审计目录。"""
+    before = _private_strategy_sha()
+    after = hashlib.sha256(source).hexdigest()
+    if before == after:
+        return None
+    old = sudo('-u', 'qsys-live-core', 'cat', str(PRIVATE_STRATEGY)).stdout.encode()
+    if hashlib.sha256(old).hexdigest() != before:
+        raise ValueError('private strategy changed while reading backup')
+    backup = audit_root / 'strategy.before.py'
+    backup.write_bytes(old)
+    backup.chmod(0o600)
+    _install_bytes(source, PRIVATE_STRATEGY)
+    if _private_strategy_sha() != after:
+        raise ValueError('installed private strategy differs from source')
+    return {'before_sha256': before, 'after_sha256': after, 'backup': str(backup)}
 
 
 def _install_bytes(value, target, mode='0640', group='qsys-live-core'):
@@ -178,10 +224,12 @@ def check(repo):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise ValueError("private configuration must be a root-owned read-only regular file")
     actual = sudo('-u', 'qsys-live-core', 'cat', str(PRIVATE_CONFIG)).stdout.encode()
-    if actual != expected or sudo('-u', 'qsys-live-core', 'sha256sum', str(PRIVATE_STRATEGY)).stdout.split()[0] != hashlib.sha256(strategy).hexdigest():
-        raise ValueError('private configuration or strategy differs from source facts')
+    if actual != expected:
+        raise ValueError('private configuration differs from source facts')
+    private_sha = _private_strategy_sha()
+    strategy_status(repo, strategy_relative(repo), strategy, private_sha)
     return {'private_config_sha256': hashlib.sha256(actual).hexdigest(),
-            'private_strategy_sha256': hashlib.sha256(strategy).hexdigest()}
+            'private_strategy_sha256': private_sha}
 
 
 def snapshot(source, destination):
@@ -232,7 +280,9 @@ def bind(repo, audit_root):
         else:
             fingerprint = state_fingerprint(target.state)
         sudo('chown', 'qsys-live-core:qsys-live-core', str(target.lock))
-        result = {**info, 'ok': True, 'state_fingerprint': fingerprint,
+        # 停机期间同步私有策略；新进程启动时才读取它。
+        synced = sync_strategy(expected_config(repo)[1], audit_root)
+        result = {**info, 'ok': True, 'state_fingerprint': fingerprint, 'strategy_sync': synced,
                   'original_state_retained': True, 'binding_retained_on_code_compensation': True}
         (audit_root / 'binding.json').write_text(json.dumps(result, indent=2) + '\n')
         return result

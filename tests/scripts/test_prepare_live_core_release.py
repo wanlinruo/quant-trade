@@ -89,3 +89,97 @@ def test_consistent_seed_keeps_pending_completed_and_trade_facts_in_wal(tmp_path
         with pytest.raises(ValueError, match='existing'):
             snapshot(source, target)
         assert state_fingerprint(target) == before
+
+
+# ---- 11-28 live-core 发布前置核对：N-1 私有配置兼容与策略同步（#746 / #603） ----
+
+def _source_repo(tmp_path, extra=''):
+    repo = tmp_path / 'repo'
+    (repo / 'config').mkdir(parents=True)
+    (repo / 'strategies').mkdir()
+    (repo / 'config/deploy.local.toml').write_text(
+        '[safety]\nmode = "live"\norders_enabled = true\n' + extra +
+        '[tushare]\ntoken = "t"\n', encoding='utf-8')
+    (repo / 'strategies/structural_v1_2.py').write_text('V = 1\n', encoding='utf-8')
+    return repo
+
+
+def test_absent_default_off_fields_are_not_expected_in_private_config(tmp_path):
+    config, _ = preparation.expected_config(_source_repo(tmp_path))
+    parsed = tomllib.loads(config.decode())
+    assert 'dispatch_tracking' not in parsed['safety']
+    assert 'dispatch_status' not in parsed['streams']
+    # 其余字段照旧完整核对
+    assert parsed['safety']['mode'] == 'live' and 'orders' in parsed['streams']
+
+
+def test_explicit_default_off_fields_stay_in_the_expected_config(tmp_path):
+    repo = _source_repo(tmp_path, 'dispatch_tracking = true\n[streams]\ndispatch_status = "evt:x"\n')
+    parsed = tomllib.loads(preparation.expected_config(repo)[0].decode())
+    assert parsed['safety']['dispatch_tracking'] is True
+    assert parsed['streams']['dispatch_status'] == 'evt:x'
+
+
+def _git(repo, *args):
+    subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True,
+                   env={**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@e',
+                        'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@e'})
+
+
+def _sha(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_strategy_status_accepts_only_current_or_committed_history(tmp_path):
+    repo = _source_repo(tmp_path)
+    path = repo / 'strategies/structural_v1_2.py'
+    _git(repo, 'init', '-q')
+    _git(repo, 'add', '-A')
+    _git(repo, 'commit', '-qm', 'v1')
+    path.write_text('V = 2\n', encoding='utf-8')
+    _git(repo, 'commit', '-qam', 'v2')
+    relative = 'strategies/structural_v1_2.py'
+    current = path.read_bytes()
+    assert preparation.strategy_status(repo, relative, current, _sha(current)) == 'current'
+    assert preparation.strategy_status(repo, relative, current, _sha(b'V = 1\n')) == 'historical'
+    with pytest.raises(ValueError, match='not a committed version'):
+        preparation.strategy_status(repo, relative, current, _sha(b'V = 999\n'))
+
+
+class _Stub:
+    def __init__(self, stdout):
+        self.stdout = stdout
+
+
+def test_bind_sync_replaces_a_historical_strategy_and_keeps_a_backup(monkeypatch, tmp_path):
+    installed, private = [], {'bytes': b'V = 1\n'}
+
+    def sudo(*args):
+        if args[:3] == ('-u', 'qsys-live-core', 'cat'):
+            return _Stub(private['bytes'].decode())
+        if args[:3] == ('-u', 'qsys-live-core', 'sha256sum'):
+            return _Stub(_sha(private['bytes']) + '  x\n')
+        raise AssertionError(args)
+
+    def install(value, target, mode='0640', group='qsys-live-core'):
+        installed.append((target, mode, group))
+        private['bytes'] = value
+
+    monkeypatch.setattr(preparation, 'sudo', sudo)
+    monkeypatch.setattr(preparation, '_install_bytes', install)
+    audit = tmp_path / 'audit'
+    audit.mkdir()
+
+    evidence = preparation.sync_strategy(b'V = 2\n', audit)
+
+    assert evidence == {'before_sha256': _sha(b'V = 1\n'), 'after_sha256': _sha(b'V = 2\n'),
+                        'backup': str(audit / 'strategy.before.py')}
+    assert (audit / 'strategy.before.py').read_bytes() == b'V = 1\n'
+    assert installed == [(preparation.PRIVATE_STRATEGY, '0640', 'qsys-live-core')]
+
+
+def test_bind_sync_is_a_no_op_when_the_strategy_is_current(monkeypatch, tmp_path):
+    monkeypatch.setattr(preparation, 'sudo', lambda *a: _Stub(_sha(b'V = 2\n') + '  x\n'))
+    monkeypatch.setattr(preparation, '_install_bytes', lambda *a, **k: pytest.fail('no rewrite'))
+    assert preparation.sync_strategy(b'V = 2\n', tmp_path) is None
