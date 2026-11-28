@@ -1,7 +1,9 @@
 """打板看板存储（#648 P2）。
 
 - 看板库 ``board.sqlite3``：按日留存的派生结果（情绪聚合、事件、入选票、概念快照、对账差异），
-  长期保留，供盘中/盘后/历史回放读取。
+  长期保留，供盘中/盘后/历史回放读取。其中体量最大的入选票分时 ``series`` 只保留最近
+  ``SERIES_RETENTION_DAYS`` 个自然日（维护者 2026-11-28 裁决，#757），清理记录写入
+  ``series_retention``，页面据此说明缺失原因。
 - 当日临时全量 ``raw/YYYYMMDD.sqlite3``：盘中每份快照的全市场原始报价，保证入选前分时完整。
   收盘后压缩为"入选票全日序列"写入看板库，校验（行数、逐值相等、情绪聚合由全量重放一致）
   通过才删除；失败保留全量并在 meta 记录原因（设计 §6，维护者 2026-11-11 授权，仅限本组件）。
@@ -17,7 +19,7 @@ import sqlite3
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import astuple
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from qsys.data.board.concepts import ConceptSnapshot
@@ -65,10 +67,15 @@ CREATE TABLE IF NOT EXISTS series (
   price REAL NOT NULL, high REAL NOT NULL, prev_close REAL NOT NULL, volume INTEGER NOT NULL,
   amount REAL NOT NULL, bid1 REAL NOT NULL, bid1_volume INTEGER NOT NULL,
   ask1_volume INTEGER NOT NULL, PRIMARY KEY (day, symbol, published_at));
+CREATE TABLE IF NOT EXISTS series_retention (
+  day TEXT PRIMARY KEY, pruned_at TEXT NOT NULL, rows INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS mismatches (
   day TEXT NOT NULL, symbol TEXT NOT NULL, field TEXT NOT NULL,
   observed TEXT, direct TEXT, PRIMARY KEY (day, symbol, field));
 """
+
+# 入选票分时保留最近两周（含当日共 14 个自然日，#757）
+SERIES_RETENTION_DAYS = 14
 
 SERIES_FIELDS = ("symbol, published_at, at, price, high, prev_close, volume, amount, bid1, "
                  "bid1_volume, ask1_volume")
@@ -280,6 +287,26 @@ class BoardStore:
             con.execute("UPDATE day_meta SET compacted_at=?, compact_error=? WHERE day=?",
                         (_iso(now), error, day.isoformat()))
         return error
+
+    def prune_series(self, today: date, now: datetime) -> int:
+        """删除保留期之前的入选票分时，返回清理的交易日数（#757）。
+
+        只删 ``series``：它占看板库九成以上空间；入选票、事件、情绪等其余派生表体量小，
+        继续保留供历史回看。删除释放的页由 SQLite 复用，库文件稳定在约两周的体量，不 VACUUM。
+        """
+        keep_from = (today - timedelta(days=SERIES_RETENTION_DAYS - 1)).isoformat()
+        with _connect(self.path, BOARD_SCHEMA) as con:
+            old = con.execute("SELECT day, COUNT(*) FROM series WHERE day<? GROUP BY day",
+                              (keep_from,)).fetchall()
+            con.executemany("INSERT OR IGNORE INTO series_retention VALUES (?,?,?)",
+                            [(d, _iso(now), n) for d, n in old])
+            con.execute("DELETE FROM series WHERE day<?", (keep_from,))
+        return len(old)
+
+    def series_pruned(self, day: date) -> bool:
+        with _connect(self.path, BOARD_SCHEMA) as con:
+            return con.execute("SELECT 1 FROM series_retention WHERE day=?",
+                               (day.isoformat(),)).fetchone() is not None
 
     def compacted(self, day: date) -> bool:
         with _connect(self.path, BOARD_SCHEMA) as con:

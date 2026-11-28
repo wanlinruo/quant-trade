@@ -608,9 +608,16 @@ class LimitUpBoardReader:
                 else:
                     rows = con.execute(f"SELECT {cols} FROM series WHERE day=? AND symbol=? "
                                        "ORDER BY published_at", (d, symbol)).fetchall()
+                pruned = not rows and con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='series_retention'"
+                ).fetchone() is not None and con.execute(
+                    "SELECT 1 FROM series_retention WHERE day=?", (d,)).fetchone() is not None
         except (OSError, sqlite3.Error) as exc:
             return SeriesView(available=False, symbol=symbol,
                               message=f"分时不可用：{type(exc).__name__}")
+        if pruned:
+            return SeriesView(available=False, symbol=symbol, name=self._name(symbol, day),
+                              message="分时已超出保留期（最近两周），按保留策略清理（#757）")
         rows = [r for r in rows if datetime.fromisoformat(r[1]).date() == day]
         if not rows:
             return SeriesView(available=False, symbol=symbol, name=self._name(symbol, day),
