@@ -26,6 +26,7 @@ from qsys.ops.health import (
     HealthStore,
     HeartbeatPolicy,
     LinkSample,
+    _local,
     trading_phase,
 )
 from qsys.ops.alerts import AlertBus, LogAlertSink, Severity, WebhookAlertSink, ledger
@@ -332,37 +333,86 @@ def link_rows(transport, prefix: str, now: datetime) -> list[LinkSample]:
     return rows
 
 
+# 业务链路告警键 → 该键处于 firing 时追踪器所处的状态（重启恢复用）。
+CHAIN_ALERT_STATES = {
+    "observer.chain.down": DOWN,
+    "observer.chain.state_unreadable": DOWN,
+    "observer.chain.degraded": DEGRADED,
+}
+# 重启恢复回看的告警账天数，与告警中心窗口一致：更早的未恢复告警页面上也看不到。
+CHAIN_ALERT_RESTORE_DAYS = 14
+
+
 class BusinessAlertTracker:
-    """Emit once per chain failure/degradation and once after recovery."""
+    """Emit once per chain failure/degradation and once after recovery.
+
+    边沿按交易日维护（11-27 收盘失败的告警跨周末无法自动恢复）：
+
+    - 业务链路未评估（非交易日 UNKNOWN）或首个事件尚未到时，不覆盖未恢复的失败/延迟，
+      等真正的事件结果出来再判恢复；否则持续到收盘后的失败永远不会发“已恢复”。
+    - 上一交易日的失败延续到今天、今天又失败，属于新故障，重新告警。
+    - 进程内状态在重启时丢失；由 ``restore`` 从告警账恢复仍未恢复的边沿，
+      重启后既不重报同一故障（ack 不失效，#717），之后也能照常发恢复。
+    """
 
     def __init__(self, alerts: AlertBus) -> None:
         self.alerts = alerts
-        self.states: dict[str, tuple[str, bool]] = {}
+        # service_id -> (状态, 是否状态库不可读, 最近一次 firing 所在交易日)
+        self.states: dict[str, tuple[str, bool, date | None]] = {}
+
+    def restore(self, events, *, source: str = "health-observer") -> None:
+        """按每个服务最后一条业务链路告警恢复边沿；最后一条是 firing 才视为未恢复。"""
+        latest = {}
+        for event in sorted(events, key=lambda e: e.occurred_at):
+            if (event.source == source and event.key in CHAIN_ALERT_STATES
+                    and event.subject in ("paper", *CORE_SERVICE_IDS)
+                    and event.state in ("firing", "resolved")):
+                latest[event.subject] = event
+        for service_id, event in latest.items():
+            if event.state != "firing":
+                continue
+            self.states[service_id] = (
+                CHAIN_ALERT_STATES[event.key],
+                event.key == "observer.chain.state_unreadable",
+                _local(event.occurred_at).date(),
+            )
+            log.info("health_observer.chain_alert_restored", service_id=service_id,
+                     key=event.key, occurred_at=event.occurred_at.isoformat())
 
     def update(self, item: HealthObservation) -> None:
         if item.service_id not in ("paper", *CORE_SERVICE_IDS):
             return
-        previous, previous_unreadable = self.states.get(item.service_id, (None, False))
+        previous, previous_unreadable, since = self.states.get(
+            item.service_id, (None, False, None))
         current = item.business_state
+        chain = (item.details or {}).get("trading_chain", {})
+        if previous in (DEGRADED, DOWN) and (
+            current not in (HEALTHY, DEGRADED, DOWN)
+            or chain.get("reason_code") == "strategy_events_not_due"
+            or (current == DEGRADED and previous == DOWN)
+        ):
+            # 没有新的事件结果（或只是延迟）：保持未恢复的边沿
+            return
+        day = _local(item.observed_at_utc).date()
         unreadable = item.reason_code == "strategy_state_unavailable"
-        self.states[item.service_id] = (current, unreadable)
-        detail = (item.details or {}).get("trading_chain", {}).get("detail", "")
+        self.states[item.service_id] = (current, unreadable, day)
+        detail = chain.get("detail", "")
         name = {
             "paper": "模拟交易", "shadow-core": "影子盘", "live-core": "实盘",
         }[item.service_id]
         evidence = {"business_state": current, "reason_code": item.reason_code}
-        if current == DOWN and (previous != DOWN or unreadable != previous_unreadable):
+        if current == DOWN and (previous != DOWN or unreadable != previous_unreadable
+                                or since != day):
             title = f"{name}状态库读取失败" if unreadable else f"{name}交易链路失败"
             key = "observer.chain.state_unreadable" if unreadable else "observer.chain.down"
             self.alerts.emit(key, subject=item.service_id, params={"title": title}, detail=detail,
                              severity=Severity.CRITICAL, evidence=evidence)
-        elif current == DEGRADED and previous not in (DEGRADED, DOWN):
+        elif current == DEGRADED and (previous not in (DEGRADED, DOWN) or since != day):
             self.alerts.emit("observer.chain.degraded", subject=item.service_id,
                              params={"title": f"{name}策略事件延迟"}, detail=detail,
                              severity=Severity.WARNING, evidence=evidence)
         elif (current == HEALTHY and previous in (DEGRADED, DOWN)
-              and (item.details or {}).get("trading_chain", {}).get("reason_code")
-              != "strategy_events_not_due"):
+              and chain.get("reason_code") != "strategy_events_not_due"):
             title = f"{name}状态库读取已恢复" if previous_unreadable else f"{name}交易链路已恢复"
             key = ("observer.chain.state_unreadable" if previous_unreadable else
                    "observer.chain.degraded" if previous == DEGRADED else "observer.chain.down")
@@ -590,8 +640,17 @@ def main(argv: list[str] | None = None) -> int:
     from qsys.live.readonly_transport import readonly_from_config
 
     deploy = load_deploy_config(args.config)
-    bus = AlertBus(ops_sinks(deploy), ledger(args.alert_ledger), source="health-observer")
+    alert_log = ledger(args.alert_ledger)
+    bus = AlertBus(ops_sinks(deploy), alert_log, source="health-observer")
     alert_tracker = BusinessAlertTracker(bus)
+    try:
+        today = _local(datetime.now(timezone.utc)).date()
+        alert_tracker.restore(
+            event for offset in range(CHAIN_ALERT_RESTORE_DAYS)
+            for event in alert_log.read(today - timedelta(days=offset))
+        )
+    except Exception as exc:  # noqa: BLE001 —— 恢复失败只退回旧行为（可能重报），不能阻止观察
+        log.error("health_observer.chain_alert_restore_failed", error=str(exc))
     process_tracker = ProcessAlertTracker(bus)
     infra_alerts = InfraAlerts(
         bus, storage_base=Path(args.storage_base), config_path=args.config,
