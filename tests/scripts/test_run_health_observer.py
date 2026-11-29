@@ -127,6 +127,121 @@ def test_unreadable_state_alerts_and_recovers_without_claiming_event_failure():
     assert all(a.severity == Severity.CRITICAL for a in sink.events if a.title.endswith("失败"))
 
 
+def _live(now, state, reason, detail="证据"):
+    return observation(row("live-core"), now, MORNING, ChainAssessment(state, reason, detail))
+
+
+def _unevaluated(now):
+    """非交易日：观察器不评估业务链路，business 为 None。"""
+    return observation(row("live-core"), now, "off_hours", None)
+
+
+FRI = datetime(2026, 11, 27, 15, 32)
+SAT = datetime(2026, 11, 28, 12, 0)
+MON_EARLY = datetime(2026, 11, 30, 8, 0)
+MON_OPEN = datetime(2026, 11, 30, 9, 15, 30)
+
+
+def test_failure_after_close_recovers_on_next_trading_day():
+    """11-27 收盘失败：跨周末、零点后“未到时”都不能抹掉未恢复的失败边沿。"""
+    sink = RecordingAlertSink()
+    tracker = BusinessAlertTracker(AlertBus([sink], source="health-observer"))
+    tracker.update(_live(FRI, DOWN, "strategy_event_failed", "session_end 失败"))
+    tracker.update(_unevaluated(SAT))
+    tracker.update(_live(MON_EARLY, HEALTHY, "strategy_events_not_due"))
+    tracker.update(_live(MON_OPEN, HEALTHY, "strategy_events_current"))
+    tracker.update(_live(MON_OPEN, HEALTHY, "strategy_events_current"))
+    assert [(a.key, a.state) for a in sink.events] == [
+        ("observer.chain.down", "firing"), ("observer.chain.down", "resolved"),
+    ]
+
+
+def test_failure_lasting_past_midnight_recovers_on_first_completed_event():
+    sink = RecordingAlertSink()
+    tracker = BusinessAlertTracker(AlertBus([sink], source="health-observer"))
+    tracker.update(_live(datetime(2026, 11, 26, 15, 32), DOWN, "strategy_event_failed"))
+    tracker.update(_live(datetime(2026, 11, 27, 0, 1), HEALTHY, "strategy_events_not_due"))
+    tracker.update(_live(datetime(2026, 11, 27, 9, 15, 30), HEALTHY, "strategy_events_current"))
+    assert [a.state for a in sink.events] == ["firing", "resolved"]
+
+
+def test_new_failure_on_a_later_trading_day_alerts_again():
+    """上一交易日的失败还没恢复，今天又失败：这是新故障，必须重新告警。"""
+    sink = RecordingAlertSink()
+    tracker = BusinessAlertTracker(AlertBus([sink], source="health-observer"))
+    tracker.update(_live(FRI, DOWN, "strategy_event_failed", "session_end 失败"))
+    tracker.update(_unevaluated(SAT))
+    monday = _live(datetime(2026, 11, 30, 9, 26), DOWN, "strategy_event_failed", "auction 失败")
+    tracker.update(monday)
+    tracker.update(monday)
+    assert [(a.state, a.detail) for a in sink.events] == [
+        ("firing", "session_end 失败"), ("firing", "auction 失败"),
+    ]
+
+
+def test_delay_on_next_day_does_not_replace_open_failure():
+    sink = RecordingAlertSink()
+    tracker = BusinessAlertTracker(AlertBus([sink], source="health-observer"))
+    tracker.update(_live(FRI, DOWN, "strategy_event_failed"))
+    tracker.update(_live(datetime(2026, 11, 30, 9, 15, 5), DEGRADED, "strategy_event_delayed"))
+    tracker.update(_live(MON_OPEN, HEALTHY, "strategy_events_current"))
+    assert [(a.key, a.state) for a in sink.events] == [
+        ("observer.chain.down", "firing"), ("observer.chain.down", "resolved"),
+    ]
+
+
+def _ledger_events(tmp_path, *steps):
+    """用真实 AlertBus 写告警账，返回账里读回的事件（模拟重启前的进程）。"""
+    from qsys.ops.alerts import ledger
+
+    log = ledger(tmp_path / "alerts")
+    clock = {"now": None}
+    bus = AlertBus([], log, source="health-observer", clock=lambda: clock["now"])
+    tracker = BusinessAlertTracker(bus)
+    for item in steps:
+        clock["now"] = item.observed_at_utc.replace(tzinfo=timezone(timedelta(hours=8)))
+        tracker.update(item)
+    days = {item.observed_at_utc.date() for item in steps}
+    return [event for day in sorted(days) for event in log.read(day)]
+
+
+def test_restart_restores_open_failure_without_refiring_and_still_recovers(tmp_path):
+    """11-27 23:26 观察器重启曾把同一故障再发一次，使已有确认失效（#717）。"""
+    events = _ledger_events(tmp_path, _live(FRI, DOWN, "strategy_event_failed"))
+    sink = RecordingAlertSink()
+    tracker = BusinessAlertTracker(AlertBus([sink], source="health-observer"))
+    tracker.restore(events)
+    tracker.update(_live(datetime(2026, 11, 27, 23, 26), DOWN, "strategy_event_failed"))
+    tracker.update(_unevaluated(SAT))
+    tracker.update(_live(MON_OPEN, HEALTHY, "strategy_events_current"))
+    assert [(a.key, a.state) for a in sink.events] == [("observer.chain.down", "resolved")]
+
+
+def test_restore_ignores_recovered_failures_and_other_sources(tmp_path):
+    events = _ledger_events(
+        tmp_path,
+        _live(FRI, DOWN, "strategy_event_failed"),
+        _live(datetime(2026, 11, 27, 15, 40), HEALTHY, "strategy_events_current"),
+    )
+    foreign = events[0].model_copy(update={"source": "live-core", "occurred_at": events[-1].occurred_at
+                                           + timedelta(minutes=1)})
+    sink = RecordingAlertSink()
+    tracker = BusinessAlertTracker(AlertBus([sink], source="health-observer"))
+    tracker.restore([*events, foreign])
+    tracker.update(_live(MON_OPEN, HEALTHY, "strategy_events_current"))
+    assert sink.events == []
+
+
+def test_restore_keeps_unreadable_flag(tmp_path):
+    events = _ledger_events(tmp_path, _live(FRI, DOWN, "strategy_state_unavailable"))
+    sink = RecordingAlertSink()
+    tracker = BusinessAlertTracker(AlertBus([sink], source="health-observer"))
+    tracker.restore(events)
+    tracker.update(_live(datetime(2026, 11, 27, 16, 0), DOWN, "strategy_state_unavailable"))
+    tracker.update(_live(MON_OPEN, HEALTHY, "strategy_events_current"))
+    assert [(a.key, a.state) for a in sink.events] == [("observer.chain.state_unreadable", "resolved")]
+
+
 def _task(age_seconds=30, **over):
     now = datetime(2026, 9, 26, 23, 30)
     base = {"State": "Running", "LastTaskResult": 267009,
