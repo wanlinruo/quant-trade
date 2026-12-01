@@ -12,6 +12,16 @@ import type { Status } from '../../theme/status'
 import { Missing } from '../../ui/Missing'
 import { MONO } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
+import { EtfOverlayReportView } from './EtfOverlayReportView'
+
+const TASK_PRESETS: { task: string; label: string; params: string }[] = [
+  {
+    task: 'etf-overlay-study',
+    label: 'ETF 尾盘叠加与资金协同研究',
+    params: JSON.stringify({ etf_parquet: '/data/qsys/research/etf-beta-study/data/etf_daily.parquet', v12_run_dir: '/data/qsys/research/etf-beta-study/v12-baseline/baseline-2026-strict' }, null, 2),
+  },
+  { task: 'verify-snapshot', label: '数据快照校验', params: '{}' },
+]
 
 const ACTIVE = new Set(['queued', 'claimed', 'running'])
 const RESUBMITTABLE = new Set(['failed', 'cancelled', 'interrupted'])
@@ -40,6 +50,14 @@ export function ResearchJobs() {
   const [params, setParams] = useState('{}')
   const [timeout, setTimeoutS] = useState<number | null>(null)
   const [formErr, setFormErr] = useState<string | null>(null)
+  const [selectedReport, setSelectedReport] = useState<{ id: string; path: string } | null>(null)
+
+  useEffect(() => {
+    if (!d?.enabled || selectedReport) return
+    const first = d.jobs.find((j) => j.task === 'etf-overlay-study' && j.state === 'succeeded' && j.artifacts.some((a) => a.path.endsWith('study_report.json')))
+    const art = first?.artifacts.find((a) => a.path.endsWith('study_report.json'))
+    if (first && art) setSelectedReport({ id: first.id, path: art.path })
+  }, [d, selectedReport])
 
   if (!d) return poll.error ? <Hero s="bad" title="研究任务接口无法访问" subtitle={poll.error} /> : <Hero s="running" title="加载中" />
   if (!d.enabled) return <Result status="info" title="研究任务未启用" subTitle="当前部署没有接入研究任务运行器。" />
@@ -89,16 +107,28 @@ export function ResearchJobs() {
             { title: '提交时间', dataIndex: 'created_at', render: (v: string | null) => dateTime(v) },
             { title: '代码', dataIndex: 'code_sha', render: (v: string) => <Hash v={v} /> },
             { title: '快照', dataIndex: 'snapshot_id' },
-            { title: '操作', key: 'a', render: (_, j) => !d.submission_enabled ? null : (
-              <Space size={4}>
-                {ACTIVE.has(j.state) && <Button size="small" danger onClick={() => act('取消研究任务', `请求取消任务 ${j.id.slice(0, 8)}（${j.task}），运行器会在安全点停止。`, () => cancelResearchJob(j.id))}>取消</Button>}
-                {RESUBMITTABLE.has(j.state) && <Button size="small" onClick={() => act('重新提交', `将以相同参数创建新任务，原记录保留（${j.id.slice(0, 8)} · ${j.task}）。`, () => resubmitResearchJob(j.id))}>重新提交</Button>}
-              </Space>
-            ) },
+            { title: '操作', key: 'a', render: (_, j) => {
+              const etfArt = j.task === 'etf-overlay-study' && j.state === 'succeeded' ? j.artifacts.find((a) => a.path.endsWith('study_report.json')) : undefined
+              return (
+                <Space size={4}>
+                  {etfArt && <Button size="small" onClick={() => setSelectedReport({ id: j.id, path: etfArt.path })}>审阅报告</Button>}
+                  {d.submission_enabled && ACTIVE.has(j.state) && <Button size="small" danger onClick={() => act('取消研究任务', `请求取消任务 ${j.id.slice(0, 8)}（${j.task}），运行器会在安全点停止。`, () => cancelResearchJob(j.id))}>取消</Button>}
+                  {d.submission_enabled && RESUBMITTABLE.has(j.state) && <Button size="small" onClick={() => act('重新提交', `将以相同参数创建新任务，原记录保留（${j.id.slice(0, 8)} · ${j.task}）。`, () => resubmitResearchJob(j.id))}>重新提交</Button>}
+                </Space>
+              )
+            } },
           ]} />
       </Panel>
+      {selectedReport && <EtfOverlayReportView jobId={selectedReport.id} artifactPath={selectedReport.path} />}
       <Modal open={submitting} title="提交研究任务" okText="提交" onOk={submit} onCancel={() => setSubmitting(false)} destroyOnHidden>
         <div style={{ display: 'grid', gap: 8 }}>
+          <Space size={6} wrap>
+            {TASK_PRESETS.map((pr) => (
+              <Button key={pr.task} size="small" onClick={() => { setTask(pr.task); setParams(pr.params); setFormErr(null) }}>
+                预设：{pr.label}
+              </Button>
+            ))}
+          </Space>
           <Input aria-label="任务名" placeholder="任务名（运行器白名单内）" value={task} onChange={(e) => setTask(e.target.value)} />
           <Input.TextArea aria-label="参数 JSON" rows={5} value={params} onChange={(e) => setParams(e.target.value)} style={{ fontFamily: MONO }} />
           <InputNumber aria-label="超时秒数" style={{ width: '100%' }} min={60} max={86400} placeholder="超时秒数（可选，60–86400）" value={timeout} onChange={setTimeoutS} />
