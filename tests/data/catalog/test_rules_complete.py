@@ -279,6 +279,23 @@ def test_a_live_mode_inconsistency_still_blocks(ctx, warehouse):
     assert row["violations"] == 1
 
 
+def test_a_repaired_live_mode_inconsistency_uses_latest_layer_result(ctx, warehouse):
+    """同一层级先失败后恢复时，历史失败保留但当前到货应通过。"""
+    failed = _row("live")
+    recovered = dict(failed)
+    recovered["at"] = datetime(D[-1].year, D[-1].month, D[-1].day, 11, 10)
+    recovered["is_consistent"] = True
+    recovered["cash_diff"] = 0.15
+    recovered["detail"] = "consistent"
+    _recon(warehouse, [failed, recovered])
+
+    row = _run("B4.arrival", ctx, metric="live_recon.is_consistent")
+
+    assert row["passed"] is True
+    assert row["violations"] == 0
+    assert "已由后续成功结果修复" in row["detail"]
+
+
 def test_a_reconciliation_without_a_mode_is_reported_as_undetermined(ctx, warehouse):
     """2026-10-06 之前的行没有 mode。不知道就说不知道，别替它假设成影子。"""
     _recon(warehouse, [_row(None)])

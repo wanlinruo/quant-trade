@@ -156,7 +156,13 @@ def _arrival(ctx: CheckContext) -> CheckResult:
     if recon.height:
         if "mode" not in recon.columns:          # 2026-10-06 之前落盘的行没有这一列
             recon = recon.with_columns(pl.lit(None, dtype=pl.Utf8).alias("mode"))
-        failed = recon.filter(pl.col("dt").is_between(ctx.start, ctx.end) & ~pl.col("is_consistent"))
+        in_window = recon.filter(pl.col("dt").is_between(ctx.start, ctx.end))
+        # 同一交易日和对账层会在盘中重复写入。历史失败必须保留供审计，
+        # 到货门禁只判断该层最后一次结果，避免已恢复的瞬时故障持续阻断。
+        latest = (in_window.sort(["dt", "layer", "at"])
+                  .unique(subset=["dt", "layer"], keep="last", maintain_order=True))
+        failed_before_recovery = in_window.filter(~pl.col("is_consistent"))
+        failed = latest.filter(~pl.col("is_consistent"))
         # 影子盘的**资金**与账户对不上是正当的：维护者自己要转账、买国债逆回购，
         # 到期回款与利息也都入账，而影子核心一张单都发不出去，所以
         # `runtime._assert_reconciled` 在影子模式下不拿现金判一致性。这里跟着分级，
@@ -180,6 +186,9 @@ def _arrival(ctx: CheckContext) -> CheckResult:
             notes.append(f"影子盘漂移 {shadow} 条不计入违规")
         if undetermined:
             notes.append(f"模式未记录 {undetermined} 条，判不了")
+        recovered = failed_before_recovery.height - failed.height
+        if recovered:
+            notes.append(f"对账失败 {recovered} 条已由后续成功结果修复")
     auction_missed, auction_checked = _auction_misses(ctx)
     missing.extend(auction_missed)
     checked = (len(sessions) * 2 + (1 if sessions else 0) + auction_checked
