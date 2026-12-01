@@ -48,6 +48,23 @@ def test_services_preserves_failure_then_marks_latest_fixed(tmp_path):
     assert row.version is None
 
 
+def test_services_includes_next_day_repair_for_selected_session(tmp_path):
+    root = tmp_path / "runs"
+    _run(root, "failed", "r1", 10)
+    folder = root / "2026" / "11" / "20"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "r2.json").write_text(json.dumps({
+        "run_id": "r2", "service": "tushare-sync", "session": "2026-11-19",
+        "started_at": "2026-11-20T02:00:00", "finished_at": "2026-11-20T02:01:00",
+        "status": "succeeded", "note": "补跑", "error": "", "steps": [],
+    }), encoding="utf-8")
+    got = OperationsQuery(root, now=lambda: datetime(2026, 11, 20, 3, tzinfo=TZ)).services(
+        date(2026, 11, 19)
+    )
+    row = next(x for x in got.services if x.id == "tushare-sync")
+    assert row.cells[-1].state == "fixed"
+
+
 def test_services_marks_only_proven_not_due_days(tmp_path):
     root = tmp_path / "runs"
     folder = root / "2026" / "11" / "19"

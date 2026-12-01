@@ -108,7 +108,9 @@ class OperationsQuery:
         now = self._now()
         start = selected - timedelta(days=29)
         days = [start + timedelta(days=i) for i in range(30)]
-        runs = load_runs(self.runs_root, start, selected)
+        # 补跑任务可能在次日启动，但通过 session 归属前一交易日。
+        # 多读一天的记录，让历史日期回看能显示已修复状态。
+        runs = load_runs(self.runs_root, start, selected + timedelta(days=1))
         by_service: dict[str, list[dict]] = {}
         for run in runs:
             by_service.setdefault(str(run.get("service", "")), []).append(run)
