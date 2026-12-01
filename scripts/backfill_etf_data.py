@@ -10,13 +10,18 @@ import argparse
 import os
 import sys
 import uuid
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import polars as pl
 
 from qsys.data.etf_daily import MANAGED_ETFS
-from qsys.data.pipeline.etf import ingest_etf_daily, ingest_etf_minute_parquet
+from qsys.data.pipeline.etf import (
+    ingest_etf_daily,
+    ingest_etf_minute_frame,
+    reconcile_etf_minute_against_daily,
+    strip_leading_zero_volume,
+)
 from qsys.data.providers.tushare import TushareProvider
 from qsys.data.providers.tushare_client import TushareClient
 from qsys.data.storage import Warehouse
@@ -68,13 +73,20 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(
                 f"etf_daily has 0 rows for {args.minute_start}..{m_end}; run --mode daily first."
             )
-        manifest_df = daily_df.select("symbol", pl.col("dt").dt.strftime("%Y-%m-%d").alias("dt")).unique().sort(["dt", "symbol"])
+        # Windows gateway enforces JOB regex `minute_YYYYMMDD` and <= 31-day window per run.
+        chunks: list[tuple[date, date]] = []
+        cur = args.minute_start
+        while cur <= m_end:
+            hi = min(m_end, cur + timedelta(days=29))
+            chunks.append((cur, hi))
+            cur = hi + timedelta(days=1)
+
         run_id = f"etf-backfill-{uuid.uuid4().hex[:8]}"
         work = args.work_root / run_id
         local_dir = work / "downloads"
         local_dir.mkdir(parents=True, exist_ok=True)
-        manifest_path = work / "manifest.csv"
-        manifest_df.write_csv(manifest_path)
+        # Use a fixed non-trading date job folder (Jan 1) so backfill never collides with daily-archive.
+        job = f"minute_{m_end.year}0101"
 
         key = os.path.expanduser(args.win_key)
         transport = WindowsDataTransport(
@@ -82,27 +94,40 @@ def main(argv: list[str] | None = None) -> int:
         )
         try:
             transport.probe()
-            job = f"etf_backfill_{args.minute_start:%Y%m%d}_{m_end:%Y%m%d}"
-            transport.prepare(job, manifest_path)
-            cmd = transport.download_command(job, args.win_script_source, run_id, args.minute_start, m_end)
-            stream = transport.run_download(
-                cmd, runner=run_streaming, what="Windows 回填 ETF 分钟线",
-                timeout=3600, stall_timeout=600,
-            )
+            for idx, (lo, hi) in enumerate(chunks, 1):
+                sub = daily_df.filter((pl.col("dt") >= lo) & (pl.col("dt") <= hi))
+                if sub.height == 0:
+                    continue
+                mf = sub.select("symbol", pl.col("dt").dt.strftime("%Y-%m-%d").alias("dt")).unique().sort(["dt", "symbol"])
+                mpath = work / f"manifest_{idx:02d}.csv"
+                mf.write_csv(mpath)
+                transport.prepare(job, mpath)
+                cmd = transport.download_command(
+                    job, args.win_script_source, f"{run_id}-c{idx:02d}", lo, hi
+                )
+                stream = transport.run_download(
+                    cmd, runner=run_streaming, what=f"Windows 回填 ETF 分钟线 {idx}/{len(chunks)} ({lo}..{hi})",
+                    timeout=1800, stall_timeout=600,
+                )
+                if stream.returncode != 0:
+                    print(f"[etf_minute_bars] chunk {idx} download failed rc={stream.returncode}", file=sys.stderr)
+                    return 1
             transport.receive(job, local_dir)
         finally:
             transport.close()
 
-        if stream.returncode != 0:
-            print(f"[etf_minute_bars] download failed rc={stream.returncode}", file=sys.stderr)
-            return 1
-
-        total_rows = 0
-        mismatches: list[str] = []
+        frames = []
         for pq_file in sorted(local_dir.glob("*.parquet")):
-            rows, errs = ingest_etf_minute_parquet(pq_file, warehouse, reconcile_daily=True)
-            total_rows += rows
-            mismatches.extend(errs)
+            df = pl.read_parquet(pq_file).filter(pl.col("symbol").is_in(list(chosen)))
+            if df.height > 0:
+                frames.append(df)
+        if not frames:
+            print("[etf_minute_bars] no parquet rows received", file=sys.stderr)
+            return 1
+        raw = pl.concat(frames, how="vertical").unique(subset=["symbol", "dt"], keep="last")
+        cleaned = strip_leading_zero_volume(raw)
+        mismatches = reconcile_etf_minute_against_daily(cleaned, daily_df, tol_lots=5.0)
+        total_rows = ingest_etf_minute_frame(cleaned, warehouse)
         print(f"[etf_minute_bars] ingested {total_rows} rows, daily volume mismatches={len(mismatches)}")
         for err in mismatches[:10]:
             print(f"  [mismatch] {err}", file=sys.stderr)

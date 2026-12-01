@@ -81,7 +81,7 @@ class FillTracker:
             cumulative_fee = 0.0
             for trade in sorted(group, key=lambda item: (item.at, item.traded_id)):
                 cumulative_gross += trade.price * trade.qty
-                total_fee = self._fees.fee_for(Side(trade.side), cumulative_gross)
+                total_fee = self._fees.fee_for(Side(trade.side), cumulative_gross, symbol=trade.symbol)
                 incremental_fee = to_cents(max(0.0, total_fee - cumulative_fee))
                 cumulative_fee = total_fee
                 if trade.traded_id in seen_trade_ids:

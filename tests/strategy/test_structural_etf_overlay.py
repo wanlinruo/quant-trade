@@ -208,3 +208,74 @@ def test_route_a_fails_closed_when_etf_baseline_is_stale(tmp_path: Path):
     strat.on_checkpoint(ctx, ROUTE_A_AT)
     assert ctx.submitted == []
     assert any("基线缺失或过期" in note for note in ctx.notes)
+
+
+def test_preliquidate_skips_when_v12_has_no_picks_and_runs_when_v12_has_picks(tmp_path: Path):
+    pq = tmp_path / "etf.parquet"
+    _write_etf_parquet(pq)
+
+    class _SelectableBase(_DummyBaseStrategy):
+        def __init__(self, picks):
+            super().__init__()
+            self._picks = picks
+            self.seen_cash = None
+            self.select_calls = 0
+            outer = self
+            self._selection = type(
+                "Sel", (),
+                {"select": lambda _s, today, prev: (setattr(outer, "select_calls", outer.select_calls + 1), outer._picks)[1]},
+            )()
+
+        def _resolve_previous(self, ctx, today):
+            return date(2026, 11, 27), None
+
+        def on_auction(self, ctx):
+            self.seen_cash = ctx.portfolio.cash
+            self._selection.select(ctx.now.date(), date(2026, 11, 27))
+
+    # Case 1: V1.2 has NO picks -> MUST NOT sell unlocked ETF even when cash is only 15% equity!
+    base_no_picks = _SelectableBase(picks=[])
+    strat1 = StructuralEtfOverlayStrategy(
+        base_no_picks,  # type: ignore[arg-type]
+        route_a=RouteAConfig(enabled=True, symbols=("510500.SH",), etf_parquet=pq),
+        etf_store=EtfDailyStore(pq),
+    )
+    ctx1 = _FakeCtx(date(2026, 11, 30), cash=15_000.0, total_value=100_000.0)
+    ctx1.now = datetime(2026, 11, 30, 9, 25, 10)
+    ctx1.state["etf_lots"] = {"510500.SH": {"qty": 16_000, "entry_date": "2026-11-27", "days_held": 0}}
+    ctx1.portfolio_positions["510500.SH"] = 16_000
+    strat1.on_auction(ctx1)
+    assert ctx1.submitted == []
+    assert base_no_picks.select_calls == 1  # Cached, not called twice!
+
+    # Case 2: V1.2 HAS picks -> MUST sell unlocked ETF and project proceeds into base's cash!
+    base_with_picks = _SelectableBase(picks=[object()])
+    strat2 = StructuralEtfOverlayStrategy(
+        base_with_picks,  # type: ignore[arg-type]
+        route_a=RouteAConfig(enabled=True, symbols=("510500.SH",), etf_parquet=pq),
+        etf_store=EtfDailyStore(pq),
+    )
+    ctx2 = _FakeCtx(date(2026, 11, 30), cash=15_000.0, total_value=100_000.0)
+    ctx2.now = datetime(2026, 11, 30, 9, 25, 10)
+    ctx2.state["etf_lots"] = {"510500.SH": {"qty": 16_000, "entry_date": "2026-11-27", "days_held": 0}}
+    ctx2.portfolio_positions["510500.SH"] = 16_000
+    strat2.on_auction(ctx2)
+    assert len(ctx2.submitted) == 1
+    assert ctx2.submitted[0][0] == "510500.SH" and ctx2.submitted[0][1] is Side.SELL
+    assert base_with_picks.seen_cash > 90_000.0  # 15k + ~80k projected ETF proceeds
+    assert base_with_picks.select_calls == 1
+
+
+def test_route_a_skips_dust_order_below_min_order_notional(tmp_path: Path):
+    pq = tmp_path / "etf.parquet"
+    _write_etf_parquet(pq)
+    strat = StructuralEtfOverlayStrategy(
+        _DummyBaseStrategy(),  # type: ignore[arg-type]
+        route_a=RouteAConfig(enabled=True, symbols=("510500.SH",), min_order_notional=5000.0, etf_parquet=pq),
+        etf_store=EtfDailyStore(pq),
+    )
+    ctx = _FakeCtx(date(2026, 11, 27), cash=1_800.0, total_value=100_000.0)
+    strat.on_init(ctx)
+    ctx.quotes = {"510500.SH": _Quote(price=5.20, volume=10_000, amount=1_500_000_000.0)}
+    strat.on_checkpoint(ctx, ROUTE_A_AT)
+    assert ctx.submitted == []
