@@ -103,6 +103,7 @@ def _heartbeat(id: str, label: str, beat: Heartbeat | None, redis_ok: bool, now:
 def review(
     inputs: ReviewInputs, *, confirmed_by: str | None, now: datetime,
     run_id: str | None = None,
+    trigger_cleared_confirmed: bool = False,
 ) -> KillReview:
     if now.tzinfo is None:
         raise ValueError("now 必须带时区")
@@ -200,9 +201,16 @@ def review(
         state = items["reconcile.positions_cash"].state
         trigger = _item("trigger.cleared", "触发原因是否消除", state if state in ("pass", "fail", "unknown") else "unknown",
                         f"对账不一致触发：以当前对账判定（{reason}）", reason=reason)
+    elif trigger_cleared_confirmed and confirmed_by:
+        trigger = _item(
+            "trigger.cleared", "触发原因是否消除", "pass",
+            f"维护者（{confirmed_by}）已确认消除：{reason or '（无原因）'}",
+            reason=reason, confirmed_by=confirmed_by,
+        )
     else:
         trigger = _item("trigger.cleared", "触发原因是否消除", "confirm",
-                        f"该原因无法自动复查，须维护者确认已消除：{reason or '（无原因）'}", reason=reason)
+                        f"该原因无法自动复查，须维护者确认已消除（--confirm-trigger-cleared）：{reason or '（无原因）'}",
+                        reason=reason)
     items["trigger.cleared"] = trigger
 
     items["maintainer.confirmation"] = (

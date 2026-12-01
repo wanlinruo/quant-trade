@@ -208,3 +208,36 @@ def test_review_uses_structured_inputs_only(tmp_path):
                  local_kill=None, state=_store(tmp_path, account))
     r = review(got, confirmed_by="维护者", now=NOW)
     assert r.overall == "ready", [(i.id, i.state, i.detail) for i in r.items]
+
+
+def test_non_auto_verifiable_trigger_requires_explicit_confirmation_and_maintainer():
+    """连续 loop failures 等无法自动复查的原因：必须同时给出 confirmed_by 与
+    trigger_cleared_confirmed 才可放行，且任一技术项失败仍须 blocked（#764）。"""
+    fuse_inputs = inputs(local_kill_reason="2026-12-01T11:25:03 three consecutive live-core loop failures")
+
+    by_id = lambda r: {item.id: item for item in r.items}
+
+    # 仅有 confirmed_by，未显式确认触发原因消除 -> 仍需确认
+    r_unconfirmed = review(fuse_inputs, confirmed_by="维护者", now=NOW)
+    assert r_unconfirmed.overall == "needs_confirmation"
+    assert by_id(r_unconfirmed)["trigger.cleared"].state == "confirm"
+
+    # 仅有 trigger_cleared_confirmed，缺少 confirmed_by -> 仍需确认
+    r_no_maintainer = review(fuse_inputs, confirmed_by=None, now=NOW, trigger_cleared_confirmed=True)
+    assert r_no_maintainer.overall == "needs_confirmation"
+    assert by_id(r_no_maintainer)["trigger.cleared"].state == "confirm"
+    assert by_id(r_no_maintainer)["maintainer.confirmation"].state == "confirm"
+
+    # 两者同时具备且技术项全部通过 -> ready
+    r_ready = review(fuse_inputs, confirmed_by="维护者", now=NOW, trigger_cleared_confirmed=True)
+    assert r_ready.overall == "ready", [(i.id, i.state, i.detail) for i in r_ready.items]
+    assert by_id(r_ready)["trigger.cleared"].state == "pass"
+    assert by_id(r_ready)["trigger.cleared"].observed["confirmed_by"] == "维护者"
+
+    # 技术项不通过时，即使双确认仍须 blocked
+    broken_inputs = inputs(
+        local_kill_reason="2026-12-01T11:25:03 three consecutive live-core loop failures",
+        dispatch_counts={"unknown": 1, "dispatching": 0, "transport_received": 0},
+    )
+    r_blocked = review(broken_inputs, confirmed_by="维护者", now=NOW, trigger_cleared_confirmed=True)
+    assert r_blocked.overall == "blocked"
