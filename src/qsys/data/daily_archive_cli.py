@@ -896,7 +896,8 @@ def _archive_etf_minutes(args, warehouse: Warehouse, day: date, service_run: Ser
                     known_hosts=args.win_known_hosts,
                 )
                 transport.probe()
-                job = f"etf_minute_{day:%Y%m%d}"
+                # Windows gateway requires job matching `minute_YYYYMMDD`; filter managed ETFs on ingest.
+                job = f"minute_{day:%Y%m%d}"
                 transport.prepare(job, manifest)
                 cmd = transport.download_command(job, source_script, service_run.run_id, day, day)
                 stream = transport.run_download(
@@ -911,14 +912,17 @@ def _archive_etf_minutes(args, warehouse: Warehouse, day: date, service_run: Ser
                 step.fail(f"ETF 分钟下载失败 rc={stream.returncode}")
                 return False
 
-            total_rows = 0
-            all_mismatches: list[str] = []
+            from qsys.data.pipeline.etf import ingest_etf_minute_frame
+
+            frames = []
             for pq_file in sorted(local_dir.glob("*.parquet")):
-                rows, mismatches = ingest_etf_minute_parquet(
-                    pq_file, warehouse, reconcile_daily=False,
-                )
-                total_rows += rows
-                all_mismatches.extend(mismatches)
+                df = pl.read_parquet(pq_file).filter(pl.col("symbol").is_in(list(MANAGED_ETFS)))
+                if df.height > 0:
+                    frames.append(df)
+            total_rows = (
+                ingest_etf_minute_frame(pl.concat(frames, how="vertical"), warehouse)
+                if frames else 0
+            )
             step.rows = total_rows
             step.detail = f"{day} {len(MANAGED_ETFS)} 只 ETF 归档 {total_rows} 行"
             if total_rows == 0:

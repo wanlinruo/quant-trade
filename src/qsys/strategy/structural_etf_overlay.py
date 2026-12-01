@@ -43,7 +43,53 @@ class RouteAConfig:
     prev_ret_max: float = 0.02
     hold_days: int = 5
     max_cap: float = 0.80
+    min_order_notional: float = 5000.0
     etf_parquet: Path | None = None
+
+
+class _ProjectedPortfolioProxy:
+    """Read-only proxy adding projected pre-liquidation ETF proceeds to `portfolio.cash`."""
+
+    def __init__(self, inner, extra_cash: float) -> None:
+        self._inner = inner
+        self._extra_cash = float(extra_cash)
+
+    @property
+    def cash(self) -> float:
+        return float(self._inner.cash) + self._extra_cash
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+class _ProjectedCashContext:
+    """Read-only context proxy exposing projected cash to V1.2 sizing after ETF pre-liquidation."""
+
+    def __init__(self, inner, extra_cash: float) -> None:
+        self._inner = inner
+        self.portfolio = _ProjectedPortfolioProxy(inner.portfolio, extra_cash)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
+class _CachedSelectionProxy:
+    """Serve an already-computed `(today, previous)` pick list once to avoid duplicate queries."""
+
+    def __init__(self, inner, today: date, previous: date, picks) -> None:
+        self._inner = inner
+        self._key = (today, previous)
+        self._picks = picks
+        self._used = False
+
+    def select(self, today: date, previous: date):
+        if not self._used and (today, previous) == self._key:
+            self._used = True
+            return self._picks
+        return self._inner.select(today, previous)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,11 +148,12 @@ class StructuralEtfOverlayStrategy(Strategy):
 
     def on_auction(self, ctx) -> None:
         today = ctx.now.date()
-        # Priority pre-liquidation: if V1.2 has candidates and idle cash is low while T+1 unlocked
-        # Route A ETF is held, liquidate ETF first to release cash for V1.2.
+        # Priority pre-liquidation: only liquidate T+1 unlocked Route A ETF when V1.2
+        # actually has buy candidates today and needs cash beyond idle cash.
         if self._route_a.enabled:
-            self._maybe_preliquidate_etf_for_v12(ctx, today)
-        self._base.on_auction(ctx)
+            self._run_auction_with_priority_preliquidate(ctx, today)
+        else:
+            self._base.on_auction(ctx)
 
     def on_checkpoint(self, ctx, at: time) -> None:
         today = ctx.now.date()
@@ -143,12 +190,10 @@ class StructuralEtfOverlayStrategy(Strategy):
             else:
                 lots[key]["qty"] = rem
 
-    def _maybe_preliquidate_etf_for_v12(self, ctx, today: date) -> None:
-        """Sell T+1 unlocked Route A ETF shares when V1.2 has cash demand exceeding idle cash."""
+    def _unlocked_etf_positions(self, ctx, today: date) -> list[tuple[Symbol, int]]:
         lots = ctx.state.get("etf_lots", {})
         if not lots:
-            return
-        # Check whether any unlocked Route A ETF position exists
+            return []
         unlocked: list[tuple[Symbol, int]] = []
         for sym_str, meta in list(lots.items()):
             if str(meta.get("entry_date", "")) >= today.isoformat():
@@ -157,16 +202,68 @@ class StructuralEtfOverlayStrategy(Strategy):
             pos = ctx.portfolio.position(sym)
             if pos.available_qty > 0:
                 unlocked.append((sym, pos.available_qty))
+        return unlocked
+
+    def _estimate_etf_proceeds(self, ctx, today: date, unlocked: list[tuple[Symbol, int]]) -> float:
+        opens: dict[str, float] = {}
+        if hasattr(ctx, "market") and hasattr(ctx.market, "session_open"):
+            try:
+                opens = ctx.market.session_open([str(s) for s, _ in unlocked], today) or {}
+            except Exception:
+                opens = {}
+        gross = 0.0
+        for sym, qty in unlocked:
+            px = float(opens.get(str(sym), 0.0) or 0.0)
+            if px <= 0 and self._etf_store is not None:
+                stats = self._etf_store.baseline_before(str(sym), today)
+                if stats is not None:
+                    px = stats.prev_close
+            if px > 0:
+                gross += qty * px
+        # Conservative 0.5% slippage/commission buffer so V1.2 buy orders do not exceed settled cash
+        return gross * 0.995
+
+    def _run_auction_with_priority_preliquidate(self, ctx, today: date) -> None:
+        unlocked = self._unlocked_etf_positions(ctx, today)
         if not unlocked:
+            self._base.on_auction(ctx)
             return
 
-        # Estimate if V1.2 wants to buy today: if available cash < 50% of total equity,
-        # pre-liquidate unlocked ETF so V1.2 morning auction is never crowded out.
         total_eq = float(ctx.portfolio.total_value)
         cash = float(ctx.portfolio.cash)
-        if total_eq <= 0 or cash >= total_eq * 0.50:
+        if total_eq <= 0:
+            self._base.on_auction(ctx)
             return
 
+        # When wrapping a real StructuralStrategy, inspect today's V1.2 candidates first:
+        # never sell ETF on days with zero V1.2 picks (lets Route A hold full 5 sessions).
+        orig_selection = getattr(self._base, "_selection", None)
+        resolve_prev = getattr(self._base, "_resolve_previous", None)
+        if orig_selection is not None and callable(resolve_prev):
+            previous, _ = resolve_prev(ctx, today)
+            if previous is None:
+                self._base.on_auction(ctx)
+                return
+            picks = orig_selection.select(today, previous)
+            self._base._selection = _CachedSelectionProxy(orig_selection, today, previous, picks)
+            try:
+                if not picks or cash >= total_eq * 0.90:
+                    self._base.on_auction(ctx)
+                    return
+                extra_cash = self._submit_etf_preliquidation(ctx, today, unlocked)
+                self._base.on_auction(_ProjectedCashContext(ctx, extra_cash))
+                return
+            finally:
+                self._base._selection = orig_selection
+
+        # Fallback for lightweight mock base strategies without _selection
+        if cash < total_eq * 0.50:
+            extra_cash = self._submit_etf_preliquidation(ctx, today, unlocked)
+            self._base.on_auction(_ProjectedCashContext(ctx, extra_cash))
+            return
+        self._base.on_auction(ctx)
+
+    def _submit_etf_preliquidation(self, ctx, today: date, unlocked: list[tuple[Symbol, int]]) -> float:
         sold_notes: list[str] = []
         for sym, qty in unlocked:
             ctx.order.submit(sym, Side.SELL, qty, order_type=OrderType.MARKET)
@@ -174,6 +271,7 @@ class StructuralEtfOverlayStrategy(Strategy):
             log.info("overlay.priority_liquidate", symbol=str(sym), qty=qty, dt=str(today))
         if sold_notes:
             ctx.report(note=f"09:25 V1.2优先腾挪｜卖出已解锁ETF：{'、'.join(sold_notes)}")
+        return self._estimate_etf_proceeds(ctx, today, unlocked)
 
     def _run_route_a_close(self, ctx, today: date, at: time) -> None:
         lots = ctx.state.setdefault("etf_lots", {})
@@ -236,9 +334,11 @@ class StructuralEtfOverlayStrategy(Strategy):
             budget = min(idle_cash, total_eq * self._route_a.max_cap)
             per_budget = budget / len(triggered)
             for sym_str, price, today_ret, amt_ratio in triggered:
+                if per_budget < self._route_a.min_order_notional:
+                    continue
                 # Round down to 100-share board lot with 0.3% fee/slippage buffer
                 qty = int(math.floor(per_budget / (price * 1.003) / 100.0)) * 100
-                if qty <= 0:
+                if qty <= 0 or qty * price < self._route_a.min_order_notional:
                     continue
                 ctx.order.submit(Symbol.parse(sym_str), Side.BUY, qty, order_type=OrderType.MARKET)
                 bought.append(f"{sym_str} {qty}股@{price:.3f}(涨{today_ret:+.2%}/量{amt_ratio:.2f}x)")

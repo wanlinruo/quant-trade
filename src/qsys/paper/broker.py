@@ -164,7 +164,7 @@ class PaperBroker(Broker):
                 qty = qty // 100 * 100
             if qty <= 0:
                 continue
-            fee = self._fees.fee_for(order.side, to_cents(price * qty))
+            fee = self._fees.fee_for(order.side, to_cents(price * qty), symbol=str(order.symbol))
             fill = Fill(order.order_id, order.symbol, order.side, qty, price, fee, quote.at)
             self.portfolio.apply_fill(fill)
             self._fills.append(fill)

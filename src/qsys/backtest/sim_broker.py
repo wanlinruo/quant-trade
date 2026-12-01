@@ -166,7 +166,7 @@ class SimBroker(Broker):
             return
 
         gross = to_cents(price * qty)
-        fee = self._fees.fee_for(order.side, gross)
+        fee = self._fees.fee_for(order.side, gross, symbol=str(order.symbol))
         self._fills.append(
             Fill(order.order_id, order.symbol, order.side, qty, price, fee, at)
         )

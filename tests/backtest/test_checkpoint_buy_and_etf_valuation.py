@@ -97,7 +97,62 @@ def test_engine_supports_checkpoint_buy_on_fill_and_extra_symbol_valuation():
     assert str(result.fills[1].symbol) == "510500.SH"
     # Strategy on_fill MUST have been called for the checkpoint BUY fill too!
     assert len(strat.fills) == 2
+    # ETF SELL MUST be exempt from A-share 0.05% stamp duty (only commission + transfer fee)!
+    sell_fill = result.fills[1]
+    sell_gross = sell_fill.price * sell_fill.qty
+    expected_etf_sell_fee = max(sell_gross * 0.0003, 5.0) + sell_gross * 0.00001
+    assert sell_fill.fee == pytest.approx(expected_etf_sell_fee, abs=0.02)
     # Day 1 EOD valuation MUST mark 510500.SH at daily close (6.404 * 1000 = 6404), NOT 0!
     eq_d1 = result.equity.filter(pl.col("dt") == d1).row(0, named=True)
     assert eq_d1["market_value"] == pytest.approx(6404.0, abs=1.0)
     assert eq_d1["total_value"] > 99_500.0
+
+
+def test_auction_settles_sell_proceeds_before_matching_buy():
+    """Selling unlocked ETF and buying stock in the same on_auction settles sell cash first."""
+    d1, d2 = date(2026, 11, 27), date(2026, 11, 30)
+    cal = AShareCalendar([d1, d2])
+    etf_sym = Symbol.parse("510500.SH")
+    stk_sym = Symbol.parse("000001.SZ")
+    feed = _FakeFeed(pl.DataFrame({
+        "symbol": ["000001.SZ", "000001.SZ", "510500.SH", "510500.SH"],
+        "dt": [d1, d2, d1, d2],
+        "open": [10.0, 10.0, 6.0, 6.0],
+        "high": [10.5, 10.5, 6.1, 6.1],
+        "low": [9.5, 9.5, 5.9, 5.9],
+        "close": [10.0, 10.0, 6.0, 6.0],
+        "volume": [100_000.0, 100_000.0, 2_000_000.0, 2_000_000.0],
+        "amount": [1_000_000.0, 1_000_000.0, 12_000_000.0, 12_000_000.0],
+    }))
+
+    class _RotateStrategy(Strategy):
+        def on_init(self, ctx) -> None:
+            ctx.schedule.auction(time(9, 25))
+            ctx.schedule.checkpoint(time(14, 50))
+
+        def on_checkpoint(self, ctx, at: time) -> None:
+            if ctx.now.date() == d1 and at == time(14, 50):
+                # Spend 90,000 of 100,000 cash on ETF -> only ~10,000 cash left
+                ctx.order.submit(etf_sym, Side.BUY, 15_000, order_type=OrderType.MARKET)
+
+        def on_auction(self, ctx) -> None:
+            if ctx.now.date() == d2:
+                # Sell ETF (~90k) and buy 50,000 worth of stock in the SAME on_auction
+                ctx.order.submit(etf_sym, Side.SELL, 15_000, order_type=OrderType.MARKET)
+                ctx.order.submit(stk_sym, Side.BUY, 5_000, order_type=OrderType.MARKET)
+
+    result = BacktestEngine(
+        _RotateStrategy(), feed=feed, calendar=cal, universe=[stk_sym],
+        initial_cash=100_000.0, pipeline=ashare_pipeline(),
+        fees=AShareFeeModel(), slippage=FixedRateSlippage(0.0005),
+        price_limits=lambda s, e: {
+            d1: {etf_sym: (6.6, 5.4), stk_sym: (11.0, 9.0)},
+            d2: {etf_sym: (6.6, 5.4), stk_sym: (11.0, 9.0)},
+        },
+        intraday=lambda session, at, syms: {etf_sym: (6.0, 100_000)} if session == d1 and at == time(14, 50) else {},
+    ).run(d1, d2)
+
+    assert len(result.rejects) == 0, f"Unexpected rejects: {result.rejects}"
+    stk_buys = [f for f in result.fills if f.symbol == stk_sym and f.side is Side.BUY]
+    assert len(stk_buys) == 1
+    assert stk_buys[0].qty == 5_000  # Full 50,000 buy funded by same-auction ETF sell proceeds!

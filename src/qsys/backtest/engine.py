@@ -364,18 +364,65 @@ class BacktestEngine:
                 ctx, api = make_ctx(last_close)
                 self._strategy.on_auction(ctx)
                 submitted = len(all_orders)
-                flush(api, moment)
-                new_orders = all_orders[submitted:]
-                entries = [o for o in new_orders if o.side is Side.BUY]
-                record_at = None
-                if (
-                    entries and len(entries) == len(new_orders)
-                    and self._entry_fill is not None
-                    and self._entry_fill.mode is EntryFillMode.CONTINUOUS
-                    and self._entry_fill.minute_at > moment.time()
-                ):
-                    record_at = datetime.combine(session, self._entry_fill.minute_at)
-                match_at_open(moment, entries, record_at=record_at)
+                intents = api.drain()
+                sells = [i for i in intents if i.side is Side.SELL]
+                buys = [i for i in intents if i.side is Side.BUY]
+                if sells and buys:
+                    # 同一竞价窗口同时存在卖单（如 ETF 预腾挪）与买单（如 V1.2 建仓）：
+                    # 先按开盘撮合卖单并回款到 portfolio.cash，再撮合买单（保留连续竞价口径）。
+                    for intent in sells:
+                        order_seq += 1
+                        order = Order(
+                            f"o{order_seq}", intent.symbol, intent.side,
+                            intent.qty, intent.order_type, intent.limit_price, moment,
+                        )
+                        all_orders.append(order)
+                        broker.submit(order)
+                    ensure_bars([o.symbol for o in all_orders[submitted:]])
+                    match_at_open(moment)
+
+                    buy_start = len(all_orders)
+                    for intent in buys:
+                        order_seq += 1
+                        order = Order(
+                            f"o{order_seq}", intent.symbol, intent.side,
+                            intent.qty, intent.order_type, intent.limit_price, moment,
+                        )
+                        all_orders.append(order)
+                        broker.submit(order)
+                    entries = all_orders[buy_start:]
+                    ensure_bars([o.symbol for o in entries])
+                    record_at = None
+                    if (
+                        entries
+                        and self._entry_fill is not None
+                        and self._entry_fill.mode is EntryFillMode.CONTINUOUS
+                        and self._entry_fill.minute_at > moment.time()
+                    ):
+                        record_at = datetime.combine(session, self._entry_fill.minute_at)
+                    match_at_open(moment, entries, record_at=record_at)
+                else:
+                    for intent in intents:
+                        order_seq += 1
+                        order = Order(
+                            f"o{order_seq}", intent.symbol, intent.side,
+                            intent.qty, intent.order_type, intent.limit_price, moment,
+                        )
+                        all_orders.append(order)
+                        broker.submit(order)
+                    new_orders = all_orders[submitted:]
+                    if new_orders:
+                        ensure_bars([o.symbol for o in new_orders])
+                    entries = [o for o in new_orders if o.side is Side.BUY]
+                    record_at = None
+                    if (
+                        entries and len(entries) == len(new_orders)
+                        and self._entry_fill is not None
+                        and self._entry_fill.mode is EntryFillMode.CONTINUOUS
+                        and self._entry_fill.minute_at > moment.time()
+                    ):
+                        record_at = datetime.combine(session, self._entry_fill.minute_at)
+                    match_at_open(moment, entries, record_at=record_at)
 
             elif phase is Phase.CHECKPOINT:
                 # 钩子总是触发：「没持仓」与「没分钟线」是两回事，不能混为一谈。
