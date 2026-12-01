@@ -84,6 +84,10 @@ _ALL = [
              "同口径验证前保持隔离，不得用于晋级交易模型"),
     _tushare("index_daily", "2000 积分", _WORKDAY_TWICE,
              "vol 含小数（全历史 5,270 行中实测 186 行），schema 已用 float64"),
+    _tushare("fund_daily", "5000 积分", _WORKDAY_TWICE,
+             "场内 ETF 日线真值（#771）；vol 单位手（×100 转股），amount 单位千元（×1000 转元）；独立落库 etf_daily"),
+    _tushare("fund_adj", "5000 积分", _WORKDAY_TWICE,
+             "场内 ETF 复权因子（#771）；与 fund_daily 组合供研究前复权，实盘/回测盘中信号一律用原始价"),
     _tushare("stock_basic", "2000 积分", _WORKDAY_TWICE,
              "返回的是**当前**名称，只对取数当天成立；"
              "拿它填历史是结转，填取快照那一天才是直接观测"),

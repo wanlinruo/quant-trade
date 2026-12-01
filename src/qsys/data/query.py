@@ -455,6 +455,31 @@ class WarehouseQuery:
             schema.LIMIT_LIST_DAILY, symbols, start, end,
         )
 
+    def etf_daily(
+        self, symbols: Sequence[str] | None, start: date, end: date
+    ) -> pl.DataFrame:
+        """受管宽基 ETF 日线真值（Tushare ``fund_daily`` + ``fund_adj``，#771）。"""
+        return self._dated_query(
+            "etf_daily", ", ".join(schema.ETF_DAILY.names),
+            schema.ETF_DAILY, symbols, start, end,
+        )
+
+    def etf_minute_bars(
+        self, symbols: Sequence[str] | None, start: datetime, end: datetime
+    ) -> pl.DataFrame:
+        """受管宽基 ETF 1 分钟线真值（QMT ``xtdata`` 去填充版，#771）。"""
+        files = minute_partition_files(
+            self._wh.root / "etf_minute_bars", start.date(), end.date()
+        )
+        if not files:
+            return _empty(schema.ETF_MINUTE_BARS)
+        frames = [pl.read_parquet(f) for f in files]
+        df = pl.concat(frames, how="vertical")
+        cond = (pl.col("dt") >= start) & (pl.col("dt") <= end)
+        if symbols is not None:
+            cond = cond & pl.col("symbol").is_in(list(symbols))
+        return df.filter(cond).sort(["symbol", "dt"])
+
     def _minute_files(self, start: date | None, end: date | None) -> list[str]:
         return minute_partition_files(self._wh.root / "minute_bars", start, end)
 
@@ -564,6 +589,17 @@ class WarehouseQuery:
             pl.lit("qmt").alias("source"), pl.col("dt").alias("visible_at"),
         ).cast(columns)
         frames.append(qmt)
+        if qmt.height:
+            covered = set(qmt["symbol"].to_list())
+            remaining = [symbol for symbol in remaining if symbol not in covered]
+        if remaining:
+            etf_m = self.etf_minute_bars(remaining, lo, hi)
+            if etf_m.height:
+                frames.append(etf_m.select(
+                    "symbol", "dt", "open", "high", "low", "close",
+                    pl.col("volume").cast(pl.Float64), "amount",
+                    pl.lit("qmt_etf").alias("source"), pl.col("dt").alias("visible_at"),
+                ).cast(columns))
         return pl.concat(frames, how="vertical").sort(["symbol", "dt"])
 
     def bar_minute_1m(

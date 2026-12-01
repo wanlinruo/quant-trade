@@ -183,19 +183,39 @@ def structural_backtest_task(
     )
 
 
+def _resolve_inside_snapshot(snapshot_root: Path, raw_path: object, *, name: str) -> Path:
+    """Resolve a relative or snapshot-contained path; reject any path escaping snapshot_root."""
+    root = snapshot_root.resolve()
+    cand = Path(str(raw_path))
+    resolved = (root / cand).resolve() if not cand.is_absolute() else cand.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"{name} must stay inside snapshot_root ({root}): {raw_path}") from exc
+    return resolved
+
+
 def etf_overlay_study_task(
     request: JobRequest, snapshot_root: Path, artifacts: Path,
 ) -> None:
-    """Run Route A/B + 3-tier ETF overlay & shared-cash study inside Research Runner."""
-    from scripts.run_etf_overlay_study import run_study
+    """Run Route A/B + 3-tier ETF overlay & shared-cash study inside Research Runner (#770).
+
+    Reads managed `etf_daily` from `snapshot_root / 'warehouse'` by default; never imports
+    from `scripts/` and rejects any parameter path escaping `snapshot_root`.
+    """
+    from qsys.research.etf_overlay_runner import run_study
 
     params = dict(request.parameters)
-    etf_parquet_raw = params.get("etf_parquet")
+    etf_parquet: Path | None = None
+    if params.get("etf_parquet"):
+        etf_parquet = _resolve_inside_snapshot(snapshot_root, params["etf_parquet"], name="etf_parquet")
+
     v12_run_dir_raw = params.get("v12_run_dir")
-    if not etf_parquet_raw or not v12_run_dir_raw:
-        raise ValueError("etf-overlay-study requires etf_parquet and v12_run_dir parameters")
-    etf_parquet = Path(str(etf_parquet_raw))
-    v12_run_dir = Path(str(v12_run_dir_raw))
+    if v12_run_dir_raw:
+        v12_run_dir = _resolve_inside_snapshot(snapshot_root, v12_run_dir_raw, name="v12_run_dir")
+    else:
+        raise ValueError("etf-overlay-study requires snapshot-contained v12_run_dir parameter")
+
     artifacts.mkdir(parents=True, exist_ok=True)
     run_study(
         etf_parquet=etf_parquet,

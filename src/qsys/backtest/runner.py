@@ -37,6 +37,8 @@ def price_limit_loader(query) -> Callable[[date, date], dict[date, dict[Symbol, 
     market_data = CutoverMarketData(query, CutoverConfig.from_env())
 
     def load(start: date, end: date) -> dict[date, dict[Symbol, tuple[float, float]]]:
+        from qsys.data.etf_daily import etf_price_limits
+
         frame = market_data.price_limits(None, start, end).filter(
             pl.col("limit_up").is_not_null() & pl.col("limit_down").is_not_null()
         )
@@ -45,6 +47,16 @@ def price_limit_loader(query) -> Callable[[date, date], dict[date, dict[Symbol, 
             out.setdefault(row["dt"], {})[Symbol.parse(row["symbol"])] = (
                 float(row["limit_up"]), float(row["limit_down"])
             )
+        # 场内 ETF 不在 Tushare stk_limit 中；按受管 etf_daily.pre_close 补充交易所涨跌停价，
+        # 不放宽 PriceLimitConstraint 对个股的直取要求。
+        etf_frame = query.etf_daily(None, start, end).filter(
+            pl.col("pre_close").is_not_null() & (pl.col("pre_close") > 0)
+        )
+        for row in etf_frame.iter_rows(named=True):
+            sym = Symbol.parse(row["symbol"])
+            day_map = out.setdefault(row["dt"], {})
+            if sym not in day_map:
+                day_map[sym] = etf_price_limits(str(row["symbol"]), float(row["pre_close"]))
         return out
 
     return load

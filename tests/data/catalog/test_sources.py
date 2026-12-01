@@ -22,6 +22,7 @@ def test_covers_every_tushare_api_the_pipeline_uses():
         "limit_list_d", "index_daily", "stock_basic", "namechange", "trade_cal",
         "stock_st", "dividend",
         "moneyflow", "index_member_all", "stk_auction_o", "block_trade",
+        "fund_daily", "fund_adj",
         "minute",
     }
 
@@ -43,6 +44,7 @@ def test_registers_every_known_source():
         "tushare.index_daily", "tushare.stock_basic", "tushare.namechange",
         "tushare.trade_cal", "tushare.stock_st", "tushare.dividend",
         "tushare.moneyflow", "tushare.index_member_all", "tushare.stk_auction_o", "tushare.block_trade",
+        "tushare.fund_daily", "tushare.fund_adj",
         "tushare.minute",
         "akshare.tool_trade_date_hist_sina", "akshare.stock_info_a_code_name",
         "akshare.stock_info_sh_delist", "akshare.stock_info_sz_delist",

@@ -58,17 +58,20 @@ PARAMETERS = {
         "label": "路线A持有交易日数", "description": "实证最优为 5 个交易日",
     },
     "etf_parquet": {
-        "type": "str", "default": "/data/qsys/research/etf-beta-study/data/etf_daily.parquet",
-        "label": "ETF日线数据路径", "description": "独立宽基 ETF 日线 Parquet",
+        "type": "str", "default": "",
+        "label": "ETF日线覆盖路径（留空则读受管仓库 etf_daily）",
+        "description": "默认读取受管 warehouse/etf_daily；仅离线研究调试时才指定单文件覆盖路径",
     },
     "repo_enabled": {
-        "type": "bool", "default": True, "label": "启用14:55第3层逆回购泊车",
-        "description": "将剩余满千元闲置现金在 14:55 做 1 天期国债逆回购（次日 09:00 自动可用）",
+        "type": "bool", "default": False, "label": "启用14:55第3层逆回购泊车（仅记账）",
+        "description": "当前仅在策略状态中记录满千元闲置现金泊车，不发券商委托也不计利息，默认关闭",
     },
 }
 
 
 def create(deps):
+    from qsys.data.etf_daily import EtfDailyStore
+
     params = deps.params or {}
     base = StructuralStrategy(
         StructuralSelection(
@@ -81,6 +84,13 @@ def create(deps):
     )
     raw_syms = str(params.get("etf_symbols", "510500.SH,510300.SH"))
     symbols = tuple(s.strip() for s in raw_syms.split(",") if s.strip())
+    override = str(params.get("etf_parquet", "")).strip()
+    if override:
+        etf_source: Path | None = Path(override)
+    elif deps.query is not None and hasattr(deps.query, "_wh"):
+        etf_source = deps.query._wh.root
+    else:
+        etf_source = None
     return StructuralEtfOverlayStrategy(
         base,
         route_a=RouteAConfig(
@@ -88,7 +98,8 @@ def create(deps):
             symbols=symbols,
             hold_days=int(params.get("etf_hold_days", 5)),
             max_cap=float(params.get("etf_max_cap", 0.80)),
-            etf_parquet=Path(str(params.get("etf_parquet", PARAMETERS["etf_parquet"]["default"]))),
+            etf_parquet=etf_source,
         ),
-        repo=RepoConfig(enabled=bool(params.get("repo_enabled", True))),
+        repo=RepoConfig(enabled=bool(params.get("repo_enabled", False))),
+        etf_store=EtfDailyStore(etf_source) if etf_source is not None else None,
     )

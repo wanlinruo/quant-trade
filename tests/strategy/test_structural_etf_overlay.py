@@ -58,7 +58,8 @@ class _FakeCtx:
 
         self.schedule = Schedule()
         self.state: dict = {}
-        self.clock = type("Clock", (), {"now": datetime.combine(dt, time(14, 50))})()
+        self.now = datetime.combine(dt, time(14, 50))
+        self.calendar = None
         self.portfolio_positions: dict[str, int] = {}
         self.cash = cash
         self.total_value = total_value
@@ -181,7 +182,29 @@ def test_dual_route_a_entry_priority_liquidation_and_layer3_repo(tmp_path: Path)
     assert ctx.state["repo_parked"][-1]["amount"] == 19_000.0
 
     # Day 2 (2026-11-30) morning 09:25: cash is 20,000 (< 50% equity) -> pre-liquidate unlocked ETF for V1.2
-    ctx.clock = type("Clock", (), {"now": datetime(2026, 11, 30, 9, 25, 10)})()
+    ctx.now = datetime(2026, 11, 30, 9, 25, 10)
     strat.on_auction(ctx)
     assert len(ctx.submitted) == 2
     assert all(side is Side.SELL for _, side, _, _ in ctx.submitted)
+
+
+def test_route_a_fails_closed_when_etf_baseline_is_stale(tmp_path: Path):
+    from qsys.core.calendar import AShareCalendar
+
+    pq = tmp_path / "etf.parquet"
+    _write_etf_parquet(pq)  # latest dt in parquet is 2026-11-26
+    base = _DummyBaseStrategy()
+    strat = StructuralEtfOverlayStrategy(
+        base,  # type: ignore[arg-type]
+        route_a=RouteAConfig(enabled=True, symbols=("510500.SH",), max_cap=0.80, hold_days=5, etf_parquet=pq),
+        repo=RepoConfig(enabled=False),
+        etf_store=EtfDailyStore(pq),
+    )
+    # On 2026-11-30, expected_prev_session is 2026-11-27, but parquet only has up to 2026-11-26 -> stale!
+    ctx = _FakeCtx(date(2026, 11, 30), cash=100_000.0, total_value=100_000.0)
+    ctx.calendar = AShareCalendar([date(2026, 11, 26), date(2026, 11, 27), date(2026, 11, 30)])
+    strat.on_init(ctx)
+    ctx.quotes = {"510500.SH": _Quote(price=5.20, volume=10_000, amount=1_500_000_000.0)}
+    strat.on_checkpoint(ctx, ROUTE_A_AT)
+    assert ctx.submitted == []
+    assert any("基线缺失或过期" in note for note in ctx.notes)
