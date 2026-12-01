@@ -112,13 +112,14 @@ class StructuralEtfOverlayStrategy(Strategy):
         lots = ctx.state.setdefault("etf_lots", {})
         key = str(fill.symbol)
         if fill.side is Side.BUY:
+            prev_qty = int(lots[key]["qty"]) if key in lots else 0
             lots[key] = {
-                "qty": int(lots.get(key, {}).get("qty", 0)) + int(fill.qty),
+                "qty": prev_qty + int(fill.qty),
                 "entry_date": fill.filled_at.date().isoformat(),
                 "days_held": 0,
             }
         elif fill.side is Side.SELL and key in lots:
-            rem = int(lots[key].get("qty", 0)) - int(fill.qty)
+            rem = int(lots[key]["qty"]) - int(fill.qty)
             if rem <= 0:
                 del lots[key]
             else:
@@ -162,9 +163,9 @@ class StructuralEtfOverlayStrategy(Strategy):
         exited: list[str] = []
         for sym_str in list(lots):
             meta = lots[sym_str]
-            if str(meta.get("entry_date", "")) >= today.isoformat():
+            if str(meta["entry_date"]) >= today.isoformat():
                 continue
-            meta["days_held"] = int(meta.get("days_held", 0)) + 1
+            meta["days_held"] = int(meta["days_held"]) + 1
             if meta["days_held"] >= self._route_a.hold_days:
                 sym = Symbol.parse(sym_str)
                 pos = ctx.portfolio.position(sym)
