@@ -99,6 +99,7 @@ def _review(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="kill.py review live")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--confirmed-by", default=None)
+    parser.add_argument("--confirm-trigger-cleared", action="store_true")
     parser.add_argument("--record", type=Path, default=None)
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--state", type=Path, default=Path("var/live-state.sqlite3"))
@@ -123,6 +124,7 @@ def _review(argv: list[str]) -> int:
     result = review(
         inputs, confirmed_by=args.confirmed_by,
         now=datetime.now(ZoneInfo("Asia/Shanghai")), run_id=args.run_id,
+        trigger_cleared_confirmed=args.confirm_trigger_cleared,
     )
     text = json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2)
     if args.record is not None:
