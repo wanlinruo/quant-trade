@@ -300,3 +300,25 @@ def test_degradation_events_round_trip_and_n_minus_1_upgrade(tmp_path):
     assert rows[0]["held_s"] == 6.0 and rows[0]["outcome"] == "recovered"
     assert len(rows[0]["last_error"]) == 500
     assert store.degradation_events(date(2026, 12, 1)) == []
+
+
+def test_initialize_includes_frozen_cash_in_starting_cash_and_fallback_total(tmp_path):
+    """初始化若恰逢有在途买单冻结资金，起始现金与 total_asset 兜底都应计入 frozen_cash（#764）。"""
+    now = datetime(2026, 12, 1, 11, 25)
+    store = LiveStore(tmp_path / "live.sqlite3")
+
+    store.initialize(AccountSnapshot(
+        at=now,
+        cash=91_920.50,
+        frozen_cash=4_603.85,
+        total_asset=0.0,
+        positions={
+            "300607.SZ": PositionSnapshot(
+                total_qty=100, available_qty=0, avg_cost=34.91, market_value=3_394.0
+            ),
+        },
+    ))
+    portfolio, _, _, initial = store.load()
+
+    assert portfolio.cash == pytest.approx(96_524.35)
+    assert initial == pytest.approx(99_918.35)

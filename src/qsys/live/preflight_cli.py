@@ -132,7 +132,8 @@ def main() -> int:
         checks.append((-1 <= age <= 5, f"账户快照新鲜度 {age:.1f}s"))
         if cfg.risk.max_account_asset:
             total_asset = float(
-                account.total_asset or account.cash + account.market_value
+                account.total_asset
+                or (account.cash + account.frozen_cash + account.market_value)
             )
             checks.append((total_asset <= cfg.risk.max_account_asset,
                            f"账户总资产不超过 {cfg.risk.max_account_asset:,.0f}"))

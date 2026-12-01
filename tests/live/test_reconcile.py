@@ -361,3 +361,58 @@ def test_two_zeros_agreeing_is_not_corroboration():
 
     assert r.unvalued_cash_equivalents == ("131990.SZ",)
     assert r.cash_diff is None
+
+
+# ---- 在途未成交买单的冻结资金仍是可比现金（#764，2026-12-01 实盘事故）----
+
+def test_frozen_cash_from_pending_buy_order_is_counted_as_comparable_cash():
+    """2026-12-01 11:25 实盘复现：300901.SZ 挂单未成交，券商将 4,603.85 元从可用资金
+    划入 frozen_cash；本地账本未成交前不扣款，两侧合并口径后应完全一致。"""
+    r = reconcile_positions(
+        local(96_524.35, {CMB: 100}),
+        AccountSnapshot(
+            at=T,
+            cash=91_920.50,
+            frozen_cash=4_603.85,
+            positions={"600036.SH": PositionSnapshot(total_qty=100, available_qty=0, avg_cost=34.91)},
+        ),
+        cash_tolerance=10.0,
+    )
+
+    assert r.is_consistent is True
+    assert r.cash_diff == pytest.approx(0.0)
+    assert r.mismatches == ()
+
+
+def test_frozen_cash_and_reverse_repo_combine_as_comparable_cash():
+    """冻结资金与国债逆回购同时存在时，三者相加与本地现金对账。"""
+    r = reconcile_positions(
+        local(100_001.31, {}),
+        AccountSnapshot(
+            at=T,
+            cash=5_397.46,
+            frozen_cash=4_603.85,
+            market_value=90_000.0,
+            positions={
+                "131990.SZ": PositionSnapshot(
+                    total_qty=900, available_qty=0, avg_cost=100.0, market_value=90_000.0
+                ),
+            },
+        ),
+        cash_tolerance=10.0,
+    )
+
+    assert r.is_consistent is True
+    assert r.cash_diff == pytest.approx(0.0)
+
+
+def test_real_cash_shortfall_is_still_flagged_with_frozen_cash_present():
+    """计入 frozen_cash 后若仍有超容差的真实资金差异，仍须判不一致并报真实差额。"""
+    r = reconcile_positions(
+        local(96_524.35, {}),
+        AccountSnapshot(at=T, cash=90_920.50, frozen_cash=4_603.85, positions={}),
+        cash_tolerance=10.0,
+    )
+
+    assert r.is_consistent is False
+    assert r.cash_diff == pytest.approx(1_000.0)

@@ -154,7 +154,11 @@ def reconcile_positions(
         cash_ok = False
     else:
         parked = sum(p.market_value for p in equivalents.values())
-        cash_diff = abs(local.cash - (remote.cash + parked))
+        # 券商快照的 `remote.cash` 是可用资金（`m_dAvailable`），在途未成交买单的
+        # 资金会划入 `remote.frozen_cash`（`m_dFrozenCash`）；本地 `Portfolio.cash`
+        # 在成交回报到达前不扣款。漏加 `frozen_cash` 会把正常挂单当成资金缺失并
+        # 触发误熔断（#764，2026-12-01 11:25 300901.SZ 挂单冻结 4,603.85 元）。
+        cash_diff = abs(local.cash - (remote.cash + remote.frozen_cash + parked))
         cash_ok = cash_diff <= cash_tolerance
     consistent = not mismatches and (cash_ok or not cash_decides)
 

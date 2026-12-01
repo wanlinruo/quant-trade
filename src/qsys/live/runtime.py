@@ -99,7 +99,10 @@ class LiveRuntime:
         self.risk_config = risk
         self._fixed_position_budget = "max_position_value" in self.params
         remote = self._remote_account()
-        remote_asset = float(remote.total_asset or remote.cash + remote.market_value)
+        remote_asset = float(
+            remote.total_asset
+            or (remote.cash + remote.frozen_cash + remote.market_value)
+        )
         if risk.max_account_asset and remote_asset > risk.max_account_asset:
             raise LivePreflightError(
                 f"账户总资产 {remote_asset:,.2f} 超过首期上限 "

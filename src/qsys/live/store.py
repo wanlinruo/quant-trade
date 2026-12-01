@@ -218,7 +218,7 @@ class LiveStore:
         `or` 判其为假。缺市值就算不出起始资金，明确失败（#134）。
         """
         unusable = unusable_market_values(remote)
-        total = remote.cash
+        total = remote.cash + remote.frozen_cash
         for raw_symbol, snapshot in remote.positions.items():
             if raw_symbol in unusable:
                 raise ValueError(
@@ -248,7 +248,7 @@ class LiveStore:
                     "先让执行代理上报持仓市值，不要按 0 或成本反推"
                 )
             parked += snapshot.market_value
-        portfolio = Portfolio(remote.cash + parked)
+        portfolio = Portfolio(remote.cash + remote.frozen_cash + parked)
         for raw_symbol, snapshot in remote.positions.items():
             if is_cash_equivalent(raw_symbol):
                 continue
