@@ -1,10 +1,12 @@
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import type { EChartsOption } from '../../page/EChart'
 import { ThemeProvider } from '../../shell/ThemeProvider'
 import { ResearchJobs as Inner } from './ResearchJobs'
 import { fx } from '../research-fixtures'
 import type { ResearchJobList } from '../../api/research'
 
+vi.mock('../../page/EChart', () => ({ EChart: (_props: { option: EChartsOption }) => <div data-testid="echart" /> }))
 const ResearchJobs = () => <ThemeProvider><Inner /></ThemeProvider>
 type L = Extract<ResearchJobList, { enabled: true }>
 let calls: [string, RequestInit | undefined][] = []
@@ -76,4 +78,47 @@ test('research disabled shows message', async () => {
   mockApi()
   render(<ResearchJobs />)
   expect(await screen.findByText('研究任务未启用')).toBeInTheDocument()
+})
+
+test('etf-overlay-study succeeded job renders structured report view', async () => {
+  const base = fx.research() as L
+  const etfJob = {
+    ...base.jobs[0],
+    id: 'etf26120001',
+    task: 'etf-overlay-study',
+    state: 'succeeded',
+    artifacts: [{ path: 'study_report.json', bytes: 2048, sha256: 'b'.repeat(64) }],
+  }
+  const fakeReport = {
+    windows: { is: ['2020-01-02', '2024-12-31'], oos: ['2025-01-01', '2026-11-30'], exclude_924: ['2024-09-24', '2024-10-10'] },
+    standalone: {
+      A1_DUAL_500_300_3pct_5d: {
+        is_full: { total_return: 0.5435, cagr: 0.0905, sharpe: 1.12, max_drawdown: -0.0491, avg_utilization: 0.05, empty_days_pct: 0.95, trades: 16, win_rate: 0.8125 },
+        is_ex924: { total_return: 0.1915, cagr: 0.0356, sharpe: 0.69, max_drawdown: -0.053, avg_utilization: 0.04, empty_days_pct: 0.96, trades: 14, win_rate: 0.7857 },
+        oos_5bp: { total_return: 0.0477, cagr: 0.0247, sharpe: 0.47, max_drawdown: -0.0717, avg_utilization: 0.04, empty_days_pct: 0.96, trades: 7, win_rate: 0.8571 },
+        oos_10bp: { total_return: 0.041, cagr: 0.021, sharpe: 0.41, max_drawdown: -0.072, avg_utilization: 0.04, empty_days_pct: 0.96, trades: 7, win_rate: 0.8571 },
+      },
+    },
+    overlay_oos: [
+      {
+        strategy: '3TIER_V12_DUAL_REPO',
+        label: '3TIER_V12_DUAL_REPO|shared_v12_priority|cap=0.8',
+        summary: { total_return: 0.7982, cagr: 0.9125, sharpe: 1.496, max_drawdown: -0.231, avg_utilization: 0.997, empty_days_pct: 0.0, trades: 7, win_rate: 0.857 },
+        diagnostics: { v12_fill_ratio: 1.0, priority_liquidations: 10, repo_interest: 1644.77 },
+      },
+    ],
+    curves_2026: {
+      v12_only: { dates: ['2026-01-05', '2026-11-30'], rets: [0, 0.7498], dds: [0, -0.05], utils: [0, 0.3] },
+      v12_3tier: { dates: ['2026-01-05', '2026-11-30'], rets: [0, 0.7982], dds: [0, -0.04], utils: [0.99, 0.997] },
+    },
+    nov_2026_replay: { A1_DUAL_500_300_3pct_5d: { '2026-11-26': {}, '2026-11-27': { '510500.SH': 0.5, '510300.SH': 0.5 }, '2026-11-30': { '510500.SH': 0.5, '510300.SH': 0.5 } } },
+  }
+  vi.stubGlobal('fetch', vi.fn(async (u: string) => {
+    if (String(u).includes('study_report.json')) return new Response(JSON.stringify(fakeReport), { status: 200 })
+    return new Response(JSON.stringify({ ...base, jobs: [etfJob, ...base.jobs] }), { status: 200 })
+  }))
+  render(<ResearchJobs />)
+  expect(await screen.findByTestId('etf-overlay-report')).toBeInTheDocument()
+  expect(screen.getByText('三层组合跑赢纯 V1.2 基线了吗？')).toBeInTheDocument()
+  expect(screen.getAllByText('+1645').length).toBeGreaterThanOrEqual(2)
 })

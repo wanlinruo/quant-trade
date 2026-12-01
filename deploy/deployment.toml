@@ -186,6 +186,7 @@ paths = [
   "src/qsys/research/monthly_submit_cli.py",
   "src/qsys/research/auction_timing_study_cli.py",
   "src/qsys/research/gate_study_cli.py",
+  "src/qsys/research/etf_overlay_study.py",
   "src/qsys/research/structural_backtest_cli.py",
   "src/qsys/research/builtin_strategies/**",
 ]

@@ -183,11 +183,34 @@ def structural_backtest_task(
     )
 
 
+def etf_overlay_study_task(
+    request: JobRequest, snapshot_root: Path, artifacts: Path,
+) -> None:
+    """Run Route A/B + 3-tier ETF overlay & shared-cash study inside Research Runner."""
+    from scripts.run_etf_overlay_study import run_study
+
+    params = dict(request.parameters)
+    etf_parquet_raw = params.get("etf_parquet")
+    v12_run_dir_raw = params.get("v12_run_dir")
+    if not etf_parquet_raw or not v12_run_dir_raw:
+        raise ValueError("etf-overlay-study requires etf_parquet and v12_run_dir parameters")
+    etf_parquet = Path(str(etf_parquet_raw))
+    v12_run_dir = Path(str(v12_run_dir_raw))
+    artifacts.mkdir(parents=True, exist_ok=True)
+    run_study(
+        etf_parquet=etf_parquet,
+        warehouse=snapshot_root / "warehouse",
+        v12_run_dir=v12_run_dir,
+        out_dir=artifacts,
+    )
+
+
 TASKS = {
     "verify-snapshot": verify_snapshot_task,
     "structural-backtest": structural_backtest_task,
     "auction-timing-study": auction_timing_study_task,
     "gate-study": gate_study_task,
+    "etf-overlay-study": etf_overlay_study_task,
     "isolation-permissions": isolation_permissions_task,
     "resource-pressure-cpu-io": resource_pressure_cpu_io_task,
     "resource-pressure-memory": resource_pressure_memory_task,
