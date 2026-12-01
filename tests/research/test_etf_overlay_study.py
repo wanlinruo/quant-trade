@@ -171,3 +171,45 @@ def test_dual_route_a_and_layer3_repo_enhancement() -> None:
     assert with_repo.total_return > no_repo.total_return
     assert with_repo.avg_utilization > 0.95
     assert "etf-overlay-study" in task_worker.TASKS
+
+
+def test_task_worker_does_not_import_scripts_and_enforces_snapshot_sandbox(tmp_path) -> None:
+    import inspect
+    from pathlib import Path
+    import pytest
+    from qsys.research.jobs import JobLimits, JobRequest
+    from qsys.research.etf_overlay_runner import load_etf_daily_frame
+
+    src = inspect.getsource(task_worker)
+    assert "from scripts." not in src
+    assert "import scripts" not in src
+
+    snap = tmp_path / "snap"
+    (snap / "warehouse" / "etf_daily" / "year=2026").mkdir(parents=True)
+    # Write a minimal managed etf_daily parquet (raw close + adj_factor, no adj_close column)
+    pl.DataFrame({
+        "symbol": ["510500.SH", "510500.SH"],
+        "name": ["中证500ETF", "中证500ETF"],
+        "dt": [date(2026, 11, 26), date(2026, 11, 27)],
+        "open": [5.9, 6.0], "high": [6.0, 6.4], "low": [5.8, 5.9], "close": [5.888, 6.404],
+        "pre_close": [5.9, 5.888], "volume": [1000.0, 2000.0], "amount": [5888.0, 12808.0],
+        "adj_factor": [0.32, 0.34],
+    }).write_parquet(snap / "warehouse" / "etf_daily" / "year=2026" / "part.parquet")
+
+    loaded = load_etf_daily_frame(snap / "warehouse")
+    assert "adj_close" in loaded.columns
+    assert loaded.height == 2
+
+    # Sandbox escape must be rejected
+    outside = tmp_path / "outside_v12"
+    outside.mkdir()
+    req = JobRequest(
+        job_id="job-1", task="etf-overlay-study", created_at="2026-12-01T00:00:00Z",
+        snapshot_id="s1", snapshot_content_sha256="1" * 64,
+        code_sha="deadbeef", wheel_sha256="0" * 64,
+        parameters={"v12_run_dir": str(outside)},
+        limits=JobLimits(memory_max_mb=512, cpu_quota_percent=100, io_weight=10, timeout_seconds=60),
+        request_sha256="2" * 64,
+    )
+    with pytest.raises(ValueError, match="snapshot_root"):
+        task_worker.etf_overlay_study_task(req, snap, tmp_path / "artifacts")

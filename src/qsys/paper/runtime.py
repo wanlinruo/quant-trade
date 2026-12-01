@@ -429,12 +429,18 @@ class PaperRuntime:
             return
         quotes = self.market.get(sorted(symbols))
         limits = self._limits_on(now.date())
+        from qsys.backtest.fees import is_etf_symbol
+        from qsys.data.etf_daily import etf_price_limits
+
         for symbol, quote in quotes.items():
             if quote.price > 0:
                 parsed = Symbol.parse(symbol)
                 self.last_prices[parsed] = quote.price
+                sym_limits = limits.get(symbol)
+                if sym_limits is None and is_etf_symbol(symbol) and quote.prev_close > 0:
+                    sym_limits = etf_price_limits(symbol, quote.prev_close)
                 self.broker.on_quote(
-                    quote, limits=limits.get(symbol),
+                    quote, limits=sym_limits,
                     board=self.boards.get(parsed, board_of(parsed.code)),
                 )
         self._record_results()

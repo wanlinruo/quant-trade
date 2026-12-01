@@ -168,11 +168,14 @@ class BacktestEngine:
         )
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
-    def _load_bars(self, start: date, end: date) -> dict[date, dict[Symbol, Bar]]:
-        """预取全区间行情。这是引擎的基础设施，绝不交给策略。"""
-        symbols = [str(s) for s in self._universe]
+    def _load_bars_for(
+        self, symbols: Sequence[Symbol], start: date, end: date,
+    ) -> dict[date, dict[Symbol, Bar]]:
+        """预取指定标的集合的全区间日线行情。"""
+        if not symbols:
+            return {}
         as_of = self._calendar.close_time(self._calendar.sessions_in_range(start, end)[-1])
-        df = self._feed.get(symbols, start, end, as_of=as_of)
+        df = self._feed.get([str(s) for s in symbols], start, end, as_of=as_of)
 
         by_session: dict[date, dict[Symbol, Bar]] = {}
         for row in df.iter_rows(named=True):
@@ -183,6 +186,10 @@ class BacktestEngine:
                 amount=row["amount"],
             )
         return by_session
+
+    def _load_bars(self, start: date, end: date) -> dict[date, dict[Symbol, Bar]]:
+        """预取全区间行情。这是引擎的基础设施，绝不交给策略。"""
+        return self._load_bars_for(self._universe, start, end)
 
     def _quotes_at(self, session: date, at: time, portfolio) -> dict[Symbol, tuple]:
         """检查点报价。只问持仓里的标的——检查点只做退出。"""
@@ -225,6 +232,7 @@ class BacktestEngine:
             )
 
         bars_by_session = self._load_bars(start, end)
+        loaded_symbols: set[Symbol] = set(self._universe)
         limits_by_session = self._price_limits(start, end)
         portfolio = Portfolio(self._initial_cash)
         broker = SimBroker(portfolio, self._pipeline, self._fees, self._slippage,
@@ -233,6 +241,15 @@ class BacktestEngine:
             self._calendar, start, end, self._checkpoints, self._auction_at
         )
         state: dict[str, object] = {}
+
+        def ensure_bars(symbols: Sequence[Symbol]) -> None:
+            new_syms = [s for s in dict.fromkeys(symbols) if s not in loaded_symbols]
+            if not new_syms:
+                return
+            extra = self._load_bars_for(new_syms, start, end)
+            for dt_key, sym_bars in extra.items():
+                bars_by_session.setdefault(dt_key, {}).update(sym_bars)
+            loaded_symbols.update(new_syms)
 
         all_fills: list[Fill] = []
         all_rejects: list[Reject] = []
@@ -368,7 +385,20 @@ class BacktestEngine:
                 prices = {s: q[0] for s, q in quotes.items()}
                 ctx, api = make_ctx({**last_close, **prices})
                 self._strategy.on_checkpoint(ctx, moment.time())
+                submitted = len(all_orders)
                 flush(api, moment)
+                new_orders = all_orders[submitted:]
+                if new_orders:
+                    ensure_bars([o.symbol for o in new_orders])
+                    missing_quote_syms = [
+                        o.symbol for o in new_orders if o.symbol not in quotes
+                    ]
+                    if missing_quote_syms and self._intraday is not None:
+                        extra_quotes = dict(
+                            self._intraday(session, moment.time(), list(dict.fromkeys(missing_quote_syms))) or {}
+                        )
+                        quotes.update(extra_quotes)
+                        prices.update({s: q[0] for s, q in extra_quotes.items()})
 
                 broker.on_market_data(
                     self._checkpoint_snapshot(
@@ -379,6 +409,9 @@ class BacktestEngine:
                 for fill in broker.poll_fills():
                     portfolio.apply_fill(fill)
                     all_fills.append(fill)
+                    fill_ctx, fill_api = make_ctx({**last_close, **prices})
+                    self._strategy.on_fill(fill_ctx, fill)
+                    flush(fill_api, moment)
 
             elif phase is Phase.BAR:
                 for symbol, bar in bars.items():

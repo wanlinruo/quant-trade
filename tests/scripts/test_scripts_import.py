@@ -38,7 +38,7 @@ SCRIPTS = [
     "run_shadow", "limit_up_shadow_cycle", "run_limit_up_shadow", "observe_limit_up_shadow",
     "catalog_verify", "tushare_daily_sync", "tushare_premarket_limits", "verify_metrics",
     "verify_warehouse_backup", "auction_timing_study", "gate_study", "run_structural_backtest",
-    "fetch_etf_study_data", "run_etf_overlay_study",
+    "fetch_etf_study_data", "run_etf_overlay_study", "backfill_etf_data",
     "publish_joinquant_minute_overrides", "publish_paid_minute_overrides",
     "repair_minute_bars_padding", "repair_paid_minute_overrides", "storage_report",
 ]

@@ -722,6 +722,40 @@ DELISTING_POOL = pa.schema(
     ]
 )
 
+# 受管宽基 ETF 日线（#771）：独立于个股 tushare_daily / bar_daily / instruments，
+# 真值源为 Tushare fund_daily + fund_adj；volume 为股（vol*100），amount 为元（amount*1000）。
+ETF_DAILY = pa.schema(
+    [
+        ("symbol", pa.string()),
+        ("name", pa.string()),
+        ("dt", pa.date32()),
+        ("open", pa.float64()),
+        ("high", pa.float64()),
+        ("low", pa.float64()),
+        ("close", pa.float64()),
+        ("pre_close", pa.float64()),
+        ("volume", pa.float64()),
+        ("amount", pa.float64()),
+        ("adj_factor", pa.float64()),
+    ]
+)
+
+# 受管宽基 ETF 1 分钟线（#771）：独立于个股 minute_bars / bar_minute_1m，
+# 真值源为 QMT xtdata，入库前已剔除首笔成交前 0 量填充行（qmt-range-query-padding.md）。
+# volume 单位与 minute_bars 一致（手），dt 为该分钟收盘时刻。
+ETF_MINUTE_BARS = pa.schema(
+    [
+        ("symbol", pa.string()),
+        ("dt", pa.timestamp("us")),
+        ("open", pa.float64()),
+        ("high", pa.float64()),
+        ("low", pa.float64()),
+        ("close", pa.float64()),
+        ("volume", pa.int64()),
+        ("amount", pa.float64()),
+    ]
+)
+
 
 PARTITIONED: dict[str, pa.Schema] = {
     "bars_daily": BARS_DAILY,
@@ -733,6 +767,8 @@ PARTITIONED: dict[str, pa.Schema] = {
     "market_flags_daily": MARKET_FLAGS_DAILY,
     "market_regime_daily": MARKET_REGIME_DAILY,
     "index_bars": INDEX_BARS,
+    "etf_daily": ETF_DAILY,
+    "etf_minute_bars": ETF_MINUTE_BARS,
     "minute_bars": MINUTE_BARS,
     "tushare_minute_bars": MINUTE_OVERRIDE_BARS,
     "joinquant_minute_bars": MINUTE_OVERRIDE_BARS,

@@ -78,10 +78,22 @@ class CutoverMarketData:
         self, symbols: Sequence[str] | None, start: date, end: date
     ) -> pl.DataFrame:
         if self.config.mode is FacadeMode.LEGACY:
-            return self._query.daily_bars(symbols, start, end)
-        return self._query.historical_daily_bars(
-            symbols, start, end, columns=schema.DAILY_BARS.names
-        )
+            stock = self._query.daily_bars(symbols, start, end)
+        else:
+            stock = self._query.historical_daily_bars(
+                symbols, start, end, columns=schema.DAILY_BARS.names
+            )
+        # 仅当调用方显式指定标的集合时，才对未命中个股表的标的补查受管 etf_daily；
+        # symbols=None 的全市场个股查询绝不混入 ETF（零侵入个股口径）。
+        if symbols is not None:
+            found = set(stock["symbol"].to_list()) if stock.height else set()
+            missing = [s for s in symbols if s not in found]
+            if missing:
+                etf = self._query.etf_daily(missing, start, end)
+                if etf.height:
+                    etf_proj = etf.select(schema.DAILY_BARS.names).cast(stock.schema)
+                    stock = pl.concat([stock, etf_proj], how="vertical").sort(["symbol", "dt"])
+        return stock
 
     def minute_bars(
         self, symbols: Sequence[str] | None, start: datetime, end: datetime
@@ -166,7 +178,30 @@ class CutoverMarketData:
             return self._query.intraday_bars(symbols, day)
         lo = datetime.combine(day, datetime.min.time())
         hi = datetime.combine(day, datetime.max.time())
-        return self._query.bar_minute_1m(symbols, lo, hi).rename({"ts": "dt"})
+        stock = self._query.bar_minute_1m(symbols, lo, hi).rename({"ts": "dt"})
+        found = set(stock["symbol"].to_list()) if stock.height else set()
+        missing = [s for s in symbols if s not in found]
+        if missing:
+            etf_m = self._query.etf_minute_bars(missing, lo, hi)
+            if etf_m.height:
+                etf_proj = etf_m.select(
+                    "symbol", "dt", "open", "high", "low", "close",
+                    pl.col("volume").cast(pl.Float64), "amount",
+                    pl.lit("qmt_etf").alias("source"),
+                    pl.col("dt").alias("visible_at"),
+                )
+                if stock.height:
+                    # Align to canonical bar_minute_1m column set
+                    extra = [
+                        pl.lit(None, dtype=stock.schema[col]).alias(col)
+                        for col in stock.columns if col not in etf_proj.columns
+                    ]
+                    if extra:
+                        etf_proj = etf_proj.with_columns(extra)
+                    etf_proj = etf_proj.select(stock.columns).cast(stock.schema)
+                    return pl.concat([stock, etf_proj], how="vertical").sort(["symbol", "dt"])
+                return etf_proj.sort(["symbol", "dt"])
+        return stock
 
 
 @dataclass(frozen=True, slots=True)

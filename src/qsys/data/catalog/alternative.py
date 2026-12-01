@@ -13,7 +13,7 @@ from qsys.data.catalog.types import (
     Validity,
 )
 
-DATASETS = frozenset({"moneyflow_daily", "block_trade_daily"})
+DATASETS = frozenset({"moneyflow_daily", "block_trade_daily", "etf_daily", "etf_minute_bars"})
 
 _MEANINGS = {
     "symbol": "规范证券代码",
@@ -103,4 +103,72 @@ def _block_trade_metrics() -> list[Metric]:
     return out
 
 
-METRICS: tuple[Metric, ...] = tuple(_metrics() + _block_trade_metrics())
+_ETF_DAILY_MEANINGS = {
+    "symbol": "规范 ETF 代码",
+    "name": "受管 ETF 中文名",
+    "dt": "交易日",
+    "open": "未复权开盘价（元）",
+    "high": "未复权最高价（元）",
+    "low": "未复权最低价（元）",
+    "close": "未复权收盘价（元）",
+    "pre_close": "未复权前收盘价（元）",
+    "volume": "成交量（股；源手数 ×100）",
+    "amount": "成交额（元；源千元 ×1000）",
+    "adj_factor": "Tushare 基金复权因子（可空）",
+}
+
+_ETF_MINUTE_MEANINGS = {
+    "symbol": "规范 ETF 代码",
+    "dt": "分钟收盘时刻（PIT 可见时刻）",
+    "open": "未复权分钟开盘价（元）",
+    "high": "未复权分钟最高价（元）",
+    "low": "未复权分钟最低价（元）",
+    "close": "未复权分钟收盘价（元）",
+    "volume": "分钟成交量（手）",
+    "amount": "分钟成交额（元）",
+}
+
+
+def _etf_daily_metrics() -> list[Metric]:
+    out: list[Metric] = []
+    for column in schema.ETF_DAILY.names:
+        if column == "adj_factor":
+            lineage = Direct("tushare.fund_adj", "adj_factor", 1.0)
+        elif column == "name":
+            lineage = Computed(("etf_daily.symbol",), "受管 ETF 静态名称映射")
+        else:
+            field = {"symbol": "ts_code", "dt": "trade_date", "volume": "vol"}.get(column, column)
+            multiplier = 100.0 if column == "volume" else (1000.0 if column == "amount" else 1.0)
+            lineage = Direct("tushare.fund_daily", field, multiplier)
+        out.append(Metric(
+            id=f"etf_daily.{column}",
+            kind=Kind.DERIVED if column == "name" else Kind.DIRECT,
+            validity=Validity.SESSION,
+            status=MetricStatus.ACTIVE,
+            meaning=_ETF_DAILY_MEANINGS[column],
+            lineage=lineage,
+            checks=UNCOVERED("按年分区幂等合并、唯一键及与分钟线量对账"),
+            ext_consumers=("三层ETF叠加策略（#768/#771）",),
+        ))
+    return out
+
+
+def _etf_minute_metrics() -> list[Metric]:
+    out: list[Metric] = []
+    for column in schema.ETF_MINUTE_BARS.names:
+        out.append(Metric(
+            id=f"etf_minute_bars.{column}",
+            kind=Kind.DIRECT,
+            validity=Validity.SESSION,
+            status=MetricStatus.ACTIVE,
+            meaning=_ETF_MINUTE_MEANINGS[column],
+            lineage=Direct("qmt.minute", column, 1.0),
+            checks=UNCOVERED("首笔前0量填充剔除及与etf_daily逐日成交量对账"),
+            ext_consumers=("三层ETF叠加策略回测（#768/#771）",),
+        ))
+    return out
+
+
+METRICS: tuple[Metric, ...] = tuple(
+    _metrics() + _block_trade_metrics() + _etf_daily_metrics() + _etf_minute_metrics()
+)

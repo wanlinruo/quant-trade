@@ -87,6 +87,30 @@ class TushareProvider:
             rows, ("open", "high", "low", "close", "pre_close", "vol", "amount")
         )
 
+    def fund_daily(self, ts_code: str, start: date, end: date) -> pl.DataFrame:
+        rows = self._client.call(
+            "fund_daily",
+            {
+                "ts_code": ts_code,
+                "start_date": start.strftime("%Y%m%d"),
+                "end_date": end.strftime("%Y%m%d"),
+            },
+        )
+        return _rows_to_frame(
+            rows, ("open", "high", "low", "close", "pre_close", "vol", "amount")
+        )
+
+    def fund_adj(self, ts_code: str, start: date, end: date) -> pl.DataFrame:
+        rows = self._client.call(
+            "fund_adj",
+            {
+                "ts_code": ts_code,
+                "start_date": start.strftime("%Y%m%d"),
+                "end_date": end.strftime("%Y%m%d"),
+            },
+        )
+        return _rows_to_frame(rows, ("adj_factor",))
+
     def stock_basic(self, list_status: str) -> pl.DataFrame:
         rows = self._client.call(
             "stock_basic",

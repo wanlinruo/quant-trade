@@ -1,0 +1,103 @@
+"""TDD tests for BacktestEngine checkpoint BUY, on_fill callback, and extra-symbol (ETF) EOD valuation."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time
+
+import polars as pl
+import pytest
+
+from qsys.backtest.engine import BacktestEngine
+from qsys.backtest.fees import AShareFeeModel
+from qsys.backtest.slippage import FixedRateSlippage
+from qsys.markets.ashare import ashare_pipeline
+from qsys.core.calendar import AShareCalendar
+from qsys.core.trading import Fill, OrderType, Side
+from qsys.core.types import Symbol
+from qsys.data.feed import Adjustment, DataFeed
+from qsys.strategy.base import Strategy
+
+
+class _FakeFeed(DataFeed):
+    def __init__(self, frame: pl.DataFrame) -> None:
+        self._frame = frame
+
+    def get(self, symbols, start, end, *, as_of, adjustment=Adjustment.NONE) -> pl.DataFrame:
+        return self._frame.filter(
+            pl.col("symbol").is_in(list(symbols))
+            & (pl.col("dt") >= start)
+            & (pl.col("dt") <= end)
+        )
+
+
+class _CheckpointEtfStrategy(Strategy):
+    """Buys an ETF (outside stock universe) at 14:50 on day 1, pre-liquidates at 09:25 on day 2."""
+
+    def __init__(self) -> None:
+        self.fills: list[Fill] = []
+
+    def on_init(self, ctx) -> None:
+        ctx.schedule.auction(time(9, 25))
+        ctx.schedule.checkpoint(time(14, 50))
+
+    def on_auction(self, ctx) -> None:
+        etf = Symbol.parse("510500.SH")
+        pos = ctx.portfolio.position(etf)
+        if pos.available_qty > 0:
+            ctx.order.submit(etf, Side.SELL, pos.available_qty, order_type=OrderType.MARKET)
+
+    def on_checkpoint(self, ctx, at: time) -> None:
+        if at == time(14, 50) and ctx.now.date() == date(2026, 11, 27):
+            ctx.order.submit(Symbol.parse("510500.SH"), Side.BUY, 1000, order_type=OrderType.MARKET)
+
+    def on_fill(self, ctx, fill: Fill) -> None:
+        self.fills.append(fill)
+
+
+def test_engine_supports_checkpoint_buy_on_fill_and_extra_symbol_valuation():
+    d1, d2 = date(2026, 11, 27), date(2026, 11, 30)
+    cal = AShareCalendar([d1, d2])
+    feed = _FakeFeed(pl.DataFrame({
+        "symbol": ["000001.SZ", "000001.SZ", "510500.SH", "510500.SH"],
+        "dt": [d1, d2, d1, d2],
+        "open": [10.0, 10.0, 5.91, 6.41],
+        "high": [10.1, 10.1, 6.42, 6.63],
+        "low": [9.9, 9.9, 5.90, 6.33],
+        "close": [10.0, 10.0, 6.404, 6.595],
+        "volume": [100_000.0, 100_000.0, 2_000_000.0, 2_000_000.0],
+        "amount": [1_000_000.0, 1_000_000.0, 12_800_000.0, 13_190_000.0],
+    }))
+
+    def intraday(session: date, at: time, symbols):
+        out = {}
+        for s in symbols:
+            if str(s) == "510500.SH" and session == d1 and at == time(14, 50):
+                out[s] = (6.40, 50_000)
+        return out
+
+    strat = _CheckpointEtfStrategy()
+    # Note: universe only has stock 000001.SZ; 510500.SH is NOT in universe!
+    etf_sym = Symbol.parse("510500.SH")
+    result = BacktestEngine(
+        strat, feed=feed, calendar=cal, universe=[Symbol.parse("000001.SZ")],
+        initial_cash=100_000.0, pipeline=ashare_pipeline(),
+        fees=AShareFeeModel(), slippage=FixedRateSlippage(0.0005),
+        price_limits=lambda s, e: {
+            d1: {etf_sym: (6.477, 5.299)},
+            d2: {etf_sym: (7.044, 5.764)},
+        },
+        intraday=intraday,
+    ).run(d1, d2)
+
+    assert len(result.rejects) == 0, f"Unexpected rejects: {result.rejects}"
+    assert len(result.fills) == 2
+    assert result.fills[0].side is Side.BUY
+    assert str(result.fills[0].symbol) == "510500.SH"
+    assert result.fills[1].side is Side.SELL
+    assert str(result.fills[1].symbol) == "510500.SH"
+    # Strategy on_fill MUST have been called for the checkpoint BUY fill too!
+    assert len(strat.fills) == 2
+    # Day 1 EOD valuation MUST mark 510500.SH at daily close (6.404 * 1000 = 6404), NOT 0!
+    eq_d1 = result.equity.filter(pl.col("dt") == d1).row(0, named=True)
+    assert eq_d1["market_value"] == pytest.approx(6404.0, abs=1.0)
+    assert eq_d1["total_value"] > 99_500.0

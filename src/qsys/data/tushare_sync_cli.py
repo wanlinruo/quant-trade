@@ -285,6 +285,10 @@ def main() -> int:
         "--late-minute-convergence", action="store_true",
         help="同步成功后收敛当日晚到上市标的；生产定时任务显式启用",
     )
+    parser.add_argument(
+        "--etf-daily-sync", action="store_true",
+        help="同步受管宽基 ETF 日线与复权因子（Tushare fund_daily+fund_adj -> etf_daily，#771）",
+    )
     args = parser.parse_args()
     if args.dividend_cash_source != "qmt" and not args.dividend_sync:
         parser.error("--dividend-cash-source requires --dividend-sync")
@@ -319,6 +323,15 @@ def main() -> int:
         warehouse = Warehouse(args.warehouse)
         provider = TushareProvider(client)
         counts = sync(provider, warehouse, day, run=run, block_trade=args.block_trade_sync)
+        if args.etf_daily_sync:
+            from qsys.data.pipeline.etf import ingest_etf_daily
+
+            with record_step(run, "受管 ETF 日线", interface="Tushare fund_daily / fund_adj",
+                             table="etf_daily") as step:
+                counts["etf_daily"] = step.rows = ingest_etf_daily(
+                    provider, warehouse, day - timedelta(days=7), day,
+                )
+                step.detail = f"{day - timedelta(days=7)}..{day} 受管 8 只 ETF 幂等更新"
         if args.dividend_sync:
             from qsys.data.pipeline.dividend_sync import sync_dividends
             from qsys.data.windows_data_transport import WindowsDataTransport

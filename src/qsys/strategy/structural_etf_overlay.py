@@ -43,7 +43,7 @@ class RouteAConfig:
     prev_ret_max: float = 0.02
     hold_days: int = 5
     max_cap: float = 0.80
-    etf_parquet: Path = Path("/data/qsys/research/etf-beta-study/data/etf_daily.parquet")
+    etf_parquet: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +52,19 @@ class RepoConfig:
     symbol: str = "204001.SH"
     lot_amount: float = 1000.0
     min_reserve_cash: float = 500.0
+
+
+def _expected_prev_session(ctx, today: date) -> date | None:
+    """Return the exchange trading session strictly preceding `today`, if calendar is available."""
+    cal = getattr(ctx, "calendar", None)
+    if cal is None:
+        return None
+    if hasattr(cal, "prev_session"):
+        try:
+            return cal.prev_session(today)
+        except Exception:
+            return None
+    return None
 
 
 class StructuralEtfOverlayStrategy(Strategy):
@@ -68,7 +81,12 @@ class StructuralEtfOverlayStrategy(Strategy):
         self._base = base_strategy
         self._route_a = route_a
         self._repo = repo
-        self._etf_store = etf_store or EtfDailyStore(route_a.etf_parquet)
+        if etf_store is not None:
+            self._etf_store: EtfDailyStore | None = etf_store
+        elif route_a.etf_parquet is not None:
+            self._etf_store = EtfDailyStore(route_a.etf_parquet)
+        else:
+            self._etf_store = None
         self._etf_symbol_set = frozenset(route_a.symbols)
 
     def on_init(self, ctx) -> None:
@@ -83,7 +101,7 @@ class StructuralEtfOverlayStrategy(Strategy):
             self._base.on_session_start(ctx)
 
     def on_auction(self, ctx) -> None:
-        today = ctx.clock.now.date()
+        today = ctx.now.date()
         # Priority pre-liquidation: if V1.2 has candidates and idle cash is low while T+1 unlocked
         # Route A ETF is held, liquidate ETF first to release cash for V1.2.
         if self._route_a.enabled:
@@ -91,7 +109,7 @@ class StructuralEtfOverlayStrategy(Strategy):
         self._base.on_auction(ctx)
 
     def on_checkpoint(self, ctx, at: time) -> None:
-        today = ctx.clock.now.date()
+        today = ctx.now.date()
         if at != REPO_AT:
             self._base.on_checkpoint(ctx, at)
         if at == ROUTE_A_AT and self._route_a.enabled:
@@ -175,16 +193,28 @@ class StructuralEtfOverlayStrategy(Strategy):
                     log.info("overlay.route_a_exit", symbol=sym_str, qty=pos.available_qty, dt=str(today))
 
         # 2. Check fresh Route A triggers across configured broad ETFs
+        expected_prev = _expected_prev_session(ctx, today)
         quotes = ctx.market.intraday(list(self._route_a.symbols), today, at)
         triggered: list[tuple[str, float, float, float]] = []
+        stale_notes: list[str] = []
         for sym_str in self._route_a.symbols:
             if sym_str in lots:
                 continue  # Do not pyramid into an existing open Route A position
             q = quotes.get(sym_str)
             if q is None or q.price <= 0:
                 continue
-            baseline = self._etf_store.baseline_before(sym_str, today)
+            if self._etf_store is None:
+                stale_notes.append(f"{sym_str}(未配置ETF基线源)")
+                continue
+            baseline = self._etf_store.baseline_before(
+                sym_str, today, expected_prev_session=expected_prev,
+            )
             if baseline is None or baseline.prev_close <= 0 or baseline.avg_amount_20d <= 0:
+                stale_notes.append(f"{sym_str}(基线缺失或过期,预期T-1={expected_prev})")
+                log.warning(
+                    "overlay.route_a_baseline_unavailable",
+                    symbol=sym_str, dt=str(today), expected_prev=str(expected_prev),
+                )
                 continue
             today_ret = q.price / baseline.prev_close - 1.0
             # Estimate intraday amount from cumulative volume (lots) * price when amount unavailable
@@ -214,12 +244,14 @@ class StructuralEtfOverlayStrategy(Strategy):
                 bought.append(f"{sym_str} {qty}股@{price:.3f}(涨{today_ret:+.2%}/量{amt_ratio:.2f}x)")
                 log.info("overlay.route_a_buy", symbol=sym_str, qty=qty, price=price, ret=today_ret, amt_ratio=amt_ratio)
 
-        if exited or bought:
+        if exited or bought or stale_notes:
             parts = []
             if exited:
                 parts.append("卖出 " + "、".join(exited))
             if bought:
                 parts.append("买入 " + "、".join(bought))
+            if stale_notes:
+                parts.append("跳过 " + "、".join(stale_notes))
             ctx.report(note="14:50 路线A双宽基｜" + "；".join(parts))
 
     def _run_layer3_repo(self, ctx, today: date) -> None:

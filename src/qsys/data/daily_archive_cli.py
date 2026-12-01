@@ -480,6 +480,10 @@ def _parser() -> argparse.ArgumentParser:
         "--work-root", default="var",
         help="下载中转、manifest 与已导入文件目录；独立组件必须显式指定",
     )
+    parser.add_argument(
+        "--etf-minute-sync", action="store_true",
+        help="归档受管宽基 ETF 1 分钟线至独立表 etf_minute_bars（#771，默认关闭兼容 N-1）",
+    )
     return parser
 
 
@@ -846,14 +850,88 @@ def _archive(args, service_run: ServiceRun) -> int:
             service_run,
         )
 
+    etf_ok = True
+    if getattr(args, "etf_minute_sync", False) and complete_through is not None:
+        etf_ok = _archive_etf_minutes(args, warehouse, complete_through, service_run)
+
     print(f"=== 完成，耗时 {(time.time()-started)/60:.1f} 分钟 ===")
     log.info("archive.done", days=len(days), rows=result.rows, issues=issues,
              minutes=round((time.time()-started)/60, 1))
     return _exit_code(
-        1 if download_blocked or issues else 0,
+        1 if download_blocked or issues or not etf_ok else 0,
         auction_ok=auction_ok,
         suspension_refresh_ok=suspension_refresh_ok,
     )
+
+
+def _archive_etf_minutes(args, warehouse: Warehouse, day: date, service_run: ServiceRun) -> bool:
+    """下载并归档受管 8 只 ETF 当日 1m 分钟线至独立表 etf_minute_bars（零侵入个股表）。"""
+    from qsys.data.etf_daily import MANAGED_ETFS
+    from qsys.data.pipeline.etf import ingest_etf_minute_parquet
+
+    key = os.path.expanduser(args.win_key)
+    work_root = Path(args.work_root)
+    stamp = f"etf_{day:%Y%m%d}_{service_run.run_id}"
+    manifest = work_root / f"etf_manifest_{stamp}.csv"
+    local_dir = work_root / "downloads" / f"etf_{stamp}"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": sorted(MANAGED_ETFS),
+        "dt": [day.isoformat()] * len(MANAGED_ETFS),
+    }).write_csv(manifest)
+
+    source_script = Path(args.win_script_source)
+    with service_run.step(
+        "受管 ETF 分钟线", interface="QMT 1 分钟线（Windows）",
+        table="etf_minute_bars",
+    ) as step:
+        transport = None
+        try:
+            if not source_script.is_file():
+                raise FileNotFoundError(f"分钟下载器不存在：{source_script}")
+            if getattr(args, "win_transport", "legacy") == "gateway":
+                transport = WindowsDataTransport(
+                    args.win_host, key, component=args.win_component,
+                    known_hosts=args.win_known_hosts,
+                )
+                transport.probe()
+                job = f"etf_minute_{day:%Y%m%d}"
+                transport.prepare(job, manifest)
+                cmd = transport.download_command(job, source_script, service_run.run_id, day, day)
+                stream = transport.run_download(
+                    cmd, runner=run_streaming, what="Windows 下载 ETF 分钟线",
+                    timeout=600, stall_timeout=300,
+                )
+                transport.receive(job, local_dir)
+            else:
+                raise RuntimeError("--etf-minute-sync requires --win-transport gateway")
+
+            if stream.returncode != 0:
+                step.fail(f"ETF 分钟下载失败 rc={stream.returncode}")
+                return False
+
+            total_rows = 0
+            all_mismatches: list[str] = []
+            for pq_file in sorted(local_dir.glob("*.parquet")):
+                rows, mismatches = ingest_etf_minute_parquet(
+                    pq_file, warehouse, reconcile_daily=False,
+                )
+                total_rows += rows
+                all_mismatches.extend(mismatches)
+            step.rows = total_rows
+            step.detail = f"{day} {len(MANAGED_ETFS)} 只 ETF 归档 {total_rows} 行"
+            if total_rows == 0:
+                step.fail(f"{day} 受管 ETF 分钟线返回 0 行")
+                return False
+            return True
+        except Exception as exc:
+            step.fail(f"{type(exc).__name__}: {exc}")
+            log.error("archive.etf_minute_failed", error=str(exc))
+            return False
+        finally:
+            if transport is not None:
+                transport.close()
 
 
 if __name__ == "__main__":

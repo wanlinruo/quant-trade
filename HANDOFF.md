@@ -1,5 +1,19 @@
 # 项目交接入口
 
+## 12-01（周二）：#767/#768 三层ETF策略上线 main，回测与模拟盘暂缓（以本节为准）
+
+- **授权与发布**：维护者授权合并 PR #769，并授权 4 次生产发布（main `f4b6fc1`）：Linux 控制面
+  `46616935493`、web `46617243737`、paper `46617856608`、backtest-worker `46617868222`，均为 success。现役
+  live-core 和 `strategies/structural_v1_2.py` 没有改动。
+- **19:40 只读复核**：生产 checkout `f4b6fc1` clean。策略库新增 `Structural V1.2 三层ETF叠加`（id `3150a175…`，
+  draft，还没有回测）。研究产物在 `/data/qsys/research/etf-beta-study/`（parquet 截至 20261130，
+  sha256 `8a04c012…`）。`/` 剩 24 GiB，`/data/qsys` 剩 13 GiB。
+- **#770**：`etf-overlay-study` 依赖 `scripts` 包和 Runner 沙箱外的路径，在 Runner 中不可运行。生产没有
+  `/data/qsys/research-jobs` 和 Runner release，Runner 是 inactive/disabled。Web 参数是 `--research-jobs`
+  （不是 `--research-jobs-dir`）；**不要手工往 `jobs/` 写产物**。
+- **#771**：仓库没有 ETF 分钟线，路线 A 在回测和 Paper 中不会触发；复权口径混用，基线没有新鲜度校验。
+  ETF 数据的真值源要等维护者裁决。**#771 修复前不发起回测，也不开模拟盘账户。**
+
 ## 11-28（周六）：#746 上线并启用分级熔断，#757 保留策略、`/opt` 清理（以本节为准）
 
 全部由维护者 11-28 授权、Claude Code 代行；每一步的证据在对应 Issue 评论里。
