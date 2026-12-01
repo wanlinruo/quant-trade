@@ -213,13 +213,12 @@ class StructuralEtfOverlayStrategy(Strategy):
                 opens = {}
         gross = 0.0
         for sym, qty in unlocked:
-            raw_px = opens.get(str(sym))
-            px = float(raw_px) if raw_px is not None else None
-            if (px is None or px <= 0) and self._etf_store is not None:
+            px = float(opens.get(str(sym), 0.0) or 0.0)
+            if px <= 0 and self._etf_store is not None:
                 stats = self._etf_store.baseline_before(str(sym), today)
                 if stats is not None:
                     px = stats.prev_close
-            if px is not None and px > 0:
+            if px > 0:
                 gross += qty * px
         # Conservative 0.5% slippage/commission buffer so V1.2 buy orders do not exceed settled cash
         return gross * 0.995
