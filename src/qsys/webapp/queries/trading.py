@@ -587,8 +587,9 @@ class TradingQuery:
             details=list(row.get("details") or []))
 
     def _run_details(self, row: dict[str, Any], day: date | None,
-                     orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """把逐标的证据与已有委托事实精确连接，不从汇总反推。"""
+                     orders: list[dict[str, Any]],
+                     rejects: list[dict[str, Any]] = ()) -> list[dict[str, Any]]:
+        """把逐标的证据与已有委托/风控拦截事实精确连接，不从汇总反推。"""
         details = [dict(item) for item in (row.get("details") or [])]
         if not details:
             return []
@@ -596,6 +597,14 @@ class TradingQuery:
             str(order.get("symbol")): order for order in orders
             if str(order.get("event_key")) == str(row.get("event_key"))
         }
+        started_at = _parse_time(row.get("started_at"))
+        finished_at = _parse_time(row.get("finished_at"))
+        reject_by_symbol: dict[str, dict[str, Any]] = {}
+        if started_at is not None and finished_at is not None:
+            for rej in rejects:
+                at = _parse_time(rej.get("at"))
+                if at is not None and started_at <= at <= finished_at:
+                    reject_by_symbol[str(rej.get("symbol"))] = rej
         for item in details:
             symbol = str(item.get("symbol") or "")
             if self.names is not None and day is not None and symbol:
@@ -606,8 +615,17 @@ class TradingQuery:
             order = order_by_symbol.get(symbol)
             if order is not None:
                 item["order_id"] = str(order.get("order_id") or "") or None
+                item["order_side"] = str(order.get("side") or "") or None
                 item["qty"] = order.get("qty")
                 item["limit_price"] = order.get("limit_price")
+                item["order_status"] = str(order.get("status") or "") or None
+            elif symbol in reject_by_symbol:
+                rej = reject_by_symbol[symbol]
+                item["reject_order_id"] = str(rej.get("order_id") or "") or None
+                item["reject_reason"] = str(rej.get("reason") or "") or None
+                item["order_side"] = str(rej.get("side") or "") or None
+                item["qty"] = rej.get("qty")
+                item["order_status"] = "rejected"
         return details
 
     def runs(self, selected: date | None) -> TradingRuns | TradingDisabled:
@@ -625,6 +643,7 @@ class TradingQuery:
             missing["runs"] = "实盘状态库未配置"
         report = None
         order_rows = self._live_rows("orders")
+        reject_rows = self._live_rows("rejects")
         if target in self._sessions():
             try:
                 report = build_daily_report(self.journal, target).as_text()
@@ -635,7 +654,7 @@ class TradingQuery:
         events = {str(e["event_key"]): e for e in self._live_rows("events")
                   if _day(e.get("scheduled_at")) == target}
         binding = self._binding(missing)
-        enriched = [dict(r, details=self._run_details(r, target, order_rows)) for r in rows]
+        enriched = [dict(r, details=self._run_details(r, target, order_rows, reject_rows)) for r in rows]
         return TradingRuns(day=days, runs=[self._run(r, events.get(str(r["event_key"]))) for r in enriched],
                            binding=binding, report_text=report, missing=missing)
 

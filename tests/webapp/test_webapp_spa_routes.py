@@ -85,6 +85,19 @@ def test_registered_root_file_is_served_not_index(spa_tmp, client_factory) -> No
     assert r.headers["cache-control"] == "no-cache"
 
 
+def test_root_favicon_serves_registered_icon_and_respects_build_integrity(
+    spa_tmp, tmp_path, client_factory
+) -> None:
+    c = client_factory(spa_tmp)
+    r = c.get("/favicon.ico")
+    assert r.status_code == 200
+    assert r.content == ICON
+    assert r.headers["cache-control"] == "no-cache"
+    assert c.head("/favicon.ico").status_code == 200
+    assert c.post("/favicon.ico").status_code == 405
+    assert client_factory(tmp_path / "none").get("/favicon.ico").status_code == 503
+
+
 def test_unregistered_file_on_disk_is_not_served(spa_tmp, client_factory) -> None:
     c = client_factory(spa_tmp)
     (spa_tmp / "assets" / "planted.js").write_bytes(b"evil")

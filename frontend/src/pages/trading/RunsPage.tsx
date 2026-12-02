@@ -1,29 +1,109 @@
-import { Button, Collapse, Descriptions, Drawer, Result, Space, Table } from 'antd'
+import { Button, Collapse, Descriptions, Drawer, Input, Result, Segmented, Space, Table } from 'antd'
 import { CopyOutlined, DownloadOutlined } from '@ant-design/icons'
 import type { StrategyRunInfo } from '../../api/contracts.gen'
 import { DrawerNav } from '../../page/DrawerNav'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { fetchRuns, reportUrl } from '../../api/trading'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
-import { navigate } from '../../shell/router'
+import { goTo, navigate } from '../../shell/router'
 import { axisHm, dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { Missing, MissingBlock } from '../../ui/Missing'
 import { Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
-import { dayNote, label, useTradingDay } from './common'
+import { dayNote, label, riskReasonLabel, useTradingDay } from './common'
 import { EChart, type EChartsOption } from '../../page/EChart'
 
+interface RunDetailItem {
+  idx: number
+  symbol: string
+  name: string | null
+  step: string
+  reason: string
+  routed_tag: string | null
+  order_id: string | null
+  reject_order_id: string | null
+  reject_reason: string | null
+  order_side: string | null
+  order_status: string | null
+  qty: number | null
+  limit_price: number | null
+}
+
+type DetailBucket = 'ordered' | 'rejected' | 'allowed' | 'gate' | 'route' | 'excluded'
+type DetailFilter = 'all' | 'outcome' | 'allowed' | 'gate' | 'route' | 'excluded'
+
+const BUCKET_RANK: Record<DetailBucket, number> = {
+  ordered: 0,
+  rejected: 1,
+  allowed: 2,
+  gate: 3,
+  route: 4,
+  excluded: 5,
+}
+
+function normalizeDetail(raw: Record<string, unknown>, idx: number): RunDetailItem {
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+  const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v : null)
+  return {
+    idx,
+    symbol: str(raw.symbol) ?? '',
+    name: str(raw.name),
+    step: str(raw.step) ?? 'unknown',
+    reason: str(raw.reason) ?? '',
+    routed_tag: str(raw.routed_tag),
+    order_id: str(raw.order_id),
+    reject_order_id: str(raw.reject_order_id),
+    reject_reason: str(raw.reject_reason),
+    order_side: str(raw.order_side),
+    order_status: str(raw.order_status),
+    qty: num(raw.qty),
+    limit_price: num(raw.limit_price),
+  }
+}
+
+function bucketOf(r: RunDetailItem): DetailBucket {
+  if (r.order_status === 'rejected' || r.order_status === 'failed' || r.reject_reason || r.reject_order_id) {
+    return 'rejected'
+  }
+  if (r.order_id) return 'ordered'
+  if (r.step === 'allowed') return 'allowed'
+  if (r.step === 'gate') return 'gate'
+  if (r.step === 'route' || r.step === 'input') return 'route'
+  return 'excluded'
+}
+
+function StepBadge({ row }: { row: RunDetailItem }) {
+  const b = bucketOf(row)
+  if (b === 'rejected') return <StatusTag s="bad" text="下单被拒" />
+  if (b === 'ordered' || b === 'allowed') return <StatusTag s="ok" text="闸门通过" />
+  if (b === 'gate') return <StatusTag s="warn" text="闸门拦截" />
+  if (b === 'route') return <StatusTag s="idle" text="入档前过滤" />
+  if (row.step === 'excluded') return <StatusTag s="idle" text="候选池排除" />
+  return <StatusTag s="idle" text={row.step || '未知'} />
+}
+
 export function RunsPage() {
-  const p = usePalette(); const day = useTradingDay(); const [copied, setCopied] = useState(false); const [sel, setSel] = useState<StrategyRunInfo | null>(null)
+  const p = usePalette()
+  const day = useTradingDay()
+  const [copied, setCopied] = useState(false)
+  const [sel, setSel] = useState<StrategyRunInfo | null>(null)
+  const [detailFilter, setDetailFilter] = useState<DetailFilter>('all')
+  const [detailQuery, setDetailQuery] = useState('')
   const { data, error } = useFetch((s) => fetchRuns(day, s), [day])
+
+  useEffect(() => {
+    setDetailFilter('all')
+    setDetailQuery('')
+  }, [sel?.event_key])
+
   /** 计划（空心）与实际（实心）分开画，连线表示偏差；午间休市以阴影带标出；没有计划时刻不补点。 */
   const timing = useMemo<EChartsOption | null>(() => {
     if (!data?.enabled || !data.runs.length || !data.day.selected) return null
-    const day = data.day.selected
-    const at = (hm: string) => Date.parse(`${day}T${hm}:00+08:00`)
+    const selectedDay = data.day.selected
+    const at = (hm: string) => Date.parse(`${selectedDay}T${hm}:00+08:00`)
     const t = (iso: string | null) => iso ? Date.parse(iso) : null
     const times = data.runs.flatMap((x) => [t(x.scheduled_at), t(x.started_at)]).filter((x): x is number => x != null)
     const lo = Math.min(at('09:00'), ...times); const hi = Math.max(at('15:30'), ...times)
@@ -53,13 +133,66 @@ export function RunsPage() {
       ],
     }
   }, [data, p])
+
+  const detailState = useMemo(() => {
+    const raw = (sel?.details ?? []) as Record<string, unknown>[]
+    const items = raw.map((item, idx) => normalizeDetail(item, idx)).sort((a, b) => {
+      const diff = BUCKET_RANK[bucketOf(a)] - BUCKET_RANK[bucketOf(b)]
+      return diff !== 0 ? diff : a.idx - b.idx
+    })
+    const counts = { all: items.length, outcome: 0, allowed: 0, gate: 0, route: 0, excluded: 0 }
+    for (const item of items) {
+      const b = bucketOf(item)
+      if (b === 'ordered' || b === 'rejected') counts.outcome += 1
+      if (b === 'ordered' || b === 'rejected' || b === 'allowed') counts.allowed += 1
+      if (b === 'gate') counts.gate += 1
+      if (b === 'route') counts.route += 1
+      if (b === 'excluded') counts.excluded += 1
+    }
+    const q = detailQuery.trim().toLowerCase()
+    const filtered = items.filter((item) => {
+      const b = bucketOf(item)
+      if (detailFilter === 'outcome' && b !== 'ordered' && b !== 'rejected') return false
+      if (detailFilter === 'allowed' && b !== 'ordered' && b !== 'rejected' && b !== 'allowed') return false
+      if (detailFilter === 'gate' && b !== 'gate') return false
+      if (detailFilter === 'route' && b !== 'route') return false
+      if (detailFilter === 'excluded' && b !== 'excluded') return false
+      if (!q) return true
+      return [item.symbol, item.name ?? '', item.reason, item.reject_reason ?? '', item.order_id ?? '']
+        .some((v) => v.toLowerCase().includes(q))
+    })
+    return { items, counts, filtered }
+  }, [sel, detailFilter, detailQuery])
+
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="运行记录未启用" />
-  const d = data; const failed = d.runs.filter((r) => r.status === 'failed').length
+  const d = data
+  const failed = d.runs.filter((r) => r.status === 'failed').length
   const auction = d.runs.find((r) => r.phase === 'auction')
-  const orders = d.runs.reduce((n, r) => n + r.orders, 0); const rejects = d.runs.reduce((n, r) => n + r.rejects, 0)
+  const orders = d.runs.reduce((n, r) => n + r.orders, 0)
+  const rejects = d.runs.reduce((n, r) => n + r.rejects, 0)
   const slowest = d.runs.length ? d.runs.reduce((a, b) => (b.duration_ms > a.duration_ms ? b : a)) : null
   const copy = async () => { if (!d.report_text) return; await navigator.clipboard.writeText(d.report_text); setCopied(true) }
+  const openOrder = (orderId: string) => {
+    const params: Record<string, string> = { order: orderId }
+    if (d.day.selected) params.day = d.day.selected
+    goTo('orders', params)
+  }
+  const openRejects = () => {
+    const params: Record<string, string> = { focus: 'rejects' }
+    if (d.day.selected) params.day = d.day.selected
+    goTo('orders', params)
+  }
+
+  const filterOptions: { label: string; value: DetailFilter }[] = [
+    { label: `全部 (${detailState.counts.all})`, value: 'all' },
+    { label: `下单/被拒 (${detailState.counts.outcome})`, value: 'outcome' },
+    { label: `闸门通过 (${detailState.counts.allowed})`, value: 'allowed' },
+    { label: `闸门拦截 (${detailState.counts.gate})`, value: 'gate' },
+    { label: `入档前 (${detailState.counts.route})`, value: 'route' },
+    ...(detailState.counts.excluded > 0 ? [{ label: `候选池 (${detailState.counts.excluded})`, value: 'excluded' as const }] : []),
+  ]
+
   return <>
     <Hero s={failed ? 'bad' : d.runs.length ? 'ok' : 'idle'} title={failed ? `${failed} 个策略事件失败` : d.runs.length ? `${d.runs.length} 个策略事件全部完成` : '当日没有运行记录'}
       subtitle={`${dayNote(d.day)} · 计划时刻与实际开始分别展示；缺计划记录时不推算。`}
@@ -115,16 +248,138 @@ export function RunsPage() {
         { key: 'g', label: '摘要', span: 2, children: sel.summary || '—' },
         { key: 'h', label: '事件', span: 2, children: <Num size={12}>{sel.event_key}</Num> },
       ]} />
-      <div style={{ margin: '14px 0 6px', color: p.head, fontWeight: 600 }}>候选如何被过滤？</div>
-      {sel.details?.length ? <Table size="small" pagination={{ pageSize: 20, showSizeChanger: false }} rowKey={(r) => `${r.symbol}-${r.step}-${r.reason}`} dataSource={sel.details}
-        columns={[{ title: '代码', dataIndex: 'symbol', render: (v, r) => <span>{r.name ? `${r.name} ` : ''}{v || '—'}</span> },
-          { title: '步骤', dataIndex: 'step', render: (v) => ({ excluded: '候选池', input: '入档前', route: '入档前', gate: '闸门', allowed: '闸门通过' } as Record<string, string>)[v] ?? v ?? '—' },
-          { title: '原因', dataIndex: 'reason', render: (v, r) => v === 'allowed' ? '闸门通过' : (v || (r.step === 'allowed' ? '闸门通过' : '—')) },
-          { title: '产出', render: (_, r) => r.order_id ? `${r.qty ?? '—'} 股 · 委托 ${r.order_id}` : '—' }]}
-        locale={{ emptyText: '逐标的证据为空' }} />
-        : Object.keys(sel.reasons).length ? <Table size="small" pagination={false} rowKey="k" dataSource={Object.entries(sel.reasons).map(([k, n]) => ({ k, n }))}
-        columns={[{ title: '过滤原因', dataIndex: 'k' }, { title: '只数', dataIndex: 'n', align: 'right', render: (v) => <Num>{v}</Num> }]} />
-        : <span style={{ color: p.muted }}>这一步没有过滤记录</span>}
+
+      {(sel.candidates != null || sel.orders > 0 || sel.rejects > 0) && (
+        <div data-region="funnel-summary" style={{
+          marginTop: 12, padding: '8px 12px', background: p.panel2, border: `1px solid ${p.border}`,
+          borderRadius: 4, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 12px', fontSize: 12,
+        }}>
+          <span style={{ color: p.muted }}>漏斗</span>
+          <span>候选 <Num color={p.head}>{sel.candidates ?? '—'}</Num></span>
+          <span style={{ color: p.muted }}>→</span>
+          <span>入档 <Num color={p.head}>{sel.routed ?? '—'}</Num></span>
+          <span style={{ color: p.muted }}>→</span>
+          <span>闸门通过 <Num color={p.ok}>{sel.passed ?? '—'}</Num></span>
+          <span style={{ color: p.muted }}>→</span>
+          <span>下单 <Num color={sel.orders ? p.info : p.muted}>{sel.orders}</Num></span>
+          <span style={{ color: p.muted }}>·</span>
+          <span>风控拦截 <Num color={sel.rejects ? p.bad : p.muted}>{sel.rejects}</Num></span>
+        </div>
+      )}
+
+      <div style={{ margin: '14px 0 8px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <span style={{ color: p.head, fontWeight: 600 }}>候选如何被过滤？</span>
+        {detailState.items.length > 0 && (
+          <Input size="small" allowClear placeholder="按代码、名称或原因筛选" value={detailQuery}
+            onChange={(e) => setDetailQuery(e.target.value)} style={{ width: 210 }} />
+        )}
+      </div>
+
+      {detailState.items.length > 0 ? <>
+        <div style={{ marginBottom: 8, overflowX: 'auto' }}>
+          <Segmented size="small" value={detailFilter} onChange={(v) => setDetailFilter(v as DetailFilter)} options={filterOptions} />
+        </div>
+        <Table size="small"
+          rowKey={(r) => `${r.symbol}-${r.step}-${r.idx}`}
+          dataSource={detailState.filtered}
+          scroll={{ x: 'max-content', y: 400 }}
+          pagination={{ pageSize: 20, showSizeChanger: false, hideOnSinglePage: detailState.filtered.length <= 20, showTotal: (t) => `共 ${t} 条` }}
+          locale={{ emptyText: '当前筛选条件下没有匹配标的' }}
+          columns={[
+            {
+              title: '代码', dataIndex: 'symbol', width: 120,
+              render: (v: string, r: RunDetailItem) => (
+                <div>
+                  <Num color={p.head}>{v || '—'}</Num>
+                  {r.name && <div style={{ color: p.muted, fontSize: 12 }}>{r.name}</div>}
+                </div>
+              ),
+            },
+            {
+              title: '步骤', dataIndex: 'step', width: 112,
+              render: (_: string, r: RunDetailItem) => <StepBadge row={r} />,
+            },
+            {
+              title: '原因', dataIndex: 'reason',
+              render: (v: string, r: RunDetailItem) => {
+                const primary = r.reject_reason ? riskReasonLabel(r.reject_reason) : (v === 'allowed' ? '闸门通过' : (v || (r.step === 'allowed' ? '闸门通过' : '—')))
+                return (
+                  <div>
+                    <span title={r.reject_reason ?? v} style={{ color: r.reject_reason ? p.bad : p.text }}>{primary}</span>
+                    {r.reject_reason && v && v !== r.reject_reason && (
+                      <div style={{ color: p.muted, fontSize: 12 }}>原阶段：{v === 'allowed' ? '闸门通过' : v}</div>
+                    )}
+                    {r.routed_tag && !r.reject_reason && (
+                      <span style={{ color: p.muted, fontSize: 12, marginLeft: 6 }}>[{r.routed_tag}]</span>
+                    )}
+                  </div>
+                )
+              },
+            },
+            {
+              title: '产出', key: 'output', width: 196,
+              render: (_: unknown, r: RunDetailItem) => {
+                const sideColor = r.order_side === 'buy' ? p.up : r.order_side === 'sell' ? p.down : p.text
+                const sideText = r.order_side ? label(r.order_side) : ''
+                if (r.order_id) {
+                  return (
+                    <div style={{ fontSize: 12 }}>
+                      <div>
+                        {sideText && <span style={{ color: sideColor, marginRight: 4 }}>{sideText}</span>}
+                        <Num>{r.qty ?? '—'} 股</Num>
+                        {r.limit_price != null && <span style={{ color: p.muted }}> @ <Num color={p.muted}>{r.limit_price.toFixed(2)}</Num></span>}
+                      </div>
+                      <a href={`/app/orders?order=${encodeURIComponent(r.order_id)}`}
+                        onClick={(e) => { e.preventDefault(); openOrder(r.order_id!) }}
+                        style={{ color: p.info }}>
+                        委托 {r.order_id}
+                      </a>
+                      {r.order_status && r.order_status !== 'pending' && r.order_status !== 'terminal' && (
+                        <span style={{ marginLeft: 6, color: r.order_status === 'rejected' || r.order_status === 'failed' || r.order_status === 'unknown' ? p.bad : p.muted }}>
+                          ({label(r.order_status)})
+                        </span>
+                      )}
+                    </div>
+                  )
+                }
+                if (r.reject_reason || r.reject_order_id) {
+                  return (
+                    <div style={{ fontSize: 12 }}>
+                      <div style={{ color: p.bad }}>
+                        {sideText && <span style={{ marginRight: 4 }}>{sideText}</span>}
+                        {r.qty != null ? <Num color={p.bad}>{r.qty} 股</Num> : '未发出委托'}
+                      </div>
+                      <a href="/app/orders?focus=rejects"
+                        onClick={(e) => { e.preventDefault(); openRejects() }}
+                        style={{ color: p.warn }}>
+                        查看风控拦截{r.reject_order_id ? ` (${r.reject_order_id})` : ''}
+                      </a>
+                    </div>
+                  )
+                }
+                return <span style={{ color: p.muted }}>—</span>
+              },
+            },
+          ]} />
+      </> : Object.keys(sel.reasons).length ? <>
+        <div role="status" data-testid="details-missing-notice" style={{
+          marginBottom: 8, padding: '8px 10px', background: p.panel2, border: `1px solid ${p.border}`,
+          borderLeft: `3px solid ${p.warn}`, borderRadius: 3, fontSize: 12, color: p.text,
+        }}>
+          逐标的证据未记录：该次运行未留存逐标的漏斗明细，以下仅展示历史聚合原因，不从汇总计数反推。
+        </div>
+        <Table size="small" pagination={false} rowKey="k" dataSource={Object.entries(sel.reasons).map(([k, n]) => ({ k, n }))}
+          columns={[{ title: '过滤原因', dataIndex: 'k' }, { title: '只数', dataIndex: 'n', align: 'right', render: (v) => <Num>{v}</Num> }]} />
+      </> : (sel.candidates ?? 0) > 0 ? (
+        <div role="status" data-testid="details-missing-notice" style={{
+          padding: '8px 10px', background: p.panel2, border: `1px solid ${p.border}`,
+          borderLeft: `3px solid ${p.warn}`, borderRadius: 3, fontSize: 12, color: p.text,
+        }}>
+          逐标的证据未记录（本次有 {sel.candidates} 只候选，但未留存逐标的漏斗明细）。
+        </div>
+      ) : (
+        <span style={{ color: p.muted }}>这一步不选股或没有候选过滤记录</span>
+      )}
       {(sel.note || sel.error) && <div style={{ marginTop: 10, color: sel.error ? p.bad : p.muted }}>{sel.error || sel.note}</div>}
     </Drawer>}
   </>

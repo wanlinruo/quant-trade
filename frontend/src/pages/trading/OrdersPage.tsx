@@ -1,10 +1,11 @@
 import { Drawer, Result, Segmented, Table } from 'antd'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { fetchOrders, type TradingOrder } from '../../api/trading'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
+import { setSearch, useSearch } from '../../shell/router'
 import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { Missing } from '../../ui/Missing'
@@ -101,9 +102,26 @@ const isOpen = (o: TradingOrder) => o.unknown_no_retry || (o.status !== 'termina
 
 export function OrdersPage() {
   const p = usePalette()
+  const search = useSearch()
+  const orderParam = search.get('order')
+  const focusParam = search.get('focus')
   const day = useTradingDay(); const [picked, setPicked] = useState<TradingOrder | null>(null)
   const [scope, setScope] = useState<'all' | 'open'>('all')
   const { data, error } = useFetch((s) => fetchOrders(day, s), [day])
+  useEffect(() => {
+    if (!data?.enabled) return
+    if (orderParam) {
+      const matched = data.orders.find((o) => o.id === orderParam)
+      if (matched) setPicked(matched)
+    }
+    if (focusParam === 'rejects') {
+      document.getElementById('order-rejects')?.scrollIntoView({ behavior: 'smooth' })
+    }
+  }, [data, orderParam, focusParam])
+  const closePicked = () => {
+    setPicked(null)
+    if (orderParam) setSearch({ order: null }, { replace: true })
+  }
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="委托查询未启用" />
   const d = data
@@ -170,6 +188,6 @@ export function OrdersPage() {
           { title: '说明', key: 'n', render: (_, r) => <span style={{ color: p.muted }}>{label(r.side)} · {r.order_id}</span> },
         ]} />
     </Panel>
-    {picked && <Lifecycle order={picked} rows={d.orders} onPick={setPicked} close={() => setPicked(null)} />}
+    {picked && <Lifecycle order={picked} rows={d.orders} onPick={setPicked} close={closePicked} />}
   </>
 }

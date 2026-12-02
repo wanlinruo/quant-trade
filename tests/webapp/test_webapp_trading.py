@@ -242,7 +242,43 @@ def test_runs_expose_symbol_details_names_and_exact_order_binding(warehouse, tmp
     got = q.runs(DAY).runs[0].details
     assert got[0]["name"] == "浦发银行"
     assert got[0]["order_id"] == "o-run" and got[0]["qty"] == 100
+    assert got[0]["order_side"] == "buy" and got[0]["order_status"] == "pending"
     assert got[1]["name"] is None and "order_id" not in got[1]
+
+
+def test_runs_details_cover_four_funnel_paths_and_window_bound_rejects(warehouse, tmp_path):
+    from qsys.core.events import Reject
+
+    q, store, _ = query(warehouse, tmp_path)
+    report = RunReport()
+    report.report(candidates=4, routed=3, passed=2, details=[
+        {"symbol": "000001.SZ", "step": "route", "reason": "不在低开/高开价格带"},
+        {"symbol": "000002.SZ", "step": "gate", "reason": "盘中情绪闸门拦截"},
+        {"symbol": "600000.SH", "step": "allowed", "reason": "闸门通过"},
+        {"symbol": "600519.SH", "step": "allowed", "reason": "闸门通过"},
+    ])
+    started = NOW
+    finished = NOW + timedelta(seconds=3)
+    store.record_run(build_record(
+        report, event_key=f"{DAY}:auction:09:25:00", session=DAY, phase="auction",
+        started_at=started, finished_at=finished, cash=90_000, market_value=10_000,
+        position_count=1, orders=1, rejects=1,
+    ))
+    store.record_orders(f"{DAY}:auction:09:25:00", [
+        Order("o-ok", Symbol.parse("600000.SH"), Side.BUY, 300, OrderType.LIMIT, 10.5, started + timedelta(seconds=1)),
+    ])
+    # 窗口内的风控拦截精确挂接到 600519.SH；窗口外的拦截不得误挂接到 000002.SZ
+    store.record_results([], [
+        Reject("o-rej", Symbol.parse("600519.SH"), Side.BUY, 100, "单笔委托超限额", started + timedelta(seconds=2)),
+        Reject("o-late", Symbol.parse("000002.SZ"), Side.BUY, 100, "其他时点拦截", finished + timedelta(minutes=5)),
+    ], {})
+    by_sym = {d["symbol"]: d for d in q.runs(DAY).runs[0].details}
+    assert by_sym["000001.SZ"]["step"] == "route" and "order_id" not in by_sym["000001.SZ"]
+    assert by_sym["000002.SZ"]["step"] == "gate" and "reject_reason" not in by_sym["000002.SZ"]
+    assert by_sym["600000.SH"]["order_id"] == "o-ok" and by_sym["600000.SH"]["limit_price"] == 10.5
+    assert by_sym["600519.SH"]["order_status"] == "rejected"
+    assert by_sym["600519.SH"]["reject_reason"] == "单笔委托超限额"
+    assert by_sym["600519.SH"]["reject_order_id"] == "o-rej"
 
 
 def test_live_link_faults_count_only_link_down_events_of_the_day(warehouse, tmp_path):
