@@ -149,6 +149,80 @@ def test_windows_host_decodes_native_tools_with_the_oem_code_page(monkeypatch) -
     }]
 
 
+@pytest.mark.parametrize(
+    ("settings", "trigger_limit", "accepted"),
+    [
+        ("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", "", True),
+        ("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+         "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>", True),
+        ("", "", False),
+        ("<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>", "", False),
+        ("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+         "<ExecutionTimeLimit>PT2H</ExecutionTimeLimit>", False),
+    ],
+)
+def test_market_gateway_task_requires_explicit_unlimited_runtime(
+    monkeypatch, settings, trigger_limit, accepted,
+) -> None:
+    host = _entrypoint().WindowsHost()
+    xml = (
+        '<?xml version="1.0" encoding="UTF-16"?>'
+        '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+        f"<Triggers><BootTrigger>{trigger_limit}</BootTrigger></Triggers>"
+        f"<Settings>{settings}</Settings></Task>"
+    )
+
+    def run(command, **kwargs):
+        assert command == ["schtasks", "/query", "/tn", "gateway-task", "/xml"]
+        return subprocess.CompletedProcess(command, 0, "\ufeff" + xml, "")
+
+    monkeypatch.setattr(host, "run", run)
+    if accepted:
+        host.require_unlimited_runtime("gateway-task")
+    else:
+        with pytest.raises(ValueError, match="ExecutionTimeLimit"):
+            host.require_unlimited_runtime("gateway-task")
+
+
+@pytest.mark.parametrize("stage", ["prepare", "deploy"])
+def test_market_gateway_rejects_finite_task_runtime_before_changes(
+    tmp_path: Path, stage: str,
+) -> None:
+    entrypoint = _entrypoint()
+    app = entrypoint.App(
+        "paper_app", tmp_path / "paper", "gateway-task",
+        "scripts/run_market_gateway.py", "market",
+    )
+    config = entrypoint.Config(
+        tmp_path / "python", tmp_path / "stage", tmp_path / "releases", "watchdog",
+        {"paper_app": app},
+    )
+    operation = {"status": "prepared", "apps": {"paper_app": {"state": "prepared"}}}
+    path = config.staging_root / "run-drift" / "operation.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(operation), encoding="utf-8")
+
+    class Host(entrypoint.WindowsHost):
+        def run(self, command, **kwargs):
+            assert command == ["schtasks", "/query", "/tn", "gateway-task", "/xml"]
+            xml = (
+                '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+                "<Settings><ExecutionTimeLimit>PT72H</ExecutionTimeLimit></Settings></Task>"
+            )
+            return subprocess.CompletedProcess(command, 0, xml, "")
+
+    with pytest.raises(ValueError, match="ExecutionTimeLimit"):
+        if stage == "prepare":
+            entrypoint.prepare(
+                config, "run-drift", "paper_app", tmp_path / "release.zip",
+                tmp_path / "baseline.json", Host(),
+            )
+        else:
+            entrypoint.deploy(config, "run-drift", ["paper_app"], Host())
+
+    assert json.loads(path.read_text(encoding="utf-8")) == operation
+
+
 def test_heartbeat_probe_imports_the_switched_application_source(
     tmp_path: Path,
 ) -> None:
@@ -281,6 +355,9 @@ def test_switch_failure_restarts_apps_that_were_stopped_but_not_switched(
         def task_status(self, name):
             return {"state": "Ready", "last_run": "now", "last_result": 0}
 
+        def require_unlimited_runtime(self, name):
+            assert name == "gateway-task"
+
     monkeypatch.setattr(entrypoint, "_wait_stopped", lambda *args: None)
     monkeypatch.setattr(
         entrypoint, "_swap_in",
@@ -340,6 +417,9 @@ def test_controlled_failure_after_first_switch_restores_both_apps_and_watchdog(
 
         def task_status(self, name):
             return {"state": "Ready", "last_run": "now", "last_result": 0}
+
+        def require_unlimited_runtime(self, name):
+            assert name == "gateway-task"
 
     monkeypatch.setattr(entrypoint, "_wait_stopped", lambda *args: None)
     monkeypatch.setattr(

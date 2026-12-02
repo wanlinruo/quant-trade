@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -36,6 +37,7 @@ SENSITIVE_PARTS = (
     "account", "credential", "password", "secret", "token", "username", "webhook",
 )
 NATIVE_COMMAND_TIMEOUT_S = 30
+TASK_XML_NS = {"task": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 
 
 def normalized_sha256(data: bytes) -> str:
@@ -211,6 +213,22 @@ class WindowsHost:
             last_result = row[6]
         return {"state": row[3], "last_run": row[5], "last_result": last_result}
 
+    def require_unlimited_runtime(self, name: str) -> None:
+        result = self.task("query", name, "/xml")
+        try:
+            root = ET.fromstring(result.stdout.lstrip("\ufeff"))
+        except ET.ParseError as exc:
+            raise ValueError(f"cannot parse scheduled task XML: {name}") from exc
+        limits = root.findall("task:Settings/task:ExecutionTimeLimit", TASK_XML_NS)
+        trigger_limits = root.findall("task:Triggers/*/task:ExecutionTimeLimit", TASK_XML_NS)
+        # Windows applies a default duration when the task setting is omitted.
+        if [node.text for node in limits] != ["PT0S"] or any(
+            node.text != "PT0S" for node in trigger_limits
+        ):
+            raise ValueError(
+                f"{name} must explicitly set ExecutionTimeLimit to PT0S without a finite trigger limit"
+            )
+
     def process_count(self, marker: str) -> int:
         escaped = marker.replace("'", "''")
         script = (
@@ -242,6 +260,8 @@ def prepare(config: Config, run_id: str, app_name: str, archive: Path,
     if not RUN_ID_PATTERN.fullmatch(run_id) or app_name not in config.apps:
         raise ValueError("invalid run-id or app")
     app = config.apps[app_name]
+    if app_name == "paper_app":
+        host.require_unlimited_runtime(app.task)
     baseline = validate_manifest(load_json(baseline_path), app=app_name)
     current = _deployed_sha(app)
     if baseline["source_sha"] != current:
@@ -390,6 +410,8 @@ def deploy(
     if any(name not in items or items[name]["state"] not in {"prepared", "noop"}
            for name in app_names):
         raise ValueError("every requested app must be prepared")
+    if "paper_app" in app_names:
+        host.require_unlimited_runtime(config.apps["paper_app"].task)
     changed = [name for name in app_names if items[name]["state"] != "noop"]
     if not changed:
         operation["status"] = "success"
