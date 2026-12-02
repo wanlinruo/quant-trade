@@ -104,8 +104,9 @@ class StructuralSelection:
         self._gate_enabled = gate_enabled
         self._gate_thresholds = dict(gate_thresholds or {})
         self._disabled_gate_tags = frozenset(disabled_gate_tags)
-        # 候选级 50+ 列留痕只为有界回测研究开启；长驻实盘/模拟盘
-        # 不累积该数据，避免为只读研究改变生产内存语义。
+        # 单次选股的逐标的漏斗（self.traces）在每次 select() 重置，有界且供
+        # 运行记录持久化（#740）；跨日累积的 50+ 列研究历史（self.trace_history）
+        # 仅在有界回测研究显式开启 capture_candidate_traces=True 时累积。
         self._capture_candidate_traces = capture_candidate_traces
         self._research_gate_policy = research_gate_policy
         self._listing: dict[str, date] | None = None
@@ -235,7 +236,7 @@ class StructuralSelection:
                 symbol, day, previous, bars, auction_price,
                 auction_volumes.get(symbol), valuations.get(symbol), market,
                 skipped=skipped,
-                trace=trace if self._capture_candidate_traces else None,
+                trace=trace,
             )
             self._record_trace(trace)
             if decided is None:
@@ -392,11 +393,10 @@ class StructuralSelection:
         return Selection(day, symbol, tag, cls.state, cls.reason, allow)
 
     def _record_trace(self, trace: dict[str, object]) -> None:
-        if not self._capture_candidate_traces:
-            return
         row = dict(trace)
         self.traces.append(row)
-        self.trace_history.append(row)
+        if self._capture_candidate_traces:
+            self.trace_history.append(row)
 
     def _all_symbols(self) -> list[str]:
         return list(self._listing_dates())

@@ -366,3 +366,28 @@ def test_the_gate_can_be_disabled_for_research(warehouse, write_daily_bars):
     assert [p.symbol for p in picks] == ["600001.SH"]
     assert opened.history[0].state == "RISK"
     assert "GATE_DISABLED" in opened.history[0].reason
+
+
+def test_default_selection_populates_bounded_traces_without_accumulating_history(
+    warehouse, write_daily_bars,
+):
+    """未显式传 capture_candidate_traces 的旧策略快照也应产出当次逐标的漏斗（#740），
+    但不得在长驻进程中累积跨日 trace_history。"""
+    low_setup(warehouse, write_daily_bars)
+    build_delisting_pool(warehouse, DAYS[0], DAYS[-1], extra_sessions=DAYS)
+    query = WarehouseQuery(warehouse)
+    calendar = AShareCalendar(DAYS)
+    selection = StructuralSelection(
+        HistoricalFeed(query, calendar), MarketFeed(query, calendar), query,
+        require_auction_volume=False,
+    )
+    selection.select(TODAY, YESTERDAY)
+    assert len(selection.traces) == 1
+    assert selection.traces[0]["symbol"] == "600001.SH"
+    assert selection.traces[0]["terminal_stage"] == "allowed"
+    assert selection.trace_history == []
+
+    # 二次调用重置 traces，保持有界，仍不累积 trace_history
+    selection.select(TODAY, YESTERDAY)
+    assert len(selection.traces) == 1
+    assert selection.trace_history == []
