@@ -111,3 +111,12 @@ def mount_spa(app: FastAPI, root: Path) -> None:
     @app.api_route("/app/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     def spa_path(path: str) -> Response:
         return _serve(path)
+
+    @app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
+    def root_favicon() -> Response:
+        if info is None:
+            return _missing()
+        for name in ("favicon.ico", "favicon.svg"):
+            if name in files:
+                return FileResponse(root / name, headers={"Cache-Control": "no-cache"})
+        return PlainTextResponse("not found", status_code=404)
