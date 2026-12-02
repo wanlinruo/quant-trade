@@ -300,3 +300,66 @@ test('historical live view labels missing current-only facts instead of showing 
   expect(screen.getByText(/所选交易日未留存持仓明细/)).toBeInTheDocument()
   expect(screen.getByText('abc123d')).toBeInTheDocument()
 })
+
+test('runs drawer shows four funnel paths, supports filtering, and flags missing historical details', async () => {
+  payload = {
+    schema_version: 1, enabled: true, day,
+    binding: { version_id: 'v12345678', paper_account_name: '模拟一号', release_sha: '1faf2df', released_at: '2026-11-19T08:00:00+08:00' },
+    report_text: null, missing: { report: '尚未生成' },
+    runs: [
+      {
+        event_key: '2026-11-19:auction:09:25:00', phase: 'auction',
+        scheduled_at: '2026-11-19T09:25:00+08:00', started_at: '2026-11-19T09:25:01+08:00', finished_at: '2026-11-19T09:25:03+08:00',
+        duration_ms: 2000, status: 'completed', candidates: 4, routed: 3, passed: 2, orders: 1, rejects: 1,
+        summary: '竞价完成', reasons: { '不在低开/高开价格带': 1 }, note: '', error: '', event_status: 'completed', event_detail: null,
+        details: [
+          { symbol: '000001.SZ', name: '平安银行', step: 'route', reason: '不在低开/高开价格带' },
+          { symbol: '000002.SZ', name: '万科A', step: 'gate', reason: '盘中情绪闸门拦截' },
+          { symbol: '600000.SH', name: '浦发银行', step: 'allowed', reason: '闸门通过', order_id: 'ord-1', order_side: 'buy', qty: 300, limit_price: 10.5, order_status: 'terminal' },
+          { symbol: '600519.SH', name: '贵州茅台', step: 'allowed', reason: '闸门通过', reject_order_id: 'rej-1', reject_reason: '单笔委托超限额', order_side: 'buy', qty: 100, order_status: 'rejected' },
+        ],
+      },
+      {
+        event_key: '2026-11-19:checkpoint:11:25:00', phase: 'checkpoint',
+        scheduled_at: '2026-11-19T11:25:00+08:00', started_at: '2026-11-19T11:25:01+08:00', finished_at: '2026-11-19T11:25:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 12, routed: 0, passed: 0, orders: 0, rejects: 0,
+        summary: '历史记录', reasons: { '入档前·不在低开/高开价格带': 12 }, note: '', error: '', event_status: 'completed', event_detail: null,
+        details: [],
+      },
+    ],
+  }
+  const user = userEvent.setup()
+  wrap(<RunsPage />)
+  await user.click(await screen.findByText('09:25:00'))
+  expect(await screen.findByText('委托 ord-1')).toBeInTheDocument()
+  expect(screen.getByText('单笔委托超限额')).toBeInTheDocument()
+  expect(screen.getByText('查看风控拦截 (rej-1)')).toBeInTheDocument()
+  expect(screen.getByText('▲ 闸门拦截')).toBeInTheDocument()
+  expect(screen.getByText('○ 入档前过滤')).toBeInTheDocument()
+  // 点击“下单/被拒”筛选，过滤掉入档前与闸门拦截标的
+  await user.click(screen.getByText('下单/被拒 (2)'))
+  expect(screen.queryByText('000001.SZ')).not.toBeInTheDocument()
+  expect(screen.getByText('600000.SH')).toBeInTheDocument()
+  expect(screen.getByText('600519.SH')).toBeInTheDocument()
+  // 切到历史无逐标的记录的运行，必须明确提示“逐标的证据未记录”
+  await user.click(screen.getByText('11:25:00'))
+  expect(await screen.findByTestId('details-missing-notice')).toHaveTextContent('逐标的证据未记录')
+  expect(screen.getByText('入档前·不在低开/高开价格带')).toBeInTheDocument()
+})
+
+test('orders page opens matching order drawer from ?order query parameter', async () => {
+  history.replaceState(null, '', '/app/orders?order=ord-jump')
+  payload = {
+    schema_version: 1, enabled: true, day, fills: [], rejects: [], missing: {},
+    orders: [{
+      id: 'ord-jump', event_key: 'e1', symbol: '600000.SH', side: 'buy', qty: 300, remaining_qty: 0,
+      order_type: 'limit', limit_price: 10.5, status: 'terminal',
+      created_at: '2026-11-19T09:25:01+08:00', updated_at: '2026-11-19T09:25:05+08:00',
+      broker_order_id: 'B-999', broker_accepted_at: '2026-11-19T09:25:02+08:00', unknown_no_retry: false,
+      stages: [{ state: 'created', at: '2026-11-19T09:25:01+08:00', detail: null }],
+    }],
+  }
+  wrap(<OrdersPage />)
+  expect(await screen.findByText('委托 ord-jump')).toBeInTheDocument()
+  history.replaceState(null, '', '/app/orders')
+})
