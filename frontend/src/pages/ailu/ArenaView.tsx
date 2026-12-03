@@ -429,6 +429,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
   }, [activePool, selectedSym])
 
   useEffect(() => {
+    setLedger(null)
     if (!ledgerOpen || !v || v.state !== 'ready') return
     const ctrl = new AbortController()
     setLedgerLoading(true)
@@ -437,7 +438,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       .catch(() => { if (!ctrl.signal.aborted) setLedger(null) })
       .finally(() => { if (!ctrl.signal.aborted) setLedgerLoading(false) })
     return () => ctrl.abort()
-  }, [ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key])
+  }, [ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key, poll.fetchedAt])
 
   const fresh = (
     <Freshness

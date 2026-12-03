@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime
@@ -200,30 +201,43 @@ def _empty_arena_board(state: str, message: str, *, historical: bool) -> ArenaBo
     )
 
 
+def _finite(val: Any, default: float = 0.0) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError("non-finite float in arena ledger")
+    return f
+
+
+def _finite_opt(val: Any) -> float | None:
+    if val is None:
+        return None
+    return _finite(val)
+
+
 def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
     """Strictly read-only Arena briefing + standings projection in a single SQLite read tx."""
     if reader is None:
         return _empty_arena_board("unavailable", "影子赛马场未配置（--limit-up-arena-state 未启用）", historical=day is not None)
-    path = getattr(reader, "path", None)
-    if path is None or not Path(path).exists():
-        return _empty_arena_board("unavailable", "影子赛马场状态库尚未初始化", historical=day is not None)
-
-    from qsys.research.limit_up_v2.arena import simulate_slot_equity_curve
-    from qsys.research.limit_up_v2.arena_store import MIN_PROMOTION_FILLS, MIN_PROMOTION_SESSIONS
-    from qsys.research.limit_up_v2.briefing import (
-        _REGIME_POSITION_SCALE,
-        _slot_key,
-        build_overnight_briefing,
-    )
 
     try:
+        path = getattr(reader, "path", None)
+        if path is None or not Path(path).exists():
+            return _empty_arena_board("unavailable", "影子赛马场状态库尚未初始化", historical=day is not None)
+
+        from qsys.research.limit_up_v2.arena import simulate_slot_equity_curve
+        from qsys.research.limit_up_v2.arena_store import MIN_PROMOTION_FILLS, MIN_PROMOTION_SESSIONS
+        from qsys.research.limit_up_v2.briefing import (
+            _REGIME_POSITION_SCALE,
+            _slot_key,
+            build_overnight_briefing,
+        )
+
         with reader.read_session() as con:
             models = reader.list_models(con=con)
             champ_snaps = reader.list_snapshots(model_role="champion", con=con)
             if not champ_snaps:
                 return _empty_arena_board("empty", "影子赛马场尚无历史 Champion 预测快照", historical=day is not None)
 
-            # Build per-day history (descending latest 60 days).
             models_by_id = {m.model_id: m for m in models}
             by_day: dict[str, list[dict[str, Any]]] = {}
             for s in champ_snaps:
@@ -237,6 +251,7 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                     "empty", f"预测日 {selected_day.isoformat()} 暂无 Champion 快照", historical=day is not None,
                 )
 
+            selected_counts = reader.count_selected_by_day(model_role="champion", con=con)
             history_rows: list[ArenaHistoryDay] = []
             for d_str in all_days_desc[:60]:
                 day_snaps = by_day[d_str]
@@ -244,17 +259,12 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                     str(x["action"]) == "TRADE" and str(x["sentiment_regime"]) != "freezing"
                     for x in day_snaps
                 )
-                sel_cnt = 0
-                for x in day_snaps:
-                    snap_obj = reader.get_snapshot(date.fromisoformat(d_str), str(x["model_id"]), con=con)
-                    if snap_obj is not None and snap_obj.action == "TRADE" and snap_obj.sentiment_regime != "freezing":
-                        sel_cnt += sum(1 for pk in snap_obj.picks if pk.selected_for_trade)
                 history_rows.append(ArenaHistoryDay(
                     prediction_date=date.fromisoformat(d_str),
                     target_session=date.fromisoformat(str(day_snaps[0]["target_session"])),
                     sentiment_regime=str(day_snaps[0]["sentiment_regime"]),
                     action="TRADE" if any_trade else "NO_TRADE",
-                    selected_count=sel_cnt,
+                    selected_count=selected_counts.get(d_str, 0),
                 ))
 
             raw_brief = build_overnight_briefing(reader, selected_day, con=con)
@@ -270,21 +280,21 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                         name_is_fallback=is_fb,
                         sw_l1_name=str(c.get("sw_l1_name") or ""),
                         pool_tier=str(c["pool_tier"]),
-                        p_fill=float(c["p_fill"]),
-                        expected_net_return=float(c["expected_net_return"]),
-                        q10_return=float(c["q10_return"]),
-                        p_close=float(c["p_close"]),
-                        utility=float(c["utility"]),
-                        disagreement_std=float(c["disagreement_std"]),
+                        p_fill=_finite(c["p_fill"]),
+                        expected_net_return=_finite(c["expected_net_return"]),
+                        q10_return=_finite(c["q10_return"]),
+                        p_close=_finite(c["p_close"]),
+                        utility=_finite(c["utility"]),
+                        disagreement_std=_finite(c["disagreement_std"]),
                         uncertainty_level=c["uncertainty_level"],
                         attribution_method=str(c.get("attribution_method") or "unknown"),
                         attribution_scope=str(c.get("attribution_scope") or "single_expert"),
                         positive_drivers=[
-                            ArenaDriver(feature=str(d["feature"]), contribution=float(d["contribution"]))
+                            ArenaDriver(feature=str(d["feature"]), contribution=_finite(d["contribution"]))
                             for d in c.get("positive_drivers", [])
                         ],
                         negative_drivers=[
-                            ArenaDriver(feature=str(d["feature"]), contribution=float(d["contribution"]))
+                            ArenaDriver(feature=str(d["feature"]), contribution=_finite(d["contribution"]))
                             for d in c.get("negative_drivers", [])
                         ],
                     ))
@@ -294,10 +304,10 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                     pts.append(ArenaCandidatePoint(
                         symbol=str(pt["symbol"]),
                         name=nm,
-                        p_fill=float(pt["p_fill"]),
-                        expected_net_return=float(pt["expected_net_return"]),
-                        q10_return=float(pt["q10_return"]),
-                        utility=float(pt["utility"]),
+                        p_fill=_finite(pt["p_fill"]),
+                        expected_net_return=_finite(pt["expected_net_return"]),
+                        q10_return=_finite(pt["q10_return"]),
+                        utility=_finite(pt["utility"]),
                         selected=bool(pt["selected"]),
                         gate_passed=bool(pt["gate_passed"]),
                         filter_reason=str(pt.get("filter_reason") or ""),
@@ -316,7 +326,7 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                     recent_20d_drawdown=pool_dict["recent_20d_drawdown"],
                     eligible_count=int(pool_dict["eligible_count"]),
                     frontier_count=int(pool_dict.get("frontier_count", len(pts))),
-                    drift_psi=pool_dict["drift_psi"],
+                    drift_psi=_finite_opt(pool_dict["drift_psi"]),
                     gate_thresholds=ArenaGateThresholds(
                         min_fill_prob=float(gt["min_fill_prob"]),
                         min_utility=float(gt["min_utility"]),
@@ -420,8 +430,8 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                 sector_overlaps=sector_overlaps,
                 history=history_rows,
             )
-    except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, ValidationError, KeyError, TypeError) as exc:
-        log.warning("webapp.ailu.arena_board_failed", error_type=type(exc).__name__, error=str(exc))
+    except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, ValidationError, KeyError, TypeError, OverflowError) as exc:
+        log.warning("webapp.ailu.arena_board_failed", error_type=type(exc).__name__)
         return _empty_arena_board("failed", f"影子赛马场只读读取失败：{type(exc).__name__}", historical=day is not None)
 
 
@@ -451,13 +461,14 @@ def arena_error_ledger(
     """Strictly read-only weekly error ledger projection."""
     if reader is None:
         return _empty_error_ledger("unavailable", "影子赛马场未配置")
-    path = getattr(reader, "path", None)
-    if path is None or not Path(path).exists():
-        return _empty_error_ledger("unavailable", "影子赛马场状态库尚未初始化")
-
-    from qsys.research.limit_up_v2.briefing import build_weekly_error_ledger
 
     try:
+        path = getattr(reader, "path", None)
+        if path is None or not Path(path).exists():
+            return _empty_error_ledger("unavailable", "影子赛马场状态库尚未初始化")
+
+        from qsys.research.limit_up_v2.briefing import build_weekly_error_ledger
+
         with reader.read_session() as con:
             end_day = day
             if end_day is None:
@@ -513,6 +524,6 @@ def arena_error_ledger(
                 hypothetical_mean_negative=aud["hypothetical_mean_negative"],
             ),
         )
-    except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, ValidationError, KeyError, TypeError) as exc:
-        log.warning("webapp.ailu.arena_error_ledger_failed", error_type=type(exc).__name__, error=str(exc))
+    except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, ValidationError, KeyError, TypeError, OverflowError) as exc:
+        log.warning("webapp.ailu.arena_error_ledger_failed", error_type=type(exc).__name__)
         return _empty_error_ledger("failed", f"误差复盘账本读取失败：{type(exc).__name__}")

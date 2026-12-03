@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
@@ -239,3 +240,51 @@ def test_arena_reader_refuses_symlink_and_non_arena_db_fail_closed(tmp_path: Pat
     r_other = client_other.get("/api/app/ailu/arena/briefing")
     assert r_other.status_code == 200
     assert r_other.json()["state"] == "failed"
+
+    # 3. Hardlinked DB -> refused fail-closed (no 500)
+    hard_db = tmp_path / "hard.sqlite3"
+    os.link(real_db, hard_db)
+    client_hard = _make_client(arena=ArenaReader(hard_db))
+    r_hard = client_hard.get("/api/app/ailu/arena/briefing")
+    assert r_hard.status_code == 200
+    assert r_hard.json()["state"] == "failed"
+
+
+def test_arena_error_ledger_min_date_and_non_finite_fail_closed(tmp_path: Path):
+    db_path = tmp_path / "edge.sqlite3"
+    reader = _seed_arena_db(db_path)
+    client = _make_client(arena=reader)
+
+    # Lower-bound date must not raise OverflowError 500.
+    r_min = client.get("/api/app/ailu/arena/error-ledger", params={"day": "0001-01-01", "lookback": 20})
+    assert r_min.status_code == 200
+    assert r_min.json()["state"] in ("empty", "ready")
+
+    # Non-finite float (Inf) in SQLite must fail closed (HTTP 200 state="failed", never 500).
+    con = sqlite3.connect(str(db_path))
+    con.execute("UPDATE arena_snapshots SET drift_psi = 1e999 WHERE prediction_date = '2026-12-01'")
+    con.commit()
+    con.close()
+    r_inf = client.get("/api/app/ailu/arena/briefing")
+    assert r_inf.status_code == 200
+    assert r_inf.json()["state"] == "failed"
+
+
+def test_arena_reader_tolerates_partial_v3_columns_and_v2_readonly(tmp_path: Path):
+    db_path = tmp_path / "partial_v2.sqlite3"
+    _seed_arena_db(db_path)
+    # Simulate a legacy v2 DB that only has sw_l1_name (missing gate_passed/filter_reason/attribution_method).
+    con = sqlite3.connect(str(db_path))
+    con.execute("UPDATE arena_meta SET value = '2' WHERE key = 'schema_version'")
+    con.execute("ALTER TABLE arena_picks DROP COLUMN gate_passed")
+    con.execute("ALTER TABLE arena_picks DROP COLUMN filter_reason")
+    con.execute("ALTER TABLE arena_picks DROP COLUMN attribution_method")
+    con.commit()
+    con.close()
+
+    client = _make_client(arena=ArenaReader(db_path))
+    r = client.get("/api/app/ailu/arena/briefing")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["state"] == "ready"
+    assert len(body["champion_pools"]) == 2

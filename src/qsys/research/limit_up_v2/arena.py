@@ -276,11 +276,12 @@ def _lookup_pit_sw_l1(
     warehouse: Path, prediction_date: date, symbols: Sequence[str],
 ) -> dict[str, str]:
     """Resolve strictly PIT Shenwan L1 industry name (or code fallback) for ``prediction_date``."""
-    mem_path = warehouse / "industry_membership" / "part.parquet"
-    if not mem_path.is_file() or not symbols:
-        return {}
-    con = connect_warehouse_query()
+    con = None
     try:
+        mem_path = warehouse / "industry_membership" / "part.parquet"
+        if not symbols or not mem_path.is_file():
+            return {}
+        con = connect_warehouse_query()
         escaped = str(mem_path).replace("'", "''")
         cols = {
             row[0]
@@ -311,7 +312,8 @@ def _lookup_pit_sw_l1(
     except Exception:
         return {}
     finally:
-        con.close()
+        if con is not None:
+            con.close()
 
 
 def _classify_gate_status(row: dict[str, Any], policy: GatePolicy) -> tuple[bool, str]:
@@ -319,7 +321,7 @@ def _classify_gate_status(row: dict[str, Any], policy: GatePolicy) -> tuple[bool
     if bool(row["selected_for_trade"]):
         return True, ""
     regime = str(row.get("sentiment_regime", ""))
-    if regime == "freezing":
+    if regime == "freezing" and not policy.allow_freezing:
         return False, "regime_freezing"
     if float(row["p_fill"]) < float(policy.min_fill_prob):
         return False, f"p_fill<{policy.min_fill_prob:.0%}"
@@ -677,7 +679,10 @@ def _settled_daily_metrics(
             cutoff = datetime.combine(target, PROSPECTIVE_CUTOFF_TIME, tzinfo=SHANGHAI)
             if gen_dt >= cutoff:
                 continue
-        rows = picks_by_day.get(day, [])
+        raw_rows = picks_by_day.get(day, [])
+        # Keep settlement and Brier evaluation anchored to core Top-20 / selected picks
+        # so extra scatter-frontier rows (#21..#80) never disqualify a day.
+        rows = [r for r in raw_rows if int(r["rank"]) <= 20 or bool(r["selected_for_trade"])]
         if not rows or any(r["outcome_filled"] is None for r in rows):
             continue
         if observed_before is not None:
@@ -720,7 +725,6 @@ def simulate_slot_equity_curve(
     model_id: str,
     *,
     position_weight: float = 0.10,
-    max_slots: int | None = None,
     observed_before: date | None = None,
     require_prospective: bool = False,
     con: Any | None = None,

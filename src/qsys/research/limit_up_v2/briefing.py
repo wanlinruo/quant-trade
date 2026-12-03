@@ -7,10 +7,9 @@ from typing import Any
 
 from qsys.research.limit_up_v2.arena import (
     _policy_from_metadata,
-    _settled_daily_metrics,
+    simulate_slot_equity_curve,
 )
 from qsys.research.limit_up_v2.arena_store import ArenaReader
-from qsys.research.limit_up_v2.evaluate import _max_drawdown
 
 
 _REGIME_POSITION_SCALE = {
@@ -54,14 +53,25 @@ def _recent_champion_drawdown_pit(
     lookback_days: int = 20,
     con: Any | None = None,
 ) -> float | None:
-    """Compute strictly PIT 20-day drawdown using only outcomes settled before ``as_of``."""
-    metrics = _settled_daily_metrics(
+    """Compute strictly PIT 20-day drawdown using the shared slot-constrained simulation."""
+    sim = simulate_slot_equity_curve(
         reader, model_id, position_weight=0.10, observed_before=as_of, con=con,
     )
-    recent_days = sorted(metrics.keys())[-lookback_days:]
-    if not recent_days:
+    pts = sim["points"][-lookback_days:]
+    if not pts:
         return None
-    return _max_drawdown([metrics[d]["daily_return"] for d in recent_days])
+    # Re-anchor peak within the 20-day lookback window using cumulative returns.
+    peak = 1.0 + float(pts[0]["cum_return"])
+    max_dd = 0.0
+    for pt in pts:
+        eq = 1.0 + float(pt["cum_return"])
+        if eq > peak:
+            peak = eq
+        if peak > 0.0:
+            dd = 1.0 - (eq / peak)
+            if dd > max_dd:
+                max_dd = dd
+    return max_dd
 
 
 def build_overnight_briefing(
@@ -257,7 +267,7 @@ def build_weekly_error_ledger(
     con: Any | None = None,
 ) -> dict[str, Any]:
     """Summarise worst losses, missed Top-K winners, and TRADE vs NO_TRADE conditional returns."""
-    start_date = end_date - timedelta(days=lookback_days * 2)
+    start_date = date.fromordinal(max(1, end_date.toordinal() - lookback_days * 2))
     rows = reader.fetch_joined_records(
         model_id=model_id,
         start_date=start_date,
@@ -265,6 +275,7 @@ def build_weekly_error_ledger(
         include_attribution=False,
         con=con,
     )
+    rows = [r for r in rows if int(r["rank"]) <= 20 or bool(r["selected_for_trade"])]
     if slot_key is not None:
         models_by_id = {m.model_id: m for m in reader.list_models(con=con)}
         allowed_ids = {

@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
+import stat
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterator, Literal, Sequence
+from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -122,6 +125,14 @@ class ArenaSnapshotRecord(BaseModel):
         return self
 
     def content_sha(self) -> str:
+        pick_dicts: list[dict[str, Any]] = []
+        for p in self.picks:
+            d = p.model_dump(mode="json")
+            # Preserve exact v2 content_sha compatibility when v3 columns are default/unset.
+            if not d.get("sw_l1_name") and not d.get("gate_passed") and not d.get("filter_reason") and not d.get("attribution_method"):
+                for k in ("sw_l1_name", "gate_passed", "filter_reason", "attribution_method"):
+                    d.pop(k, None)
+            pick_dicts.append(d)
         payload = {
             "prediction_date": self.prediction_date.isoformat(),
             "target_session": self.target_session.isoformat(),
@@ -133,7 +144,7 @@ class ArenaSnapshotRecord(BaseModel):
             "drift_psi": self.drift_psi,
             "data_sha": self.data_sha,
             "expert_weights": self.expert_weights,
-            "picks": [p.model_dump(mode="json") for p in self.picks],
+            "picks": pick_dicts,
         }
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -336,11 +347,9 @@ def _verify_existing_db_is_arena(path: Path) -> None:
 
 
 def _ensure_v3_columns(con: sqlite3.Connection) -> None:
-    """Upgrade existing v2 arena_picks tables in-place with backward-compatible v3 columns."""
-    cols = {
-        row[1]
-        for row in con.execute("PRAGMA table_info(arena_picks)").fetchall()
-    }
+    """Atomically upgrade existing v2 arena_picks tables in-place (must run inside BEGIN IMMEDIATE)."""
+    cols = _table_columns(con, "arena_picks")
+    added_gate_passed = False
     migrations = [
         ("sw_l1_name", "ALTER TABLE arena_picks ADD COLUMN sw_l1_name TEXT NOT NULL DEFAULT ''"),
         ("gate_passed", "ALTER TABLE arena_picks ADD COLUMN gate_passed INTEGER NOT NULL DEFAULT 0"),
@@ -350,6 +359,10 @@ def _ensure_v3_columns(con: sqlite3.Connection) -> None:
     for col_name, ddl in migrations:
         if col_name not in cols:
             con.execute(ddl)
+            if col_name == "gate_passed":
+                added_gate_passed = True
+    if added_gate_passed:
+        con.execute("UPDATE arena_picks SET gate_passed = selected_for_trade")
     con.execute(
         "INSERT OR REPLACE INTO arena_meta (key, value) VALUES ('schema_version', ?)",
         (str(ARENA_SCHEMA_VERSION),),
@@ -380,29 +393,38 @@ def _immediate_tx(path: Path) -> Iterator[sqlite3.Connection]:
         con.close()
 
 
+def _sqlite_ro_uri(path: Path) -> str:
+    return f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
+
+
+def _verify_ro_sentinel(con: sqlite3.Connection, path: Path) -> None:
+    row = con.execute(
+        "SELECT value FROM arena_meta WHERE key = 'kind'"
+    ).fetchone()
+    if row is None or row[0] != ARENA_SCHEMA_KIND:
+        raise ValueError(f"SQLite database is not a valid limit_up_v2 arena DB: {path}")
+    ver_row = con.execute(
+        "SELECT value FROM arena_meta WHERE key = 'schema_version'"
+    ).fetchone()
+    if ver_row is None or int(ver_row[0]) not in SUPPORTED_SCHEMA_VERSIONS:
+        raise ValueError(f"SQLite database has unsupported arena schema_version: {path}")
+
+
 def _connect_ro(path: Path) -> sqlite3.Connection:
-    if path.is_symlink():
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"arena sqlite does not exist: {path}") from exc
+    if stat.S_ISLNK(lst.st_mode):
         raise ValueError(f"refusing symlink database path: {path}")
-    if not path.is_file():
-        raise FileNotFoundError(f"arena sqlite does not exist: {path}")
-    st = path.stat()
-    if st.st_nlink > 1:
-        raise ValueError(f"refusing hardlinked database path (nlink={st.st_nlink}): {path}")
-    uri = f"file:{path.resolve()}?mode=ro"
-    con = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"refusing non-regular database path: {path}")
+    if lst.st_nlink > 1:
+        raise ValueError(f"refusing hardlinked database path (nlink={lst.st_nlink}): {path}")
+    con = sqlite3.connect(_sqlite_ro_uri(path), uri=True, timeout=5.0, isolation_level=None)
     con.row_factory = sqlite3.Row
     try:
         con.execute("PRAGMA query_only=ON")
-        row = con.execute(
-            "SELECT value FROM arena_meta WHERE key = 'kind'"
-        ).fetchone()
-        if row is None or row[0] != ARENA_SCHEMA_KIND:
-            raise ValueError(f"SQLite database is not a valid limit_up_v2 arena DB: {path}")
-        ver_row = con.execute(
-            "SELECT value FROM arena_meta WHERE key = 'schema_version'"
-        ).fetchone()
-        if ver_row is None or int(ver_row[0]) not in SUPPORTED_SCHEMA_VERSIONS:
-            raise ValueError(f"SQLite database has unsupported arena schema_version: {path}")
     except BaseException:
         con.close()
         raise
@@ -411,10 +433,11 @@ def _connect_ro(path: Path) -> sqlite3.Connection:
 
 @contextmanager
 def _ro_tx(path: Path) -> Iterator[sqlite3.Connection]:
-    """Open a verified read-only SQLite connection in a single consistent read transaction."""
+    """Open a verified read-only SQLite connection with sentinel check inside BEGIN."""
     con = _connect_ro(path)
     try:
         con.execute("BEGIN")
+        _verify_ro_sentinel(con, path)
         yield con
     finally:
         if con.in_transaction:
@@ -530,13 +553,21 @@ class ArenaWriter:
         self.path = Path(path)
         _verify_existing_db_is_arena(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(str(self.path), timeout=30.0)
+        con = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
         try:
             con.execute("PRAGMA journal_mode=DELETE")
             con.execute("PRAGMA foreign_keys=ON")
-            con.executescript(_SCHEMA_SQL)
+            con.execute("BEGIN IMMEDIATE")
+            for stmt in _SCHEMA_SQL.split(";"):
+                s = stmt.strip()
+                if s:
+                    con.execute(s)
             _ensure_v3_columns(con)
-            con.commit()
+            con.execute("COMMIT")
+        except BaseException:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+            raise
         finally:
             con.close()
 
@@ -935,7 +966,10 @@ class ArenaReader:
                 """,
                 (pred_iso, model_id),
             ).fetchall()
-        has_v3 = "sw_l1_name" in pick_cols
+        has_sw = "sw_l1_name" in pick_cols
+        has_gp = "gate_passed" in pick_cols
+        has_fr = "filter_reason" in pick_cols
+        has_am = "attribution_method" in pick_cols
         picks = tuple(
             ArenaPickRecord(
                 rank=int(r["rank"]),
@@ -951,10 +985,10 @@ class ArenaReader:
                 disagreement_std=float(r["disagreement_std"]),
                 uncertainty_level=r["uncertainty_level"],
                 selected_for_trade=bool(r["selected_for_trade"]),
-                sw_l1_name=str(r["sw_l1_name"]) if has_v3 else "",
-                gate_passed=bool(r["gate_passed"]) if has_v3 else bool(r["selected_for_trade"]),
-                filter_reason=str(r["filter_reason"]) if has_v3 else "",
-                attribution_method=str(r["attribution_method"]) if has_v3 else "",
+                sw_l1_name=str(r["sw_l1_name"]) if has_sw else "",
+                gate_passed=bool(r["gate_passed"]) if has_gp else bool(r["selected_for_trade"]),
+                filter_reason=str(r["filter_reason"]) if has_fr else "",
+                attribution_method=str(r["attribution_method"]) if has_am else "",
                 attribution=json.loads(r["attribution_json"]),
             )
             for r in pick_rows
@@ -998,12 +1032,13 @@ class ArenaReader:
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._use_con(con) as c:
             pick_cols = _table_columns(c, "arena_picks")
-            has_v3 = "sw_l1_name" in pick_cols
-            v3_select = (
-                "p.sw_l1_name, p.gate_passed, p.filter_reason, p.attribution_method,"
-                if has_v3
-                else "'' AS sw_l1_name, p.selected_for_trade AS gate_passed, '' AS filter_reason, '' AS attribution_method,"
-            )
+            v3_parts = [
+                "p.sw_l1_name" if "sw_l1_name" in pick_cols else "'' AS sw_l1_name",
+                "p.gate_passed" if "gate_passed" in pick_cols else "p.selected_for_trade AS gate_passed",
+                "p.filter_reason" if "filter_reason" in pick_cols else "'' AS filter_reason",
+                "p.attribution_method" if "attribution_method" in pick_cols else "'' AS attribution_method",
+            ]
+            v3_select = ", ".join(v3_parts) + ","
             attr_select = "p.attribution_json," if include_attribution else "'{}' AS attribution_json,"
             sql = f"""
                 SELECT s.prediction_date, s.target_session, s.model_id, s.model_role,
@@ -1076,6 +1111,32 @@ class ArenaReader:
                 params,
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def count_selected_by_day(
+        self,
+        *,
+        model_role: ModelRole = "champion",
+        con: sqlite3.Connection | None = None,
+    ) -> dict[str, int]:
+        """Fast SQL count of selected picks per prediction_date without decoding attribution JSON."""
+        sql = """
+            SELECT s.prediction_date,
+                   SUM(
+                     CASE
+                       WHEN s.action = 'TRADE' AND s.sentiment_regime != 'freezing'
+                            AND p.selected_for_trade = 1
+                       THEN 1 ELSE 0
+                     END
+                   ) AS selected_count
+            FROM arena_snapshots s
+            LEFT JOIN arena_picks p
+              ON p.prediction_date = s.prediction_date AND p.model_id = s.model_id
+            WHERE s.model_role = ?
+            GROUP BY s.prediction_date
+        """
+        with self._use_con(con) as c:
+            rows = c.execute(sql, (model_role,)).fetchall()
+        return {str(r["prediction_date"]): int(r["selected_count"] or 0) for r in rows}
 
     def list_proposals(
         self,
