@@ -1,0 +1,730 @@
+"""Champion vs Challenger Shadow Arena orchestration and statistical promotion gate.
+
+Hardened invariants (post-Codex audit):
+* Prospective-only enforcement: ``score_arena_day`` rejects snapshots generated at
+  or after ``target_session 09:15 Asia/Shanghai`` and verifies ``target_session``
+  against the warehouse trading calendar when present.
+* Backfill completeness & pool parity: never freezes missing ``daily_flags`` or
+  ``missing_daily_or_limit`` rows as outcomes, never freezes ``window_end_unclosed``
+  trades, and uses ``is_first_board`` for ``first_board`` models vs ``is_limit_up``
+  for ``continuation`` models.
+* Live Hedge weighting & PSI drift: multi-expert bundles load settled historical
+  observations from the arena ledger; models with a ``drift_reference`` compute
+  live PSI on full eligible ``p_close``.
+* Promotion gate verifies prospective timestamps, matching ``target_session`` and
+  ``data_sha``, >= 60 settled sessions, >= 30 fills, and Bonferroni-corrected
+  Moving Block Bootstrap CI > 0.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import math
+import random
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import polars as pl
+
+from qsys.research.limit_up_ranking import file_sha256
+from qsys.research.limit_up_shadow import DriftReference, prediction_psi
+from qsys.research.limit_up_v2.arena_store import (
+    ArenaModelRecord,
+    ArenaOutcomeRecord,
+    ArenaPickRecord,
+    ArenaReader,
+    ArenaSnapshotRecord,
+    ArenaWriter,
+    MIN_PROMOTION_FILLS,
+    MIN_PROMOTION_SESSIONS,
+    PromotionProposalRecord,
+)
+from qsys.research.limit_up_v2.ensemble import (
+    DailyExpertObservation,
+    OnlineExpertWeighter,
+    blend_expert_predictions,
+)
+from qsys.research.limit_up_v2.evaluate import (
+    _max_drawdown,
+    _simulate_slot_constrained_daily_returns,
+)
+from qsys.research.limit_up_v2.features import (
+    FEATURE_COLUMNS,
+    PoolKind,
+    TIER_COLUMN,
+    V2DatasetConfig,
+    add_pool_tier,
+    dataset_sql,
+)
+from qsys.research.limit_up_v2.models import (
+    GatePolicy,
+    MultiHeadLimitUpExpert,
+    apply_regime_gate,
+    classify_regime_series,
+)
+from qsys.research.limit_up_v2.outcomes import OutcomeConfig, label_counterfactual_outcomes
+
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+PROSPECTIVE_CUTOFF_TIME = time(9, 15)
+
+
+@dataclass(frozen=True)
+class PromotionGateConfig:
+    """Audit-hardened promotion thresholds: 60+ settled sessions, 30+ fills, Bonferroni."""
+
+    min_sessions: int = MIN_PROMOTION_SESSIONS
+    min_fills: int = MIN_PROMOTION_FILLS
+    max_drawdown: float = 0.15
+    brier_tolerance: float = 0.005
+    position_weight: float = 0.10
+    bootstrap_samples: int = 2_000
+    bootstrap_block_size: int = 5
+    random_seed: int = 260
+
+    def __post_init__(self) -> None:
+        if self.min_sessions < MIN_PROMOTION_SESSIONS:
+            raise ValueError(f"min_sessions cannot be below {MIN_PROMOTION_SESSIONS}")
+        if self.min_fills < MIN_PROMOTION_FILLS:
+            raise ValueError(f"min_fills cannot be below {MIN_PROMOTION_FILLS}")
+
+
+def _verify_prospective_timing(
+    warehouse: Path,
+    prediction_date: date,
+    target_session: date,
+    generated_at: datetime,
+) -> None:
+    """Reject retrospective snapshots generated after target_session 09:15 or invalid calendar links."""
+    if generated_at.tzinfo is None:
+        raise ValueError("generated_at must include timezone")
+    cutoff = datetime.combine(target_session, PROSPECTIVE_CUTOFF_TIME, tzinfo=SHANGHAI)
+    if generated_at.astimezone(SHANGHAI) >= cutoff:
+        raise ValueError(
+            f"retrospective snapshot rejected: generated_at {generated_at.isoformat()} "
+            f">= target cutoff {cutoff.isoformat()}"
+        )
+    cal_paths = list((Path(warehouse) / "trading_calendar").glob("year=*/part.parquet"))
+    if not cal_paths:
+        raise FileNotFoundError(
+            "authoritative trading_calendar is required to verify target_session"
+        )
+    cal_scan = pl.scan_parquet(cal_paths)
+    cal_cols = set(cal_scan.collect_schema().names())
+    if "is_open" not in cal_cols:
+        raise ValueError("trading_calendar is missing required is_open column")
+    cond = (pl.col("dt") > prediction_date) & (pl.col("is_open") == True)  # noqa: E712
+    cal_df = cal_scan.filter(cond).select("dt").unique().sort("dt").head(1).collect()
+    if cal_df.is_empty():
+        raise ValueError(
+            f"trading_calendar has no open session after {prediction_date}"
+        )
+    expected_next = cal_df["dt"][0]
+    if expected_next != target_session:
+        raise ValueError(
+            f"target_session {target_session} does not match next open trading calendar "
+            f"session {expected_next} after {prediction_date}"
+        )
+
+
+def _scoring_slice(
+    warehouse: Path,
+    pool: PoolKind,
+    prediction_date: date,
+    target_session: date,
+    *,
+    threads: int = 2,
+    min_observations: int = 60,
+) -> pl.DataFrame:
+    from qsys.data.query_budget import connect_warehouse_query
+
+    cfg = V2DatasetConfig(
+        pool=pool,
+        history_start=prediction_date - timedelta(days=400),
+        feature_start=prediction_date,
+        feature_end=prediction_date,
+        min_observations=min_observations,
+        threads=max(threads, 1),
+    )
+    con = connect_warehouse_query()
+    try:
+        con.execute(f"PRAGMA threads={cfg.threads}")
+        frame = con.execute(
+            dataset_sql(warehouse, cfg, target_session_override=target_session)
+        ).pl()
+    finally:
+        con.close()
+    if frame.is_empty():
+        return frame
+    return add_pool_tier(frame, pool)
+
+
+def _frame_sha(frame: pl.DataFrame) -> str:
+    canonical = frame.select("prediction_date", "target_session", "symbol", *FEATURE_COLUMNS).sort("symbol")
+    buf = io.BytesIO()
+    canonical.write_ipc(buf, compression="zstd")
+    return hashlib.sha256(buf.getvalue()).hexdigest()
+
+
+def _load_artifact(record: ArenaModelRecord) -> Any:
+    path = Path(record.artifact_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"model artifact missing for {record.model_id}: {path}")
+    actual_sha = file_sha256(path)
+    if actual_sha != record.artifact_sha:
+        raise ValueError(
+            f"artifact SHA mismatch for {record.model_id}: expected {record.artifact_sha}, got {actual_sha}"
+        )
+    import joblib
+
+    return joblib.load(path)
+
+
+def _policy_from_metadata(metadata: dict[str, Any]) -> GatePolicy:
+    raw = metadata.get("gate_policy")
+    if isinstance(raw, dict):
+        allowed = {k: v for k, v in raw.items() if k in GatePolicy.__dataclass_fields__}
+        return GatePolicy(**allowed)
+    return GatePolicy()
+
+
+def _drift_reference_from_metadata(metadata: dict[str, Any]) -> DriftReference | None:
+    raw = metadata.get("drift_reference")
+    if not isinstance(raw, dict):
+        return None
+    edges = tuple(float(v) for v in raw.get("bin_edges", ()))
+    props = tuple(float(v) for v in raw.get("proportions", ()))
+    if len(edges) < 2 or len(props) != len(edges) - 1:
+        return None
+    return DriftReference(
+        source_sha=str(raw.get("source_sha", "0" * 64)),
+        rows=max(1, int(raw.get("rows", 1))),
+        bin_edges=edges,
+        proportions=props,
+    )
+
+
+def _historical_expert_observations(
+    reader: ArenaReader,
+    expert_ids: list[str],
+    *,
+    as_of: date,
+    position_weight: float = 0.10,
+) -> dict[str, list[DailyExpertObservation]]:
+    """Load strictly settled historical OOS observations (exit_date < as_of) for Hedge."""
+    obs_by_expert: dict[str, list[DailyExpertObservation]] = {}
+    for eid in expert_ids:
+        metrics = _settled_daily_metrics(
+            reader, eid, position_weight=position_weight, observed_before=as_of,
+        )
+        obs_by_expert[eid] = [
+            DailyExpertObservation(
+                prediction_date=day,
+                daily_return_contrib=float(m["daily_return"]),
+                brier_fill=float(m["brier_fill"]),
+                brier_close=float(m["brier_close"]),
+                fully_settled=True,
+            )
+            for day, m in sorted(metrics.items())
+        ]
+    return obs_by_expert
+
+
+def score_arena_day(
+    warehouse: Path,
+    writer: ArenaWriter,
+    reader: ArenaReader,
+    prediction_date: date,
+    target_session: date,
+    *,
+    top_k: int = 20,
+    threads: int = 2,
+    min_observations: int = 60,
+    generated_at: datetime | None = None,
+) -> dict[str, bool]:
+    """Score all active champions & challengers prospectively and publish immutably."""
+    now = generated_at or datetime.now(SHANGHAI)
+    _verify_prospective_timing(warehouse, prediction_date, target_session, now)
+
+    active_models = [
+        m for m in reader.list_models()
+        if m.role in {"champion", "challenger"}
+    ]
+    if not active_models:
+        return {}
+
+    slices_by_pool: dict[PoolKind, pl.DataFrame] = {}
+    published: dict[str, bool] = {}
+
+    for model_rec in active_models:
+        if model_rec.pool not in slices_by_pool:
+            slices_by_pool[model_rec.pool] = _scoring_slice(
+                warehouse, model_rec.pool, prediction_date, target_session,
+                threads=threads, min_observations=min_observations,
+            )
+        frame = slices_by_pool[model_rec.pool]
+        if frame.is_empty():
+            published[model_rec.model_id] = False
+            continue
+
+        artifact = _load_artifact(model_rec)
+        policy = _policy_from_metadata(model_rec.metadata)
+        expert_weights: dict[str, float] = {}
+
+        if isinstance(artifact, MultiHeadLimitUpExpert):
+            scores = artifact.predict(frame, policy=policy)
+            disagreement_std = np.zeros(frame.height, dtype=np.float64)
+            uncertainty_levels = np.full(frame.height, "low", dtype=object)
+            primary_expert = artifact
+            expert_weights = {model_rec.model_id: 1.0}
+        elif isinstance(artifact, dict) and artifact:
+            expert_ids = list(artifact.keys())
+            expert_outputs = {
+                eid: exp.predict(frame, policy=policy)
+                for eid, exp in artifact.items()
+            }
+            # Wire real settled historical observations into OnlineExpertWeighter.
+            hist_obs = _historical_expert_observations(reader, expert_ids, as_of=prediction_date)
+            weighter = OnlineExpertWeighter()
+            expert_weights = weighter.compute_weights(expert_ids, hist_obs)
+            blended = blend_expert_predictions(expert_outputs, expert_weights)
+            scores = blended
+            disagreement_std = blended["disagreement_std"]
+            uncertainty_levels = blended["uncertainty_level"]
+            top_eid = max(expert_weights, key=lambda k: expert_weights[k])
+            primary_expert = artifact[top_eid]
+        else:
+            raise TypeError(f"unsupported model artifact type for {model_rec.model_id}")
+
+        drift_ref = _drift_reference_from_metadata(model_rec.metadata)
+        drift_psi = (
+            prediction_psi([float(v) for v in scores["p_close"]], drift_ref)
+            if drift_ref is not None
+            else None
+        )
+
+        scored = frame.select(
+            "prediction_date", "target_session", "symbol", TIER_COLUMN,
+            "market_advance_ratio", "broken_board_rate", "prior_limitup_nextday_return_mean",
+        ).with_columns(
+            pl.Series("p_fill", scores["p_fill"], dtype=pl.Float64),
+            pl.Series("expected_net_return", scores["expected_net_return"], dtype=pl.Float64),
+            pl.Series("q10_return", scores["q10_return"], dtype=pl.Float64),
+            pl.Series("p_touch", scores["p_touch"], dtype=pl.Float64),
+            pl.Series("p_seal_given_touch", scores["p_seal_given_touch"], dtype=pl.Float64),
+            pl.Series("p_close", scores["p_close"], dtype=pl.Float64),
+            pl.Series("utility", scores["utility"], dtype=pl.Float64),
+            pl.Series("disagreement_std", disagreement_std, dtype=pl.Float64),
+            pl.Series("uncertainty_level", uncertainty_levels.tolist(), dtype=pl.String),
+        )
+        scored = scored.with_columns(classify_regime_series(scored))
+        gated = apply_regime_gate(scored, policy).sort(
+            ["selected_for_trade", "utility", "symbol"],
+            descending=[True, True, False],
+        )
+        top_frame = gated.head(top_k)
+
+        top_symbols = top_frame["symbol"].to_list()
+        feat_for_shap = (
+            pl.DataFrame({"symbol": top_symbols})
+            .join(frame, on="symbol", how="inner")
+        )
+        explanations = primary_expert.explain_rows(feat_for_shap)
+        exp_by_sym = dict(zip(feat_for_shap["symbol"].to_list(), explanations, strict=True))
+
+        regime = str(scored["sentiment_regime"][0])
+        any_selected = bool(top_frame["selected_for_trade"].any())
+        picks = tuple(
+            ArenaPickRecord(
+                rank=idx,
+                symbol=str(row["symbol"]),
+                pool_tier=str(row[TIER_COLUMN]),
+                p_fill=float(row["p_fill"]),
+                expected_net_return=float(row["expected_net_return"]),
+                q10_return=float(row["q10_return"]),
+                p_touch=float(row["p_touch"]),
+                p_seal_given_touch=float(row["p_seal_given_touch"]),
+                p_close=float(row["p_close"]),
+                utility=float(row["utility"]),
+                disagreement_std=float(row["disagreement_std"]),
+                uncertainty_level=str(row["uncertainty_level"]),
+                selected_for_trade=bool(row["selected_for_trade"]),
+                attribution=exp_by_sym.get(str(row["symbol"]), {}),
+            )
+            for idx, row in enumerate(top_frame.iter_rows(named=True), 1)
+        )
+        snapshot = ArenaSnapshotRecord(
+            prediction_date=prediction_date,
+            target_session=target_session,
+            model_id=model_rec.model_id,
+            model_role=model_rec.role,
+            generated_at=now,
+            sentiment_regime=regime,
+            action="TRADE" if any_selected else "NO_TRADE",
+            eligible_count=frame.height,
+            drift_psi=drift_psi,
+            data_sha=_frame_sha(frame),
+            expert_weights=expert_weights,
+            picks=picks,
+        )
+        published[model_rec.model_id] = writer.publish_snapshot(snapshot)
+    return published
+
+
+def backfill_arena_outcomes(
+    warehouse: Path,
+    writer: ArenaWriter,
+    reader: ArenaReader,
+    *,
+    observed_at: datetime | None = None,
+) -> int:
+    """Backfill immutable outcome facts only when symbol flags & exit settlement are complete (P0-2)."""
+    now = observed_at or datetime.now(SHANGHAI)
+    models_by_id = {m.model_id: m for m in reader.list_models()}
+    pending = [
+        r for r in reader.fetch_joined_records()
+        if r["outcome_filled"] is None
+    ]
+    if not pending:
+        return 0
+
+    flags_paths = list((Path(warehouse) / "daily_flags").glob("year=*/part.parquet"))
+    if not flags_paths:
+        return 0
+    flags_df = pl.scan_parquet(flags_paths).select(
+        "dt", "symbol", "touched_limit_up", "is_limit_up", "is_first_board"
+    ).collect()
+    flag_map = {
+        (r["dt"], r["symbol"]): (
+            r["touched_limit_up"], r["is_limit_up"], r["is_first_board"]
+        )
+        for r in flags_df.iter_rows(named=True)
+    }
+
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    for row in pending:
+        target = date.fromisoformat(row["target_session"])
+        sym = str(row["symbol"])
+        # P0-2: require per-symbol daily_flags truth to be present & non-null before recording.
+        flag_vals = flag_map.get((target, sym))
+        if flag_vals is None or flag_vals[0] is None or flag_vals[1] is None:
+            continue
+        by_model.setdefault(row["model_id"], []).append(row)
+
+    total_recorded = 0
+    for model_id, rows in by_model.items():
+        model_rec = models_by_id.get(model_id)
+        if model_rec is None:
+            continue
+        candidates = pl.DataFrame({
+            "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in rows],
+            "target_session": [date.fromisoformat(r["target_session"]) for r in rows],
+            "symbol": [str(r["symbol"]) for r in rows],
+        })
+        labelled = label_counterfactual_outcomes(
+            warehouse,
+            candidates,
+            OutcomeConfig(
+                entry_mode=model_rec.entry_mode,
+                exit_policy=model_rec.exit_policy,
+            ),
+        )
+        outcomes_to_write: list[ArenaOutcomeRecord] = []
+        for item in labelled.iter_rows(named=True):
+            # P0-2: never freeze missing daily/limit/exit data or window-end unclosed trades.
+            if item["outcome_fill_reason"] == "missing_daily_or_limit":
+                continue
+            if item["outcome_filled"] and item["outcome_exit_reason"] in {
+                "window_end_unclosed", "missing_exit_data",
+            }:
+                continue
+            target = item["target_session"]
+            sym = str(item["symbol"])
+            touched_raw, is_lu_raw, is_fb_raw = flag_map[(target, sym)]
+            # P0-2: match training label semantics (is_first_board for first_board pool).
+            if model_rec.pool == "first_board":
+                if is_fb_raw is None:
+                    continue
+                actual_close = bool(is_fb_raw)
+            else:
+                actual_close = bool(is_lu_raw)
+            outcomes_to_write.append(
+                ArenaOutcomeRecord(
+                    prediction_date=item["prediction_date"],
+                    model_id=model_id,
+                    symbol=sym,
+                    observed_at=now,
+                    outcome_filled=bool(item["outcome_filled"]),
+                    outcome_fill_reason=str(item["outcome_fill_reason"] or ""),
+                    outcome_net_return=(
+                        float(item["outcome_net_return"])
+                        if item["outcome_net_return"] is not None else None
+                    ),
+                    outcome_exit_date=item["outcome_exit_date"],
+                    outcome_exit_reason=str(item["outcome_exit_reason"] or ""),
+                    outcome_sell_blocked=bool(item["outcome_sell_blocked"]),
+                    actual_touch=bool(touched_raw),
+                    actual_close=actual_close,
+                )
+            )
+        if outcomes_to_write:
+            total_recorded += writer.record_outcomes(outcomes_to_write)
+    return total_recorded
+
+
+def _paired_block_bootstrap_ci_low(
+    diffs: list[float],
+    *,
+    alpha: float,
+    block_size: int = 5,
+    samples: int = 2_000,
+    seed: int = 260,
+) -> float:
+    if not diffs:
+        return 0.0
+    n = len(diffs)
+    b = max(1, min(block_size, n))
+    num_blocks = math.ceil(n / b)
+    rng = random.Random(seed)
+    draws: list[float] = []
+    for _ in range(samples):
+        buf: list[float] = []
+        for _ in range(num_blocks):
+            start = rng.randrange(n - b + 1)
+            buf.extend(diffs[start : start + b])
+        draws.append(sum(buf[:n]) / n)
+    draws.sort()
+    idx = max(0, min(int(samples * (alpha / 2.0)), samples - 1))
+    return draws[idx]
+
+
+def _settled_daily_metrics(
+    reader: ArenaReader,
+    model_id: str,
+    *,
+    position_weight: float,
+    observed_before: date | None = None,
+    require_prospective: bool = False,
+) -> dict[date, dict[str, Any]]:
+    """Aggregate fully settled daily return, fill counts, MTM count, and Brier errors."""
+    snaps = reader.list_snapshots(model_id=model_id)
+    joined = reader.fetch_joined_records(model_id=model_id)
+    picks_by_day: dict[date, list[dict[str, Any]]] = {}
+    for row in joined:
+        picks_by_day.setdefault(date.fromisoformat(row["prediction_date"]), []).append(row)
+
+    result: dict[date, dict[str, Any]] = {}
+    for snap in snaps:
+        day = date.fromisoformat(snap["prediction_date"])
+        target = date.fromisoformat(snap["target_session"])
+        if observed_before is not None and day >= observed_before:
+            continue
+        if require_prospective:
+            gen_dt = datetime.fromisoformat(snap["generated_at"]).astimezone(SHANGHAI)
+            cutoff = datetime.combine(target, PROSPECTIVE_CUTOFF_TIME, tzinfo=SHANGHAI)
+            if gen_dt >= cutoff:
+                continue
+        rows = picks_by_day.get(day, [])
+        if not rows or any(r["outcome_filled"] is None for r in rows):
+            continue
+        if observed_before is not None:
+            # Ensure every pick's exit/observation was strictly known before ``observed_before``.
+            if any(
+                (r["outcome_exit_date"] is not None and date.fromisoformat(r["outcome_exit_date"]) >= observed_before)
+                or (r["observed_at"] is not None and datetime.fromisoformat(r["observed_at"]).date() >= observed_before)
+                for r in rows
+            ):
+                continue
+
+        daily_ret = 0.0
+        fills = 0
+        mtm_count = 0
+        brier_fill_sum = 0.0
+        brier_close_sum = 0.0
+        for r in rows:
+            brier_fill_sum += (float(r["p_fill"]) - float(bool(r["outcome_filled"]))) ** 2
+            brier_close_sum += (float(r["p_close"]) - float(bool(r["actual_close"]))) ** 2
+            if r["selected_for_trade"] and r["outcome_filled"] and r["outcome_net_return"] is not None:
+                daily_ret += float(r["outcome_net_return"]) * position_weight
+                fills += 1
+                if r["outcome_exit_reason"] == "forced_mark_to_market":
+                    mtm_count += 1
+        result[day] = {
+            "target_session": target,
+            "data_sha": snap["data_sha"],
+            "daily_return": daily_ret,
+            "fills": fills,
+            "mtm_count": mtm_count,
+            "brier_fill": brier_fill_sum / len(rows),
+            "brier_close": brier_close_sum / len(rows),
+        }
+    return result
+
+
+def evaluate_challenger_promotion(
+    writer: ArenaWriter,
+    reader: ArenaReader,
+    challenger_id: str,
+    *,
+    config: PromotionGateConfig = PromotionGateConfig(),
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Evaluate a challenger against its pool champion on strictly prospective settled days."""
+    ts = now or datetime.now(SHANGHAI)
+    models = {m.model_id: m for m in reader.list_models()}
+    chall = models.get(challenger_id)
+    if chall is None or chall.role != "challenger":
+        raise ValueError(f"active challenger not found: {challenger_id!r}")
+
+    same_slot = [
+        m for m in models.values()
+        if m.pool == chall.pool
+        and m.entry_mode == chall.entry_mode
+        and m.exit_policy == chall.exit_policy
+    ]
+    champions = [m for m in same_slot if m.role == "champion"]
+    if len(champions) != 1:
+        raise ValueError("exact active champion required for promotion evaluation")
+    champ = champions[0]
+    active_challenger_count = max(1, sum(1 for m in same_slot if m.role == "challenger"))
+
+    # P0-1: only count strictly prospective snapshots (generated_at < target_session 09:15)
+    # where both models scored the exact same target_session and data_sha.
+    chall_days = _settled_daily_metrics(
+        reader, chall.model_id, position_weight=config.position_weight, require_prospective=True,
+    )
+    champ_days = _settled_daily_metrics(
+        reader, champ.model_id, position_weight=config.position_weight, require_prospective=True,
+    )
+    common_days = sorted(
+        d for d in (set(chall_days.keys()) & set(champ_days.keys()))
+        if chall_days[d]["target_session"] == champ_days[d]["target_session"]
+        and chall_days[d]["data_sha"] == champ_days[d]["data_sha"]
+    )
+
+    if len(common_days) < config.min_sessions:
+        return {
+            "eligible": False,
+            "proposal_id": None,
+            "reason": f"insufficient prospective settled sessions: {len(common_days)} < {config.min_sessions}",
+            "window_sessions": len(common_days),
+            "checks": {"sufficient_sessions": False},
+        }
+
+    # Enforce 100% concurrent slot budget across multi-day holdings, matching Phase 2 exactly.
+    common_set = set(common_days)
+
+    def _slot_constrained_series(model_id: str) -> tuple[list[float], int]:
+        rows = [
+            r for r in reader.fetch_joined_records(model_id=model_id)
+            if date.fromisoformat(r["prediction_date"]) in common_set
+            and r["selected_for_trade"]
+        ]
+        if not rows:
+            return [0.0] * len(common_days), 0
+        sel_df = pl.DataFrame({
+            "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in rows],
+            "target_session": [date.fromisoformat(r["target_session"]) for r in rows],
+            "rank": [int(r["rank"]) for r in rows],
+            "outcome_filled": [bool(r["outcome_filled"]) for r in rows],
+            "outcome_net_return": [
+                float(r["outcome_net_return"]) if r["outcome_net_return"] is not None else None
+                for r in rows
+            ],
+            "outcome_exit_date": [
+                date.fromisoformat(r["outcome_exit_date"]) if r["outcome_exit_date"] else None
+                for r in rows
+            ],
+        })
+        return _simulate_slot_constrained_daily_returns(
+            sel_df, common_days, position_weight=config.position_weight,
+        )
+
+    chall_series, chall_fills = _slot_constrained_series(chall.model_id)
+    champ_series, champ_fills = _slot_constrained_series(champ.model_id)
+    diffs = [a - b for a, b in zip(chall_series, champ_series, strict=True)]
+
+    chall_cum = math.prod(1.0 + r for r in chall_series) - 1.0
+    champ_cum = math.prod(1.0 + r for r in champ_series) - 1.0
+    chall_dd = _max_drawdown(chall_series)
+    chall_mtm_rate = (
+        sum(chall_days[d]["mtm_count"] for d in common_days) / chall_fills if chall_fills else 0.0
+    )
+    champ_mtm_rate = (
+        sum(champ_days[d]["mtm_count"] for d in common_days) / champ_fills if champ_fills else 0.0
+    )
+    chall_brier_fill = sum(chall_days[d]["brier_fill"] for d in common_days) / len(common_days)
+    champ_brier_fill = sum(champ_days[d]["brier_fill"] for d in common_days) / len(common_days)
+    chall_brier_close = sum(chall_days[d]["brier_close"] for d in common_days) / len(common_days)
+    champ_brier_close = sum(champ_days[d]["brier_close"] for d in common_days) / len(common_days)
+
+    bonferroni_alpha = 0.05 / active_challenger_count
+    ci_low = _paired_block_bootstrap_ci_low(
+        diffs,
+        alpha=bonferroni_alpha,
+        block_size=config.bootstrap_block_size,
+        samples=config.bootstrap_samples,
+        seed=config.random_seed,
+    )
+
+    checks = {
+        "sufficient_sessions": len(common_days) >= config.min_sessions,
+        "sufficient_fills": chall_fills >= config.min_fills,
+        "beats_champion_cum_return": chall_cum > champ_cum,
+        "bonferroni_block_bootstrap_ci_positive": ci_low > 0.0,
+        "max_drawdown_within_limit": chall_dd <= config.max_drawdown,
+        "mtm_rate_not_worse": chall_mtm_rate <= champ_mtm_rate + 1e-9,
+        "brier_fill_not_worse": chall_brier_fill <= champ_brier_fill + config.brier_tolerance,
+        "brier_close_not_worse": chall_brier_close <= champ_brier_close + config.brier_tolerance,
+    }
+    eligible = all(checks.values())
+    evidence = {
+        "window_start": common_days[0].isoformat(),
+        "window_end": common_days[-1].isoformat(),
+        "active_challenger_count": active_challenger_count,
+        "bonferroni_alpha": bonferroni_alpha,
+        "challenger_max_drawdown": round(chall_dd, 4),
+        "challenger_mtm_rate": round(chall_mtm_rate, 4),
+        "champion_mtm_rate": round(champ_mtm_rate, 4),
+        "challenger_brier_fill": round(chall_brier_fill, 6),
+        "champion_brier_fill": round(champ_brier_fill, 6),
+        "challenger_brier_close": round(chall_brier_close, 6),
+        "champion_brier_close": round(champ_brier_close, 6),
+        "checks": checks,
+    }
+
+    proposal_id: str | None = None
+    if eligible:
+        proposal_id = f"promo-{chall.model_id}-{common_days[-1]:%Y%m%d}-{ts:%H%M%S}"
+        proposal = PromotionProposalRecord(
+            proposal_id=proposal_id,
+            challenger_id=chall.model_id,
+            champion_id=champ.model_id,
+            created_at=ts,
+            window_sessions=len(common_days),
+            challenger_fills=chall_fills,
+            challenger_cum_return=round(chall_cum, 6),
+            champion_cum_return=round(champ_cum, 6),
+            bootstrap_ci_low=round(ci_low, 6),
+            status="proposed",
+            evidence=evidence,
+        )
+        writer.create_promotion_proposal(proposal)
+
+    return {
+        "eligible": eligible,
+        "proposal_id": proposal_id,
+        "challenger_id": chall.model_id,
+        "champion_id": champ.model_id,
+        "window_sessions": len(common_days),
+        "challenger_fills": chall_fills,
+        "challenger_cum_return": round(chall_cum, 6),
+        "champion_cum_return": round(champ_cum, 6),
+        "bootstrap_ci_low": round(ci_low, 6),
+        "checks": checks,
+    }

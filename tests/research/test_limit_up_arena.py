@@ -1,0 +1,485 @@
+from __future__ import annotations
+
+import sqlite3
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import polars as pl
+import pytest
+
+from qsys.research.limit_up_v2.arena import (
+    PromotionGateConfig,
+    backfill_arena_outcomes,
+    evaluate_challenger_promotion,
+    score_arena_day,
+)
+from qsys.research.limit_up_v2.arena_store import (
+    ArenaModelRecord,
+    ArenaOutcomeRecord,
+    ArenaPickRecord,
+    ArenaReader,
+    ArenaSnapshotRecord,
+    ArenaWriter,
+    PromotionProposalRecord,
+)
+from qsys.research.limit_up_v2.briefing import (
+    build_overnight_briefing,
+    build_weekly_error_ledger,
+    render_briefing_markdown,
+)
+from qsys.research.limit_up_v2.ensemble import (
+    DailyExpertObservation,
+    OnlineExpertWeighter,
+    blend_expert_predictions,
+)
+
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _sessions(start: date, count: int) -> list[date]:
+    days: list[date] = []
+    cur = start
+    while len(days) < count:
+        if cur.weekday() < 5:
+            days.append(cur)
+        cur += timedelta(days=1)
+    return days
+
+
+def test_hedge_weighter_rewards_winners_enforces_floor_and_ignores_unsettled():
+    days = _sessions(date(2026, 1, 2), 15)
+    weighter = OnlineExpertWeighter(eta=4.0, min_weight=0.10, window_days=10)
+    obs = {
+        "winner": [
+            DailyExpertObservation(d, daily_return_contrib=0.015, brier_fill=0.05, brier_close=0.05)
+            for d in days
+        ],
+        "idle": [
+            DailyExpertObservation(d, daily_return_contrib=0.0, brier_fill=0.12, brier_close=0.12)
+            for d in days
+        ],
+        "loser": [
+            DailyExpertObservation(d, daily_return_contrib=-0.02, brier_fill=0.30, brier_close=0.30)
+            for d in days
+        ],
+    }
+    obs["winner"].append(
+        DailyExpertObservation(
+            days[-1] + timedelta(days=3),
+            daily_return_contrib=-0.50, brier_fill=1.0, brier_close=1.0,
+            fully_settled=False,
+        )
+    )
+    weights = weighter.compute_weights(["winner", "idle", "loser"], obs)
+    assert sum(weights.values()) == pytest.approx(1.0)
+    assert weights["winner"] > weights["idle"] > weights["loser"]
+    assert weights["loser"] >= 0.10 - 1e-9
+
+
+def test_blend_expert_predictions_penalises_high_disagreement_and_preserves_identity():
+    outputs = {
+        "e1": {
+            "p_fill": np.array([0.8, 0.8]),
+            "expected_net_return": np.array([0.04, 0.08]),
+            "q10_return": np.array([-0.03, -0.03]),
+            "p_touch": np.array([0.7, 0.7]),
+            "p_seal_given_touch": np.array([0.6, 0.6]),
+            "utility": np.array([0.03, 0.03]),
+        },
+        "e2": {
+            "p_fill": np.array([0.8, 0.8]),
+            "expected_net_return": np.array([0.04, -0.02]),
+            "q10_return": np.array([-0.03, -0.03]),
+            "p_touch": np.array([0.5, 0.5]),
+            "p_seal_given_touch": np.array([0.8, 0.8]),
+            "utility": np.array([0.03, 0.03]),
+        },
+    }
+    blended = blend_expert_predictions(outputs, {"e1": 0.5, "e2": 0.5}, uncertainty_penalty=0.5)
+    assert blended["uncertainty_level"][0] == "low"
+    assert blended["disagreement_std"][0] == pytest.approx(0.0)
+    assert blended["utility"][0] == pytest.approx(0.03)
+    assert blended["uncertainty_level"][1] == "high"
+    assert blended["disagreement_std"][1] == pytest.approx(0.05)
+    assert blended["utility"][1] == pytest.approx(0.005)
+    assert np.allclose(
+        blended["p_close"], blended["p_touch"] * blended["p_seal_given_touch"], atol=1e-9,
+    )
+
+
+def _seed_models(writer: ArenaWriter, *, extra_challenger: bool = False) -> None:
+    now = datetime(2026, 1, 2, 19, 30, tzinfo=SHANGHAI)
+    specs = [("champ-v1", "champion", "a"), ("chall-v2", "challenger", "b")]
+    if extra_challenger:
+        specs.append(("chall-v3", "challenger", "c"))
+    for mid, role, ch in specs:
+        writer.register_model(
+            ArenaModelRecord(
+                model_id=mid,
+                role=role,
+                pool="continuation",
+                entry_mode="overnight_limit_queue",
+                exit_policy="two_stage_limit_hold",
+                artifact_path=f"/tmp/{mid}.joblib",
+                artifact_sha=ch * 64,
+                registered_at=now,
+            )
+        )
+
+
+def test_arena_writer_refuses_non_arena_sqlite_database(tmp_path: Path):
+    """P0-6: ArenaWriter must refuse touching an existing non-arena SQLite DB (e.g. #212)."""
+    shadow_db = tmp_path / "limit-up-shadow.sqlite3"
+    with sqlite3.connect(str(shadow_db)) as con:
+        con.execute("CREATE TABLE shadow_snapshots (prediction_date TEXT PRIMARY KEY)")
+        con.execute("INSERT INTO shadow_snapshots VALUES ('2026-12-01')")
+    with pytest.raises(ValueError, match="non-arena SQLite database"):
+        ArenaWriter(shadow_db)
+    # Verify original DB tables untouched
+    with sqlite3.connect(str(shadow_db)) as con:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert tables == {"shadow_snapshots"}
+
+
+def test_arena_store_full_immutability_and_readonly_isolation(tmp_path: Path):
+    db = tmp_path / "arena.sqlite3"
+    writer = ArenaWriter(db)
+    reader = ArenaReader(db)
+    _seed_models(writer)
+
+    snap = ArenaSnapshotRecord(
+        prediction_date=date(2026, 1, 5),
+        target_session=date(2026, 1, 6),
+        model_id="champ-v1",
+        model_role="champion",
+        generated_at=datetime(2026, 1, 5, 19, 35, tzinfo=SHANGHAI),
+        sentiment_regime="strong",
+        action="TRADE",
+        eligible_count=20,
+        data_sha="1" * 64,
+        picks=(
+            ArenaPickRecord(
+                rank=1, symbol="600001.SH", pool_tier="1to2",
+                p_fill=0.7, expected_net_return=0.03, q10_return=-0.04,
+                p_touch=0.8, p_seal_given_touch=0.75, p_close=0.60,
+                utility=0.021, selected_for_trade=True,
+                attribution={"positive": [{"feature": "fd_to_amount", "contribution": 0.02}], "negative": []},
+            ),
+        ),
+    )
+    assert writer.publish_snapshot(snap) is True
+    assert writer.publish_snapshot(snap) is False
+
+    # Mutating pick score even with identical data_sha & action MUST be detected by snapshot_sha
+    mutated_pick = snap.picks[0].model_copy(update={"utility": 0.099})
+    with pytest.raises(ValueError, match="immutable snapshot conflict"):
+        writer.publish_snapshot(snap.model_copy(update={"picks": (mutated_pick,)}))
+
+    outcome = ArenaOutcomeRecord(
+        prediction_date=date(2026, 1, 5),
+        model_id="champ-v1",
+        symbol="600001.SH",
+        observed_at=datetime(2026, 1, 7, 18, 0, tzinfo=SHANGHAI),
+        outcome_filled=True,
+        outcome_fill_reason="filled_at_auction_open",
+        outcome_net_return=0.045,
+        outcome_exit_date=date(2026, 1, 7),
+        outcome_exit_reason="two_stage_1125_exit",
+        actual_touch=True,
+        actual_close=True,
+    )
+    assert writer.record_outcomes([outcome]) == 1
+    assert writer.record_outcomes([outcome]) == 0
+    # Changing exit_reason or fill_reason must also raise conflict
+    with pytest.raises(ValueError, match="immutable outcome conflict"):
+        writer.record_outcomes([outcome.model_copy(update={"outcome_exit_reason": "next_open_exit"})])
+
+    loaded = reader.get_snapshot(date(2026, 1, 5), "champ-v1")
+    assert loaded is not None and loaded.picks[0].symbol == "600001.SH"
+    with sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True) as ro:
+        ro.execute("PRAGMA query_only=ON")
+        with pytest.raises(sqlite3.OperationalError):
+            ro.execute("DELETE FROM arena_snapshots")
+
+
+def test_retrospective_snapshot_rejected_by_score(tmp_path: Path):
+    """P0-1: score_arena_day rejects snapshots generated at or after target_session 09:15."""
+    db = tmp_path / "arena.sqlite3"
+    writer = ArenaWriter(db)
+    reader = ArenaReader(db)
+    with pytest.raises(ValueError, match="retrospective snapshot rejected"):
+        score_arena_day(
+            tmp_path, writer, reader,
+            prediction_date=date(2026, 1, 5),
+            target_session=date(2026, 1, 6),
+            generated_at=datetime(2026, 1, 6, 9, 15, tzinfo=SHANGHAI),
+        )
+
+
+def test_promotion_rejects_low_thresholds_zero_evidence_and_double_champion(tmp_path: Path):
+    """P0-4 & P0-5: hard 60/30 thresholds, real DB ledger evidence check, and single champion."""
+    with pytest.raises(ValueError, match="min_sessions cannot be below 60"):
+        PromotionGateConfig(min_sessions=10)
+    with pytest.raises(ValueError, match="min_fills cannot be below 30"):
+        PromotionGateConfig(min_fills=5)
+
+    db = tmp_path / "arena.sqlite3"
+    writer = ArenaWriter(db)
+    reader = ArenaReader(db)
+    _seed_models(writer, extra_challenger=True)
+
+    # Zero-snapshot proposal MUST be rejected even if self-reported numbers claim 60/35 (P0-4)
+    fake_prop = PromotionProposalRecord(
+        proposal_id="fake-zero-ledger", challenger_id="chall-v2", champion_id="champ-v1",
+        created_at=datetime(2026, 4, 1, 20, 0, tzinfo=SHANGHAI),
+        window_sessions=60, challenger_fills=35,
+        challenger_cum_return=0.12, champion_cum_return=0.02,
+        bootstrap_ci_low=0.002, status="proposed",
+        evidence={"checks": {"sufficient_sessions": True}},
+    )
+    with pytest.raises(ValueError, match="ledger holds only 0 common settled sessions"):
+        writer.create_promotion_proposal(fake_prop)
+
+    # Seed 60 real settled prospective sessions for champ-v1, chall-v2, and chall-v3
+    days = _sessions(date(2026, 1, 5), 62)
+    for idx, day in enumerate(days[:-2]):
+        target, exit_d = days[idx + 1], days[idx + 2]
+        for mid, role in (("champ-v1", "champion"), ("chall-v2", "challenger"), ("chall-v3", "challenger")):
+            writer.publish_snapshot(
+                ArenaSnapshotRecord(
+                    prediction_date=day, target_session=target,
+                    model_id=mid, model_role=role,
+                    generated_at=datetime.combine(day, time(19, 35), tzinfo=SHANGHAI),
+                    sentiment_regime="strong", action="TRADE", eligible_count=10,
+                    data_sha="d" * 64,
+                    picks=(
+                        ArenaPickRecord(
+                            rank=1, symbol="600001.SH", pool_tier="1to2",
+                            p_fill=0.8, expected_net_return=0.03, q10_return=-0.02,
+                            p_touch=0.8, p_seal_given_touch=0.75, p_close=0.60,
+                            utility=0.024, selected_for_trade=True,
+                        ),
+                    ),
+                )
+            )
+            writer.record_outcomes([
+                ArenaOutcomeRecord(
+                    prediction_date=day, model_id=mid, symbol="600001.SH",
+                    observed_at=datetime.combine(exit_d, time(18, 0), tzinfo=SHANGHAI),
+                    outcome_filled=True, outcome_fill_reason="filled_at_auction_open",
+                    outcome_net_return=0.04 if role == "challenger" else 0.005,
+                    outcome_exit_date=exit_d, outcome_exit_reason="next_open_exit",
+                    actual_touch=True, actual_close=True,
+                ),
+            ])
+
+    # Two valid proposals backed by real ledger evidence: second approval MUST fail
+    for pid, cid in (("prop-v2", "chall-v2"), ("prop-v3", "chall-v3")):
+        writer.create_promotion_proposal(
+            PromotionProposalRecord(
+                proposal_id=pid, challenger_id=cid, champion_id="champ-v1",
+                created_at=datetime(2026, 4, 1, 20, 0, tzinfo=SHANGHAI),
+                window_sessions=60, challenger_fills=60,
+                challenger_cum_return=0.20, champion_cum_return=0.02,
+                bootstrap_ci_low=0.002, status="proposed",
+                evidence={"checks": {"sufficient_sessions": True, "beats": True}},
+            )
+        )
+    writer.approve_promotion(
+        "prop-v2", approved_by="maintainer",
+        decided_at=datetime(2026, 4, 1, 21, 0, tzinfo=SHANGHAI),
+    )
+    with pytest.raises(ValueError, match="no longer the active champion"):
+        writer.approve_promotion(
+            "prop-v3", approved_by="maintainer",
+            decided_at=datetime(2026, 4, 1, 21, 5, tzinfo=SHANGHAI),
+        )
+    assert [m.model_id for m in reader.list_models(role="champion")] == ["chall-v2"]
+
+
+def test_backfill_skips_missing_flags_and_uses_first_board_label(tmp_path: Path):
+    """P0-2: backfill skips symbols missing flags and uses is_first_board for first_board pool."""
+    wh = tmp_path / "wh"
+    db = tmp_path / "arena.sqlite3"
+    writer = ArenaWriter(db)
+    reader = ArenaReader(db)
+
+    d_pred = date(2026, 1, 5)
+    d_target = date(2026, 1, 6)
+    d_exit = date(2026, 1, 7)
+
+    # Minimal warehouse with 2 symbols on d_target; 600002.SH is missing from daily_flags
+    for name, df in (
+        ("market_regime", pl.DataFrame({"dt": [d_pred, d_target, d_exit]})),
+        ("daily_flags", pl.DataFrame({
+            "dt": [d_target], "symbol": ["600001.SH"],
+            "touched_limit_up": [True], "is_limit_up": [True],
+            "is_first_board": [False], "is_st": [False],
+        })),
+        ("bar_daily", pl.DataFrame({
+            "dt": [d_target, d_exit], "symbol": ["600001.SH", "600001.SH"],
+            "open": [10.3, 10.6], "high": [11.0, 10.8], "low": [10.1, 10.5],
+            "close": [11.0, 10.7], "pre_close": [10.0, 11.0],
+        })),
+        ("price_limit_daily", pl.DataFrame({
+            "dt": [d_target, d_exit], "symbol": ["600001.SH", "600001.SH"],
+            "pre_close": [10.0, 11.0], "limit_up": [11.0, 12.1], "limit_down": [9.0, 9.9],
+        })),
+    ):
+        folder = wh / name / "year=2026"
+        folder.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(folder / "part.parquet")
+    (wh / "corporate_actions").mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": pl.Series([], dtype=pl.String),
+        "ex_date": pl.Series([], dtype=pl.Date),
+        "cash_per_share": pl.Series([], dtype=pl.Float64),
+        "stock_per_share": pl.Series([], dtype=pl.Float64),
+        "rights_per_share": pl.Series([], dtype=pl.Float64),
+        "rights_price": pl.Series([], dtype=pl.Float64),
+    }).write_parquet(wh / "corporate_actions" / "part.parquet")
+
+    writer.register_model(
+        ArenaModelRecord(
+            model_id="fb-champ", role="champion", pool="first_board",
+            entry_mode="overnight_limit_queue", exit_policy="next_open",
+            artifact_path="/tmp/fb.joblib", artifact_sha="f" * 64,
+            registered_at=datetime(2026, 1, 2, 19, 0, tzinfo=SHANGHAI),
+        )
+    )
+    writer.publish_snapshot(
+        ArenaSnapshotRecord(
+            prediction_date=d_pred, target_session=d_target,
+            model_id="fb-champ", model_role="champion",
+            generated_at=datetime(2026, 1, 5, 19, 35, tzinfo=SHANGHAI),
+            sentiment_regime="strong", action="TRADE", eligible_count=2,
+            data_sha="e" * 64,
+            picks=(
+                ArenaPickRecord(
+                    rank=1, symbol="600001.SH", pool_tier="cold_20d",
+                    p_fill=0.7, expected_net_return=0.03, q10_return=-0.03,
+                    p_touch=0.7, p_seal_given_touch=0.5, p_close=0.35,
+                    utility=0.02, selected_for_trade=True,
+                ),
+                ArenaPickRecord(
+                    rank=2, symbol="600002.SH", pool_tier="cold_20d",
+                    p_fill=0.6, expected_net_return=0.02, q10_return=-0.03,
+                    p_touch=0.6, p_seal_given_touch=0.5, p_close=0.30,
+                    utility=0.01, selected_for_trade=False,
+                ),
+            ),
+        )
+    )
+    recorded = backfill_arena_outcomes(
+        wh, writer, reader, observed_at=datetime(2026, 1, 7, 18, 0, tzinfo=SHANGHAI),
+    )
+    assert recorded == 1  # 600002.SH skipped because daily_flags missing
+    joined = {r["symbol"]: r for r in reader.fetch_joined_records(model_id="fb-champ")}
+    # For first_board pool, is_limit_up=True but is_first_board=False -> actual_close MUST be False
+    assert joined["600001.SH"]["actual_close"] is False
+    assert joined["600002.SH"]["outcome_filled"] is None
+
+
+def test_promotion_gate_requires_human_approval_and_briefing_preserves_history(tmp_path: Path):
+    db = tmp_path / "arena.sqlite3"
+    writer = ArenaWriter(db)
+    reader = ArenaReader(db)
+    _seed_models(writer)
+
+    days = _sessions(date(2026, 1, 5), 65)
+    for idx, day in enumerate(days[:-2]):
+        target = days[idx + 1]
+        exit_d = days[idx + 2]
+        is_freezing = (idx == 62)
+        for mid, role, is_chall in (("champ-v1", "champion", False), ("chall-v2", "challenger", True)):
+            action = "NO_TRADE" if is_freezing else "TRADE"
+            picks = (
+                ArenaPickRecord(
+                    rank=1, symbol="600001.SH", pool_tier="1to2",
+                    p_fill=0.80, expected_net_return=0.04 if is_chall else 0.01,
+                    q10_return=-0.03, p_touch=0.8, p_seal_given_touch=0.75, p_close=0.60,
+                    utility=0.032 if is_chall else 0.008,
+                    selected_for_trade=(not is_freezing),
+                    attribution={
+                        "positive": [{"feature": "fd_to_amount", "contribution": 0.018}],
+                        "negative": [{"feature": "open_times", "contribution": -0.004}],
+                    },
+                ),
+                ArenaPickRecord(
+                    rank=2, symbol="600002.SH", pool_tier="2to3",
+                    p_fill=0.60, expected_net_return=0.01,
+                    q10_return=-0.05, p_touch=0.5, p_seal_given_touch=0.6, p_close=0.30,
+                    utility=0.005, selected_for_trade=False,
+                    attribution={},
+                ),
+            )
+            writer.publish_snapshot(
+                ArenaSnapshotRecord(
+                    prediction_date=day,
+                    target_session=target,
+                    model_id=mid,
+                    model_role=role,
+                    generated_at=datetime.combine(day, time(19, 35), tzinfo=SHANGHAI),
+                    sentiment_regime="freezing" if is_freezing else "strong",
+                    action=action,
+                    eligible_count=15,
+                    data_sha="c" * 64,
+                    picks=picks,
+                )
+            )
+            ret1 = -0.06 if is_freezing else (0.045 if is_chall else 0.005)
+            ret2 = 0.08 if idx == 10 else -0.02
+            writer.record_outcomes([
+                ArenaOutcomeRecord(
+                    prediction_date=day, model_id=mid, symbol="600001.SH",
+                    observed_at=datetime.combine(exit_d, time(18, 0), tzinfo=SHANGHAI),
+                    outcome_filled=True, outcome_fill_reason="filled_at_auction_open",
+                    outcome_net_return=ret1, outcome_exit_date=exit_d,
+                    outcome_exit_reason="two_stage_1125_exit",
+                    actual_touch=True, actual_close=True,
+                ),
+                ArenaOutcomeRecord(
+                    prediction_date=day, model_id=mid, symbol="600002.SH",
+                    observed_at=datetime.combine(exit_d, time(18, 0), tzinfo=SHANGHAI),
+                    outcome_filled=True, outcome_fill_reason="filled_at_auction_open",
+                    outcome_net_return=ret2, outcome_exit_date=exit_d,
+                    outcome_exit_reason="two_stage_1425_exit",
+                    actual_touch=True, actual_close=False,
+                ),
+            ])
+
+    verdict = evaluate_challenger_promotion(
+        writer, reader, "chall-v2",
+        config=PromotionGateConfig(min_sessions=60, min_fills=30, bootstrap_samples=400),
+        now=datetime(2026, 4, 20, 20, 0, tzinfo=SHANGHAI),
+    )
+    assert verdict["eligible"] is True
+    assert verdict["proposal_id"] is not None
+    assert [m.model_id for m in reader.list_models(role="champion")] == ["champ-v1"]
+
+    approved = writer.approve_promotion(
+        verdict["proposal_id"],
+        approved_by="maintainer",
+        decided_at=datetime(2026, 4, 20, 21, 0, tzinfo=SHANGHAI),
+    )
+    assert approved.status == "approved"
+    assert [m.model_id for m in reader.list_models(role="champion")] == ["chall-v2"]
+
+    # Historical briefing for days[61] MUST still show champ-v1 (the champion on that date)
+    brief_trade = build_overnight_briefing(reader, days[61])
+    assert brief_trade["overall_action"] == "TRADE"
+    assert brief_trade["champion_pools"][0]["model_id"] == "champ-v1"
+    md = render_briefing_markdown(brief_trade)
+    assert "隔夜挂单决策简报" in md and "600001.SH" in md and "fd_to_amount" in md
+
+    brief_freeze = build_overnight_briefing(reader, days[62])
+    assert brief_freeze["overall_action"] == "NO_TRADE"
+    assert brief_freeze["champion_pools"][0]["suggested_position_scale"] == 0.0
+
+    ledger = build_weekly_error_ledger(reader, days[62], lookback_days=20, model_id="chall-v2")
+    assert ledger["no_trade_audit"]["no_trade_sessions"] == 1
+    assert ledger["no_trade_audit"]["hypothetical_mean_negative"] is True
+    assert len(ledger["missed_topk_winners_top5"]) == 0 or ledger["missed_topk_winners_top5"][0]["outcome_net_return"] > 0
