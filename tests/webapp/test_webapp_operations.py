@@ -21,11 +21,11 @@ TZ = ZoneInfo("Asia/Shanghai")
 NOW = datetime(2026, 11, 19, 14, 0, tzinfo=TZ)
 
 
-def _run(root: Path, status: str, run_id: str, hour: int) -> None:
+def _run(root: Path, status: str, run_id: str, hour: int, *, service: str = "tushare-sync") -> None:
     folder = root / "2026" / "11" / "19"
     folder.mkdir(parents=True, exist_ok=True)
     (folder / f"{run_id}.json").write_text(json.dumps({
-        "run_id": run_id, "service": "tushare-sync", "session": "2026-11-19",
+        "run_id": run_id, "service": service, "session": "2026-11-19",
         "started_at": f"2026-11-19T{hour:02d}:00:00", "finished_at": f"2026-11-19T{hour:02d}:01:00",
         "status": status, "note": "", "error": "" if status == "succeeded" else "源失败",
         "steps": [{"name": "同步", "status": status, "started_at": f"2026-11-19T{hour:02d}:00:00",
@@ -270,6 +270,18 @@ def test_services_production_shape_daily_reduction_is_exact(tmp_path):
     assert len(optimized.services) == 20
     assert all(len(row.cells) == 30 for row in optimized.services)
     assert optimized.runs[0].steps[0].name == "同步"
+
+
+def test_services_registers_arena_scoring_when_configured(tmp_path: Path):
+    _run(tmp_path / "runs", "succeeded", "arena-scored", 19, service="limit-up-arena")
+    query = OperationsQuery(
+        tmp_path / "runs", arena_scoring_enabled=True, now=lambda: NOW,
+        trading_days=lambda start, end: {NOW.date(): True},
+    )
+    arena = next(row for row in query.services(NOW.date()).services if row.id == "limit-up-arena")
+    assert arena.schedule == "交易日 19:35（等待当日涨停数据）"
+    assert arena.cells[-1].state == "ok"
+    assert arena.cells[-1].run_id == "arena-scored"
 
 
 class _CountingHealth:

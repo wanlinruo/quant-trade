@@ -1,6 +1,6 @@
 """服务清单与运行记录：每天跑了哪些任务、访问了哪些接口、写了哪些表、结果如何。
 
-- `SERVICES` 是唯一的服务清单，页面与质检都读它，不在别处另写一份。
+- 基础服务由 `SERVICES` 声明，可选赛马场按 Web 配置启用。服务记录统一查 `SERVICE_BY_ID`。
 - `ServiceRun` 由定时任务在执行时写运行记录：一次执行一个 JSON 文件，
   `<root>/YYYY/MM/DD/<服务>-<HHMMSS>-<pid>.json`，每步结束就原子落盘一次，
   进程中途被杀也能看到停在哪一步。
@@ -211,7 +211,16 @@ SERVICES: tuple[ServiceSpec, ...] = (
     ),
 )
 
-SERVICE_BY_ID = {spec.id: spec for spec in SERVICES}
+ARENA_SCORING_SERVICE = ServiceSpec(
+    "limit-up-arena", "涨停赛马场评分", "timer", "Linux",
+    "qsys-limit-up-arena", "交易日 19:35（等待当日涨停数据）",
+    ("仓库与登记模型只读",),
+    ("limit-up-arena.sqlite3", "var/service-runs"),
+    "按已登记模型生成下一交易日的隔夜简报与赛马场评分",
+    due="20:00", max_runtime=timedelta(minutes=25),
+)
+
+SERVICE_BY_ID = {spec.id: spec for spec in (*SERVICES, ARENA_SCORING_SERVICE)}
 CORE_SERVICE_IDS = ("shadow-core", "live-core")
 
 

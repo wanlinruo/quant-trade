@@ -197,6 +197,7 @@ def build_app(
             health_reader,
             ops_snapshot_root,
             trading_days=_warehouse_trading_days(warehouse),
+            arena_scoring_enabled=arena_reader is not None,
         ),
         health=health_reader,
         spa_root=spa_root,

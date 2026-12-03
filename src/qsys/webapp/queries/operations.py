@@ -11,7 +11,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 from qsys.ops.health import SHANGHAI
-from qsys.ops.services import SERVICES, effective_status, load_runs, run_session
+from qsys.ops.services import ARENA_SCORING_SERVICE, SERVICES, effective_status, load_runs, run_session
 from qsys.webapp.cache import SingleFlightCache
 from qsys.webapp.contracts.operations import (
     NodesView, OperationsDisabled, OpsState, ReleasesView,
@@ -55,7 +55,7 @@ def _last_closed_day(open_days: TradingDays, year: int, month: int) -> date | No
 
 class OperationsQuery:
     def __init__(self, runs_root: Path, health_store=None, snapshot_root: Path | None = None,
-                 *, now=lambda: datetime.now(SHANGHAI),
+                 *, now=lambda: datetime.now(SHANGHAI), arena_scoring_enabled: bool = False,
                  trading_days: Callable[[date, date], TradingDays] | None = None) -> None:
         self.runs_root = Path(runs_root)
         self.health_store = health_store
@@ -63,6 +63,7 @@ class OperationsQuery:
         self.trading_days = trading_days
         self.snapshot_root = Path(snapshot_root) if snapshot_root is not None else None
         self.now = now
+        self.arena_scoring_enabled = arena_scoring_enabled
         self._services_caches: OrderedDict[date, SingleFlightCache[ServicesView]] = OrderedDict()
         self._services_caches_lock = threading.Lock()
 
@@ -135,9 +136,10 @@ class OperationsQuery:
                 open_days = dict(self.trading_days(first, last))
             except Exception as exc:
                 calendar_error = exc
+        specs = (*SERVICES, ARENA_SCORING_SERVICE) if self.arena_scoring_enabled else SERVICES
         rows = [self._service_row(spec, days, by_service.get(spec.id, []), health, now,
                                   versions.get(spec.id), open_days)
-                for spec in SERVICES]
+                for spec in specs]
         run_items = [self._run_item(run, now) for run in runs]
         missing = {}
         if self.trading_days is None:
