@@ -683,3 +683,53 @@ def test_real_lightgbm_backend_and_native_treeshap_when_runtime_available():
     explanations = expert.explain_rows(cal_df.head(5))
     assert len(explanations) == 5
     assert all(len(e["positive"]) > 0 or len(e["negative"]) > 0 for e in explanations)
+
+
+def test_outcomes_chunked_streaming_exact_parity(tmp_path: Path):
+    """P0-5: chunked streaming outcomes (chunk_sessions=1) must match full-load bit-for-bit."""
+    wh = tmp_path / "wh"
+    days = _build_synthetic_warehouse(wh)
+    pred_day, target_day = days[61], days[62]
+    candidates = pl.DataFrame({
+        "prediction_date": [pred_day, pred_day, pred_day],
+        "target_session": [target_day, target_day, target_day],
+        "symbol": ["600001.SH", "600002.SH", "600003.SH"],
+    })
+    full = label_counterfactual_outcomes(
+        wh, candidates, OutcomeConfig(exit_policy="next_open", chunk_sessions=100),
+    )
+    streamed = label_counterfactual_outcomes(
+        wh, candidates, OutcomeConfig(exit_policy="next_open", chunk_sessions=1),
+    )
+    assert full.equals(streamed, null_equal=True)
+
+
+def test_freeze_as_of_model_builds_purged_artifact_and_drift_reference(tmp_path: Path):
+    """P0-3: independent as-of freeze produces purged artifact + dedicated drift_reference."""
+    from qsys.research.limit_up_v2.freeze import FreezeConfig, freeze_as_of_model
+
+    dataset = _synthetic_walk_forward_dataset()
+    as_of = dataset["prediction_date"].max()
+    assert isinstance(as_of, date)
+    out = tmp_path / "frozen_h120"
+    manifest = freeze_as_of_model(
+        tmp_path,
+        out,
+        FreezeConfig(
+            as_of=as_of,
+            half_life_days=120,
+            calibration_sessions=20,
+            drift_holdout_sessions=15,
+            n_estimators=10,
+            min_child_samples=10,
+            backend="sklearn",
+        ),
+        dataset_override=dataset,
+        source_sha="a" * 40,
+    )
+    assert Path(manifest["artifact_path"]).is_file()
+    assert (out / "manifest.json").is_file()
+    assert (out / "drift_reference.json").is_file()
+    assert manifest["drift_status"] == "ready"
+    assert sum(manifest["drift_reference"]["proportions"]) == pytest.approx(1.0)
+    assert manifest["boundaries"]["train_cutoff_exclusive"] < manifest["boundaries"]["drift_holdout_start"]

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from qsys.research.limit_up_ranking import file_sha256
 from qsys.research.limit_up_v2.arena import (
     PromotionGateConfig,
+    _policy_from_metadata,
     backfill_arena_outcomes,
     evaluate_challenger_promotion,
     score_arena_day,
@@ -61,9 +62,13 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("--target-session", required=True)
     p_score.add_argument("--top-k", type=int, default=20)
     p_score.add_argument("--threads", type=int, default=2)
+    p_score.add_argument("--warehouse-lock", type=Path, default=None)
+    p_score.add_argument("--lock-timeout-s", type=float, default=60.0)
 
     p_obs = sub.add_parser("observe", help="Backfill immutable outcomes for settled arena picks")
     p_obs.add_argument("--warehouse", type=Path, required=True)
+    p_obs.add_argument("--warehouse-lock", type=Path, default=None)
+    p_obs.add_argument("--lock-timeout-s", type=float, default=60.0)
 
     p_chk = sub.add_parser("check-promotion", help="Evaluate challenger against champion (propose only)")
     p_chk.add_argument("--challenger-id", required=True)
@@ -79,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     p_br = sub.add_parser("briefing", help="Generate read-only overnight decision briefing")
     p_br.add_argument("--prediction-date", required=True)
     p_br.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    p_br.add_argument("--out", type=Path, default=None, help="Optional atomic output file path")
 
     p_err = sub.add_parser("error-ledger", help="Generate weekly error-analysis ledger")
     p_err.add_argument("--end-date", required=True)
@@ -92,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
         metadata = {}
         if args.gate_policy_json:
             metadata["gate_policy"] = json.loads(args.gate_policy_json)
+            _policy_from_metadata(metadata)  # fail-fast on unknown fields like 'min_fill'
         if args.drift_reference_json:
             metadata["drift_reference"] = json.loads(args.drift_reference_json)
         rec = ArenaModelRecord(
@@ -117,6 +124,8 @@ def main(argv: list[str] | None = None) -> int:
             date.fromisoformat(args.prediction_date),
             date.fromisoformat(args.target_session),
             top_k=args.top_k, threads=args.threads,
+            warehouse_lock=args.warehouse_lock,
+            lock_timeout_s=args.lock_timeout_s,
         )
         _dump({"published": res})
         return 0
@@ -124,7 +133,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "observe":
         writer = ArenaWriter(args.state)
         reader = ArenaReader(args.state)
-        count = backfill_arena_outcomes(args.warehouse, writer, reader)
+        count = backfill_arena_outcomes(
+            args.warehouse, writer, reader,
+            warehouse_lock=args.warehouse_lock,
+            lock_timeout_s=args.lock_timeout_s,
+        )
         _dump({"recorded_outcomes": count})
         return 0
 
@@ -151,10 +164,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "briefing":
         reader = ArenaReader(args.state)
         data = build_overnight_briefing(reader, date.fromisoformat(args.prediction_date))
-        if args.format == "markdown":
-            print(render_briefing_markdown(data))
+        rendered = (
+            render_briefing_markdown(data)
+            if args.format == "markdown"
+            else json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n"
+        )
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = args.out.with_suffix(args.out.suffix + ".tmp")
+            tmp.write_text(rendered, encoding="utf-8")
+            tmp.replace(args.out)
         else:
-            _dump(data)
+            print(rendered, end="" if rendered.endswith("\n") else "\n")
         return 0
 
     if args.command == "error-ledger":

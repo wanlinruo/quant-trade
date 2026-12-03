@@ -22,7 +22,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Iterator, Literal, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -278,8 +278,15 @@ CREATE TABLE IF NOT EXISTS arena_promotions (
 
 
 def _verify_existing_db_is_arena(path: Path) -> None:
-    """Refuse touching any existing non-empty SQLite DB that lacks the Arena sentinel (P0-6)."""
-    if not path.exists() or path.stat().st_size == 0:
+    """Refuse symlink/hardlink aliases and any existing non-Arena SQLite DB (P0-2/P0-6)."""
+    if path.is_symlink():
+        raise ValueError(f"refusing symlink database path: {path}")
+    if not path.exists():
+        return
+    st = path.stat()
+    if st.st_nlink > 1:
+        raise ValueError(f"refusing hardlinked database path (nlink={st.st_nlink}): {path}")
+    if st.st_size == 0:
         return
     uri = f"file:{path.resolve()}?mode=ro"
     con = sqlite3.connect(uri, uri=True, timeout=5.0)
@@ -423,6 +430,8 @@ def _validate_promotion_evidence(
         raise ValueError(
             f"promotion requires at least {MIN_PROMOTION_FILLS} fills (got {challenger_fills})"
         )
+    if challenger_cum_return <= 0.0:
+        raise ValueError("challenger cumulative return must be strictly positive")
     if challenger_cum_return <= champion_cum_return:
         raise ValueError("challenger cumulative return must exceed champion cumulative return")
     if bootstrap_ci_low <= 0.0:
@@ -449,16 +458,17 @@ class ArenaWriter:
             con.close()
 
     def register_model(self, record: ArenaModelRecord) -> None:
+        meta_json = json.dumps(record.metadata, ensure_ascii=False, sort_keys=True)
         with _immediate_tx(self.path) as con:
             existing = con.execute(
-                "SELECT model_id, artifact_sha FROM arena_models WHERE model_id = ?",
+                "SELECT model_id, artifact_sha, metadata_json FROM arena_models WHERE model_id = ?",
                 (record.model_id,),
             ).fetchone()
             if existing is not None:
-                if existing["artifact_sha"] == record.artifact_sha:
+                if existing["artifact_sha"] == record.artifact_sha and existing["metadata_json"] == meta_json:
                     return
                 raise ValueError(
-                    f"model_id {record.model_id!r} already exists with different artifact_sha"
+                    f"model_id {record.model_id!r} already exists with different artifact_sha or metadata"
                 )
             try:
                 con.execute(
@@ -473,7 +483,7 @@ class ArenaWriter:
                         record.entry_mode, record.exit_policy,
                         record.artifact_path, record.artifact_sha,
                         record.registered_at.isoformat(),
-                        json.dumps(record.metadata, ensure_ascii=False, sort_keys=True),
+                        meta_json,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -482,68 +492,83 @@ class ArenaWriter:
                     f"{record.entry_mode}, {record.exit_policy})"
                 ) from exc
 
-    def publish_snapshot(self, snapshot: ArenaSnapshotRecord) -> bool:
-        """Persist an immutable snapshot; exact content_sha match is idempotent, any diff raises."""
+    def _insert_snapshot_in_tx(
+        self, con: sqlite3.Connection, snapshot: ArenaSnapshotRecord,
+    ) -> bool:
         pred_iso = snapshot.prediction_date.isoformat()
         digest = snapshot.content_sha()
-        with _immediate_tx(self.path) as con:
-            existing = con.execute(
-                """
-                SELECT snapshot_sha FROM arena_snapshots
-                WHERE prediction_date = ? AND model_id = ?
-                """,
-                (pred_iso, snapshot.model_id),
-            ).fetchone()
-            if existing is not None:
-                if existing["snapshot_sha"] == digest:
-                    return False
-                raise ValueError(
-                    f"immutable snapshot conflict for ({pred_iso}, {snapshot.model_id})"
-                )
+        existing = con.execute(
+            """
+            SELECT snapshot_sha FROM arena_snapshots
+            WHERE prediction_date = ? AND model_id = ?
+            """,
+            (pred_iso, snapshot.model_id),
+        ).fetchone()
+        if existing is not None:
+            if existing["snapshot_sha"] == digest:
+                return False
+            raise ValueError(
+                f"immutable snapshot conflict for ({pred_iso}, {snapshot.model_id})"
+            )
+        con.execute(
+            """
+            INSERT INTO arena_snapshots (
+                prediction_date, target_session, model_id, model_role, generated_at,
+                sentiment_regime, action, eligible_count, drift_psi,
+                data_sha, snapshot_sha, expert_weights_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                pred_iso,
+                snapshot.target_session.isoformat(),
+                snapshot.model_id,
+                snapshot.model_role,
+                snapshot.generated_at.isoformat(),
+                snapshot.sentiment_regime,
+                snapshot.action,
+                snapshot.eligible_count,
+                snapshot.drift_psi,
+                snapshot.data_sha,
+                digest,
+                json.dumps(snapshot.expert_weights, ensure_ascii=False, sort_keys=True),
+            ),
+        )
+        for pick in snapshot.picks:
             con.execute(
                 """
-                INSERT INTO arena_snapshots (
-                    prediction_date, target_session, model_id, model_role, generated_at,
-                    sentiment_regime, action, eligible_count, drift_psi,
-                    data_sha, snapshot_sha, expert_weights_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO arena_picks (
+                    prediction_date, model_id, rank, symbol, pool_tier,
+                    p_fill, expected_net_return, q10_return,
+                    p_touch, p_seal_given_touch, p_close, utility,
+                    disagreement_std, uncertainty_level, selected_for_trade,
+                    attribution_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    pred_iso,
-                    snapshot.target_session.isoformat(),
-                    snapshot.model_id,
-                    snapshot.model_role,
-                    snapshot.generated_at.isoformat(),
-                    snapshot.sentiment_regime,
-                    snapshot.action,
-                    snapshot.eligible_count,
-                    snapshot.drift_psi,
-                    snapshot.data_sha,
-                    digest,
-                    json.dumps(snapshot.expert_weights, ensure_ascii=False, sort_keys=True),
+                    pred_iso, snapshot.model_id, pick.rank, pick.symbol, pick.pool_tier,
+                    pick.p_fill, pick.expected_net_return, pick.q10_return,
+                    pick.p_touch, pick.p_seal_given_touch, pick.p_close, pick.utility,
+                    pick.disagreement_std, pick.uncertainty_level,
+                    int(pick.selected_for_trade),
+                    json.dumps(pick.attribution, ensure_ascii=False, sort_keys=True),
                 ),
             )
-            for pick in snapshot.picks:
-                con.execute(
-                    """
-                    INSERT INTO arena_picks (
-                        prediction_date, model_id, rank, symbol, pool_tier,
-                        p_fill, expected_net_return, q10_return,
-                        p_touch, p_seal_given_touch, p_close, utility,
-                        disagreement_std, uncertainty_level, selected_for_trade,
-                        attribution_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        pred_iso, snapshot.model_id, pick.rank, pick.symbol, pick.pool_tier,
-                        pick.p_fill, pick.expected_net_return, pick.q10_return,
-                        pick.p_touch, pick.p_seal_given_touch, pick.p_close, pick.utility,
-                        pick.disagreement_std, pick.uncertainty_level,
-                        int(pick.selected_for_trade),
-                        json.dumps(pick.attribution, ensure_ascii=False, sort_keys=True),
-                    ),
-                )
         return True
+
+    def publish_snapshot(self, snapshot: ArenaSnapshotRecord) -> bool:
+        """Persist an immutable snapshot; exact content_sha match is idempotent, any diff raises."""
+        with _immediate_tx(self.path) as con:
+            return self._insert_snapshot_in_tx(con, snapshot)
+
+    def publish_snapshots_batch(
+        self, snapshots: Sequence[ArenaSnapshotRecord],
+    ) -> dict[str, bool]:
+        """Atomically publish all model snapshots for a day in one BEGIN IMMEDIATE transaction (P0-4)."""
+        results: dict[str, bool] = {}
+        with _immediate_tx(self.path) as con:
+            for snap in snapshots:
+                results[snap.model_id] = self._insert_snapshot_in_tx(con, snap)
+        return results
 
     def record_outcomes(self, outcomes: list[ArenaOutcomeRecord]) -> int:
         """Persist immutable outcome facts; idempotent on exact full-field match, raises on any diff."""

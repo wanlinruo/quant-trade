@@ -18,14 +18,17 @@ Hardened invariants (post-Codex audit):
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import math
 import random
+import time as time_mod
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -185,12 +188,45 @@ def _load_artifact(record: ArenaModelRecord) -> Any:
     return joblib.load(path)
 
 
+@contextmanager
+def shared_warehouse_lock(
+    lock_path: Path | None, *, timeout_s: float = 60.0,
+) -> Iterator[None]:
+    """Acquire a bounded shared flock (LOCK_SH) only during warehouse reads (P0-1)."""
+    if lock_path is None:
+        yield
+        return
+    path = Path(lock_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time_mod.monotonic() + max(timeout_s, 0.1)
+    with path.open("a+") as handle:
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time_mod.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"timed out after {timeout_s:.1f}s waiting for shared lock: {path}"
+                    ) from None
+                time_mod.sleep(0.2)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def _policy_from_metadata(metadata: dict[str, Any]) -> GatePolicy:
     raw = metadata.get("gate_policy")
-    if isinstance(raw, dict):
-        allowed = {k: v for k, v in raw.items() if k in GatePolicy.__dataclass_fields__}
-        return GatePolicy(**allowed)
-    return GatePolicy()
+    if raw is None:
+        return GatePolicy()
+    if not isinstance(raw, dict):
+        raise ValueError("gate_policy metadata must be a JSON object")
+    valid_fields = set(GatePolicy.__dataclass_fields__.keys())
+    unknown = sorted(set(raw.keys()) - valid_fields)
+    if unknown:
+        raise ValueError(f"unknown gate_policy fields (refusing silent fallback): {unknown}")
+    return GatePolicy(**raw)
 
 
 def _drift_reference_from_metadata(metadata: dict[str, Any]) -> DriftReference | None:
@@ -246,31 +282,35 @@ def score_arena_day(
     threads: int = 2,
     min_observations: int = 60,
     generated_at: datetime | None = None,
+    warehouse_lock: Path | None = None,
+    lock_timeout_s: float = 60.0,
 ) -> dict[str, bool]:
-    """Score all active champions & challengers prospectively and publish immutably."""
+    """Score all active champions & challengers prospectively and publish atomically."""
     now = generated_at or datetime.now(SHANGHAI)
-    _verify_prospective_timing(warehouse, prediction_date, target_session, now)
+    with shared_warehouse_lock(warehouse_lock, timeout_s=lock_timeout_s):
+        _verify_prospective_timing(warehouse, prediction_date, target_session, now)
+        active_models = [
+            m for m in reader.list_models()
+            if m.role in {"champion", "challenger"}
+        ]
+        if not active_models:
+            return {}
+        slices_by_pool: dict[PoolKind, pl.DataFrame] = {}
+        for model_rec in active_models:
+            if model_rec.pool not in slices_by_pool:
+                slices_by_pool[model_rec.pool] = _scoring_slice(
+                    warehouse, model_rec.pool, prediction_date, target_session,
+                    threads=threads, min_observations=min_observations,
+                )
 
-    active_models = [
-        m for m in reader.list_models()
-        if m.role in {"champion", "challenger"}
-    ]
-    if not active_models:
-        return {}
-
-    slices_by_pool: dict[PoolKind, pl.DataFrame] = {}
-    published: dict[str, bool] = {}
-
+    # All model inference, TreeSHAP, and DB writes execute strictly outside the warehouse lock.
+    batch: list[ArenaSnapshotRecord] = []
     for model_rec in active_models:
-        if model_rec.pool not in slices_by_pool:
-            slices_by_pool[model_rec.pool] = _scoring_slice(
-                warehouse, model_rec.pool, prediction_date, target_session,
-                threads=threads, min_observations=min_observations,
-            )
         frame = slices_by_pool[model_rec.pool]
         if frame.is_empty():
-            published[model_rec.model_id] = False
-            continue
+            raise ValueError(
+                f"no eligible scoring rows for pool={model_rec.pool} on {prediction_date}"
+            )
 
         artifact = _load_artifact(model_rec)
         policy = _policy_from_metadata(model_rec.metadata)
@@ -372,8 +412,16 @@ def score_arena_day(
             expert_weights=expert_weights,
             picks=picks,
         )
-        published[model_rec.model_id] = writer.publish_snapshot(snapshot)
-    return published
+        batch.append(snapshot)
+
+    # P0-4: re-check 09:15 cutoff right before atomic batch commit when using wall-clock time.
+    commit_time = generated_at or datetime.now(SHANGHAI)
+    cutoff = datetime.combine(target_session, PROSPECTIVE_CUTOFF_TIME, tzinfo=SHANGHAI)
+    if commit_time.astimezone(SHANGHAI) >= cutoff:
+        raise ValueError(
+            f"prospective cutoff crossed before atomic commit: {commit_time.isoformat()} >= {cutoff.isoformat()}"
+        )
+    return writer.publish_snapshots_batch(batch)
 
 
 def backfill_arena_outcomes(
@@ -382,8 +430,10 @@ def backfill_arena_outcomes(
     reader: ArenaReader,
     *,
     observed_at: datetime | None = None,
+    warehouse_lock: Path | None = None,
+    lock_timeout_s: float = 60.0,
 ) -> int:
-    """Backfill immutable outcome facts only when symbol flags & exit settlement are complete (P0-2)."""
+    """Backfill immutable outcome facts using targeted key queries under shared lock (P0-1/P0-4)."""
     now = observed_at or datetime.now(SHANGHAI)
     models_by_id = {m.model_id: m for m in reader.list_models()}
     pending = [
@@ -393,47 +443,63 @@ def backfill_arena_outcomes(
     if not pending:
         return 0
 
+    pending_targets = sorted({date.fromisoformat(r["target_session"]) for r in pending})
+    pending_symbols = sorted({str(r["symbol"]) for r in pending})
+
     flags_paths = list((Path(warehouse) / "daily_flags").glob("year=*/part.parquet"))
     if not flags_paths:
         return 0
-    flags_df = pl.scan_parquet(flags_paths).select(
-        "dt", "symbol", "touched_limit_up", "is_limit_up", "is_first_board"
-    ).collect()
-    flag_map = {
-        (r["dt"], r["symbol"]): (
-            r["touched_limit_up"], r["is_limit_up"], r["is_first_board"]
-        )
-        for r in flags_df.iter_rows(named=True)
-    }
 
-    by_model: dict[str, list[dict[str, Any]]] = {}
-    for row in pending:
-        target = date.fromisoformat(row["target_session"])
-        sym = str(row["symbol"])
-        # P0-2: require per-symbol daily_flags truth to be present & non-null before recording.
-        flag_vals = flag_map.get((target, sym))
-        if flag_vals is None or flag_vals[0] is None or flag_vals[1] is None:
-            continue
-        by_model.setdefault(row["model_id"], []).append(row)
+    with shared_warehouse_lock(warehouse_lock, timeout_s=lock_timeout_s):
+        flags_df = (
+            pl.scan_parquet(flags_paths)
+            .filter(
+                pl.col("dt").is_in(pending_targets)
+                & pl.col("symbol").is_in(pending_symbols)
+            )
+            .select("dt", "symbol", "touched_limit_up", "is_limit_up", "is_first_board")
+            .collect()
+        )
+        flag_map = {
+            (r["dt"], r["symbol"]): (
+                r["touched_limit_up"], r["is_limit_up"], r["is_first_board"]
+            )
+            for r in flags_df.iter_rows(named=True)
+        }
+
+        by_model: dict[str, list[dict[str, Any]]] = {}
+        for row in pending:
+            target = date.fromisoformat(row["target_session"])
+            sym = str(row["symbol"])
+            flag_vals = flag_map.get((target, sym))
+            if flag_vals is None or flag_vals[0] is None or flag_vals[1] is None:
+                continue
+            by_model.setdefault(row["model_id"], []).append(row)
+
+        labelled_by_model: dict[str, tuple[ArenaModelRecord, pl.DataFrame]] = {}
+        for model_id, rows in by_model.items():
+            model_rec = models_by_id.get(model_id)
+            if model_rec is None:
+                continue
+            candidates = pl.DataFrame({
+                "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in rows],
+                "target_session": [date.fromisoformat(r["target_session"]) for r in rows],
+                "symbol": [str(r["symbol"]) for r in rows],
+            })
+            labelled_by_model[model_id] = (
+                model_rec,
+                label_counterfactual_outcomes(
+                    warehouse,
+                    candidates,
+                    OutcomeConfig(
+                        entry_mode=model_rec.entry_mode,
+                        exit_policy=model_rec.exit_policy,
+                    ),
+                ),
+            )
 
     total_recorded = 0
-    for model_id, rows in by_model.items():
-        model_rec = models_by_id.get(model_id)
-        if model_rec is None:
-            continue
-        candidates = pl.DataFrame({
-            "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in rows],
-            "target_session": [date.fromisoformat(r["target_session"]) for r in rows],
-            "symbol": [str(r["symbol"]) for r in rows],
-        })
-        labelled = label_counterfactual_outcomes(
-            warehouse,
-            candidates,
-            OutcomeConfig(
-                entry_mode=model_rec.entry_mode,
-                exit_policy=model_rec.exit_policy,
-            ),
-        )
+    for model_id, (model_rec, labelled) in labelled_by_model.items():
         outcomes_to_write: list[ArenaOutcomeRecord] = []
         for item in labelled.iter_rows(named=True):
             # P0-2: never freeze missing daily/limit/exit data or window-end unclosed trades.
@@ -675,6 +741,7 @@ def evaluate_challenger_promotion(
     checks = {
         "sufficient_sessions": len(common_days) >= config.min_sessions,
         "sufficient_fills": chall_fills >= config.min_fills,
+        "challenger_positive_cum_return": chall_cum > 0.0,
         "beats_champion_cum_return": chall_cum > champ_cum,
         "bonferroni_block_bootstrap_ci_positive": ci_low > 0.0,
         "max_drawdown_within_limit": chall_dd <= config.max_drawdown,

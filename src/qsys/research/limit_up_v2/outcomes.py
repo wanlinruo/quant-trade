@@ -71,6 +71,7 @@ class OutcomeConfig:
     require_minute_entry: bool = False
     max_hold_sessions: int = 15
     forced_mtm_haircut: float = 0.05
+    chunk_sessions: int = 20
 
     def __post_init__(self) -> None:
         if self.entry_mode not in VALID_ENTRY_MODES:
@@ -81,6 +82,8 @@ class OutcomeConfig:
             raise ValueError("gap_min must be below gap_max")
         if self.cash_per_slot <= 0:
             raise ValueError("cash_per_slot must be positive")
+        if self.chunk_sessions < 1:
+            raise ValueError("chunk_sessions must be positive")
 
 
 @dataclass(slots=True)
@@ -265,40 +268,9 @@ def label_counterfactual_outcomes(
         + config.max_hold_sessions,
     )
     sessions = all_sessions[: end_idx + 1]
-    first, last = sessions[0], sessions[-1]
 
-    daily = query.bar_daily(
-        symbols, first, last,
-        columns=("symbol", "dt", "open", "high", "low", "close", "pre_close"),
-    )
-    daily_by_key = {(r["dt"], r["symbol"]): r for r in daily.iter_rows(named=True)}
-
-    limits = query.price_limit_daily(symbols, first, last)
-    limits_by_key = {(r["dt"], r["symbol"]): r for r in limits.iter_rows(named=True)}
-
-    # P1-6: also check T+1 is_st from daily_flags so newly-ST stocks are rejected at entry.
     flags_paths = list((Path(warehouse) / "daily_flags").glob("year=*/part.parquet"))
-    st_flags_by_key: dict[tuple[date, str], bool] = {}
-    if flags_paths:
-        fl_df = (
-            pl.scan_parquet(flags_paths)
-            .filter(pl.col("dt").is_between(first, last) & pl.col("symbol").is_in(symbols))
-            .select("dt", "symbol", "is_st")
-            .collect()
-        )
-        st_flags_by_key = {
-            (r["dt"], r["symbol"]): bool(r["is_st"]) for r in fl_df.iter_rows(named=True)
-        }
-
     status_paths = list((Path(warehouse) / "security_status_daily").glob("year=*/part.parquet"))
-    status_by_key: dict[tuple[date, str], dict[str, object]] = {}
-    if status_paths:
-        st_df = (
-            pl.scan_parquet(status_paths)
-            .filter(pl.col("dt").is_between(first, last) & pl.col("symbol").is_in(symbols))
-            .collect()
-        )
-        status_by_key = {(r["dt"], r["symbol"]): r for r in st_df.iter_rows(named=True)}
 
     actions = query.corporate_actions(symbols)
     actions_by_key = {(r["ex_date"], r["symbol"]): r for r in actions.iter_rows(named=True)}
@@ -362,186 +334,240 @@ def label_counterfactual_outcomes(
         result["outcome_holding_days"] = positions[exit_day] - positions[lot.entry_date]
         result["outcome_mae"] = lot.min_equity_return
 
-    for day in sessions:
-        entering = by_day.get(day)
-        wanted = sorted(
+    # P0-5: stream daily/limit/status/flags in bounded date chunks while keeping ``active``
+    # lots across chunk boundaries (zero selection bias, exact key-for-key parity).
+    chunk_size = max(1, config.chunk_sessions)
+    for chunk_start in range(0, len(sessions), chunk_size):
+        chunk_days = sessions[chunk_start : chunk_start + chunk_size]
+        c_first, c_last = chunk_days[0], chunk_days[-1]
+        chunk_symbols = sorted(
             {lot.symbol for lot in active}
-            | (set(entering["symbol"].to_list()) if entering is not None else set())
+            | {
+                sym
+                for d in chunk_days
+                if (grp := by_day.get(d)) is not None
+                for sym in grp["symbol"].to_list()
+            }
         )
-        minute = (
-            query.bar_minute_1m(
-                wanted,
-                datetime.combine(day, time(9, 30)),
-                datetime.combine(day, CHECK_1425),
-                columns=("symbol", "ts", "open", "low", "close", "visible_at"),
-            )
-            if (has_minutes and wanted)
-            else pl.DataFrame()
+        if not chunk_symbols:
+            continue
+
+        daily = query.bar_daily(
+            chunk_symbols, c_first, c_last,
+            columns=("symbol", "dt", "open", "high", "low", "close", "pre_close"),
         )
-        prices_1125 = _latest_prices(minute, day, CHECK_1125)
-        # P1-6: 14:25 checkpoint requires an afternoon bar (>= 13:00); never reuse 11:30.
-        prices_1425 = _latest_prices(minute, day, CHECK_1425, min_time=AFTERNOON_START)
+        daily_by_key = {(r["dt"], r["symbol"]): r for r in daily.iter_rows(named=True)}
 
-        remaining: list[_Lot] = []
-        for lot in active:
-            daily_row = daily_by_key.get((day, lot.symbol))
-            limit = limits_by_key.get((day, lot.symbol))
-            action = actions_by_key.get((day, lot.symbol))
-            if action is not None:
-                # P1-5: 20% short-term dividend tax for holding period <= 1 month.
-                gross_div = lot.qty * float(action.get("cash_per_share") or 0.0)
-                lot.cash_dividend_net += gross_div * (1.0 - SHORT_TERM_DIVIDEND_TAX_RATE)
-                lot.qty += int(lot.qty * float(action.get("stock_per_share") or 0.0))
-            if daily_row is not None:
-                # For next_open exits, avoid counting post-exit intraday lows on the exit day.
-                if config.exit_policy != "next_open" and daily_row["low"] is not None:
-                    _update_lot_mae(lot, float(daily_row["low"]))
-                if daily_row["close"] is not None and float(daily_row["close"]) > 0:
-                    lot.last_known_price = float(daily_row["close"])
-                    lot.last_known_day = day
+        limits = query.price_limit_daily(chunk_symbols, c_first, c_last)
+        limits_by_key = {(r["dt"], r["symbol"]): r for r in limits.iter_rows(named=True)}
 
-            held_days = positions[day] - positions[lot.entry_date]
-            missing_price_fields = (
-                daily_row is None
-                or limit is None
-                or daily_row.get("open") is None
-                or daily_row.get("close") is None
-                or limit.get("limit_up") is None
-                or limit.get("limit_down") is None
+        st_flags_by_key: dict[tuple[date, str], bool] = {}
+        if flags_paths:
+            fl_df = (
+                pl.scan_parquet(flags_paths)
+                .filter(
+                    pl.col("dt").is_between(c_first, c_last)
+                    & pl.col("symbol").is_in(chunk_symbols)
+                )
+                .select("dt", "symbol", "is_st")
+                .collect()
             )
-            if missing_price_fields:
-                st_day = status_by_key.get((day, lot.symbol))
-                is_susp = bool(st_day and st_day.get("is_suspended"))
-                if not is_susp:
-                    # P0-2: missing bar/limit for a non-suspended stock means warehouse data
-                    # is incomplete — never skip forward to a later day's price.
-                    results[lot.row_index]["outcome_exit_reason"] = "missing_exit_data"
-                    results[lot.row_index]["outcome_sell_blocked"] = lot.sell_blocked
-                    results[lot.row_index]["outcome_mae"] = lot.min_equity_return
+            st_flags_by_key = {
+                (r["dt"], r["symbol"]): bool(r["is_st"]) for r in fl_df.iter_rows(named=True)
+            }
+
+        status_by_key: dict[tuple[date, str], dict[str, object]] = {}
+        if status_paths:
+            st_df = (
+                pl.scan_parquet(status_paths)
+                .filter(
+                    pl.col("dt").is_between(c_first, c_last)
+                    & pl.col("symbol").is_in(chunk_symbols)
+                )
+                .collect()
+            )
+            status_by_key = {(r["dt"], r["symbol"]): r for r in st_df.iter_rows(named=True)}
+
+        for day in chunk_days:
+            entering = by_day.get(day)
+            wanted = sorted(
+                {lot.symbol for lot in active}
+                | (set(entering["symbol"].to_list()) if entering is not None else set())
+            )
+            minute = (
+                query.bar_minute_1m(
+                    wanted,
+                    datetime.combine(day, time(9, 30)),
+                    datetime.combine(day, CHECK_1425),
+                    columns=("symbol", "ts", "open", "low", "close", "visible_at"),
+                )
+                if (has_minutes and wanted)
+                else pl.DataFrame()
+            )
+            prices_1125 = _latest_prices(minute, day, CHECK_1125)
+            # P1-6: 14:25 checkpoint requires an afternoon bar (>= 13:00); never reuse 11:30.
+            prices_1425 = _latest_prices(minute, day, CHECK_1425, min_time=AFTERNOON_START)
+
+            remaining: list[_Lot] = []
+            for lot in active:
+                daily_row = daily_by_key.get((day, lot.symbol))
+                limit = limits_by_key.get((day, lot.symbol))
+                action = actions_by_key.get((day, lot.symbol))
+                if action is not None:
+                    # P1-5: 20% short-term dividend tax for holding period <= 1 month.
+                    gross_div = lot.qty * float(action.get("cash_per_share") or 0.0)
+                    lot.cash_dividend_net += gross_div * (1.0 - SHORT_TERM_DIVIDEND_TAX_RATE)
+                    lot.qty += int(lot.qty * float(action.get("stock_per_share") or 0.0))
+                if daily_row is not None:
+                    # For next_open exits, avoid counting post-exit intraday lows on the exit day.
+                    if config.exit_policy != "next_open" and daily_row["low"] is not None:
+                        _update_lot_mae(lot, float(daily_row["low"]))
+                    if daily_row["close"] is not None and float(daily_row["close"]) > 0:
+                        lot.last_known_price = float(daily_row["close"])
+                        lot.last_known_day = day
+
+                held_days = positions[day] - positions[lot.entry_date]
+                missing_price_fields = (
+                    daily_row is None
+                    or limit is None
+                    or daily_row.get("open") is None
+                    or daily_row.get("close") is None
+                    or limit.get("limit_up") is None
+                    or limit.get("limit_down") is None
+                )
+                if missing_price_fields:
+                    st_day = status_by_key.get((day, lot.symbol))
+                    is_susp = bool(st_day and st_day.get("is_suspended"))
+                    if not is_susp:
+                        # P0-2: missing bar/limit for a non-suspended stock means warehouse data
+                        # is incomplete — never skip forward to a later day's price.
+                        results[lot.row_index]["outcome_exit_reason"] = "missing_exit_data"
+                        results[lot.row_index]["outcome_sell_blocked"] = lot.sell_blocked
+                        results[lot.row_index]["outcome_mae"] = lot.min_equity_return
+                        continue
+                    if held_days >= config.max_hold_sessions:
+                        lot.sell_blocked = True
+                        mtm_px = max(0.01, lot.last_known_price * (1.0 - config.forced_mtm_haircut))
+                        _settle_lot(lot, mtm_px, day, "forced_mark_to_market")
+                    else:
+                        remaining.append(lot)
                     continue
+
+                up, down = float(limit["limit_up"]), float(limit["limit_down"])
+                exit_price: float | None = None
+                exit_reason = ""
+                if config.exit_policy == "next_open":
+                    opened = float(daily_row["open"])
+                    if opened <= down + SEALED_TOLERANCE:
+                        lot.sell_blocked = True
+                        if daily_row["low"] is not None:
+                            _update_lot_mae(lot, float(daily_row["low"]))
+                    else:
+                        _update_lot_mae(lot, opened)
+                        exit_price = slippage.adjust(Side.SELL, opened)
+                        exit_reason = "next_open_exit"
+                else:
+                    p1125 = prices_1125.get(lot.symbol)
+                    p1425 = prices_1425.get(lot.symbol)
+                    previous = daily_row.get("pre_close")
+                    if (
+                        p1125 is not None
+                        and previous is not None
+                        and p1125 > float(previous)
+                        and p1125 < up - SEALED_TOLERANCE
+                    ):
+                        exit_price = slippage.adjust(Side.SELL, p1125)
+                        exit_reason = "two_stage_1125_exit"
+                    elif p1425 is not None:
+                        if p1425 < up - SEALED_TOLERANCE:
+                            if p1425 <= down + SEALED_TOLERANCE:
+                                lot.sell_blocked = True
+                            else:
+                                exit_price = slippage.adjust(Side.SELL, p1425)
+                                exit_reason = "two_stage_1425_exit"
+                    else:
+                        closed = float(daily_row["close"])
+                        if closed < up - SEALED_TOLERANCE:
+                            if closed <= down + SEALED_TOLERANCE:
+                                lot.sell_blocked = True
+                            else:
+                                exit_price = slippage.adjust(Side.SELL, closed)
+                                exit_reason = "two_stage_daily_close_fallback"
+
+                if exit_price is not None:
+                    _settle_lot(lot, exit_price, day, exit_reason)
+                    continue
+
+                # P0-3 + P2: cap held positions at max_hold_sessions; distinguish limit-down
+                # lock-in (conservative haircut) from continuous limit-up hold (close mark).
                 if held_days >= config.max_hold_sessions:
-                    lot.sell_blocked = True
-                    mtm_px = max(0.01, lot.last_known_price * (1.0 - config.forced_mtm_haircut))
-                    _settle_lot(lot, mtm_px, day, "forced_mark_to_market")
+                    if lot.sell_blocked:
+                        base_px = min(float(daily_row["close"]), down)
+                        mtm_px = max(0.01, base_px * (1.0 - config.forced_mtm_haircut))
+                        _settle_lot(lot, mtm_px, day, "forced_mark_to_market")
+                    else:
+                        _settle_lot(
+                            lot,
+                            slippage.adjust(Side.SELL, float(daily_row["close"])),
+                            day,
+                            "max_hold_close_exit",
+                        )
                 else:
                     remaining.append(lot)
-                continue
+            active = remaining
 
-            up, down = float(limit["limit_up"]), float(limit["limit_down"])
-            exit_price: float | None = None
-            exit_reason = ""
-            if config.exit_policy == "next_open":
-                opened = float(daily_row["open"])
-                if opened <= down + SEALED_TOLERANCE:
-                    lot.sell_blocked = True
-                    if daily_row["low"] is not None:
-                        _update_lot_mae(lot, float(daily_row["low"]))
-                else:
-                    _update_lot_mae(lot, opened)
-                    exit_price = slippage.adjust(Side.SELL, opened)
-                    exit_reason = "next_open_exit"
-            else:
-                p1125 = prices_1125.get(lot.symbol)
-                p1425 = prices_1425.get(lot.symbol)
-                previous = daily_row.get("pre_close")
-                if (
-                    p1125 is not None
-                    and previous is not None
-                    and p1125 > float(previous)
-                    and p1125 < up - SEALED_TOLERANCE
+            if entering is None:
+                continue
+            entry_minutes = _entry_minutes(minute, day)
+            for row in entering.iter_rows(named=True):
+                idx = int(row["row_index"])
+                result = results[idx]
+                symbol = str(row["symbol"])
+                st_row = status_by_key.get((day, symbol))
+                if st_row is not None and (
+                    st_row.get("is_suspended") or st_row.get("is_delisting")
                 ):
-                    exit_price = slippage.adjust(Side.SELL, p1125)
-                    exit_reason = "two_stage_1125_exit"
-                elif p1425 is not None:
-                    if p1425 < up - SEALED_TOLERANCE:
-                        if p1425 <= down + SEALED_TOLERANCE:
-                            lot.sell_blocked = True
-                        else:
-                            exit_price = slippage.adjust(Side.SELL, p1425)
-                            exit_reason = "two_stage_1425_exit"
-                else:
-                    closed = float(daily_row["close"])
-                    if closed < up - SEALED_TOLERANCE:
-                        if closed <= down + SEALED_TOLERANCE:
-                            lot.sell_blocked = True
-                        else:
-                            exit_price = slippage.adjust(Side.SELL, closed)
-                            exit_reason = "two_stage_daily_close_fallback"
-
-            if exit_price is not None:
-                _settle_lot(lot, exit_price, day, exit_reason)
-                continue
-
-            # P0-3 + P2: cap held positions at max_hold_sessions; distinguish limit-down
-            # lock-in (conservative haircut) from continuous limit-up hold (close mark).
-            if held_days >= config.max_hold_sessions:
-                if lot.sell_blocked:
-                    base_px = min(float(daily_row["close"]), down)
-                    mtm_px = max(0.01, base_px * (1.0 - config.forced_mtm_haircut))
-                    _settle_lot(lot, mtm_px, day, "forced_mark_to_market")
-                else:
-                    _settle_lot(
-                        lot,
-                        slippage.adjust(Side.SELL, float(daily_row["close"])),
-                        day,
-                        "max_hold_close_exit",
+                    result["outcome_fill_reason"] = "suspended_or_delisting"
+                    continue
+                if st_flags_by_key.get((day, symbol), False):
+                    result["outcome_fill_reason"] = "st_on_target_session"
+                    continue
+                daily_row = daily_by_key.get((day, symbol))
+                limit = limits_by_key.get((day, symbol))
+                if daily_row is None or limit is None:
+                    result["outcome_fill_reason"] = "missing_daily_or_limit"
+                    continue
+                limit_up = float(limit["limit_up"])
+                if config.entry_mode == "overnight_limit_queue":
+                    price, reason = _decide_overnight_queue_entry(
+                        daily_row, limit_up, queue_open_stress=config.queue_open_stress,
                     )
-            else:
-                remaining.append(lot)
-        active = remaining
-
-        if entering is None:
-            continue
-        entry_minutes = _entry_minutes(minute, day)
-        for row in entering.iter_rows(named=True):
-            idx = int(row["row_index"])
-            result = results[idx]
-            symbol = str(row["symbol"])
-            st_row = status_by_key.get((day, symbol))
-            if st_row is not None and (
-                st_row.get("is_suspended") or st_row.get("is_delisting")
-            ):
-                result["outcome_fill_reason"] = "suspended_or_delisting"
-                continue
-            if st_flags_by_key.get((day, symbol), False):
-                result["outcome_fill_reason"] = "st_on_target_session"
-                continue
-            daily_row = daily_by_key.get((day, symbol))
-            limit = limits_by_key.get((day, symbol))
-            if daily_row is None or limit is None:
-                result["outcome_fill_reason"] = "missing_daily_or_limit"
-                continue
-            limit_up = float(limit["limit_up"])
-            if config.entry_mode == "overnight_limit_queue":
-                price, reason = _decide_overnight_queue_entry(
-                    daily_row, limit_up, queue_open_stress=config.queue_open_stress,
+                    qty = int(config.cash_per_slot / limit_up / 100) * 100 if price is not None else 0
+                    if price is not None and qty <= 0:
+                        price, reason = None, "position_budget_below_one_lot"
+                else:
+                    price, qty, reason = _decide_auction_gate_entry(
+                        idx, symbol, day, daily_row, limit_up, entry_minutes.get(symbol),
+                        config=config, slippage=slippage, entry_rule=entry_rule,
+                    )
+                result["outcome_fill_reason"] = reason
+                if price is None or qty <= 0:
+                    continue
+                gross = price * qty
+                committed = gross + fee_model.fee_for(Side.BUY, gross)
+                result.update({
+                    "outcome_filled": True,
+                    "outcome_entry_price": float(price),
+                    "outcome_entry_qty": int(qty),
+                })
+                lot = _Lot(
+                    idx, symbol, day, float(price), int(qty), float(committed),
+                    last_known_price=float(daily_row["close"]), last_known_day=day,
                 )
-                qty = int(config.cash_per_slot / limit_up / 100) * 100 if price is not None else 0
-                if price is not None and qty <= 0:
-                    price, reason = None, "position_budget_below_one_lot"
-            else:
-                price, qty, reason = _decide_auction_gate_entry(
-                    idx, symbol, day, daily_row, limit_up, entry_minutes.get(symbol),
-                    config=config, slippage=slippage, entry_rule=entry_rule,
-                )
-            result["outcome_fill_reason"] = reason
-            if price is None or qty <= 0:
-                continue
-            gross = price * qty
-            committed = gross + fee_model.fee_for(Side.BUY, gross)
-            result.update({
-                "outcome_filled": True,
-                "outcome_entry_price": float(price),
-                "outcome_entry_qty": int(qty),
-            })
-            lot = _Lot(
-                idx, symbol, day, float(price), int(qty), float(committed),
-                last_known_price=float(daily_row["close"]), last_known_day=day,
-            )
-            # P1-6: include entry-day intraday low in MAE so broken-board crashes are captured.
-            if daily_row["low"] is not None:
-                _update_lot_mae(lot, float(daily_row["low"]))
-            active.append(lot)
+                # P1-6: include entry-day intraday low in MAE so broken-board crashes are captured.
+                if daily_row["low"] is not None:
+                    _update_lot_mae(lot, float(daily_row["low"]))
+                active.append(lot)
 
     # P0-2 & P0-3: only force mark-to-market if the position truly reached max_hold_sessions.
     # Positions truncated by the end of available warehouse data stay window_end_unclosed

@@ -483,3 +483,81 @@ def test_promotion_gate_requires_human_approval_and_briefing_preserves_history(t
     assert ledger["no_trade_audit"]["no_trade_sessions"] == 1
     assert ledger["no_trade_audit"]["hypothetical_mean_negative"] is True
     assert len(ledger["missed_topk_winners_top5"]) == 0 or ledger["missed_topk_winners_top5"][0]["outcome_net_return"] > 0
+
+
+def test_hardening_symlink_unknown_policy_atomic_batch_lock_and_positive_return_gate(tmp_path: Path):
+    """Verify Codex P0-1..P0-4 & P1 hardening invariants."""
+    import fcntl
+    from qsys.research.limit_up_v2.arena import _policy_from_metadata, shared_warehouse_lock
+
+    # 1. Unknown gate_policy field (e.g. typo 'min_fill' instead of 'min_fill_prob') MUST fail
+    with pytest.raises(ValueError, match="unknown gate_policy fields"):
+        _policy_from_metadata({"gate_policy": {"min_fill": 0.20}})
+
+    # 2. Symlink database path MUST be refused
+    real_db = tmp_path / "real_arena.sqlite3"
+    writer = ArenaWriter(real_db)
+    link_db = tmp_path / "link_arena.sqlite3"
+    link_db.symlink_to(real_db)
+    with pytest.raises(ValueError, match="refusing symlink"):
+        ArenaWriter(link_db)
+
+    # 3. Re-registering same model_id with different metadata MUST fail
+    _seed_models(writer)
+    with pytest.raises(ValueError, match="different artifact_sha or metadata"):
+        writer.register_model(
+            ArenaModelRecord(
+                model_id="champ-v1", role="champion", pool="continuation",
+                entry_mode="overnight_limit_queue", exit_policy="two_stage_limit_hold",
+                artifact_path="/tmp/champ-v1.joblib", artifact_sha="a" * 64,
+                registered_at=datetime(2026, 1, 2, 19, 30, tzinfo=SHANGHAI),
+                metadata={"gate_policy": {"min_fill_prob": 0.30}},
+            )
+        )
+
+    # 4. Atomic batch publish rolls back ALL snapshots if the 2nd snapshot conflicts
+    day = date(2026, 1, 5)
+    target = date(2026, 1, 6)
+    s_champ = ArenaSnapshotRecord(
+        prediction_date=day, target_session=target,
+        model_id="champ-v1", model_role="champion",
+        generated_at=datetime(2026, 1, 5, 19, 35, tzinfo=SHANGHAI),
+        sentiment_regime="strong", action="NO_TRADE", eligible_count=5,
+        data_sha="1" * 64, picks=(),
+    )
+    s_chall = ArenaSnapshotRecord(
+        prediction_date=day, target_session=target,
+        model_id="chall-v2", model_role="challenger",
+        generated_at=datetime(2026, 1, 5, 19, 35, tzinfo=SHANGHAI),
+        sentiment_regime="strong", action="NO_TRADE", eligible_count=5,
+        data_sha="1" * 64, picks=(),
+    )
+    writer.publish_snapshot(s_chall)
+    with pytest.raises(ValueError, match="immutable snapshot conflict"):
+        writer.publish_snapshots_batch([
+            s_champ,
+            s_chall.model_copy(update={"data_sha": "2" * 64}),
+        ])
+    # s_champ must NOT have been committed on partial batch failure
+    assert ArenaReader(real_db).get_snapshot(day, "champ-v1") is None
+
+    # 5. Shared warehouse lock times out cleanly when exclusive lock is held
+    lock_file = tmp_path / "warehouse-write.lock"
+    with lock_file.open("a+") as excl:
+        fcntl.flock(excl.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(TimeoutError, match="timed out"):
+            with shared_warehouse_lock(lock_file, timeout_s=0.25):
+                pass
+        fcntl.flock(excl.fileno(), fcntl.LOCK_UN)
+
+    # 6. Negative-return challenger cannot be proposed even if it lost less than champion
+    neg_prop = PromotionProposalRecord(
+        proposal_id="neg-1", challenger_id="chall-v2", champion_id="champ-v1",
+        created_at=datetime(2026, 4, 1, 20, 0, tzinfo=SHANGHAI),
+        window_sessions=60, challenger_fills=35,
+        challenger_cum_return=-0.02, champion_cum_return=-0.10,
+        bootstrap_ci_low=0.001, status="proposed",
+        evidence={"checks": {"ok": True}},
+    )
+    with pytest.raises(ValueError, match="strictly positive"):
+        writer.create_promotion_proposal(neg_prop)
