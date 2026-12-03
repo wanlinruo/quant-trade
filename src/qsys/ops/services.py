@@ -105,6 +105,14 @@ SERVICES: tuple[ServiceSpec, ...] = (
         due="21:00", max_runtime=timedelta(hours=2),
     ),
     ServiceSpec(
+        "limit-up-arena", "涨停赛马场评分", "timer", "Linux",
+        "qsys-limit-up-arena", "交易日 19:35（等待当日涨停数据）",
+        ("仓库与登记模型只读",),
+        ("limit-up-arena.sqlite3", "var/service-runs"),
+        "按已登记模型生成下一交易日的隔夜简报与赛马场评分",
+        due="20:00", max_runtime=timedelta(minutes=25),
+    ),
+    ServiceSpec(
         "auction-study", "竞价挂单时点研究（月度）", "timer", "Linux", "qsys-auction-study",
         "每月 1 日 20:30",
         ("仓库只读（auction_ticks、bar_minute_1m、日线）",),

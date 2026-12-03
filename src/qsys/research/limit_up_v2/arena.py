@@ -113,27 +113,41 @@ def _verify_prospective_timing(
             f"retrospective snapshot rejected: generated_at {generated_at.isoformat()} "
             f">= target cutoff {cutoff.isoformat()}"
         )
-    cal_paths = list((Path(warehouse) / "trading_calendar").glob("year=*/part.parquet"))
-    if not cal_paths:
-        raise FileNotFoundError(
-            "authoritative trading_calendar is required to verify target_session"
-        )
-    cal_scan = pl.scan_parquet(cal_paths)
-    cal_cols = set(cal_scan.collect_schema().names())
-    if "is_open" not in cal_cols:
-        raise ValueError("trading_calendar is missing required is_open column")
-    cond = (pl.col("dt") > prediction_date) & (pl.col("is_open") == True)  # noqa: E712
-    cal_df = cal_scan.filter(cond).select("dt").unique().sort("dt").head(1).collect()
-    if cal_df.is_empty():
-        raise ValueError(
-            f"trading_calendar has no open session after {prediction_date}"
-        )
-    expected_next = cal_df["dt"][0]
-    if expected_next != target_session:
-        raise ValueError(
-            f"target_session {target_session} does not match next open trading calendar "
-            f"session {expected_next} after {prediction_date}"
-        )
+    if arena_target_session(warehouse, prediction_date) != target_session:
+        raise ValueError(f"target_session {target_session} does not match next open trading calendar session")
+
+
+def arena_target_session(warehouse: Path, prediction_date: date) -> date | None:
+    """Resolve the next session, or return None for a confirmed holiday."""
+    paths = list((warehouse / "trading_calendar").glob("year=*/part.parquet"))
+    if not paths:
+        raise FileNotFoundError("authoritative trading_calendar is required to verify target_session")
+    calendar = pl.scan_parquet(paths)
+    today = calendar.filter(pl.col("dt") == prediction_date).select("is_open").unique().collect()
+    if today.height != 1 or today["is_open"][0] is None:
+        raise ValueError(f"trading_calendar has no unambiguous status for {prediction_date}")
+    if not today["is_open"][0]:
+        return None
+    following = calendar.filter((pl.col("dt") > prediction_date) & pl.col("is_open"))
+    following = following.select("dt").sort("dt").head(1).collect()
+    if following.is_empty():
+        raise ValueError(f"trading_calendar has no open session after {prediction_date}")
+    return following["dt"][0]
+
+
+class ArenaInputsNotReady(ValueError):
+    """The published warehouse does not yet contain the required session."""
+
+
+def require_arena_limit_list(warehouse: Path, prediction_date: date) -> None:
+    paths = list((warehouse / "limit_list_daily").glob("year=*/part.parquet"))
+    if paths:
+        rows = pl.scan_parquet(paths).filter(
+            (pl.col("dt") == prediction_date) & (pl.col("limit_type") == "U")
+        ).select("dt").head(1).collect()
+        if not rows.is_empty():
+            return
+    raise ArenaInputsNotReady(f"{prediction_date} 的 limit_list_daily 尚无当日涨停数据，评分未发布")
 
 
 def _scoring_slice(
@@ -345,17 +359,49 @@ def score_arena_day(
     generated_at: datetime | None = None,
     warehouse_lock: Path | None = None,
     lock_timeout_s: float = 60.0,
+    require_fresh_limit_list: bool = False,
 ) -> dict[str, bool]:
     """Score all active champions & challengers prospectively and publish atomically."""
     now = generated_at or datetime.now(SHANGHAI)
     with shared_warehouse_lock(warehouse_lock, timeout_s=lock_timeout_s):
         _verify_prospective_timing(warehouse, prediction_date, target_session, now)
-        active_models = [
-            m for m in reader.list_models()
-            if m.role in {"champion", "challenger"}
-        ]
-        if not active_models:
-            return {}
+    active_models = [m for m in reader.list_models() if m.role in {"champion", "challenger"}]
+    if not active_models:
+        return {}
+    batch = _build_arena_snapshots(
+        warehouse, reader, prediction_date, target_session, active_models, now,
+        top_k=top_k, threads=threads, min_observations=min_observations,
+        warehouse_lock=warehouse_lock, lock_timeout_s=lock_timeout_s,
+        require_fresh_limit_list=require_fresh_limit_list,
+    )
+    # P0-4: re-check 09:15 cutoff right before atomic batch commit when using wall-clock time.
+    commit_time = generated_at or datetime.now(SHANGHAI)
+    cutoff = datetime.combine(target_session, PROSPECTIVE_CUTOFF_TIME, tzinfo=SHANGHAI)
+    if commit_time.astimezone(SHANGHAI) >= cutoff:
+        raise ValueError(
+            f"prospective cutoff crossed before atomic commit: {commit_time.isoformat()} >= {cutoff.isoformat()}"
+        )
+    return writer.publish_snapshots_batch(batch)
+
+
+def _build_arena_snapshots(
+    warehouse: Path,
+    reader: ArenaReader,
+    prediction_date: date,
+    target_session: date,
+    active_models: Sequence[ArenaModelRecord],
+    now: datetime,
+    *,
+    top_k: int = 20,
+    threads: int = 2,
+    min_observations: int = 60,
+    warehouse_lock: Path | None = None,
+    lock_timeout_s: float = 60.0,
+    require_fresh_limit_list: bool = False,
+) -> list[ArenaSnapshotRecord]:
+    with shared_warehouse_lock(warehouse_lock, timeout_s=lock_timeout_s):
+        if require_fresh_limit_list:
+            require_arena_limit_list(warehouse, prediction_date)
         slices_by_pool: dict[PoolKind, pl.DataFrame] = {}
         for model_rec in active_models:
             if model_rec.pool not in slices_by_pool:
@@ -495,14 +541,7 @@ def score_arena_day(
         )
         batch.append(snapshot)
 
-    # P0-4: re-check 09:15 cutoff right before atomic batch commit when using wall-clock time.
-    commit_time = generated_at or datetime.now(SHANGHAI)
-    cutoff = datetime.combine(target_session, PROSPECTIVE_CUTOFF_TIME, tzinfo=SHANGHAI)
-    if commit_time.astimezone(SHANGHAI) >= cutoff:
-        raise ValueError(
-            f"prospective cutoff crossed before atomic commit: {commit_time.isoformat()} >= {cutoff.isoformat()}"
-        )
-    return writer.publish_snapshots_batch(batch)
+    return batch
 
 
 def backfill_arena_outcomes(

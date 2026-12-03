@@ -89,6 +89,7 @@ export interface ArenaBoard {
   message: string
   historical: boolean
   prediction_date: string | null
+  replayed_at: string | null
   overall_action: "TRADE" | "NO_TRADE" | null
   sentiment_regime: string | null
   champion_pools: ArenaPoolBriefing[]

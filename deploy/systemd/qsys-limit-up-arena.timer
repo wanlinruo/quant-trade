@@ -1,0 +1,9 @@
+[Unit]
+Description=Score the limit-up Arena at 19:35 Asia/Shanghai
+
+[Timer]
+OnCalendar=Mon..Fri 19:35 Asia/Shanghai
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

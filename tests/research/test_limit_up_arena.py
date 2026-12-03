@@ -10,7 +10,10 @@ import polars as pl
 import pytest
 
 from qsys.research.limit_up_v2.arena import (
+    ArenaInputsNotReady,
     PromotionGateConfig,
+    arena_target_session,
+    require_arena_limit_list,
     backfill_arena_outcomes,
     evaluate_challenger_promotion,
     score_arena_day,
@@ -47,6 +50,28 @@ def _sessions(start: date, count: int) -> list[date]:
             days.append(cur)
         cur += timedelta(days=1)
     return days
+
+
+def test_arena_schedule_requires_trading_calendar_and_current_limit_list(tmp_path: Path):
+    earlier, today, holiday, later = [date(2026, 12, d) for d in (2, 3, 4, 7)]
+    calendar = tmp_path / "trading_calendar/year=2026/part.parquet"
+    calendar.parent.mkdir(parents=True)
+    pl.DataFrame({
+        "dt": [earlier, today, holiday, later],
+        "is_open": [True, True, False, True],
+    }).write_parquet(calendar)
+    assert arena_target_session(tmp_path, today) == later
+    assert arena_target_session(tmp_path, holiday) is None
+    with pytest.raises(ValueError, match="unambiguous"):
+        arena_target_session(tmp_path, date(2026, 12, 8))
+
+    limits = tmp_path / "limit_list_daily/year=2026/part.parquet"
+    limits.parent.mkdir(parents=True)
+    pl.DataFrame({"dt": [earlier, later], "limit_type": ["U", "U"]}).write_parquet(limits)
+    with pytest.raises(ArenaInputsNotReady, match=today.isoformat()):
+        require_arena_limit_list(tmp_path, today)
+    pl.DataFrame({"dt": [today], "limit_type": ["U"]}).write_parquet(limits)
+    require_arena_limit_list(tmp_path, today)
 
 
 def test_hedge_weighter_rewards_winners_enforces_floor_and_ignores_unsettled():

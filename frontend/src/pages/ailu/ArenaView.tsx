@@ -596,9 +596,9 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       {head}
       <Hero
         s={isTrade ? 'ok' : 'warn'}
-        statusText={isTrade ? 'TRADE · 允许按门控参与' : 'NO_TRADE · 建议空仓'}
+        statusText={v.replayed_at ? `事后重评 · ${activePool.action}` : (isTrade ? 'TRADE · 允许按门控参与' : 'NO_TRADE · 建议空仓')}
         title={`预测 ${v.prediction_date} → 目标 ${activePool.target_session}`}
-        subtitle={`主模型 ${activePool.model_id} · ${POOL_LABEL[activePool.pool] ?? activePool.pool} · ${ENTRY_LABEL[activePool.entry_mode] ?? activePool.entry_mode} · 候选池 ${activePool.eligible_count} 只`}
+        subtitle={`${v.replayed_at ? `重评于 ${v.replayed_at.slice(0, 19).replace("T", " ")} · ` : ""}主模型 ${activePool.model_id} · ${POOL_LABEL[activePool.pool] ?? activePool.pool} · ${ENTRY_LABEL[activePool.entry_mode] ?? activePool.entry_mode} · 候选池 ${activePool.eligible_count} 只`}
         kpis={[
           { k: '市场情绪周期', v: REGIME_LABEL[activePool.sentiment_regime] ?? activePool.sentiment_regime, sub: `regime: ${activePool.sentiment_regime}` },
           { k: '建议仓位系数', v: fmtPct(activePool.suggested_position_scale, 0), sub: '回撤自适应缩放', spark: posSpark, sparkColor: p.info },
