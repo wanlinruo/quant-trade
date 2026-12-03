@@ -62,6 +62,7 @@ def build_app(
     kill_review_path: Path | None = Path("var/web/live-kill-review.json"),
     ops_snapshot_root: Path | None = Path("var/ops-snapshots"),
     spa_root: Path | None = None,
+    limit_up_arena_state_path: Path | None = None,
 ):
     warehouse = Warehouse(warehouse_root)
     journal = SessionJournal(warehouse)
@@ -130,6 +131,10 @@ def build_app(
         limit_up_research_run_path or Path("var/research/issue-210"),
         name_lookup=names,
     )
+    arena_reader = None
+    if limit_up_arena_state_path is not None:
+        from qsys.research.limit_up_v2.arena_store import ArenaReader
+        arena_reader = ArenaReader(limit_up_arena_state_path)
     sample_root = ((service_runs_dir or Path("var/service-runs"))
                    .resolve().parent.parent / "artifacts/metric_checks")
     from qsys.webapp.queries.data_assets import DataAssets
@@ -157,6 +162,7 @@ def build_app(
             schedule_key=market_schedule_key, limit_check_prefix=f"{limits_prefix}_check",
             health=health_reader),
         shadow=shadow_reader, research=research_reader,
+        arena=arena_reader, name_lookup=names,
         board=LimitUpBoardReader(
             limit_up_board_root or Path("var/limit-up-board"),
             names=names,
@@ -356,6 +362,10 @@ def main() -> int:
         help="#210 冻结研究回测目录（监控台只读紧凑证据）",
     )
     parser.add_argument(
+        "--limit-up-arena-state", default=None,
+        help="#780 涨停 v2 影子赛马场 SQLite（默认关闭，严格只读）",
+    )
+    parser.add_argument(
         "--research-jobs", default=None,
         help="隔离 Research Runner 作业目录；不给则不注册相关页面和 API",
     )
@@ -406,6 +416,9 @@ def main() -> int:
             Path(args.research_snapshots) if args.research_snapshots else None,
             Path(args.strategies), args.live_kill_path,
             limit_up_board_root=Path(args.limit_up_board_state),
+            limit_up_arena_state_path=(
+                Path(args.limit_up_arena_state) if args.limit_up_arena_state else None
+            ),
             alert_roots=tuple(Path(p) for p in (args.alert_root or ["var/alerts"])),
             alert_acks=Path(args.alert_acks) if args.alert_acks else None,
             kill_review_path=Path(args.kill_review_record) if args.kill_review_record else None,

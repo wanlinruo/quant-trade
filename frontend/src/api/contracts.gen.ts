@@ -83,6 +83,178 @@ export interface AlertsDisabled {
   enabled: false
 }
 
+export interface ArenaBoard {
+  schema_version: 1
+  state: "unavailable" | "empty" | "ready" | "failed"
+  message: string
+  historical: boolean
+  prediction_date: string | null
+  overall_action: "TRADE" | "NO_TRADE" | null
+  sentiment_regime: string | null
+  champion_pools: ArenaPoolBriefing[]
+  standings: ArenaModelStanding[]
+  equity_series: ArenaEquityPoint[]
+  monitor_series: ArenaMonitorPoint[]
+  sector_overlaps: ArenaSectorOverlap[]
+  history: ArenaHistoryDay[]
+}
+
+export interface ArenaCandidatePoint {
+  symbol: string
+  name: string
+  p_fill: number
+  expected_net_return: number
+  q10_return: number
+  utility: number
+  selected: boolean
+  gate_passed: boolean
+  filter_reason: string
+}
+
+export interface ArenaDriver {
+  feature: string
+  contribution: number
+}
+
+export interface ArenaEquityPoint {
+  prediction_date: string
+  target_session: string
+  slot_key: string
+  model_id: string
+  cum_return: number
+  drawdown: number
+  action: "TRADE" | "NO_TRADE"
+}
+
+export interface ArenaErrorItem {
+  prediction_date: string
+  model_id: string
+  symbol: string
+  name: string
+  sw_l1_name: string
+  rank: number
+  pool_tier: string
+  sentiment_regime: string
+  p_fill: number
+  expected_net_return: number
+  utility: number
+  filter_reason: string
+  outcome_net_return: number
+  outcome_exit_reason: string
+}
+
+export interface ArenaErrorLedger {
+  schema_version: 1
+  state: "unavailable" | "empty" | "ready" | "failed"
+  message: string
+  scope: string
+  window_start: string | null
+  window_end: string | null
+  sessions_covered: number
+  worst_selected_losses_top5: ArenaErrorItem[]
+  missed_topk_winners_top5: ArenaErrorItem[]
+  no_trade_audit: ArenaNoTradeAudit | null
+}
+
+export interface ArenaGateThresholds {
+  min_fill_prob: number
+  min_utility: number
+  max_tail_loss: number
+  max_picks_per_day: number
+}
+
+export interface ArenaHistoryDay {
+  prediction_date: string
+  target_session: string
+  sentiment_regime: string
+  action: "TRADE" | "NO_TRADE"
+  selected_count: number
+}
+
+export interface ArenaModelStanding {
+  slot_key: string
+  model_id: string
+  role: "champion" | "challenger" | "retired"
+  pool: "continuation" | "first_board"
+  entry_mode: "overnight_limit_queue" | "auction_limit_gate"
+  exit_policy: "next_open" | "two_stage_limit_hold"
+  settled_sessions: number
+  min_sessions_required: number
+  settled_fills: number
+  min_fills_required: number
+  cum_return: number | null
+  max_drawdown: number | null
+  sharpe: number | null
+  brier_fill: number | null
+  brier_close: number | null
+  latest_drift_psi: number | null
+  proposal_status: string | null
+}
+
+export interface ArenaMonitorPoint {
+  prediction_date: string
+  slot_key: string
+  sentiment_regime: string
+  action: "TRADE" | "NO_TRADE"
+  suggested_position_scale: number
+  drift_psi: number | null
+}
+
+export interface ArenaNoTradeAudit {
+  trade_day_filled_count: number
+  trade_day_mean_return: number | null
+  no_trade_sessions: number
+  hypothetical_top3_filled_count: number
+  hypothetical_top3_mean_return: number | null
+  hypothetical_mean_negative: boolean | null
+}
+
+export interface ArenaPickCard {
+  rank: number
+  symbol: string
+  name: string
+  name_is_fallback: boolean
+  sw_l1_name: string
+  pool_tier: string
+  p_fill: number
+  expected_net_return: number
+  q10_return: number
+  p_close: number
+  utility: number
+  disagreement_std: number
+  uncertainty_level: "low" | "medium" | "high"
+  attribution_method: string
+  attribution_scope: string
+  positive_drivers: ArenaDriver[]
+  negative_drivers: ArenaDriver[]
+}
+
+export interface ArenaPoolBriefing {
+  slot_key: string
+  model_id: string
+  pool: "continuation" | "first_board"
+  entry_mode: "overnight_limit_queue" | "auction_limit_gate"
+  exit_policy: "next_open" | "two_stage_limit_hold"
+  target_session: string
+  sentiment_regime: string
+  action: "TRADE" | "NO_TRADE"
+  suggested_position_scale: number
+  recent_20d_drawdown: number | null
+  eligible_count: number
+  frontier_count: number
+  drift_psi: number | null
+  gate_thresholds: ArenaGateThresholds
+  selected_cards: ArenaPickCard[]
+  candidate_points: ArenaCandidatePoint[]
+  checklist: string[]
+}
+
+export interface ArenaSectorOverlap {
+  sw_l1_name: string
+  slots: string[]
+  symbols: string[]
+}
+
 export interface ArtifactInfo {
   path: string
   bytes: number | null

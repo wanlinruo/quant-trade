@@ -1,0 +1,780 @@
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { Alert, Button, Checkbox, Select, Space, Table, Tag } from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import {
+  fetchArenaBriefing,
+  fetchArenaErrorLedger,
+  type ArenaBoard,
+  type ArenaEquityPoint,
+  type ArenaErrorItem,
+  type ArenaErrorLedger,
+  type ArenaModelStanding,
+  type ArenaMonitorPoint,
+  type ArenaPickCard,
+  type ArenaPoolBriefing,
+  type ArenaState,
+} from '../../api/ailu'
+import { EChart, type EChartsOption } from '../../page/EChart'
+import { Freshness } from '../../page/Freshness'
+import { Hero } from '../../page/Hero'
+import { PageHead } from '../../page/PageHead'
+import { Panel } from '../../page/Panel'
+import { usePolling } from '../../page/usePolling'
+import { usePalette } from '../../theme/context'
+import type { Status } from '../../theme/status'
+import { MissingBlock } from '../../ui/Missing'
+
+const STATE: Record<ArenaState, { s: Status; text?: string }> = {
+  ready: { s: 'ok' },
+  empty: { s: 'idle', text: '暂无快照' },
+  unavailable: { s: 'idle', text: '未启用' },
+  failed: { s: 'bad', text: '读取失败' },
+}
+
+const REGIME_LABEL: Record<string, string> = {
+  strong: '强势（主升接力）',
+  neutral: '中性（分化接力）',
+  weak: '弱势（防守控仓）',
+  freezing: '冰点（强停保护）',
+}
+
+const POOL_LABEL: Record<string, string> = {
+  continuation: '连板接力',
+  first_board: '首板反包',
+}
+
+const ENTRY_LABEL: Record<string, string> = {
+  overnight_limit_queue: '隔夜排板',
+  auction_limit_gate: '竞价达标',
+}
+
+const EXIT_LABEL: Record<string, string> = {
+  two_stage_limit_hold: '两阶段留强去弱',
+  next_open: '次日开盘离场',
+}
+
+const ATTR_METHOD_LABEL: Record<string, string> = {
+  lightgbm_treeshap: 'LightGBM 原生收益头 TreeSHAP',
+  perturbation: '单因子扰动归因',
+  unknown: '未记录归因方法',
+}
+
+const esc = (raw: string) =>
+  raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+
+const fmtPct = (v: number | null | undefined, digits = 2, signed = false): string => {
+  if (v === null || v === undefined || !Number.isFinite(v)) return '—'
+  const s = `${(v * 100).toFixed(digits)}%`
+  return signed && v > 0 ? `+${s}` : s
+}
+
+const fmtNum = (v: number | null | undefined, digits = 3): string =>
+  v === null || v === undefined || !Number.isFinite(v) ? '—' : v.toFixed(digits)
+
+const EquityChart = memo(function EquityChart({
+  series,
+  standings,
+  onPickDay,
+}: {
+  series: ArenaEquityPoint[]
+  standings: ArenaModelStanding[]
+  onPickDay(d: string): void
+}) {
+  const p = usePalette()
+  const option = useMemo<EChartsOption>(() => {
+    const days = Array.from(new Set(series.map((x) => x.prediction_date))).sort()
+    const byModel = new Map<string, Map<string, ArenaEquityPoint>>()
+    for (const pt of series) {
+      let m = byModel.get(pt.model_id)
+      if (!m) { m = new Map(); byModel.set(pt.model_id, m) }
+      m.set(pt.prediction_date, pt)
+    }
+    const champId = standings.find((s) => s.role === 'champion')?.model_id ?? standings[0]?.model_id
+    const colors = [p.info, p.accent, p.ok, p.warn]
+    const lineSeries = standings.map((st, idx) => {
+      const m = byModel.get(st.model_id)
+      const isChamp = st.model_id === champId
+      return {
+        name: `${st.model_id} (${st.role === 'champion' ? '主' : '挑'})`,
+        type: 'line' as const,
+        xAxisIndex: 0,
+        yAxisIndex: 0,
+        data: days.map((d) => {
+          const pt = m?.get(d)
+          return pt ? Number((pt.cum_return * 100).toFixed(2)) : null
+        }),
+        connectNulls: false,
+        showSymbol: days.length <= 30,
+        symbolSize: isChamp ? 5 : 3,
+        lineStyle: { color: colors[idx % colors.length], width: isChamp ? 2.2 : 1.4, type: isChamp ? 'solid' as const : 'dashed' as const },
+        itemStyle: { color: colors[idx % colors.length] },
+      }
+    })
+    const champMap = champId ? byModel.get(champId) : undefined
+    const ddData = days.map((d) => {
+      const pt = champMap?.get(d)
+      return pt ? Number((pt.drawdown * 100).toFixed(2)) : null
+    })
+    return {
+      tooltip: { trigger: 'axis' },
+      legend: { top: 0, left: 0, textStyle: { color: p.muted, fontSize: 11 } },
+      axisPointer: { link: [{ xAxisIndex: 'all' }] },
+      grid: [
+        { left: 48, right: 16, top: 30, height: '54%' },
+        { left: 48, right: 16, top: '74%', height: '17%' },
+      ],
+      xAxis: [
+        { type: 'category', data: days, gridIndex: 0, axisLabel: { show: false } },
+        { type: 'category', data: days, gridIndex: 1, axisLabel: { color: p.muted, fontSize: 10 } },
+      ],
+      yAxis: [
+        { type: 'value', gridIndex: 0, splitLine: { lineStyle: { color: p.grid } }, axisLabel: { color: p.muted, fontSize: 10, formatter: (v: number) => `${v}%` } },
+        { type: 'value', gridIndex: 1, max: 0, splitNumber: 2, splitLine: { lineStyle: { color: p.grid } }, axisLabel: { color: p.muted, fontSize: 10, formatter: (v: number) => `${v}%` } },
+      ],
+      series: [
+        ...lineSeries,
+        {
+          name: '主模型水下回撤',
+          type: 'line',
+          xAxisIndex: 1,
+          yAxisIndex: 1,
+          data: ddData,
+          showSymbol: false,
+          lineStyle: { color: p.up, width: 1.2 },
+          areaStyle: { color: `${p.up}33` },
+        },
+      ],
+    }
+  }, [series, standings, p])
+
+  if (series.length === 0) {
+    return <MissingBlock why="尚无已结算的前瞻交易日（首发 1–2 日结算后自动绘出净值与回撤曲线）" height={240} />
+  }
+  return (
+    <EChart
+      option={option}
+      height={240}
+      onClick={(raw) => {
+        const d = (raw as { name?: string }).name
+        if (d && /^\d{4}-\d{2}-\d{2}$/.test(d)) onPickDay(d)
+      }}
+    />
+  )
+})
+
+const QuadrantChart = memo(function QuadrantChart({
+  pool,
+  selectedSymbol,
+  onSelectSymbol,
+}: {
+  pool: ArenaPoolBriefing
+  selectedSymbol: string | null
+  onSelectSymbol(sym: string): void
+}) {
+  const p = usePalette()
+  const option = useMemo<EChartsOption>(() => {
+    const sel: { value: [number, number]; name: string; symbol: string; q10: number; expRet: number; itemStyle: Record<string, unknown> }[] = []
+    const rej: { value: [number, number]; name: string; symbol: string; reason: string }[] = []
+    for (const pt of pool.candidate_points) {
+      const label = pt.name ? `${pt.name} (${pt.symbol})` : pt.symbol
+      const x = Number((pt.p_fill * 100).toFixed(2))
+      const y = Number((pt.utility * 100).toFixed(3))
+      if (pt.selected) {
+        sel.push({
+          value: [x, y],
+          name: pt.name || pt.symbol,
+          symbol: pt.symbol,
+          q10: pt.q10_return,
+          expRet: pt.expected_net_return,
+          itemStyle: {
+            color: pt.symbol === selectedSymbol ? p.accent : p.up,
+            borderColor: '#ffffff',
+            borderWidth: pt.symbol === selectedSymbol ? 2 : 1,
+          },
+        })
+      } else {
+        rej.push({ value: [x, y], name: label, symbol: pt.symbol, reason: pt.filter_reason || '未入选' })
+      }
+    }
+    const minFillPct = Number((pool.gate_thresholds.min_fill_prob * 100).toFixed(1))
+    const minUtilPct = Number((pool.gate_thresholds.min_utility * 100).toFixed(2))
+    const xLabel = pool.entry_mode === 'auction_limit_gate' ? '09:25 竞价达标率 p_fill (%)' : '隔夜排板成交率 p_fill (%)'
+    return {
+      tooltip: {
+        trigger: 'item',
+        formatter: (raw: unknown) => {
+          const item = raw as { seriesName?: string; data?: { name?: string; symbol?: string; value?: [number, number]; reason?: string; expRet?: number; q10?: number } }
+          const d = item.data
+          if (!d || !d.value) return ''
+          if (item.seriesName === '今日精选') {
+            return `${esc(d.name ?? '')} (${esc(d.symbol ?? '')})<br/>p_fill: ${d.value[0]}% · 综合效用: ${d.value[1]}%<br/>预期净收益: ${fmtPct(d.expRet, 2, true)} · Q10: ${fmtPct(d.q10, 2, true)}`
+          }
+          return `${esc(d.name ?? '')}<br/>p_fill: ${d.value[0]}% · 综合效用: ${d.value[1]}%<br/>拦截原因: ${esc(d.reason ?? '')}`
+        },
+      },
+      grid: { left: 48, right: 18, top: 20, bottom: 34 },
+      xAxis: {
+        type: 'value',
+        min: 0,
+        max: 100,
+        name: xLabel,
+        nameLocation: 'middle',
+        nameGap: 20,
+        splitLine: { lineStyle: { color: p.grid } },
+        axisLabel: { color: p.muted, fontSize: 10, formatter: (v: number) => `${v}%` },
+      },
+      yAxis: {
+        type: 'value',
+        name: '综合效用 (%)',
+        splitLine: { lineStyle: { color: p.grid } },
+        axisLabel: { color: p.muted, fontSize: 10, formatter: (v: number) => `${v}%` },
+      },
+      series: [
+        {
+          name: '门控过滤',
+          type: 'scatter',
+          data: rej,
+          symbolSize: 7,
+          itemStyle: { color: p.muted, opacity: 0.45 },
+          markLine: {
+            silent: true,
+            symbol: 'none',
+            lineStyle: { color: p.accent, type: 'dashed', width: 1 },
+            data: [
+              { xAxis: minFillPct, label: { formatter: `p_fill≥${minFillPct}%` } },
+              { yAxis: minUtilPct, label: { formatter: `效用≥${minUtilPct}%` } },
+            ],
+          },
+        },
+        {
+          name: '今日精选',
+          type: 'scatter',
+          data: sel,
+          symbolSize: 14,
+          label: { show: true, position: 'top', formatter: '{b}', color: p.head, fontSize: 11 },
+        },
+      ],
+    }
+  }, [pool, selectedSymbol, p])
+
+  if (pool.candidate_points.length === 0) {
+    return <MissingBlock why="当前快照暂无候选点分布" height={240} />
+  }
+  return (
+    <EChart
+      option={option}
+      height={240}
+      onClick={(raw) => {
+        const d = (raw as { seriesName?: string; data?: { symbol?: string } })
+        if (d.seriesName === '今日精选' && d.data?.symbol) onSelectSymbol(d.data.symbol)
+      }}
+    />
+  )
+})
+
+const ShapChart = memo(function ShapChart({ pick }: { pick: ArenaPickCard }) {
+  const p = usePalette()
+  const items = useMemo(
+    () => [
+      ...pick.positive_drivers.slice(0, 3),
+      ...pick.negative_drivers.slice(0, 2),
+    ].reverse(),
+    [pick],
+  )
+  const option = useMemo<EChartsOption>(() => ({
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'shadow' },
+      formatter: (raw: unknown) => {
+        const arr = raw as { dataIndex?: number }[]
+        const it = arr?.[0]?.dataIndex !== undefined ? items[arr[0].dataIndex] : undefined
+        if (!it) return ''
+        return `${esc(it.feature)}<br/>边际贡献: ${fmtPct(it.contribution, 3, true)}`
+      },
+    },
+    grid: { left: 120, right: 44, top: 8, bottom: 20 },
+    xAxis: {
+      type: 'value',
+      splitLine: { lineStyle: { color: p.grid } },
+      axisLabel: { color: p.muted, fontSize: 10, formatter: (v: number) => `${v}%` },
+    },
+    yAxis: {
+      type: 'category',
+      data: items.map((x) => x.feature),
+      axisLabel: { color: p.text, fontSize: 11 },
+    },
+    series: [{
+      type: 'bar',
+      barWidth: 13,
+      data: items.map((x) => ({
+        value: Number((x.contribution * 100).toFixed(3)),
+        itemStyle: { color: x.contribution >= 0 ? p.up : p.down },
+      })),
+    }],
+  }), [items, p])
+
+  if (items.length === 0) {
+    return <MissingBlock why="该标的未持久化特征归因数据" height={160} />
+  }
+  return <EChart option={option} height={170} />
+})
+
+const MonitorChart = memo(function MonitorChart({ points }: { points: ArenaMonitorPoint[] }) {
+  const p = usePalette()
+  const option = useMemo<EChartsOption>(() => {
+    const sorted = [...points].sort((a, b) => a.prediction_date.localeCompare(b.prediction_date))
+    return {
+      tooltip: { trigger: 'axis' },
+      legend: { top: 0, left: 0, textStyle: { color: p.muted, fontSize: 11 }, data: ['建议仓位系数', 'p_close 分布 PSI'] },
+      grid: { left: 42, right: 42, top: 28, bottom: 24 },
+      xAxis: { type: 'category', data: sorted.map((x) => x.prediction_date), axisLabel: { color: p.muted, fontSize: 10 } },
+      yAxis: [
+        { type: 'value', min: 0, max: 100, splitLine: { lineStyle: { color: p.grid } }, axisLabel: { color: p.muted, fontSize: 10, formatter: (v: number) => `${v}%` } },
+        { type: 'value', min: 0, splitLine: { show: false }, axisLabel: { color: p.muted, fontSize: 10 } },
+      ],
+      series: [
+        {
+          name: '建议仓位系数',
+          type: 'bar',
+          yAxisIndex: 0,
+          barMaxWidth: 12,
+          data: sorted.map((x) => ({
+            value: Math.round(x.suggested_position_scale * 100),
+            itemStyle: {
+              color: x.sentiment_regime === 'strong' ? `${p.up}88`
+                : x.sentiment_regime === 'weak' ? `${p.accent}88` : `${p.info}80`,
+            },
+          })),
+        },
+        {
+          name: 'p_close 分布 PSI',
+          type: 'line',
+          yAxisIndex: 1,
+          data: sorted.map((x) => (x.drift_psi !== null ? Number(x.drift_psi.toFixed(4)) : null)),
+          connectNulls: false,
+          lineStyle: { color: p.warn, width: 2 },
+          itemStyle: { color: p.warn },
+          markLine: {
+            silent: true,
+            symbol: 'none',
+            lineStyle: { color: p.up, type: 'dashed', width: 1 },
+            data: [{ yAxis: 0.2, label: { formatter: 'PSI 警戒 0.20' } }],
+          },
+        },
+      ],
+    }
+  }, [points, p])
+
+  if (points.length === 0) return <MissingBlock why="尚无历史监控序列" height={210} />
+  return <EChart option={option} height={210} />
+})
+
+const AuditBarChart = memo(function AuditBarChart({ ledger }: { ledger: ArenaErrorLedger }) {
+  const p = usePalette()
+  const aud = ledger.no_trade_audit
+  const option = useMemo<EChartsOption>(() => {
+    const tVal = aud?.trade_day_mean_return !== null && aud?.trade_day_mean_return !== undefined
+      ? Number((aud.trade_day_mean_return * 100).toFixed(2)) : null
+    const ntVal = aud?.hypothetical_top3_mean_return !== null && aud?.hypothetical_top3_mean_return !== undefined
+      ? Number((aud.hypothetical_top3_mean_return * 100).toFixed(2)) : null
+    return {
+      tooltip: { trigger: 'axis' },
+      grid: { left: 42, right: 14, top: 14, bottom: 24 },
+      xAxis: { type: 'category', data: ['TRADE 日实得均收益', 'NO_TRADE 日假设 Top-3'], axisLabel: { color: p.muted, fontSize: 10.5 } },
+      yAxis: { type: 'value', splitLine: { lineStyle: { color: p.grid } }, axisLabel: { color: p.muted, fontSize: 10, formatter: (v: number) => `${v}%` } },
+      series: [{
+        type: 'bar',
+        barWidth: 32,
+        data: [
+          { value: tVal, itemStyle: { color: (tVal ?? 0) >= 0 ? p.up : p.down } },
+          { value: ntVal, itemStyle: { color: (ntVal ?? 0) >= 0 ? p.up : p.down } },
+        ],
+      }],
+    }
+  }, [aud, p])
+
+  if (!aud || (aud.trade_day_mean_return === null && aud.hypothetical_top3_mean_return === null)) {
+    return <MissingBlock why="窗口内尚无足够 TRADE / NO_TRADE 已结算对比样本" height={135} />
+  }
+  return <EChart option={option} height={135} />
+})
+
+export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d: string | null): void }) {
+  const p = usePalette()
+  const fetcher = useCallback((signal: AbortSignal) => fetchArenaBriefing(day, signal), [day])
+  const poll = usePolling(fetcher, { intervalMs: 60_000 })
+  const v: ArenaBoard | null = poll.data
+
+  const [selectedSlot, setSelectedSlot] = useState<string | null>(null)
+  const [selectedSym, setSelectedSym] = useState<string | null>(null)
+  const [checked, setChecked] = useState<Record<string, boolean>>({})
+  const [ledgerOpen, setLedgerOpen] = useState(false)
+  const [ledger, setLedger] = useState<ArenaErrorLedger | null>(null)
+  const [ledgerLoading, setLedgerLoading] = useState(false)
+
+  const activePool = useMemo<ArenaPoolBriefing | null>(() => {
+    if (!v || v.champion_pools.length === 0) return null
+    return v.champion_pools.find((x) => x.slot_key === selectedSlot) ?? v.champion_pools[0]
+  }, [v, selectedSlot])
+
+  useEffect(() => {
+    if (activePool && selectedSlot !== activePool.slot_key) {
+      setSelectedSlot(activePool.slot_key)
+    }
+  }, [activePool, selectedSlot])
+
+  const activePick = useMemo<ArenaPickCard | null>(() => {
+    if (!activePool || activePool.selected_cards.length === 0) return null
+    return activePool.selected_cards.find((c) => c.symbol === selectedSym) ?? activePool.selected_cards[0]
+  }, [activePool, selectedSym])
+
+  useEffect(() => {
+    setLedger(null)
+    if (!ledgerOpen || !v || v.state !== 'ready') return
+    const ctrl = new AbortController()
+    setLedgerLoading(true)
+    fetchArenaErrorLedger(v.prediction_date, 20, activePool?.slot_key ?? null, ctrl.signal)
+      .then((res) => { if (!ctrl.signal.aborted) setLedger(res) })
+      .catch(() => { if (!ctrl.signal.aborted) setLedger(null) })
+      .finally(() => { if (!ctrl.signal.aborted) setLedgerLoading(false) })
+    return () => ctrl.abort()
+  }, [ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key, poll.fetchedAt])
+
+  const fresh = (
+    <Freshness
+      at={poll.fetchedAt}
+      paused={poll.paused}
+      onTogglePause={() => poll.setPaused(!poll.paused)}
+      onRefresh={poll.refresh}
+      error={poll.error}
+    />
+  )
+
+  const head = (
+    <>
+      <PageHead>
+        <Space size={8}>
+          {v && v.history.length > 0 && (
+            <Select
+              size="small"
+              style={{ width: 220 }}
+              value={v.prediction_date ?? undefined}
+              onChange={(val) => onPickDay(val === v.history[0]?.prediction_date ? null : val)}
+              options={v.history.map((h) => ({
+                value: h.prediction_date,
+                label: `${h.prediction_date} · ${h.action} (${h.selected_count})`,
+              }))}
+            />
+          )}
+          {fresh}
+        </Space>
+      </PageHead>
+      {day && (
+        <div style={{ marginBottom: 8 }}>
+          <Space size={8}>
+            <span style={{ color: p.warn }}>▲ 正在回看 {day} 的历史 PIT 隔夜简报</span>
+            <Button size="small" onClick={() => onPickDay(null)}>回到最新</Button>
+          </Space>
+        </div>
+      )}
+    </>
+  )
+
+  if (!v) {
+    return (
+      <>
+        {head}
+        {poll.error
+          ? <Hero s="bad" title="隔夜简报 & 赛马场接口无法访问" subtitle={poll.error} />
+          : <Hero s="running" title="加载中" />}
+      </>
+    )
+  }
+
+  const st = STATE[v.state]
+  if (v.state !== 'ready' || !activePool) {
+    return (
+      <>
+        {head}
+        <Hero s={st.s} statusText={st.text} title={v.message} subtitle="仅读取隔离影子赛马场 SQLite，不影响现有影子榜单与实盘/模拟账户。" />
+      </>
+    )
+  }
+
+  const slotStandings = v.standings.filter((s) => s.slot_key === activePool.slot_key)
+  const slotEquity = v.equity_series.filter((e) => e.slot_key === activePool.slot_key)
+  const slotMonitor = v.monitor_series.filter((m) => m.slot_key === activePool.slot_key)
+  const champEquity = slotEquity.filter((e) => e.model_id === activePool.model_id)
+
+  const posSpark = slotMonitor.length >= 2 ? slotMonitor.slice(-20).map((m) => m.suggested_position_scale) : undefined
+  const ddSpark = champEquity.length >= 2 ? champEquity.slice(-20).map((e) => e.drawdown) : undefined
+  const psiVals = slotMonitor.slice(-20).map((m) => m.drift_psi)
+  const psiSpark = psiVals.filter((x) => x !== null).length >= 2 ? psiVals : undefined
+
+  const isTrade = activePool.action === 'TRADE'
+  const fillColTitle = activePool.entry_mode === 'auction_limit_gate' ? '09:25 竞价达标率 p_fill' : '隔夜排板成交率 p_fill'
+
+  const pickCols: ColumnsType<ArenaPickCard> = [
+    { title: '排名', dataIndex: 'rank', width: 56, render: (r: number) => `#${r}` },
+    {
+      title: '标的（PIT 名称 / 行业）',
+      key: 'sym',
+      render: (_, r) => (
+        <div>
+          <span style={{ fontWeight: 600, color: p.head }}>{r.name || r.symbol}</span>
+          {r.name_is_fallback && <Tag style={{ marginLeft: 4 }}>现名回退</Tag>}
+          {r.sw_l1_name && <Tag color="default" style={{ marginLeft: 4 }}>{r.sw_l1_name}</Tag>}
+          <div style={{ fontSize: 11, color: p.muted }}>{r.symbol}</div>
+        </div>
+      ),
+    },
+    { title: '分层', dataIndex: 'pool_tier', width: 88, render: (t: string) => <Tag color="blue">{t || '—'}</Tag> },
+    { title: fillColTitle, dataIndex: 'p_fill', align: 'right', render: (x: number) => fmtPct(x, 1) },
+    { title: '预期净收益', dataIndex: 'expected_net_return', align: 'right', render: (x: number) => <span style={{ color: x >= 0 ? p.up : p.down, fontWeight: 600 }}>{fmtPct(x, 2, true)}</span> },
+    { title: 'Q10 左尾', dataIndex: 'q10_return', align: 'right', render: (x: number) => <span style={{ color: p.down }}>{fmtPct(x, 2, true)}</span> },
+    { title: '收盘封板率', dataIndex: 'p_close', align: 'right', render: (x: number) => fmtPct(x, 1) },
+    { title: '综合效用', dataIndex: 'utility', align: 'right', render: (x: number) => <span style={{ fontWeight: 600, color: p.head }}>{fmtPct(x, 2, true)}</span> },
+    {
+      title: '专家共识',
+      dataIndex: 'uncertainty_level',
+      width: 82,
+      render: (u: ArenaPickCard['uncertainty_level']) => (
+        <Tag color={u === 'low' ? 'green' : u === 'medium' ? 'orange' : 'red'}>
+          {u === 'low' ? '低分歧' : u === 'medium' ? '中分歧' : '高分歧'}
+        </Tag>
+      ),
+    },
+  ]
+
+  const standingCols: ColumnsType<ArenaModelStanding> = [
+    {
+      title: '参赛模型',
+      key: 'id',
+      render: (_, r) => (
+        <div>
+          <div style={{ fontWeight: 600, color: p.head }}>{r.model_id}</div>
+          <div style={{ fontSize: 11, color: p.muted }}>{POOL_LABEL[r.pool] ?? r.pool} · {ENTRY_LABEL[r.entry_mode] ?? r.entry_mode}</div>
+        </div>
+      ),
+    },
+    {
+      title: '角色',
+      dataIndex: 'role',
+      width: 96,
+      render: (role: string) => <Tag color={role === 'champion' ? 'green' : 'default'}>{role === 'champion' ? 'Champion' : 'Challenger'}</Tag>,
+    },
+    { title: '闭环日数', key: 'sess', render: (_, r) => `${r.settled_sessions} / ${r.min_sessions_required}` },
+    { title: '限槽成交', key: 'fills', render: (_, r) => `${r.settled_fills} / ${r.min_fills_required}` },
+    { title: '累计收益', dataIndex: 'cum_return', align: 'right', render: (x: number | null) => <span style={{ color: (x ?? 0) >= 0 ? p.up : p.down, fontWeight: 600 }}>{fmtPct(x, 2, true)}</span> },
+    { title: '最大回撤', dataIndex: 'max_drawdown', align: 'right', render: (x: number | null) => <span style={{ color: p.down }}>{x !== null ? fmtPct(-Math.abs(x), 2) : '—'}</span> },
+    { title: '夏普', dataIndex: 'sharpe', align: 'right', render: (x: number | null) => fmtNum(x, 2) },
+    { title: 'Brier(成/封)', key: 'brier', align: 'right', render: (_, r) => `${fmtNum(r.brier_fill, 3)} / ${fmtNum(r.brier_close, 3)}` },
+    { title: '最新 PSI', dataIndex: 'latest_drift_psi', align: 'right', render: (x: number | null) => fmtNum(x, 3) },
+    {
+      title: '状态',
+      key: 'st',
+      render: (_, r) => (
+        <Tag color={r.role === 'champion' ? 'blue' : 'default'}>
+          {r.role === 'champion' ? '现役 Champion' : r.proposal_status ? `提案: ${r.proposal_status}` : `观察中(${r.settled_sessions}/${r.min_sessions_required})`}
+        </Tag>
+      ),
+    },
+  ]
+
+  const errorCols: ColumnsType<ArenaErrorItem> = [
+    { title: '日期', dataIndex: 'prediction_date', width: 92 },
+    { title: '标的', key: 's', render: (_, r) => `${r.name || r.symbol} (${r.symbol})` },
+    { title: '效用', dataIndex: 'utility', align: 'right', render: (x: number) => fmtPct(x, 2, true) },
+    { title: '原因', dataIndex: 'filter_reason', render: (x: string) => x || '—' },
+    { title: '实际净收益', dataIndex: 'outcome_net_return', align: 'right', render: (x: number) => <span style={{ color: x >= 0 ? p.up : p.down, fontWeight: 600 }}>{fmtPct(x, 2, true)}</span> },
+  ]
+
+  const checkedCount = activePool.checklist.filter((_, idx) => checked[`${activePool.slot_key}_${idx}`]).length
+
+  return (
+    <>
+      {head}
+      <Hero
+        s={isTrade ? 'ok' : 'warn'}
+        statusText={isTrade ? 'TRADE · 允许按门控参与' : 'NO_TRADE · 建议空仓'}
+        title={`预测 ${v.prediction_date} → 目标 ${activePool.target_session}`}
+        subtitle={`主模型 ${activePool.model_id} · ${POOL_LABEL[activePool.pool] ?? activePool.pool} · ${ENTRY_LABEL[activePool.entry_mode] ?? activePool.entry_mode} · 候选池 ${activePool.eligible_count} 只`}
+        kpis={[
+          { k: '市场情绪周期', v: REGIME_LABEL[activePool.sentiment_regime] ?? activePool.sentiment_regime, sub: `regime: ${activePool.sentiment_regime}` },
+          { k: '建议仓位系数', v: fmtPct(activePool.suggested_position_scale, 0), sub: '回撤自适应缩放', spark: posSpark, sparkColor: p.info },
+          { k: '近 20 日 PIT 回撤', v: activePool.recent_20d_drawdown !== null ? fmtPct(-Math.abs(activePool.recent_20d_drawdown), 2) : '冷启动', color: p.down, sub: '限槽仿真口径', spark: ddSpark, sparkColor: p.up },
+          { k: 'p_close 分布 PSI', v: fmtNum(activePool.drift_psi, 3), color: (activePool.drift_psi ?? 0) < 0.2 ? p.ok : p.warn, sub: '警戒线 0.20', spark: psiSpark, sparkColor: p.ok },
+        ]}
+      />
+
+      {/* 多槽位切换条 */}
+      <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.max(v.champion_pools.length, 1)}, minmax(0, 1fr))`, gap: 10, marginBottom: 10 }}>
+        {v.champion_pools.map((pool) => {
+          const active = pool.slot_key === activePool.slot_key
+          return (
+            <div
+              key={pool.slot_key}
+              role="button"
+              tabIndex={0}
+              onClick={() => { setSelectedSlot(pool.slot_key); setSelectedSym(null) }}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedSlot(pool.slot_key); setSelectedSym(null) } }}
+              style={{
+                background: active ? `${p.accent}14` : p.panel,
+                border: `1px solid ${active ? p.accent : p.border}`,
+                borderLeft: active ? `3px solid ${p.accent}` : `1px solid ${p.border}`,
+                borderRadius: 4,
+                padding: '10px 14px',
+                cursor: 'pointer',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+              }}
+            >
+              <div>
+                <Space size={8}>
+                  <span style={{ fontWeight: 600, color: p.head }}>{POOL_LABEL[pool.pool] ?? pool.pool} · {ENTRY_LABEL[pool.entry_mode] ?? pool.entry_mode}</span>
+                  <Tag color={pool.action === 'TRADE' ? 'green' : 'orange'}>{pool.action} ({pool.selected_cards.length}/{pool.eligible_count})</Tag>
+                </Space>
+                <div style={{ fontSize: 11, color: p.muted, marginTop: 2 }}>{pool.slot_key} · {EXIT_LABEL[pool.exit_policy] ?? pool.exit_policy}</div>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <div style={{ fontSize: 11, color: p.muted }}>建议仓位</div>
+                <div style={{ fontWeight: 600, color: p.head }}>{fmtPct(pool.suggested_position_scale, 0)}</div>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+
+      {/* 跨槽位申万一级行业集中度提示 */}
+      {v.sector_overlaps.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 10 }}
+          title={`跨池行业集中度提示：${v.sector_overlaps.map((o) => `${o.sw_l1_name}（${o.symbols.join('、')}）`).join('；')} 在多个专家池同时入选，请注意控制单主线总仓位。`}
+        />
+      )}
+
+      {/* Row 1: 净值与水下回撤 + 风险收益门控象限 */}
+      <div className="qs-grid-32" style={{ marginBottom: 10 }}>
+        <Panel title="Champion vs Challengers 累计净值与水下回撤" info="与晋级门禁共享同一套限槽并发仿真口径；点击曲线日期可切换对应历史 PIT 简报。">
+          <EquityChart series={slotEquity} standings={slotStandings} onPickDay={(d) => onPickDay(d)} />
+        </Panel>
+        <Panel
+          title="今日候选池 · 风险收益门控象限"
+          extra={<span style={{ fontSize: 11, color: p.muted }}>全池 {activePool.eligible_count} 只 · 展示前沿 {activePool.frontier_count} 只</span>}
+          info="横轴为成交概率 p_fill，纵轴为综合效用；虚线取自该模型真实 gate_policy 门槛，点击高亮气泡联动下方详情。"
+        >
+          <QuadrantChart pool={activePool} selectedSymbol={activePick?.symbol ?? null} onSelectSymbol={(s) => setSelectedSym(s)} />
+        </Panel>
+      </div>
+
+      {/* Row 2: 精选标的 + 归因解释与人工排雷 */}
+      <div className="qs-grid-32" style={{ marginBottom: 10 }}>
+        <Panel
+          title={`${POOL_LABEL[activePool.pool] ?? activePool.pool} · 精选标的`}
+          flush
+          extra={<span style={{ fontSize: 11, color: p.muted }}>退出：{EXIT_LABEL[activePool.exit_policy] ?? activePool.exit_policy}</span>}
+        >
+          {activePool.selected_cards.length === 0 ? (
+            <div style={{ padding: '28px 16px', textAlign: 'center', color: p.muted }}>
+              今日建议空仓（NO_TRADE）：当前无满足成交率、效用、左尾风险与情绪门控的标的。
+            </div>
+          ) : (
+            <Table
+              className="qs-click"
+              size="small"
+              rowKey="symbol"
+              pagination={false}
+              columns={pickCols}
+              dataSource={activePool.selected_cards}
+              rowClassName={(r) => (r.symbol === activePick?.symbol ? 'qs-row-sel' : '')}
+              onRow={(r) => ({ onClick: () => setSelectedSym(r.symbol) })}
+            />
+          )}
+        </Panel>
+
+        <Panel
+          title="特征归因解释与盘后人工排雷"
+          extra={activePick && (
+            <span style={{ fontSize: 11, color: p.muted }}>
+              {ATTR_METHOD_LABEL[activePick.attribution_method] ?? activePick.attribution_method}
+              {activePick.attribution_scope === 'primary_expert' ? ' · 主专家归因' : ''}
+            </span>
+          )}
+        >
+          {activePick ? (
+            <>
+              <div style={{ marginBottom: 6, fontWeight: 600, color: p.head }}>
+                {activePick.name || activePick.symbol} <span style={{ color: p.muted, fontWeight: 400 }}>{activePick.symbol}</span>
+              </div>
+              <ShapChart pick={activePick} />
+            </>
+          ) : (
+            <MissingBlock why="空仓日无入选标的归因" height={140} />
+          )}
+          <div style={{ borderTop: `1px solid ${p.border}`, marginTop: 10, paddingTop: 8 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: p.muted, marginBottom: 6 }}>
+              <span>盘后人工硬核查清单（仅本地勾选，不写后端）</span>
+              <span>{checkedCount} / {activePool.checklist.length}</span>
+            </div>
+            <Space orientation="vertical" size={4} style={{ width: '100%' }}>
+              {activePool.checklist.map((item, idx) => {
+                const k = `${activePool.slot_key}_${idx}`
+                return (
+                  <Checkbox
+                    key={k}
+                    checked={!!checked[k]}
+                    onChange={(e) => setChecked((prev) => ({ ...prev, [k]: e.target.checked }))}
+                  >
+                    <span style={{ fontSize: 12, textDecoration: checked[k] ? 'line-through' : undefined, color: checked[k] ? p.muted : p.text }}>{item}</span>
+                  </Checkbox>
+                )
+              })}
+            </Space>
+          </div>
+        </Panel>
+      </div>
+
+      {/* Row 3: 赛马场排行榜 + 情绪仓位 & PSI 双轴监控 */}
+      <div className="qs-grid-32" style={{ marginBottom: 10 }}>
+        <Panel title="影子赛马场排行榜（Champion vs Challengers）" flush info="晋级硬门槛：前瞻闭环 ≥ 60 日且限槽成交 ≥ 30 笔且累计净收益显著优于主模型（纯只读）。">
+          <Table size="small" rowKey="model_id" pagination={false} columns={standingCols} dataSource={slotStandings} />
+        </Panel>
+        <Panel title="情绪仓位系数 & p_close 分布 PSI 监控" info="独立于已结算净值序列，当日及未结算快照也会实时展示；警戒虚线 0.20。">
+          <MonitorChart points={slotMonitor} />
+        </Panel>
+      </div>
+
+      {/* Row 4: 近 20 日误差复盘账本（按需展开） */}
+      <Panel
+        title="近 20 日误差复盘账本（高分大面 / 错失大涨 / 空仓日避坑审计）"
+        extra={<Button size="small" onClick={() => setLedgerOpen((x) => !x)}>{ledgerOpen ? '收起' : '展开复盘'}</Button>}
+      >
+        {!ledgerOpen ? (
+          <div style={{ fontSize: 12, color: p.muted }}>点击右侧「展开复盘」按需加载当前槽位近 20 日结算误差账本。</div>
+        ) : ledgerLoading ? (
+          <div style={{ fontSize: 12, color: p.muted }}>正在加载误差复盘账本...</div>
+        ) : !ledger || ledger.state !== 'ready' ? (
+          <MissingBlock why={ledger?.message ?? '窗口内尚无完整结算交易日'} height={120} />
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 12 }}>
+            <div>
+              <div style={{ fontWeight: 600, color: p.head, marginBottom: 6 }}>高分大面 Top-5</div>
+              <Table size="small" rowKey={(r) => `${r.prediction_date}-${r.symbol}`} pagination={false} columns={errorCols} dataSource={ledger.worst_selected_losses_top5} />
+            </div>
+            <div>
+              <div style={{ fontWeight: 600, color: p.head, marginBottom: 6 }}>未入选大涨 Top-5</div>
+              <Table size="small" rowKey={(r) => `${r.prediction_date}-${r.symbol}`} pagination={false} columns={errorCols} dataSource={ledger.missed_topk_winners_top5} />
+            </div>
+            <div>
+              <div style={{ fontWeight: 600, color: p.head, marginBottom: 6 }}>TRADE 日实得 vs NO_TRADE 日假设 Top-3</div>
+              <AuditBarChart ledger={ledger} />
+            </div>
+          </div>
+        )}
+      </Panel>
+    </>
+  )
+}
