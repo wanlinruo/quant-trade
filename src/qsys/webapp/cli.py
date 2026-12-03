@@ -51,7 +51,6 @@ def build_app(
     health_state_path: Path | None = None,
     limit_up_shadow_state_path: Path | None = None,
     limit_up_research_run_path: Path | None = None,
-    limit_up_arena_state_path: Path | None = None,
     research_jobs_path: Path | None = None,
     research_release_path: Path | None = None,
     research_snapshots_path: Path | None = None,
@@ -63,6 +62,7 @@ def build_app(
     kill_review_path: Path | None = Path("var/web/live-kill-review.json"),
     ops_snapshot_root: Path | None = Path("var/ops-snapshots"),
     spa_root: Path | None = None,
+    limit_up_arena_state_path: Path | None = None,
 ):
     warehouse = Warehouse(warehouse_root)
     journal = SessionJournal(warehouse)
@@ -411,14 +411,14 @@ def main() -> int:
             Path(args.runs), Path(args.workspace), Path(args.service_runs),
             args.tushare_config, Path(args.state), Path(args.health_state),
             Path(args.limit_up_shadow_state), Path(args.limit_up_research_run),
+            Path(args.research_jobs) if args.research_jobs else None,
+            Path(args.research_release) if args.research_release else None,
+            Path(args.research_snapshots) if args.research_snapshots else None,
+            Path(args.strategies), args.live_kill_path,
+            limit_up_board_root=Path(args.limit_up_board_state),
             limit_up_arena_state_path=(
                 Path(args.limit_up_arena_state) if args.limit_up_arena_state else None
             ),
-            research_jobs_path=Path(args.research_jobs) if args.research_jobs else None,
-            research_release_path=Path(args.research_release) if args.research_release else None,
-            research_snapshots_path=Path(args.research_snapshots) if args.research_snapshots else None,
-            strategies_path=Path(args.strategies), live_kill_path=args.live_kill_path,
-            limit_up_board_root=Path(args.limit_up_board_state),
             alert_roots=tuple(Path(p) for p in (args.alert_root or ["var/alerts"])),
             alert_acks=Path(args.alert_acks) if args.alert_acks else None,
             kill_review_path=Path(args.kill_review_record) if args.kill_review_record else None,
