@@ -1,0 +1,28 @@
+[Unit]
+Description=qsys prospective limit-up Arena scoring
+After=qsys-tushare-sync.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/qsys
+ExecStart=/home/ubuntu/qsys/.venv/bin/python -B -u scripts/limit_up_arena_cli.py --state /home/ubuntu/limit-up-arena/limit-up-arena.sqlite3 score-daily --warehouse /data/qsys/warehouse --warehouse-lock /home/ubuntu/qsys/var/warehouse-write.lock --service-runs /home/ubuntu/qsys/var/service-runs --threads 1
+TimeoutStartSec=25min
+NoNewPrivileges=true
+PrivateTmp=true
+RuntimeDirectory=qsys-limit-up-arena
+ProtectSystem=strict
+ProtectHome=read-only
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/home/ubuntu/limit-up-arena /home/ubuntu/qsys/var/service-runs /home/ubuntu/qsys/var/warehouse-write.lock
+UMask=0022
+Nice=10
+CPUQuota=100%
+MemoryMax=2G
+Environment=POLARS_MAX_THREADS=1
+Environment=OMP_NUM_THREADS=1
+Environment=QSYS_QUERY_MEMORY_MB=512
+Environment=QSYS_QUERY_MAX_TEMP_MB=1024
+Environment=QSYS_QUERY_THREADS=1
+Environment=QSYS_QUERY_TEMP_ROOT=/run/qsys-limit-up-arena

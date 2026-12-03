@@ -79,6 +79,8 @@ def build_overnight_briefing(
     prediction_date: date,
     *,
     con: Any | None = None,
+    history_reader: ArenaReader | None = None,
+    history_con: Any | None = None,
 ) -> dict[str, Any]:
     """Assemble a point-in-time read-only overnight briefing using historical champion snapshots."""
     models_by_id = {m.model_id: m for m in reader.list_models(con=con)}
@@ -102,7 +104,8 @@ def build_overnight_briefing(
         regimes_seen.append(snap.sentiment_regime)
         base_scale = _REGIME_POSITION_SCALE.get(snap.sentiment_regime, 0.5)
         recent_dd = _recent_champion_drawdown_pit(
-            reader, model_id, as_of=prediction_date, con=con,
+            history_reader or reader, model_id, as_of=prediction_date,
+            con=history_con if history_reader is not None else con,
         )
         dd_scale = 0.5 if (recent_dd is None or recent_dd > 0.10) else 1.0
 

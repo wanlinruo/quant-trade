@@ -18,6 +18,7 @@ from qsys.research.limit_up_v2.arena_store import (
     ArenaReader,
     ArenaSnapshotRecord,
     ArenaWriter,
+    arena_replay_path,
 )
 from qsys.webapp.app import WebappDeps, create_app
 
@@ -217,6 +218,37 @@ def test_arena_briefing_dual_pool_whitelist_and_strict_readonly(tmp_path: Path):
     assert client.post("/api/app/ailu/arena/briefing").status_code == 405
     assert client.put("/api/app/ailu/arena/briefing").status_code == 405
     assert client.delete("/api/app/ailu/arena/briefing").status_code == 405
+
+
+def test_replayed_briefing_preserves_prospective_statistics(tmp_path: Path):
+    reader = _seed_arena_db(tmp_path / "arena.sqlite3")
+    day = date(2026, 12, 1)
+    replayed_at = datetime(2026, 12, 3, 22, 0, tzinfo=SHANGHAI)
+    client = _make_client(arena=reader)
+    url = f"/api/app/ailu/arena/briefing?day={day}"
+    before = client.get(url).json()
+    source_bytes = reader.path.read_bytes()
+    writer = ArenaWriter(arena_replay_path(reader.path, day))
+    snapshots = []
+    for model in reader.list_models():
+        original = reader.get_snapshot(day, model.model_id)
+        assert original is not None
+        writer.register_model(model)
+        snapshots.append(ArenaSnapshotRecord.model_validate({
+            **original.model_dump(),
+            "generated_at": replayed_at,
+            "action": "NO_TRADE",
+            "picks": (),
+        }))
+    writer.publish_snapshots_batch(snapshots)
+
+    after = client.get(url).json()
+    assert after["replayed_at"] == replayed_at.isoformat()
+    assert after["overall_action"] == "NO_TRADE"
+    assert all(not pool["selected_cards"] for pool in after["champion_pools"])
+    for key in ("history", "standings", "equity_series", "monitor_series"):
+        assert after[key] == before[key]
+    assert reader.path.read_bytes() == source_bytes
 
 
 def test_arena_reader_refuses_symlink_and_non_arena_db_fail_closed(tmp_path: Path):

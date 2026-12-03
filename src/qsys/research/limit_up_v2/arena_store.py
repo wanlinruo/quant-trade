@@ -42,6 +42,11 @@ MIN_PROMOTION_SESSIONS = 60
 MIN_PROMOTION_FILLS = 30
 
 
+def arena_replay_path(state: Path, day: date) -> Path:
+    """Keep each replay ledger separate from the prospective Arena database."""
+    return state.with_name(f"{state.stem}-replay-{day.isoformat()}{state.suffix}")
+
+
 class ArenaModelRecord(BaseModel):
     model_config = ConfigDict(frozen=True)
 

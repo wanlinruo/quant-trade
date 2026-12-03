@@ -225,7 +225,12 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
             return _empty_arena_board("unavailable", "影子赛马场状态库尚未初始化", historical=day is not None)
 
         from qsys.research.limit_up_v2.arena import simulate_slot_equity_curve
-        from qsys.research.limit_up_v2.arena_store import MIN_PROMOTION_FILLS, MIN_PROMOTION_SESSIONS
+        from qsys.research.limit_up_v2.arena_store import (
+            MIN_PROMOTION_FILLS,
+            MIN_PROMOTION_SESSIONS,
+            ArenaReader,
+            arena_replay_path,
+        )
         from qsys.research.limit_up_v2.briefing import (
             _REGIME_POSITION_SCALE,
             _slot_key,
@@ -267,7 +272,28 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                     selected_count=selected_counts.get(d_str, 0),
                 ))
 
-            raw_brief = build_overnight_briefing(reader, selected_day, con=con)
+            replayed_at = None
+            replay_path = arena_replay_path(Path(path), selected_day)
+            if replay_path.exists():
+                replay = ArenaReader(replay_path)
+                with replay.read_session() as replay_con:
+                    replay_rows = replay.list_snapshots(
+                        start_date=selected_day, end_date=selected_day, con=replay_con,
+                    )
+                    if replay_rows:
+                        original_rows = reader.list_snapshots(
+                            start_date=selected_day, end_date=selected_day, con=con,
+                        )
+                        if {(r["model_id"], r["target_session"], r["model_role"]) for r in replay_rows} != {
+                            (r["model_id"], r["target_session"], r["model_role"]) for r in original_rows
+                        }:
+                            raise ValueError("replay does not match the original Arena cohort")
+                        replayed_at = _parse_time(replay_rows[0]["generated_at"])
+                        raw_brief = build_overnight_briefing(
+                            replay, selected_day, con=replay_con, history_reader=reader, history_con=con,
+                        )
+            if replayed_at is None:
+                raw_brief = build_overnight_briefing(reader, selected_day, con=con)
             champion_pools: list[ArenaPoolBriefing] = []
             for pool_dict in raw_brief["champion_pools"]:
                 cards: list[ArenaPickCard] = []
@@ -421,6 +447,7 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                 message=f"已加载 {selected_day.isoformat()} 隔夜简报与赛马场只读视图",
                 historical=selected_day != latest_day,
                 prediction_date=selected_day,
+                replayed_at=replayed_at,
                 overall_action=raw_brief["overall_action"],
                 sentiment_regime=raw_brief["sentiment_regime"],
                 champion_pools=champion_pools,

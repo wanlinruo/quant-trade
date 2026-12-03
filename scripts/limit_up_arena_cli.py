@@ -27,6 +27,7 @@ from qsys.research.limit_up_v2.briefing import (
     build_weekly_error_ledger,
     render_briefing_markdown,
 )
+from qsys.research.limit_up_v2.daily_score import replay_arena_day, score_daily
 from qsys.research.limit_up_v2.features import VALID_POOLS
 from qsys.research.limit_up_v2.outcomes import VALID_ENTRY_MODES, VALID_EXIT_POLICIES
 
@@ -64,6 +65,15 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("--threads", type=int, default=2)
     p_score.add_argument("--warehouse-lock", type=Path, default=None)
     p_score.add_argument("--lock-timeout-s", type=float, default=60.0)
+
+    p_daily = sub.add_parser("score-daily", help="Score today's session and write a service run")
+    p_replay = sub.add_parser("replay-score", help="Re-score an original batch in a separate ledger")
+    for task in (p_daily, p_replay):
+        task.add_argument("--warehouse", type=Path, required=True)
+        task.add_argument("--warehouse-lock", type=Path, required=True)
+        task.add_argument("--threads", type=int, default=1)
+    p_daily.add_argument("--service-runs", type=Path, required=True)
+    p_replay.add_argument("--prediction-date", type=date.fromisoformat, required=True)
 
     p_obs = sub.add_parser("observe", help="Backfill immutable outcomes for settled arena picks")
     p_obs.add_argument("--warehouse", type=Path, required=True)
@@ -128,6 +138,17 @@ def main(argv: list[str] | None = None) -> int:
             lock_timeout_s=args.lock_timeout_s,
         )
         _dump({"published": res})
+        return 0
+
+    if args.command == "score-daily":
+        score_daily(args.warehouse, args.state, args.service_runs, args.warehouse_lock, threads=args.threads)
+        return 0
+
+    if args.command == "replay-score":
+        published = replay_arena_day(
+            args.warehouse, args.state, args.prediction_date, args.warehouse_lock, threads=args.threads,
+        )
+        _dump({"replayed_models": published})
         return 0
 
     if args.command == "observe":

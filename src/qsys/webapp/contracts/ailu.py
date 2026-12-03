@@ -271,6 +271,7 @@ class ArenaBoard(Contract):
     message: str
     historical: bool
     prediction_date: date | None
+    replayed_at: Timestamp | None = None
     overall_action: Literal["TRADE", "NO_TRADE"] | None
     sentiment_regime: str | None
     champion_pools: list[ArenaPoolBriefing]
