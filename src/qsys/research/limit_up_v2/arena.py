@@ -279,7 +279,7 @@ def _lookup_pit_sw_l1(
     mem_path = warehouse / "industry_membership" / "part.parquet"
     if not mem_path.is_file() or not symbols:
         return {}
-    con = connect_warehouse_query(threads=1)
+    con = connect_warehouse_query()
     try:
         escaped = str(mem_path).replace("'", "''")
         cols = {
