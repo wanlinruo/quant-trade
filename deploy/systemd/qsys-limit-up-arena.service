@@ -11,7 +11,6 @@ ExecStart=/home/ubuntu/qsys/.venv/bin/python -B -u scripts/limit_up_arena_cli.py
 TimeoutStartSec=25min
 NoNewPrivileges=true
 PrivateTmp=true
-RuntimeDirectory=qsys-limit-up-arena
 ProtectSystem=strict
 ProtectHome=read-only
 RestrictAddressFamilies=AF_UNIX
@@ -22,7 +21,7 @@ CPUQuota=100%
 MemoryMax=2G
 Environment=POLARS_MAX_THREADS=1
 Environment=OMP_NUM_THREADS=1
-Environment=QSYS_QUERY_MEMORY_MB=512
+Environment=QSYS_QUERY_MEMORY_MB=1024
 Environment=QSYS_QUERY_MAX_TEMP_MB=1024
 Environment=QSYS_QUERY_THREADS=1
-Environment=QSYS_QUERY_TEMP_ROOT=/run/qsys-limit-up-arena
+Environment=QSYS_QUERY_TEMP_ROOT=/tmp/qsys-limit-up-arena
