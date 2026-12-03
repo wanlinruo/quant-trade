@@ -5,7 +5,10 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
-from qsys.research.limit_up_v2.arena import _settled_daily_metrics
+from qsys.research.limit_up_v2.arena import (
+    _policy_from_metadata,
+    _settled_daily_metrics,
+)
 from qsys.research.limit_up_v2.arena_store import ArenaReader
 from qsys.research.limit_up_v2.evaluate import _max_drawdown
 
@@ -23,13 +26,37 @@ _POST_CLOSE_CHECKLIST = (
     "若为夜市涨停价排板，确认单票仓位不超过当日建议仓位上限且接受炸板风险",
 )
 
+_CHECKLIST_BY_POOL: dict[str, tuple[str, ...]] = {
+    "continuation": (
+        "核查盘后龙虎榜：排除机构大额净卖出与“一日游”砸盘席位主导",
+        "核查晚间公告：排除减持预披露、监管问询函、立案调查与异常波动停牌风险",
+        "核查晚间板块舆情：确认核心催化逻辑未被证伪或澄清",
+        "次日 09:15–09:25 竞价确认：若主线高标出现核按钮跌停，放弃跟风排板",
+    ),
+    "first_board": (
+        "核查 K 线压力位：确认距离前期密集成交套牢区或跳空缺口仍有充足空间",
+        "核查首板催化逻辑：确认属于当日新发酵主线或核心龙头强反包，而非无逻辑补涨",
+        "核查晚间公告：排除减持预披露、业绩预告暴雷、监管问询与立案风险",
+        "次日 09:20–09:25 竞价核验：仅当竞价高开幅度与量比落在门控区间内才触发介入",
+    ),
+}
+
+
+def _slot_key(pool: str, entry_mode: str, exit_policy: str) -> str:
+    return f"{pool}:{entry_mode}:{exit_policy}"
+
 
 def _recent_champion_drawdown_pit(
-    reader: ArenaReader, model_id: str, *, as_of: date, lookback_days: int = 20,
+    reader: ArenaReader,
+    model_id: str,
+    *,
+    as_of: date,
+    lookback_days: int = 20,
+    con: Any | None = None,
 ) -> float | None:
     """Compute strictly PIT 20-day drawdown using only outcomes settled before ``as_of``."""
     metrics = _settled_daily_metrics(
-        reader, model_id, position_weight=0.10, observed_before=as_of,
+        reader, model_id, position_weight=0.10, observed_before=as_of, con=con,
     )
     recent_days = sorted(metrics.keys())[-lookback_days:]
     if not recent_days:
@@ -40,37 +67,42 @@ def _recent_champion_drawdown_pit(
 def build_overnight_briefing(
     reader: ArenaReader,
     prediction_date: date,
+    *,
+    con: Any | None = None,
 ) -> dict[str, Any]:
     """Assemble a point-in-time read-only overnight briefing using historical champion snapshots."""
-    models_by_id = {m.model_id: m for m in reader.list_models()}
-    # Use snapshots recorded with model_role='champion' on prediction_date so later
-    # promotions never rewrite historical briefings.
+    models_by_id = {m.model_id: m for m in reader.list_models(con=con)}
     day_champ_snaps = reader.list_snapshots(
-        model_role="champion", start_date=prediction_date, end_date=prediction_date,
+        model_role="champion", start_date=prediction_date, end_date=prediction_date, con=con,
     )
     pools: list[dict[str, Any]] = []
-    overall_action = "NO_TRADE"
+    overall_action: str | None = None
     regimes_seen: list[str] = []
+    sector_slots: dict[str, set[str]] = {}
+    sector_symbols: dict[str, list[str]] = {}
 
     for snap_meta in day_champ_snaps:
         model_id = str(snap_meta["model_id"])
         model_rec = models_by_id.get(model_id)
-        snap = reader.get_snapshot(prediction_date, model_id)
+        snap = reader.get_snapshot(prediction_date, model_id, con=con)
         if snap is None or model_rec is None:
             continue
+        slot_key = _slot_key(model_rec.pool, model_rec.entry_mode, model_rec.exit_policy)
+        policy = _policy_from_metadata(model_rec.metadata)
         regimes_seen.append(snap.sentiment_regime)
         base_scale = _REGIME_POSITION_SCALE.get(snap.sentiment_regime, 0.5)
-        recent_dd = _recent_champion_drawdown_pit(reader, model_id, as_of=prediction_date)
-        # Cold start (no settled history yet) or drawdown > 10% halves position scale.
+        recent_dd = _recent_champion_drawdown_pit(
+            reader, model_id, as_of=prediction_date, con=con,
+        )
         dd_scale = 0.5 if (recent_dd is None or recent_dd > 0.10) else 1.0
 
-        # Force NO_TRADE on freezing regime regardless of snapshot flag.
         effective_action = (
             "NO_TRADE"
             if (snap.sentiment_regime == "freezing" or snap.action == "NO_TRADE")
             else "TRADE"
         )
         position_scale = 0.0 if effective_action == "NO_TRADE" else round(base_scale * dd_scale, 2)
+        attr_scope = "primary_expert" if len(snap.expert_weights) > 1 else "single_expert"
 
         selected_cards = (
             []
@@ -79,6 +111,7 @@ def build_overnight_briefing(
                 {
                     "rank": p.rank,
                     "symbol": p.symbol,
+                    "sw_l1_name": p.sw_l1_name,
                     "pool_tier": p.pool_tier,
                     "p_fill": round(p.p_fill, 4),
                     "expected_net_return": round(p.expected_net_return, 5),
@@ -87,6 +120,8 @@ def build_overnight_briefing(
                     "utility": round(p.utility, 5),
                     "disagreement_std": round(p.disagreement_std, 5),
                     "uncertainty_level": p.uncertainty_level,
+                    "attribution_method": p.attribution_method or "unknown",
+                    "attribution_scope": attr_scope,
                     "positive_drivers": p.attribution.get("positive", []),
                     "negative_drivers": p.attribution.get("negative", []),
                 }
@@ -94,10 +129,35 @@ def build_overnight_briefing(
                 if p.selected_for_trade
             ]
         )
+        candidate_points = [
+            {
+                "symbol": p.symbol,
+                "p_fill": round(p.p_fill, 4),
+                "expected_net_return": round(p.expected_net_return, 5),
+                "q10_return": round(p.q10_return, 5),
+                "utility": round(p.utility, 5),
+                "selected": bool(effective_action == "TRADE" and p.selected_for_trade),
+                "gate_passed": bool(p.gate_passed),
+                "filter_reason": (
+                    "regime_freezing"
+                    if effective_action == "NO_TRADE" and not p.filter_reason
+                    else p.filter_reason
+                ),
+            }
+            for p in snap.picks[:80]
+        ]
         if effective_action == "TRADE" and selected_cards and position_scale > 0:
             overall_action = "TRADE"
+            for card in selected_cards:
+                sec = str(card.get("sw_l1_name", "")).strip()
+                if sec:
+                    sector_slots.setdefault(sec, set()).add(slot_key)
+                    sector_symbols.setdefault(sec, []).append(str(card["symbol"]))
+        elif overall_action is None:
+            overall_action = "NO_TRADE"
 
         pools.append({
+            "slot_key": slot_key,
             "model_id": model_rec.model_id,
             "pool": model_rec.pool,
             "entry_mode": model_rec.entry_mode,
@@ -108,15 +168,35 @@ def build_overnight_briefing(
             "suggested_position_scale": position_scale,
             "recent_20d_drawdown": round(recent_dd, 4) if recent_dd is not None else None,
             "eligible_count": snap.eligible_count,
+            "frontier_count": len(candidate_points),
             "drift_psi": snap.drift_psi,
+            "gate_thresholds": {
+                "min_fill_prob": float(policy.min_fill_prob),
+                "min_utility": float(policy.min_utility),
+                "max_tail_loss": float(policy.max_tail_loss),
+                "max_picks_per_day": int(policy.max_picks_per_day),
+            },
             "selected_cards": selected_cards,
+            "candidate_points": candidate_points,
+            "checklist": list(_CHECKLIST_BY_POOL.get(model_rec.pool, _POST_CLOSE_CHECKLIST)),
         })
+
+    sector_overlaps = [
+        {
+            "sw_l1_name": sec,
+            "slots": sorted(slots),
+            "symbols": sorted(set(sector_symbols[sec])),
+        }
+        for sec, slots in sorted(sector_slots.items())
+        if len(slots) >= 2
+    ]
 
     return {
         "prediction_date": prediction_date.isoformat(),
         "overall_action": overall_action,
-        "sentiment_regime": regimes_seen[0] if regimes_seen else "unknown",
+        "sentiment_regime": regimes_seen[0] if regimes_seen else None,
         "champion_pools": pools,
+        "sector_overlaps": sector_overlaps,
         "post_close_checklist": list(_POST_CLOSE_CHECKLIST),
     }
 
@@ -173,21 +253,29 @@ def build_weekly_error_ledger(
     *,
     lookback_days: int = 20,
     model_id: str | None = None,
+    slot_key: str | None = None,
+    con: Any | None = None,
 ) -> dict[str, Any]:
-    """Summarise worst losses, missed Top-K winners, and NO_TRADE conditional returns.
-
-    When ``model_id`` is omitted, restricts strictly to historical ``model_role='champion'``
-    snapshots so unpromoted challengers never contaminate the ledger. Only fully-settled
-    prediction days are included.
-    """
+    """Summarise worst losses, missed Top-K winners, and TRADE vs NO_TRADE conditional returns."""
     start_date = end_date - timedelta(days=lookback_days * 2)
     rows = reader.fetch_joined_records(
-        model_id=model_id, start_date=start_date, end_date=end_date,
+        model_id=model_id,
+        start_date=start_date,
+        end_date=end_date,
+        include_attribution=False,
+        con=con,
     )
+    if slot_key is not None:
+        models_by_id = {m.model_id: m for m in reader.list_models(con=con)}
+        allowed_ids = {
+            mid
+            for mid, m in models_by_id.items()
+            if _slot_key(m.pool, m.entry_mode, m.exit_policy) == slot_key
+        }
+        rows = [r for r in rows if r["model_id"] in allowed_ids]
     if model_id is None:
         rows = [r for r in rows if r["model_role"] == "champion"]
 
-    # Group by (prediction_date, model_id) and keep only fully settled snapshots.
     by_snap: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for r in rows:
         by_snap.setdefault((r["prediction_date"], r["model_id"]), []).append(r)
@@ -221,6 +309,16 @@ def build_weekly_error_ledger(
         unselected_winners, key=lambda r: float(r["outcome_net_return"]), reverse=True,
     )[:5]
 
+    trade_filled_rows = [
+        r for r in window_rows
+        if r["action"] == "TRADE"
+        and r["selected_for_trade"]
+        and r["outcome_filled"]
+        and r["outcome_net_return"] is not None
+    ]
+    trade_rets = [float(r["outcome_net_return"]) for r in trade_filled_rows]
+    avg_trade = (sum(trade_rets) / len(trade_rets)) if trade_rets else None
+
     no_trade_rows = [
         r for r in window_rows
         if r["action"] == "NO_TRADE"
@@ -239,24 +337,29 @@ def build_weekly_error_ledger(
             "prediction_date": item["prediction_date"],
             "model_id": item["model_id"],
             "symbol": item["symbol"],
+            "sw_l1_name": str(item.get("sw_l1_name") or ""),
             "rank": item["rank"],
             "pool_tier": item["pool_tier"],
             "sentiment_regime": item["sentiment_regime"],
             "p_fill": round(float(item["p_fill"]), 4),
             "expected_net_return": round(float(item["expected_net_return"]), 5),
+            "utility": round(float(item["utility"]), 5),
+            "filter_reason": str(item.get("filter_reason") or ""),
             "outcome_net_return": round(float(item["outcome_net_return"]), 5),
             "outcome_exit_reason": item["outcome_exit_reason"],
             "attribution": item["attribution"],
         }
 
     return {
-        "scope": model_id or "historical_champions_only",
+        "scope": model_id or slot_key or "historical_champions_only",
         "window_start": unique_days[0] if unique_days else None,
         "window_end": unique_days[-1] if unique_days else None,
         "sessions_covered": len(unique_days),
         "worst_selected_losses_top5": [_compact(r) for r in worst_losses],
         "missed_topk_winners_top5": [_compact(r) for r in missed_winners],
         "no_trade_audit": {
+            "trade_day_filled_count": len(trade_rets),
+            "trade_day_mean_return": round(avg_trade, 5) if avg_trade is not None else None,
             "no_trade_sessions": len(no_trade_days),
             "hypothetical_top3_filled_count": len(hypothetical_rets),
             "hypothetical_top3_mean_return": (

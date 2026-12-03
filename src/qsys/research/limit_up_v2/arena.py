@@ -28,12 +28,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import polars as pl
 
+from qsys.data.query import connect_warehouse_query
 from qsys.research.limit_up_ranking import file_sha256
 from qsys.research.limit_up_shadow import DriftReference, prediction_psi
 from qsys.research.limit_up_v2.arena_store import (
@@ -271,6 +272,64 @@ def _historical_expert_observations(
     return obs_by_expert
 
 
+def _lookup_pit_sw_l1(
+    warehouse: Path, prediction_date: date, symbols: Sequence[str],
+) -> dict[str, str]:
+    """Resolve strictly PIT Shenwan L1 industry name (or code fallback) for ``prediction_date``."""
+    mem_path = warehouse / "industry_membership" / "part.parquet"
+    if not mem_path.is_file() or not symbols:
+        return {}
+    con = connect_warehouse_query(threads=1)
+    try:
+        escaped = str(mem_path).replace("'", "''")
+        cols = {
+            row[0]
+            for row in con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{escaped}')"
+            ).fetchall()
+        }
+        name_col = "l1_name" if "l1_name" in cols else ("l1_code" if "l1_code" in cols else None)
+        if name_col is None:
+            return {}
+        sym_list = ", ".join("'" + str(s).replace("'", "''") + "'" for s in sorted(set(symbols)))
+        pred_iso = prediction_date.isoformat()
+        rows = con.execute(
+            f"""
+            SELECT symbol, {name_col}
+            FROM read_parquet('{escaped}')
+            WHERE symbol IN ({sym_list})
+              AND in_date <= DATE '{pred_iso}'
+              AND (out_date IS NULL OR out_date >= DATE '{pred_iso}')
+            ORDER BY in_date DESC
+            """
+        ).fetchall()
+        out: dict[str, str] = {}
+        for sym, val in rows:
+            if sym not in out and val is not None:
+                out[str(sym)] = str(val)
+        return out
+    except Exception:
+        return {}
+    finally:
+        con.close()
+
+
+def _classify_gate_status(row: dict[str, Any], policy: GatePolicy) -> tuple[bool, str]:
+    """Return (gate_passed, filter_reason) consistent with apply_regime_gate."""
+    if bool(row["selected_for_trade"]):
+        return True, ""
+    regime = str(row.get("sentiment_regime", ""))
+    if regime == "freezing":
+        return False, "regime_freezing"
+    if float(row["p_fill"]) < float(policy.min_fill_prob):
+        return False, f"p_fill<{policy.min_fill_prob:.0%}"
+    if float(row["q10_return"]) < -float(policy.max_tail_loss):
+        return False, f"q10<-{policy.max_tail_loss:.0%}"
+    if float(row["utility"]) < float(policy.min_utility):
+        return False, f"utility<{policy.min_utility:.2%}"
+    return True, f"max_picks_cap({policy.max_picks_per_day})"
+
+
 def score_arena_day(
     warehouse: Path,
     writer: ArenaWriter,
@@ -302,6 +361,11 @@ def score_arena_day(
                     warehouse, model_rec.pool, prediction_date, target_session,
                     threads=threads, min_observations=min_observations,
                 )
+        all_syms: list[str] = []
+        for sl in slices_by_pool.values():
+            if not sl.is_empty():
+                all_syms.extend(sl["symbol"].to_list())
+        sw_l1_by_sym = _lookup_pit_sw_l1(warehouse, prediction_date, all_syms)
 
     # All model inference, TreeSHAP, and DB writes execute strictly outside the warehouse lock.
     batch: list[ArenaSnapshotRecord] = []
@@ -367,37 +431,52 @@ def score_arena_day(
             ["selected_for_trade", "utility", "symbol"],
             descending=[True, True, False],
         )
-        top_frame = gated.head(top_k)
-
-        top_symbols = top_frame["symbol"].to_list()
+        frontier_k = max(int(top_k), 80)
+        top_frame = gated.head(frontier_k)
+        explain_limit = max(int(top_k), int(policy.max_picks_per_day))
+        explain_symbols = top_frame.head(explain_limit)["symbol"].to_list()
         feat_for_shap = (
-            pl.DataFrame({"symbol": top_symbols})
+            pl.DataFrame({"symbol": explain_symbols})
             .join(frame, on="symbol", how="inner")
         )
-        explanations = primary_expert.explain_rows(feat_for_shap)
+        explanations = primary_expert.explain_rows(feat_for_shap) if not feat_for_shap.is_empty() else []
         exp_by_sym = dict(zip(feat_for_shap["symbol"].to_list(), explanations, strict=True))
+        attr_method = (
+            "lightgbm_treeshap"
+            if getattr(primary_expert, "backend", "") == "lightgbm"
+            else "perturbation"
+        )
 
         regime = str(scored["sentiment_regime"][0])
         any_selected = bool(top_frame["selected_for_trade"].any())
-        picks = tuple(
-            ArenaPickRecord(
-                rank=idx,
-                symbol=str(row["symbol"]),
-                pool_tier=str(row[TIER_COLUMN]),
-                p_fill=float(row["p_fill"]),
-                expected_net_return=float(row["expected_net_return"]),
-                q10_return=float(row["q10_return"]),
-                p_touch=float(row["p_touch"]),
-                p_seal_given_touch=float(row["p_seal_given_touch"]),
-                p_close=float(row["p_close"]),
-                utility=float(row["utility"]),
-                disagreement_std=float(row["disagreement_std"]),
-                uncertainty_level=str(row["uncertainty_level"]),
-                selected_for_trade=bool(row["selected_for_trade"]),
-                attribution=exp_by_sym.get(str(row["symbol"]), {}),
+        picks_list: list[ArenaPickRecord] = []
+        for idx, row in enumerate(top_frame.iter_rows(named=True), 1):
+            sym = str(row["symbol"])
+            gate_passed, filter_reason = _classify_gate_status(row, policy)
+            row_attr = exp_by_sym.get(sym, {})
+            picks_list.append(
+                ArenaPickRecord(
+                    rank=idx,
+                    symbol=sym,
+                    pool_tier=str(row[TIER_COLUMN]),
+                    p_fill=float(row["p_fill"]),
+                    expected_net_return=float(row["expected_net_return"]),
+                    q10_return=float(row["q10_return"]),
+                    p_touch=float(row["p_touch"]),
+                    p_seal_given_touch=float(row["p_seal_given_touch"]),
+                    p_close=float(row["p_close"]),
+                    utility=float(row["utility"]),
+                    disagreement_std=float(row["disagreement_std"]),
+                    uncertainty_level=str(row["uncertainty_level"]),
+                    selected_for_trade=bool(row["selected_for_trade"]),
+                    sw_l1_name=sw_l1_by_sym.get(sym, ""),
+                    gate_passed=gate_passed,
+                    filter_reason=filter_reason,
+                    attribution_method=attr_method if row_attr else "",
+                    attribution=row_attr,
+                )
             )
-            for idx, row in enumerate(top_frame.iter_rows(named=True), 1)
-        )
+        picks = tuple(picks_list)
         snapshot = ArenaSnapshotRecord(
             prediction_date=prediction_date,
             target_session=target_session,
@@ -576,10 +655,13 @@ def _settled_daily_metrics(
     position_weight: float,
     observed_before: date | None = None,
     require_prospective: bool = False,
+    con: Any | None = None,
 ) -> dict[date, dict[str, Any]]:
     """Aggregate fully settled daily return, fill counts, MTM count, and Brier errors."""
-    snaps = reader.list_snapshots(model_id=model_id)
-    joined = reader.fetch_joined_records(model_id=model_id)
+    snaps = reader.list_snapshots(model_id=model_id, con=con)
+    joined = reader.fetch_joined_records(
+        model_id=model_id, include_attribution=False, con=con,
+    )
     picks_by_day: dict[date, list[dict[str, Any]]] = {}
     for row in joined:
         picks_by_day.setdefault(date.fromisoformat(row["prediction_date"]), []).append(row)
@@ -622,6 +704,7 @@ def _settled_daily_metrics(
                     mtm_count += 1
         result[day] = {
             "target_session": target,
+            "action": str(snap["action"]),
             "data_sha": snap["data_sha"],
             "daily_return": daily_ret,
             "fills": fills,
@@ -630,6 +713,116 @@ def _settled_daily_metrics(
             "brier_close": brier_close_sum / len(rows),
         }
     return result
+
+
+def simulate_slot_equity_curve(
+    reader: ArenaReader,
+    model_id: str,
+    *,
+    position_weight: float = 0.10,
+    max_slots: int | None = None,
+    observed_before: date | None = None,
+    require_prospective: bool = False,
+    con: Any | None = None,
+) -> dict[str, Any]:
+    """Compute slot-constrained equity curve & summary metrics matching promotion gate exactly."""
+    settled = _settled_daily_metrics(
+        reader,
+        model_id,
+        position_weight=position_weight,
+        observed_before=observed_before,
+        require_prospective=require_prospective,
+        con=con,
+    )
+    days = sorted(settled.keys())
+    if not days:
+        return {
+            "settled_sessions": 0,
+            "settled_fills": 0,
+            "cum_return": None,
+            "max_drawdown": None,
+            "sharpe": None,
+            "brier_fill": None,
+            "brier_close": None,
+            "points": [],
+        }
+
+    day_set = set(days)
+    joined = reader.fetch_joined_records(
+        model_id=model_id,
+        start_date=days[0],
+        end_date=days[-1],
+        include_attribution=False,
+        con=con,
+    )
+    sel_rows = [
+        r for r in joined
+        if date.fromisoformat(r["prediction_date"]) in day_set
+        and r["selected_for_trade"]
+    ]
+    if sel_rows:
+        sel_df = pl.DataFrame({
+            "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in sel_rows],
+            "target_session": [date.fromisoformat(r["target_session"]) for r in sel_rows],
+            "rank": [int(r["rank"]) for r in sel_rows],
+            "outcome_filled": [bool(r["outcome_filled"]) for r in sel_rows],
+            "outcome_net_return": [
+                float(r["outcome_net_return"]) if r["outcome_net_return"] is not None else None
+                for r in sel_rows
+            ],
+            "outcome_exit_date": [
+                date.fromisoformat(r["outcome_exit_date"]) if r["outcome_exit_date"] else None
+                for r in sel_rows
+            ],
+        })
+        daily_rets, fills = _simulate_slot_constrained_daily_returns(
+            sel_df,
+            days,
+            position_weight=position_weight,
+        )
+    else:
+        daily_rets = [0.0] * len(days)
+        fills = 0
+
+    equity = 1.0
+    peak = 1.0
+    max_dd = 0.0
+    points: list[dict[str, Any]] = []
+    for day, ret in zip(days, daily_rets, strict=True):
+        equity *= (1.0 + ret)
+        if equity > peak:
+            peak = equity
+        dd = (equity / peak) - 1.0  # <= 0.0 underwater drawdown
+        if -dd > max_dd:
+            max_dd = -dd
+        points.append({
+            "prediction_date": day,
+            "target_session": settled[day]["target_session"],
+            "model_id": model_id,
+            "cum_return": round(equity - 1.0, 6),
+            "drawdown": round(dd, 6),
+            "action": settled[day]["action"],
+        })
+
+    sharpe: float | None = None
+    if len(daily_rets) >= 2:
+        arr = np.asarray(daily_rets, dtype=np.float64)
+        std = float(np.std(arr, ddof=1))
+        if std > 1e-12:
+            sharpe = round(float(np.mean(arr) / std * math.sqrt(252.0)), 3)
+
+    brier_fill = round(sum(float(settled[d]["brier_fill"]) for d in days) / len(days), 4)
+    brier_close = round(sum(float(settled[d]["brier_close"]) for d in days) / len(days), 4)
+    return {
+        "settled_sessions": len(days),
+        "settled_fills": int(fills),
+        "cum_return": round(equity - 1.0, 6),
+        "max_drawdown": round(max_dd, 6),
+        "sharpe": sharpe,
+        "brier_fill": brier_fill,
+        "brier_close": brier_close,
+        "points": points,
+    }
 
 
 def evaluate_challenger_promotion(

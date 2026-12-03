@@ -33,7 +33,8 @@ UncertaintyKind = Literal["low", "medium", "high"]
 PromotionStatus = Literal["proposed", "approved", "rejected"]
 
 ARENA_SCHEMA_KIND = "limit_up_v2_arena"
-ARENA_SCHEMA_VERSION = 2
+ARENA_SCHEMA_VERSION = 3
+SUPPORTED_SCHEMA_VERSIONS = frozenset({2, 3})
 MIN_PROMOTION_SESSIONS = 60
 MIN_PROMOTION_FILLS = 30
 
@@ -74,6 +75,10 @@ class ArenaPickRecord(BaseModel):
     disagreement_std: float = Field(ge=0.0, default=0.0)
     uncertainty_level: UncertaintyKind = "low"
     selected_for_trade: bool = False
+    sw_l1_name: str = ""
+    gate_passed: bool = False
+    filter_reason: str = ""
+    attribution_method: str = ""
     attribution: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -235,6 +240,10 @@ CREATE TABLE IF NOT EXISTS arena_picks (
     disagreement_std REAL NOT NULL,
     uncertainty_level TEXT NOT NULL,
     selected_for_trade INTEGER NOT NULL,
+    sw_l1_name TEXT NOT NULL DEFAULT '',
+    gate_passed INTEGER NOT NULL DEFAULT 0,
+    filter_reason TEXT NOT NULL DEFAULT '',
+    attribution_method TEXT NOT NULL DEFAULT '',
     attribution_json TEXT NOT NULL,
     PRIMARY KEY (prediction_date, model_id, symbol),
     FOREIGN KEY (prediction_date, model_id)
@@ -309,8 +318,46 @@ def _verify_existing_db_is_arena(path: Path) -> None:
         ).fetchone()
         if row is None or row[0] != ARENA_SCHEMA_KIND:
             raise ValueError(f"SQLite database has unexpected arena_meta kind: {path}")
+        ver_row = con.execute(
+            "SELECT value FROM arena_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if ver_row is None:
+            raise ValueError(f"SQLite database missing arena_meta schema_version: {path}")
+        try:
+            ver = int(ver_row[0])
+        except ValueError as exc:
+            raise ValueError(f"SQLite database has invalid arena_meta schema_version: {path}") from exc
+        if ver not in SUPPORTED_SCHEMA_VERSIONS:
+            raise ValueError(
+                f"SQLite database has unsupported arena_meta schema_version={ver}: {path}"
+            )
     finally:
         con.close()
+
+
+def _ensure_v3_columns(con: sqlite3.Connection) -> None:
+    """Upgrade existing v2 arena_picks tables in-place with backward-compatible v3 columns."""
+    cols = {
+        row[1]
+        for row in con.execute("PRAGMA table_info(arena_picks)").fetchall()
+    }
+    migrations = [
+        ("sw_l1_name", "ALTER TABLE arena_picks ADD COLUMN sw_l1_name TEXT NOT NULL DEFAULT ''"),
+        ("gate_passed", "ALTER TABLE arena_picks ADD COLUMN gate_passed INTEGER NOT NULL DEFAULT 0"),
+        ("filter_reason", "ALTER TABLE arena_picks ADD COLUMN filter_reason TEXT NOT NULL DEFAULT ''"),
+        ("attribution_method", "ALTER TABLE arena_picks ADD COLUMN attribution_method TEXT NOT NULL DEFAULT ''"),
+    ]
+    for col_name, ddl in migrations:
+        if col_name not in cols:
+            con.execute(ddl)
+    con.execute(
+        "INSERT OR REPLACE INTO arena_meta (key, value) VALUES ('schema_version', ?)",
+        (str(ARENA_SCHEMA_VERSION),),
+    )
+
+
+def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in con.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
 @contextmanager
@@ -334,13 +381,48 @@ def _immediate_tx(path: Path) -> Iterator[sqlite3.Connection]:
 
 
 def _connect_ro(path: Path) -> sqlite3.Connection:
+    if path.is_symlink():
+        raise ValueError(f"refusing symlink database path: {path}")
     if not path.is_file():
         raise FileNotFoundError(f"arena sqlite does not exist: {path}")
+    st = path.stat()
+    if st.st_nlink > 1:
+        raise ValueError(f"refusing hardlinked database path (nlink={st.st_nlink}): {path}")
     uri = f"file:{path.resolve()}?mode=ro"
-    con = sqlite3.connect(uri, uri=True, timeout=10.0)
+    con = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA query_only=ON")
+    try:
+        con.execute("PRAGMA query_only=ON")
+        row = con.execute(
+            "SELECT value FROM arena_meta WHERE key = 'kind'"
+        ).fetchone()
+        if row is None or row[0] != ARENA_SCHEMA_KIND:
+            raise ValueError(f"SQLite database is not a valid limit_up_v2 arena DB: {path}")
+        ver_row = con.execute(
+            "SELECT value FROM arena_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        if ver_row is None or int(ver_row[0]) not in SUPPORTED_SCHEMA_VERSIONS:
+            raise ValueError(f"SQLite database has unsupported arena schema_version: {path}")
+    except BaseException:
+        con.close()
+        raise
     return con
+
+
+@contextmanager
+def _ro_tx(path: Path) -> Iterator[sqlite3.Connection]:
+    """Open a verified read-only SQLite connection in a single consistent read transaction."""
+    con = _connect_ro(path)
+    try:
+        con.execute("BEGIN")
+        yield con
+    finally:
+        if con.in_transaction:
+            try:
+                con.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        con.close()
 
 
 def _verify_ledger_has_real_evidence(
@@ -453,6 +535,7 @@ class ArenaWriter:
             con.execute("PRAGMA journal_mode=DELETE")
             con.execute("PRAGMA foreign_keys=ON")
             con.executescript(_SCHEMA_SQL)
+            _ensure_v3_columns(con)
             con.commit()
         finally:
             con.close()
@@ -541,8 +624,9 @@ class ArenaWriter:
                     p_fill, expected_net_return, q10_return,
                     p_touch, p_seal_given_touch, p_close, utility,
                     disagreement_std, uncertainty_level, selected_for_trade,
+                    sw_l1_name, gate_passed, filter_reason, attribution_method,
                     attribution_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pred_iso, snapshot.model_id, pick.rank, pick.symbol, pick.pool_tier,
@@ -550,6 +634,10 @@ class ArenaWriter:
                     pick.p_touch, pick.p_seal_given_touch, pick.p_close, pick.utility,
                     pick.disagreement_std, pick.uncertainty_level,
                     int(pick.selected_for_trade),
+                    pick.sw_l1_name,
+                    int(pick.gate_passed),
+                    pick.filter_reason,
+                    pick.attribution_method,
                     json.dumps(pick.attribution, ensure_ascii=False, sort_keys=True),
                 ),
             )
@@ -786,34 +874,60 @@ def _row_to_proposal(row: sqlite3.Row) -> PromotionProposalRecord:
 
 
 class ArenaReader:
-    """Strictly read-only reader (SQLite ``mode=ro`` + ``query_only=ON``)."""
+    """Strictly read-only reader (SQLite ``mode=ro`` + ``query_only=ON`` + sentinel)."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
 
-    def list_models(self, *, role: ModelRole | None = None) -> list[ArenaModelRecord]:
-        with _connect_ro(self.path) as con:
+    @contextmanager
+    def read_session(self) -> Iterator[sqlite3.Connection]:
+        """Run multiple read queries inside a single consistent read-only SQLite transaction."""
+        with _ro_tx(self.path) as con:
+            yield con
+
+    @contextmanager
+    def _use_con(self, con: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
+        if con is not None:
+            yield con
+        else:
+            with _ro_tx(self.path) as owned:
+                yield owned
+
+    def list_models(
+        self,
+        *,
+        role: ModelRole | None = None,
+        con: sqlite3.Connection | None = None,
+    ) -> list[ArenaModelRecord]:
+        with self._use_con(con) as c:
             if role is None:
-                rows = con.execute(
+                rows = c.execute(
                     "SELECT * FROM arena_models ORDER BY registered_at ASC"
                 ).fetchall()
             else:
-                rows = con.execute(
+                rows = c.execute(
                     "SELECT * FROM arena_models WHERE role = ? ORDER BY registered_at ASC",
                     (role,),
                 ).fetchall()
         return [_row_to_model(r) for r in rows]
 
-    def get_snapshot(self, prediction_date: date, model_id: str) -> ArenaSnapshotRecord | None:
+    def get_snapshot(
+        self,
+        prediction_date: date,
+        model_id: str,
+        *,
+        con: sqlite3.Connection | None = None,
+    ) -> ArenaSnapshotRecord | None:
         pred_iso = prediction_date.isoformat()
-        with _connect_ro(self.path) as con:
-            snap = con.execute(
+        with self._use_con(con) as c:
+            snap = c.execute(
                 "SELECT * FROM arena_snapshots WHERE prediction_date = ? AND model_id = ?",
                 (pred_iso, model_id),
             ).fetchone()
             if snap is None:
                 return None
-            pick_rows = con.execute(
+            pick_cols = _table_columns(c, "arena_picks")
+            pick_rows = c.execute(
                 """
                 SELECT * FROM arena_picks
                 WHERE prediction_date = ? AND model_id = ?
@@ -821,6 +935,7 @@ class ArenaReader:
                 """,
                 (pred_iso, model_id),
             ).fetchall()
+        has_v3 = "sw_l1_name" in pick_cols
         picks = tuple(
             ArenaPickRecord(
                 rank=int(r["rank"]),
@@ -836,6 +951,10 @@ class ArenaReader:
                 disagreement_std=float(r["disagreement_std"]),
                 uncertainty_level=r["uncertainty_level"],
                 selected_for_trade=bool(r["selected_for_trade"]),
+                sw_l1_name=str(r["sw_l1_name"]) if has_v3 else "",
+                gate_passed=bool(r["gate_passed"]) if has_v3 else bool(r["selected_for_trade"]),
+                filter_reason=str(r["filter_reason"]) if has_v3 else "",
+                attribution_method=str(r["attribution_method"]) if has_v3 else "",
                 attribution=json.loads(r["attribution_json"]),
             )
             for r in pick_rows
@@ -861,6 +980,8 @@ class ArenaReader:
         model_id: str | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        include_attribution: bool = True,
+        con: sqlite3.Connection | None = None,
     ) -> list[dict[str, Any]]:
         """Return joined snapshot + pick + optional outcome rows for analytics and briefings."""
         clauses: list[str] = []
@@ -875,33 +996,44 @@ class ArenaReader:
             clauses.append("s.prediction_date <= ?")
             params.append(end_date.isoformat())
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        sql = f"""
-            SELECT s.prediction_date, s.target_session, s.model_id, s.model_role,
-                   s.generated_at, s.sentiment_regime, s.action, s.drift_psi, s.data_sha,
-                   p.rank, p.symbol, p.pool_tier, p.p_fill,
-                   p.expected_net_return, p.q10_return, p.p_close,
-                   p.utility, p.disagreement_std, p.uncertainty_level,
-                   p.selected_for_trade, p.attribution_json,
-                   o.observed_at, o.outcome_filled, o.outcome_fill_reason, o.outcome_net_return,
-                   o.outcome_exit_date, o.outcome_exit_reason,
-                   o.outcome_sell_blocked, o.actual_touch, o.actual_close
-            FROM arena_snapshots s
-            JOIN arena_picks p
-              ON p.prediction_date = s.prediction_date AND p.model_id = s.model_id
-            LEFT JOIN arena_outcomes o
-              ON o.prediction_date = p.prediction_date
-             AND o.model_id = p.model_id
-             AND o.symbol = p.symbol
-            {where}
-            ORDER BY s.prediction_date ASC, s.model_id ASC, p.rank ASC
-        """
-        with _connect_ro(self.path) as con:
-            rows = con.execute(sql, params).fetchall()
+        with self._use_con(con) as c:
+            pick_cols = _table_columns(c, "arena_picks")
+            has_v3 = "sw_l1_name" in pick_cols
+            v3_select = (
+                "p.sw_l1_name, p.gate_passed, p.filter_reason, p.attribution_method,"
+                if has_v3
+                else "'' AS sw_l1_name, p.selected_for_trade AS gate_passed, '' AS filter_reason, '' AS attribution_method,"
+            )
+            attr_select = "p.attribution_json," if include_attribution else "'{}' AS attribution_json,"
+            sql = f"""
+                SELECT s.prediction_date, s.target_session, s.model_id, s.model_role,
+                       s.generated_at, s.sentiment_regime, s.action, s.drift_psi, s.data_sha,
+                       p.rank, p.symbol, p.pool_tier, p.p_fill,
+                       p.expected_net_return, p.q10_return, p.p_close,
+                       p.utility, p.disagreement_std, p.uncertainty_level,
+                       p.selected_for_trade, {v3_select} {attr_select}
+                       o.observed_at, o.outcome_filled, o.outcome_fill_reason, o.outcome_net_return,
+                       o.outcome_exit_date, o.outcome_exit_reason,
+                       o.outcome_sell_blocked, o.actual_touch, o.actual_close
+                FROM arena_snapshots s
+                JOIN arena_picks p
+                  ON p.prediction_date = s.prediction_date AND p.model_id = s.model_id
+                LEFT JOIN arena_outcomes o
+                  ON o.prediction_date = p.prediction_date
+                 AND o.model_id = p.model_id
+                 AND o.symbol = p.symbol
+                {where}
+                ORDER BY s.prediction_date ASC, s.model_id ASC, p.rank ASC
+            """
+            rows = c.execute(sql, params).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             item = dict(r)
             item["selected_for_trade"] = bool(item["selected_for_trade"])
-            item["attribution"] = json.loads(item.pop("attribution_json"))
+            item["gate_passed"] = bool(item["gate_passed"])
+            item["attribution"] = json.loads(item.pop("attribution_json")) if include_attribution else {}
+            if not include_attribution:
+                item.pop("attribution_json", None)
             if item["outcome_filled"] is not None:
                 item["outcome_filled"] = bool(item["outcome_filled"])
                 item["outcome_sell_blocked"] = bool(item["outcome_sell_blocked"])
@@ -917,6 +1049,9 @@ class ArenaReader:
         model_role: ModelRole | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        limit: int | None = None,
+        descending: bool = False,
+        con: sqlite3.Connection | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -933,21 +1068,28 @@ class ArenaReader:
             clauses.append("prediction_date <= ?")
             params.append(end_date.isoformat())
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        with _connect_ro(self.path) as con:
-            rows = con.execute(
-                f"SELECT * FROM arena_snapshots {where} ORDER BY prediction_date ASC, model_id ASC",
+        order = "DESC" if descending else "ASC"
+        lim = f" LIMIT {int(limit)}" if limit is not None else ""
+        with self._use_con(con) as c:
+            rows = c.execute(
+                f"SELECT * FROM arena_snapshots {where} ORDER BY prediction_date {order}, model_id ASC{lim}",
                 params,
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def list_proposals(self, *, status: PromotionStatus | None = None) -> list[PromotionProposalRecord]:
-        with _connect_ro(self.path) as con:
+    def list_proposals(
+        self,
+        *,
+        status: PromotionStatus | None = None,
+        con: sqlite3.Connection | None = None,
+    ) -> list[PromotionProposalRecord]:
+        with self._use_con(con) as c:
             if status is None:
-                rows = con.execute(
+                rows = c.execute(
                     "SELECT * FROM arena_promotions ORDER BY created_at DESC"
                 ).fetchall()
             else:
-                rows = con.execute(
+                rows = c.execute(
                     "SELECT * FROM arena_promotions WHERE status = ? ORDER BY created_at DESC",
                     (status,),
                 ).fetchall()

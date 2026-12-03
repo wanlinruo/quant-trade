@@ -28,6 +28,8 @@ class WebappDeps:
     market: Any | None = None       # queries.market.MarketQuery
     shadow: Any | None = None       # 影子榜单读取器
     research: Any | None = None     # 研究回测读取器
+    arena: Any | None = None        # 涨停 v2 隔夜简报与影子赛马场只读读取器（默认关闭）
+    name_lookup: Any | None = None  # 历史 PIT 证券名称查找器
     board: Any | None = None        # queries.board_reader.LimitUpBoardReader
     board_relay: Any | None = None  # () -> list[RelayDay]，见 queries.relay.relay_reader
     # 研究侧（R3）
@@ -99,7 +101,7 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
         nodes=deps.operations.nodes if deps.operations is not None else None)))
     app.include_router(alerts_router(alerts))
     app.include_router(market_router(deps.market))
-    app.include_router(ailu_router(deps.shadow, deps.research))
+    app.include_router(ailu_router(deps.shadow, deps.research, arena=deps.arena, name_lookup=deps.name_lookup))
     app.include_router(board_router(BoardQuery(deps.board, deps.market, relay=deps.board_relay)))
     research_query = ResearchQuery(
         workbench=deps.workbench, runs=deps.runs, paper=deps.paper, research_jobs=deps.research_jobs,

@@ -1,0 +1,241 @@
+"""Tests for strictly read-only /api/app/ailu/arena/* endpoints and ArenaReader sentinel."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from fastapi.testclient import TestClient
+
+from qsys.research.limit_up_v2.arena_store import (
+    ArenaModelRecord,
+    ArenaOutcomeRecord,
+    ArenaPickRecord,
+    ArenaReader,
+    ArenaSnapshotRecord,
+    ArenaWriter,
+)
+from qsys.webapp.app import WebappDeps, create_app
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+class _StubKill:
+    def status(self):
+        return None
+
+
+def _make_client(arena=None, name_lookup=None) -> TestClient:
+    app = create_app(WebappDeps(live_kill=_StubKill(), arena=arena, name_lookup=name_lookup))
+    return TestClient(app)
+
+
+def _seed_arena_db(db_path: Path) -> ArenaReader:
+    writer = ArenaWriter(db_path)
+    reg_at = datetime(2026, 11, 1, 18, 0, tzinfo=SHANGHAI)
+    gate = {
+        "min_fill_prob": 0.20,
+        "min_utility": 0.002,
+        "max_tail_loss": 0.06,
+        "allow_freezing": True,
+        "max_picks_per_day": 3,
+    }
+    writer.register_model(ArenaModelRecord(
+        model_id="cont_h120",
+        role="champion",
+        pool="continuation",
+        entry_mode="overnight_limit_queue",
+        exit_policy="two_stage_limit_hold",
+        artifact_path="/secret/internal/cont_h120.joblib",
+        artifact_sha="a" * 64,
+        registered_at=reg_at,
+        metadata={"gate_policy": gate},
+    ))
+    writer.register_model(ArenaModelRecord(
+        model_id="fb_h120",
+        role="champion",
+        pool="first_board",
+        entry_mode="auction_limit_gate",
+        exit_policy="two_stage_limit_hold",
+        artifact_path="/secret/internal/fb_h120.joblib",
+        artifact_sha="b" * 64,
+        registered_at=reg_at,
+        metadata={"gate_policy": gate},
+    ))
+
+    # Day 1: TRADE on both pools overlapping in "半导体"
+    d1, t1 = date(2026, 12, 1), date(2026, 12, 2)
+    gen1 = datetime(2026, 12, 1, 19, 0, tzinfo=SHANGHAI)
+    writer.publish_snapshots_batch([
+        ArenaSnapshotRecord(
+            prediction_date=d1,
+            target_session=t1,
+            model_id="cont_h120",
+            model_role="champion",
+            generated_at=gen1,
+            sentiment_regime="neutral",
+            action="TRADE",
+            eligible_count=68,
+            drift_psi=0.084,
+            data_sha="1" * 16,
+            expert_weights={"cont_h120": 1.0},
+            picks=(
+                ArenaPickRecord(
+                    rank=1, symbol="002156.SZ", pool_tier="1to2",
+                    p_fill=0.64, expected_net_return=0.024, q10_return=-0.031,
+                    p_touch=0.80, p_seal_given_touch=0.65, p_close=0.52,
+                    utility=0.014, disagreement_std=0.004, uncertainty_level="low",
+                    selected_for_trade=True, sw_l1_name="半导体",
+                    gate_passed=True, filter_reason="", attribution_method="lightgbm_treeshap",
+                    attribution={
+                        "positive": [{"feature": "seal_to_float_ratio", "contribution": 0.011}],
+                        "negative": [{"feature": "open_times", "contribution": -0.003}],
+                    },
+                ),
+                ArenaPickRecord(
+                    rank=2, symbol="000001.SZ", pool_tier="3plus",
+                    p_fill=0.12, expected_net_return=0.015, q10_return=-0.04,
+                    p_touch=0.50, p_seal_given_touch=0.50, p_close=0.25,
+                    utility=0.001, disagreement_std=0.009, uncertainty_level="medium",
+                    selected_for_trade=False, sw_l1_name="银行",
+                    gate_passed=False, filter_reason="p_fill<20%", attribution_method="",
+                    attribution={},
+                ),
+            ),
+        ),
+        ArenaSnapshotRecord(
+            prediction_date=d1,
+            target_session=t1,
+            model_id="fb_h120",
+            model_role="champion",
+            generated_at=gen1,
+            sentiment_regime="neutral",
+            action="TRADE",
+            eligible_count=4820,
+            drift_psi=0.106,
+            data_sha="2" * 16,
+            expert_weights={"fb_h120": 1.0},
+            picks=(
+                ArenaPickRecord(
+                    rank=1, symbol="002371.SZ", pool_tier="recent_pullback",
+                    p_fill=0.72, expected_net_return=0.018, q10_return=-0.026,
+                    p_touch=0.60, p_seal_given_touch=0.55, p_close=0.33,
+                    utility=0.010, disagreement_std=0.003, uncertainty_level="low",
+                    selected_for_trade=True, sw_l1_name="半导体",
+                    gate_passed=True, filter_reason="", attribution_method="lightgbm_treeshap",
+                    attribution={"positive": [{"feature": "vol_ratio", "contribution": 0.008}], "negative": []},
+                ),
+            ),
+        ),
+    ])
+    writer.record_outcomes([
+        ArenaOutcomeRecord(
+            prediction_date=d1, model_id="cont_h120", symbol="002156.SZ",
+            observed_at=datetime(2026, 12, 2, 17, 30, tzinfo=SHANGHAI),
+            outcome_filled=True, outcome_fill_reason="filled",
+            outcome_net_return=-0.032, outcome_exit_date=t1,
+            outcome_exit_reason="next_open", outcome_sell_blocked=False,
+            actual_touch=True, actual_close=False,
+        ),
+        ArenaOutcomeRecord(
+            prediction_date=d1, model_id="cont_h120", symbol="000001.SZ",
+            observed_at=datetime(2026, 12, 2, 17, 30, tzinfo=SHANGHAI),
+            outcome_filled=True, outcome_fill_reason="filled",
+            outcome_net_return=0.055, outcome_exit_date=t1,
+            outcome_exit_reason="next_open", outcome_sell_blocked=False,
+            actual_touch=True, actual_close=True,
+        ),
+        ArenaOutcomeRecord(
+            prediction_date=d1, model_id="fb_h120", symbol="002371.SZ",
+            observed_at=datetime(2026, 12, 2, 17, 30, tzinfo=SHANGHAI),
+            outcome_filled=True, outcome_fill_reason="filled",
+            outcome_net_return=0.041, outcome_exit_date=t1,
+            outcome_exit_reason="next_open", outcome_sell_blocked=False,
+            actual_touch=True, actual_close=True,
+        ),
+    ])
+    return ArenaReader(db_path)
+
+
+def test_arena_unavailable_when_disabled():
+    client = _make_client(arena=None)
+    r = client.get("/api/app/ailu/arena/briefing")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["state"] == "unavailable"
+    assert body["overall_action"] is None
+    assert client.get("/api/app/ailu/arena/error-ledger").json()["state"] == "unavailable"
+
+
+def test_arena_briefing_dual_pool_whitelist_and_strict_readonly(tmp_path: Path):
+    reader = _seed_arena_db(tmp_path / "arena.sqlite3")
+    names = {"002156.SZ": "通富微电", "002371.SZ": "北方华创", "000001.SZ": "平安银行"}
+    client = _make_client(arena=reader, name_lookup=lambda sym, _d: names.get(sym, ""))
+
+    r = client.get("/api/app/ailu/arena/briefing")
+    assert r.status_code == 200
+    assert r.headers.get("cache-control") == "no-store"
+    raw_text = r.text
+    # Strict DTO whitelist: never leak internal artifact_path or artifact_sha.
+    assert "/secret/internal" not in raw_text
+    assert ("a" * 64) not in raw_text
+    assert ("b" * 64) not in raw_text
+
+    body = r.json()
+    assert body["state"] == "ready"
+    assert body["overall_action"] == "TRADE"
+    assert len(body["champion_pools"]) == 2
+    assert len(body["sector_overlaps"]) == 1
+    assert body["sector_overlaps"][0]["sw_l1_name"] == "半导体"
+
+    cont = next(p for p in body["champion_pools"] if p["pool"] == "continuation")
+    assert cont["selected_cards"][0]["name"] == "通富微电"
+    assert cont["selected_cards"][0]["sw_l1_name"] == "半导体"
+    assert cont["candidate_points"][1]["filter_reason"] == "p_fill<20%"
+    assert len(body["equity_series"]) == 2
+    assert len(body["monitor_series"]) == 2
+
+    # Error ledger with TRADE side stats and slot_key filter.
+    le = client.get(
+        "/api/app/ailu/arena/error-ledger",
+        params={"slot_key": "continuation:overnight_limit_queue:two_stage_limit_hold"},
+    )
+    assert le.status_code == 200
+    lbody = le.json()
+    assert lbody["state"] == "ready"
+    assert len(lbody["worst_selected_losses_top5"]) == 1
+    assert len(lbody["missed_topk_winners_top5"]) == 1
+    assert lbody["missed_topk_winners_top5"][0]["filter_reason"] == "p_fill<20%"
+    assert lbody["no_trade_audit"]["trade_day_filled_count"] == 1
+    assert lbody["no_trade_audit"]["trade_day_mean_return"] == -0.032
+
+    # Strictly read-only: write verbs return 405.
+    assert client.post("/api/app/ailu/arena/briefing").status_code == 405
+    assert client.put("/api/app/ailu/arena/briefing").status_code == 405
+    assert client.delete("/api/app/ailu/arena/briefing").status_code == 405
+
+
+def test_arena_reader_refuses_symlink_and_non_arena_db_fail_closed(tmp_path: Path):
+    # 1. Symlink refusal -> fail-closed state="failed" (no 500)
+    real_db = tmp_path / "real.sqlite3"
+    _seed_arena_db(real_db)
+    link_db = tmp_path / "link.sqlite3"
+    link_db.symlink_to(real_db)
+    client_link = _make_client(arena=ArenaReader(link_db))
+    r_link = client_link.get("/api/app/ailu/arena/briefing")
+    assert r_link.status_code == 200
+    assert r_link.json()["state"] == "failed"
+
+    # 2. Non-arena SQLite DB -> fail-closed state="failed" (no 500)
+    other_db = tmp_path / "other.sqlite3"
+    con = sqlite3.connect(str(other_db))
+    con.execute("CREATE TABLE foo (id INTEGER PRIMARY KEY)")
+    con.commit()
+    con.close()
+    client_other = _make_client(arena=ArenaReader(other_db))
+    r_other = client_other.get("/api/app/ailu/arena/briefing")
+    assert r_other.status_code == 200
+    assert r_other.json()["state"] == "failed"
