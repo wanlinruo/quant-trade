@@ -1268,10 +1268,55 @@ def _require_platform_component_boundary(artifacts: dict[Path, Path | None]) -> 
                                  + ",".join(sorted(conflicts)))
 
 
+def _systemd_deleted_units(artifacts: dict[Path, Path | None]) -> set[str]:
+    return {
+        target.name
+        for target, source in artifacts.items()
+        if source is None
+        and target.parent == SYSTEMD_UNIT_ROOT
+        and target.suffix in {".service", ".timer"}
+    }
+
+
+def _systemd_enablement_links(unit: str) -> list[Path]:
+    links: list[Path] = []
+    for pattern in (f"*.wants/{unit}", f"*.requires/{unit}"):
+        links.extend(sorted(SYSTEMD_UNIT_ROOT.glob(pattern)))
+    return links
+
+
+def _require_retired_units_idle(
+    artifacts: dict[Path, Path | None], repo: Path,
+) -> None:
+    """Refuse deleting any systemd unit that is still enabled, active, or queued."""
+    for unit in sorted(_systemd_deleted_units(artifacts)):
+        if _enabled(unit, repo):
+            raise ValueError(f"cannot delete enabled systemd unit: {unit}")
+        links = _systemd_enablement_links(unit)
+        if links:
+            raise ValueError(
+                f"cannot delete systemd unit with enablement symlink: {unit} ({links[0]})"
+            )
+        state = _run(
+            ["systemctl", "show", unit, "--property=ActiveState", "--value"],
+            cwd=repo, check=False,
+        ).stdout.strip()
+        if state not in {"", "inactive"}:
+            raise ValueError(
+                f"cannot delete non-inactive systemd unit: {unit} ({state})"
+            )
+        jobs = _run(
+            ["systemctl", "list-jobs", "--no-legend", "--no-pager", unit],
+            cwd=repo, check=False,
+        ).stdout.strip()
+        if jobs:
+            raise ValueError(f"cannot delete systemd unit with queued jobs: {unit}")
+
+
 def _systemd_restart_units(artifacts: dict[Path, Path | None]) -> list[str]:
     units: set[str] = set()
     for target, source in artifacts.items():
-        changed = target.exists() if source is None else (
+        changed = (target.exists() or target.is_symlink()) if source is None else (
             not target.is_file() or _sha256(target) != _sha256(source)
         )
         if not changed:
@@ -1283,7 +1328,11 @@ def _systemd_restart_units(artifacts: dict[Path, Path | None]) -> list[str]:
             and target.name in {"limit-up-shadow.conf", "zz-limit-up-shadow.conf"}
         ):
             units.add("qsys-monitor.service")
-        elif target.parent == SYSTEMD_UNIT_ROOT and target.suffix in {".service", ".timer"}:
+        elif (
+            source is not None
+            and target.parent == SYSTEMD_UNIT_ROOT
+            and target.suffix in {".service", ".timer"}
+        ):
             units.add(target.name)
     return sorted(units)
 
@@ -1334,6 +1383,7 @@ def _preview_systemd(
         try:
             artifacts = _systemd_artifacts(worktree, changed_paths)
             _require_platform_component_boundary(artifacts)
+            _require_retired_units_idle(artifacts, repo)
             units = _systemd_restart_units(artifacts)
             active_units = [unit for unit in units if _active(unit, repo)]
             enable_units = sorted(
@@ -1406,10 +1456,28 @@ def _verify_systemd_artifacts(
 ) -> None:
     for target, source in artifacts.items():
         if source is None:
-            if target.exists():
+            if target.exists() or target.is_symlink():
                 raise ValueError(f"deleted systemd artifact still exists: {target}")
         elif not target.is_file() or _sha256(target) != _sha256(source):
             raise ValueError(f"installed systemd artifact differs from target: {target}")
+    for unit in sorted(_systemd_deleted_units(artifacts)):
+        links = _systemd_enablement_links(unit)
+        if links:
+            raise ValueError(
+                f"deleted systemd unit still has enablement symlink: {unit} ({links[0]})"
+            )
+        if _enabled(unit, repo):
+            raise ValueError(f"deleted systemd unit is still enabled: {unit}")
+        if _active(unit, repo):
+            raise ValueError(f"deleted systemd unit is still active: {unit}")
+        load_state = _run(
+            ["systemctl", "show", unit, "--property=LoadState", "--value"],
+            cwd=repo, check=False,
+        ).stdout.strip()
+        if load_state not in {"", "not-found"}:
+            raise ValueError(
+                f"deleted systemd unit is still loaded: {unit} ({load_state})"
+            )
     installed_units = sorted(
         str(target) for target, source in artifacts.items()
         if source is not None and target.parent == SYSTEMD_UNIT_ROOT
@@ -1509,7 +1577,9 @@ def _apply_systemd(
     """Install, reload and verify the declared systemd state, rolling back on failure."""
     artifacts = _systemd_artifacts(repo, changed_paths)
     _require_platform_component_boundary(artifacts)
+    _require_retired_units_idle(artifacts, repo)
     units = _systemd_restart_units(artifacts)
+    deleted_units = _systemd_deleted_units(artifacts)
     active = {unit: _active(unit, repo) for unit in units}
     enabled = {unit: _enabled(unit, repo) for unit in units}
     backup_root, manifest = _backup_systemd(
@@ -1550,6 +1620,7 @@ def _apply_systemd(
         "detail": (
             f"installed and byte-verified {len(artifacts)} targets; "
             f"preserved prior state for {len(units)} affected units; "
+            f"removed {len(deleted_units)} retired units; "
             f"enabled {sum(unit in SYSTEMD_ENABLE_ON_INSTALL for unit in units)} units"
         ),
     }, backup_root)
