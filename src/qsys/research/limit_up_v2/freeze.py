@@ -17,8 +17,12 @@ from zoneinfo import ZoneInfo
 import joblib
 import polars as pl
 
-from qsys.research import limit_up_ranking as ranking
-from qsys.research.limit_up_shadow import DRIFT_BINS, _probability_histogram
+from qsys.research.limit_up_v2.common import (
+    DRIFT_BINS,
+    _probability_histogram,
+    file_sha256,
+    write_json,
+)
 from qsys.research.limit_up_v2 import SCHEMA_VERSION
 from qsys.research.limit_up_v2.evaluate import purge_before_cutoff
 from qsys.research.limit_up_v2.features import (
@@ -125,7 +129,7 @@ def freeze_as_of_model(
         )
         labelled_path = out_dir / "labelled_dataset.parquet"
         labelled.write_parquet(labelled_path, compression="zstd")
-        dataset_sha = ranking.file_sha256(labelled_path)
+        dataset_sha = file_sha256(labelled_path)
     else:
         labelled = dataset_override.filter(pl.col("prediction_date") <= config.as_of)
         ds_manifest = {"rows": labelled.height, "pool": config.pool}
@@ -166,7 +170,7 @@ def freeze_as_of_model(
 
     model_path = out_dir / f"frozen_{config.pool}_h{config.half_life_days}.joblib"
     joblib.dump(expert, model_path)
-    artifact_sha = ranking.file_sha256(model_path)
+    artifact_sha = file_sha256(model_path)
 
     drift_ref: dict[str, Any] | None = None
     if drift_start is not None:
@@ -180,7 +184,7 @@ def freeze_as_of_model(
                 window_end=all_days[-1],
                 pool=config.pool,
             )
-            ranking.write_json(out_dir / "drift_reference.json", drift_ref)
+            write_json(out_dir / "drift_reference.json", drift_ref)
 
     manifest = {
         "schema_version": SCHEMA_VERSION,
@@ -211,5 +215,5 @@ def freeze_as_of_model(
         "drift_status": "ready" if drift_ref is not None else "prospective_pending",
         "config": {k: str(v) if isinstance(v, date) else v for k, v in asdict(config).items()},
     }
-    ranking.write_json(out_dir / "manifest.json", manifest)
+    write_json(out_dir / "manifest.json", manifest)
     return manifest

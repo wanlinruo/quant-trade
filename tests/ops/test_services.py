@@ -219,12 +219,12 @@ def test_catalog_verify_is_registered_between_sync_and_checks():
     assert order.index("tushare-sync") < order.index("catalog-verify") < order.index("service-checks")
 
 
-def test_limit_up_shadow_is_registered_after_close_sync():
+def test_limit_up_shadow_is_retired_from_active_services_but_kept_in_lookup():
     spec = services.SERVICE_BY_ID["limit-up-shadow"]
     assert spec.kind == "timer" and spec.unit == "qsys-limit-up-shadow"
     assert "limit-up-shadow.sqlite3" in spec.writes
-    order = [s.id for s in SERVICES if s.kind == "timer"]
-    assert order.index("tushare-sync") < order.index("limit-up-shadow")
+    assert all(s.id != "limit-up-shadow" for s in SERVICES)
+    assert any(s.id == "limit-up-shadow" for s in services.RETIRED_SERVICES)
 
 
 def test_premarket_limits_is_due_before_the_earliest_possible_auction():

@@ -55,7 +55,7 @@ test('ai column shows prediction or 无预测, and status text when shadow not r
   const d = board()
   d.compare![0].items[0].prediction = null
   const { unmount } = render(<CompareView data={d} onPick={() => {}} />)
-  expect(screen.getByText('AI 影子 · 非交易信号')).toBeInTheDocument()
+  expect(screen.getByText('AI 预测涨停 · 非交易信号')).toBeInTheDocument()
   expect(screen.getByText(/v-test/)).toBeInTheDocument()
   expect((screen.getByText('甲科技').closest('[data-item]') as HTMLElement).textContent).toContain('42.0%')
   expect((within(screen.getByTestId('group-2')).getByText('丙精密').closest('[data-item]') as HTMLElement).textContent).toContain('无预测')

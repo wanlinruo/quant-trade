@@ -11,7 +11,7 @@ from pathlib import Path
 
 import polars as pl
 
-from qsys.research import limit_up_ranking as ranking
+from qsys.research.limit_up_v2.common import file_sha256, write_json
 from qsys.research.limit_up_v2 import SCHEMA_VERSION
 from qsys.research.limit_up_v2.evaluate import (
     EvaluationConfig,
@@ -155,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 "attribution": exp,
             })
-    ranking.write_json(args.out / "shap_examples.json", shap_examples)
+    write_json(args.out / "shap_examples.json", shap_examples)
 
     model_dir = args.out / "models"
     model_dir.mkdir(exist_ok=True)
@@ -165,10 +165,10 @@ def main(argv: list[str] | None = None) -> int:
     for name, expert in models.items():
         path = model_dir / f"last_walk_forward_{name}.joblib"
         joblib.dump(expert, path)
-        model_hashes[name] = ranking.file_sha256(path)
+        model_hashes[name] = file_sha256(path)
 
     verdict = build_verdict(summary, frozen_policy, eval_config)
-    ranking.write_json(args.out / "verdict.json", verdict)
+    write_json(args.out / "verdict.json", verdict)
 
     execution_sha = _git_sha()
     manifest = {
@@ -186,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         "model_hashes": model_hashes,
         "ready_for_phase3_arena": verdict["ready_for_phase3_arena"],
     }
-    ranking.write_json(args.out / "manifest.json", manifest)
+    write_json(args.out / "manifest.json", manifest)
     return 0
 
 

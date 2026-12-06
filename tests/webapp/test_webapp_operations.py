@@ -239,7 +239,7 @@ class _LegacyDailyHealth:
 
 
 def test_services_production_shape_daily_reduction_is_exact(tmp_path):
-    assert len(SERVICES) == 20
+    assert len(SERVICES) == 19
     store = HealthStore(tmp_path / "health.sqlite3")
     begin = datetime(2026, 10, 22, 2, tzinfo=timezone.utc)
     template = HealthObservation(
@@ -267,7 +267,7 @@ def test_services_production_shape_daily_reduction_is_exact(tmp_path):
     ).services(date(2026, 11, 19))
 
     assert optimized.model_dump() == legacy.model_dump()
-    assert len(optimized.services) == 20
+    assert len(optimized.services) == 19
     assert all(len(row.cells) == 30 for row in optimized.services)
     assert optimized.runs[0].steps[0].name == "同步"
 
@@ -326,3 +326,10 @@ def test_services_refresh_error_returns_marked_stale_value(tmp_path, monkeypatch
     assert stale.services == first.services
     assert stale.missing["cache_stale"] == "服务看板刷新失败，当前为上一份成功结果"
     assert stale.missing["cache_error"] == "RuntimeError"
+
+
+def test_retired_limit_up_shadow_excluded_from_active_services_but_history_readable(tmp_path: Path):
+    _run(tmp_path / "runs", "succeeded", "legacy-shadow-run", 19, service="limit-up-shadow")
+    view = OperationsQuery(tmp_path / "runs", now=lambda: NOW).services(NOW.date())
+    assert all(row.id != "limit-up-shadow" for row in view.services)
+    assert any(r.service_id == "limit-up-shadow" and r.run_id == "legacy-shadow-run" for r in view.runs)

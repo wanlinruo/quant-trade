@@ -17,6 +17,7 @@ from typing import Any, Literal
 import polars as pl
 
 from qsys.research import limit_up_ranking as ranking
+from qsys.research.limit_up_v2.common import file_sha256
 
 
 PoolKind = Literal["continuation", "first_board"]
@@ -608,7 +609,7 @@ def dataset_manifest(output: Path, *, pool: PoolKind) -> dict[str, Any]:
     return {
         "pool": pool,
         "path": str(output),
-        "sha256": ranking.file_sha256(output),
+        "sha256": file_sha256(output),
         "rows": summary.to_dicts(),
         "feature_count": len(FEATURE_COLUMNS),
         "features": list(FEATURE_COLUMNS),
