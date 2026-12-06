@@ -593,63 +593,17 @@ def test_paper_and_shadow_components_have_independent_release_boundaries() -> No
     assert "/opt/qsys/.venv" not in shadow_dropin
 
 
-def test_limit_up_shadow_is_write_bounded_and_preserves_read_only_inputs():
+def test_limit_up_shadow_is_retired_from_component_releases_and_web_execstart():
     import shlex
 
     specs = json.loads(Path("deploy/component-releases.json").read_text())
-    spec = specs["components"]["limit-up-shadow"]
-    lines = spec["dropin_lines"]
-    assert spec["entrypoint"] == {
-        "command": "qsys-limit-up-shadow", "target": "qsys.research.limit_up_shadow_cli:main",
-    }
-    assert {line for line in lines if line.startswith("ReadWritePaths=")} == {
-        "ReadWritePaths=",
-        "ReadWritePaths=/data/qsys/var-prod/limit-up-shadow",
-        "ReadWritePaths=/home/ubuntu/qsys/var/service-runs/limit-up-shadow",
-    }
-    assert "UMask=0027" in lines
-    assert "ExecStartPre=/usr/bin/test -s /data/qsys/var-prod/limit-up-shadow/limit-up-shadow.sqlite3" in lines
-    assert "User=qsys-limit-up-shadow" in lines and "Group=qsys-limit-up-shadow" in lines
-    command = shlex.split(next(line[len("ExecStart="):] for line in lines
-                              if line.startswith("ExecStart=") and line != "ExecStart="))
-    assert command[:3] == ["/usr/bin/flock", "--shared", "/home/ubuntu/qsys/var/warehouse-write.lock"]
-    assert command[3] == spec["current"] + "/" + spec["executable"]
-    assert command[command.index("--state") + 1] == "/data/qsys/var-prod/limit-up-shadow/limit-up-shadow.sqlite3"
-    assert command[command.index("--service-runs") + 1] == spec["state_directories"][1]["path"]
-    assert command[command.index("--config") + 1] == "/etc/qsys/components/limit-up-shadow/deploy.toml"
-    assert spec["seed"]["source"] == "/data/qsys/var-prod/limit-up-shadow.sqlite3"
-    assert spec["seed"]["target"] == command[command.index("--state") + 1]
-    assert "SupplementaryGroups=qsys-observers" in lines
+    assert "limit-up-shadow" not in specs["components"]
     web_command = next(line for line in specs["components"]["web"]["dropin_lines"]
                        if line.startswith("ExecStart=") and line != "ExecStart=")
     web_args = shlex.split(web_command.removeprefix("ExecStart="))
-    assert web_args[web_args.index("--limit-up-shadow-state")+1] == spec["seed"]["target"]
-    assert "scripts/" not in " ".join(command)
-    assert "WorkingDirectory=/" in lines
-    assert "OnCalendar=Mon..Fri 19:35 Asia/Shanghai" in Path("deploy/systemd/qsys-limit-up-shadow.timer").read_text()
-
-
-@pytest.mark.parametrize("active_state", ["active", "activating", "deactivating", "reloading", ""])
-def test_running_limit_up_oneshot_cannot_be_interrupted_by_component_deploy(monkeypatch, tmp_path, active_state):
-    import argparse
-
-    entrypoint = _production_entrypoint_module()
-    monkeypatch.setattr(entrypoint, "_branch", lambda repo: "main")
-    monkeypatch.setattr(entrypoint, "_dirty", lambda repo: False)
-    monkeypatch.setattr(entrypoint, "_head", lambda repo: "b" * 40)
-    monkeypatch.setattr(entrypoint, "_fetch_and_validate_target", lambda *args: "c" * 40)
-    monkeypatch.setattr(entrypoint, "_successful_test_run", lambda *args: "test-1")
-    monkeypatch.setattr(entrypoint, "_current_component_sha", lambda component: "d" * 40)
-    # An activating Type=oneshot is not reliably represented by `is-active`.
-    monkeypatch.setattr(entrypoint, "_active", lambda *args: False)
-    monkeypatch.setattr(entrypoint, "_run", lambda command, **kwargs:
-                        subprocess.CompletedProcess(command, 0, active_state + "\n", ""))
-    args = argparse.Namespace(sha="a" * 40, component="limit-up-shadow", dry_run=True,
-                              run_id="release-1", actor="maintainer", repository="owner/repo")
-    with pytest.raises(ValueError, match="wait for the oneshot to finish"):
-        entrypoint.component_deploy(args, {
-            "production_repo": str(tmp_path), "production_record_root": str(tmp_path / "records"),
-        })
+    assert "--limit-up-shadow-state" not in web_args
+    assert "--limit-up-research-run" not in web_args
+    assert "--limit-up-arena-state" in web_args
 
 
 def test_storage_report_component_has_a_read_only_release_boundary() -> None:
@@ -1821,7 +1775,7 @@ def test_paper_and_shadow_protect_each_other_and_non_trading_peers() -> None:
 
 
 @pytest.mark.parametrize("component,active", [("health-observer", True), ("storage-report", False),
-                                            ("limit-up-shadow", False), ("live-state-reader", False),
+                                            ("live-state-reader", False),
                                             ("tushare-sync", False), ("tushare-sync", True)])
 def test_component_record_preserves_state_and_matches_contract(
     monkeypatch, tmp_path, capsys, component, active,
@@ -1924,8 +1878,6 @@ def test_component_record_preserves_state_and_matches_contract(
     ("tushare-sync", False, False, False),
     ("tushare-sync", False, True, False),
     ("web", True, False, False),
-    ("limit-up-shadow", False, False, False),
-    ("limit-up-shadow", False, True, False),
     ("reboot-drill", False, False, False),
     ("reboot-drill", False, True, False),
     ("reboot-drill", False, False, True),
@@ -3300,7 +3252,7 @@ def test_component_workflow_streams_only_a_verified_artifact() -> None:
     assert ".before.linux == .after.linux" in workflow
     assert "PRODUCTION_DEPLOY_SSH_KEY" in workflow
     assert "cancel-in-progress: false" in workflow
-    assert "backtest-worker|web|paper|shadow-core|live-core|live-state-reader|limit-up-shadow|limit-up-board|reboot-drill|catalog-verify|service-checks|storage-report|ops-snapshot|daily-digest|health-observer|daily-archive|premarket-limits|tushare-sync" in workflow
+    assert "backtest-worker|web|paper|shadow-core|live-core|live-state-reader|limit-up-board|reboot-drill|catalog-verify|service-checks|storage-report|ops-snapshot|daily-digest|health-observer|daily-archive|premarket-limits|tushare-sync" in workflow
     assert 'required = {"component-release-v15", "systemd-component-boundary-v1", "component-web-readiness-v1"}' in workflow
     assert 'entrypoint_version", 0) < 27' in workflow
     assert '.before["backtest-worker-identity"] == .after["backtest-worker-identity"]' in workflow
@@ -3739,7 +3691,7 @@ def test_production_workflow_requires_runtime_path_capability():
     assert '"systemd-runtime-paths-v1"' in workflow
 
 
-@pytest.mark.parametrize("component", ["catalog-verify", "limit-up-shadow"])
+@pytest.mark.parametrize("component", ["catalog-verify"])
 def test_readonly_component_identity_never_inherits_workbench_write_group(component):
     from scripts.component_release_config import load_component_releases
     spec = load_component_releases(Path("."))[component]

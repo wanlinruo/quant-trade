@@ -19,7 +19,6 @@ on:
           - live-core
           - live-state-reader
           - reboot-drill
-          - limit-up-shadow
           - limit-up-board
           - catalog-verify
           - service-checks
@@ -105,7 +104,7 @@ jobs:
           printf '%s' "$RELEASE_ID" | grep -Eq '^[A-Za-z0-9._-]{1,100}$'
           printf '%s' "$TARGET_SHA" | grep -Eq '^[0-9a-f]{40}$'
           case "$COMPONENT" in
-            backtest-worker|web|paper|shadow-core|live-core|live-state-reader|limit-up-shadow|limit-up-board|reboot-drill|catalog-verify|service-checks|storage-report|ops-snapshot|daily-digest|health-observer|daily-archive|premarket-limits|tushare-sync) ;;
+            backtest-worker|web|paper|shadow-core|live-core|live-state-reader|limit-up-board|reboot-drill|catalog-verify|service-checks|storage-report|ops-snapshot|daily-digest|health-observer|daily-archive|premarket-limits|tushare-sync) ;;
             *) exit 2 ;;
           esac
           git fetch --no-tags origin main test
@@ -236,7 +235,7 @@ jobs:
               and .before["web-identity"] == .after["web-identity"]
               and .before["backtest-worker-identity"] == .after["backtest-worker-identity"]
               else true end)
-            and (if ($component == "limit-up-shadow" or $component == "reboot-drill") then
+            and (if $component == "reboot-drill" then
               .before["paper-identity"] == .after["paper-identity"]
               and .before["shadow-core-identity"] == .after["shadow-core-identity"]
               and .before["web-identity"] == .after["web-identity"]

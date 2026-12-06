@@ -35,7 +35,7 @@ SCRIPTS = [
     "verify_storage_report_preproduction", "verify_component_rollback_preproduction", "backfill_canonical", "daily_archive", "deployment_contract", "kill",
     "reboot_drill", "live_preflight", "run_agent", "run_backtest",
     "run_health_observer", "run_live", "run_market_gateway", "run_monitor", "run_paper",
-    "run_shadow", "limit_up_shadow_cycle", "run_limit_up_shadow", "observe_limit_up_shadow",
+    "run_shadow",
     "catalog_verify", "tushare_daily_sync", "tushare_premarket_limits", "verify_metrics",
     "verify_warehouse_backup", "auction_timing_study", "gate_study", "run_structural_backtest",
     "fetch_etf_study_data", "run_etf_overlay_study", "backfill_etf_data", "research_limit_up_v2",
