@@ -34,6 +34,11 @@ manifest → `HANDOFF.md` → 其他历史文档。
 - 新需求从最新 `test` 开 `feat/<slug>`（缺陷用 `fix/<slug>`，文档用 `docs/<slug>`），
   完成后在本地 `git merge --squash` 到 `test` 再 push；只有 `test -> main` 需要 PR。
 - 测试：`uv run pytest`。新增生产入口脚本必须加进 `tests/scripts/test_scripts_import.py` 的清单。
+- **方案与代码强制经子代理调用 Codex CLI 独立审计**（维护者 2026-12-04 共识；2026-12-06 收敛与兜底补充，#785 PR 1b 复盘）：
+  每次输出技术/迁移/清理方案定稿前，以及每次代码改动提交/创建 PR 前，均须启动独立子代理以只读模式（`codex exec --sandbox read-only`）调用本机 Codex CLI 对方案或完整 diff 进行对抗性交叉审计；若本机 Codex CLI 额度耗尽或不可用，则由独立只读子代理使用当前模型执行同等对抗性交叉审计；均须留存审计报告，先修复 Blocker / High 问题并复核，再推进下一步或提请审批。为避免多轮点状补丁发散，执行时同步遵守三项收敛约束：
+  1) **先定粗粒度不变量，再写代码**：动控制面/高危回滚逻辑前先列核心 fail-closed 不变量，用保守的整体安全边界替代脆弱的细粒度特判解析；`preview / apply / verify` 等多阶段入口必须共用同一套校验函数，禁止复制分叉。
+  2) **送审前先过统一自审清单**：一次性自查路径安全（受管根/父目录/目标 symlink、mask、空文件、权限元数据）、异常闭环（`OSError` + `CalledProcessError`）、部分失败回滚（前项成功+后项写前/写中途失败）及负例单测，再提交 Codex 审计。
+  3) **严控单次 PR 范围，不无限滚雪球**：审计若挖出历史既有代码的独立隐患（非本 PR 引入且不阻断本次变更安全），按规范单开 GitHub Issue 跟踪，不在当前 PR 内顺手扩面。
 - 提交一次只做一类事。禁止提交密钥、真实账户、`deploy.local.toml`、运行数据库、warehouse、临时下载。
 - 细节以 `docs/development-governance.md` 为准。
 

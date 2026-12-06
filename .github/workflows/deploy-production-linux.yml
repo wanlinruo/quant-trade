@@ -175,7 +175,7 @@ jobs:
           required = {
               "systemd-component-boundary-v1",
               "systemd-runtime-paths-v1",
-              "systemd-apply-v1", "systemd-changed-artifacts-v1",
+              "systemd-apply-v1", "systemd-retire-v1", "systemd-changed-artifacts-v1",
               "systemd-preview-v1", "systemd-rollback-v1",
               "release-checklist-v1", "controlled-failure-injection-v1",
               "successful-release-index-v1",
@@ -185,7 +185,7 @@ jobs:
               "monitor-research-command-v1",
               "component-release-v1",
           }
-          if state.get("entrypoint_version", 0) < 26 or not required <= set(state.get("capabilities", [])):
+          if state.get("entrypoint_version", 0) < 43 or not required <= set(state.get("capabilities", [])):
               raise SystemExit("production entrypoint lacks required deployment capabilities")
           print(f'before_sha={state["sha"]}')
           PY
