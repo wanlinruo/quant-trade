@@ -27,6 +27,7 @@ CONFIG_PATH = Path("/etc/qsys/production-deployment-entrypoint.json")
 EMERGENCY_RESTART_AUTHORIZATION = Path("/etc/qsys/emergency-restart-authorization.json")
 COMPONENT_RELEASE_CONFIG_PATH = Path("/etc/qsys/component-releases.json")
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 ACTOR_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -39,9 +40,10 @@ ALLOWED_WINDOWS_COMPONENTS = frozenset({
 })
 REVIEW_EXIT_CODES = frozenset({0, 1, 3})
 WINDOWS_COORDINATOR_PATH = "deploy/linux/qsys-windows-deploy-coordinator.py"
-ENTRYPOINT_VERSION = 42
+ENTRYPOINT_VERSION = 43
 ENTRYPOINT_CAPABILITIES = (
     "systemd-apply-v1",
+    "systemd-retire-v1",
     "systemd-component-boundary-v1",
     "systemd-changed-artifacts-v1",
     "systemd-preview-v1",
@@ -186,6 +188,7 @@ ALLOWED_UNITS = frozenset({
 })
 SYSTEMD_SOURCE_ROOT = Path("deploy/systemd")
 SYSTEMD_UNIT_ROOT = Path("/etc/systemd/system")
+SYSTEMD_RUNTIME_ROOT = Path("/run/systemd/system")
 QSYS_ETC_ROOT = Path("/etc/qsys")
 # Only these legacy task directories may be provisioned by the platform.
 # Component-owned releases prepare their own state via the component installer.
@@ -222,9 +225,24 @@ MONITOR_RESEARCH_ARGUMENT = (
 
 
 class SystemdApplyError(RuntimeError):
-    def __init__(self, message: str, *, backup_root: Path) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        backup_root: Path,
+        rolled_back: bool = False,
+        mutated_targets: set[Path] | None = None,
+        started_units: set[str] | None = None,
+        restarted_units: list[str] | None = None,
+        manifest: dict[str, object] | None = None,
+    ) -> None:
         super().__init__(message)
         self.backup_root = backup_root
+        self.rolled_back = rolled_back
+        self.mutated_targets = set(mutated_targets or ())
+        self.started_units = set(started_units or ())
+        self.restarted_units = list(restarted_units or ())
+        self.manifest = manifest
 
 
 def load_config() -> dict[str, object]:
@@ -289,6 +307,46 @@ def _active(unit: str, repo: Path) -> bool:
 def _enabled(unit: str, repo: Path) -> bool:
     result = _run(["systemctl", "is-enabled", unit], cwd=repo, check=False)
     return result.returncode == 0 and result.stdout.strip() == "enabled"
+
+
+_STRICT_ENABLED_EXIT_CODES: dict[str, set[int]] = {
+    "enabled": {0},
+    "enabled-runtime": {0},
+    "static": {0},
+    "indirect": {0},
+    "alias": {0},
+    "generated": {0},
+    "disabled": {1},
+    "masked": {1},
+    "masked-runtime": {1},
+    "linked": {1},
+    "linked-runtime": {1},
+    "not-found": {4},
+}
+
+
+def _strict_is_enabled_query(unit: str, repo: Path) -> str:
+    """Fail-closed is-enabled query; rejects blank, multi-line, unknown text, or contradictory exit codes."""
+    result = _run(["systemctl", "is-enabled", unit], cwd=repo, check=False)
+    raw = result.stdout
+    if raw.endswith("\n"):
+        raw = raw[:-1]
+    if raw.endswith("\r"):
+        raw = raw[:-1]
+    if "\n" in raw or "\r" in raw:
+        raise ValueError(f"multi-line systemd is-enabled output for {unit}: {result.stdout!r}")
+    state = raw.strip()
+    allowed_rc = _STRICT_ENABLED_EXIT_CODES.get(state)
+    if allowed_rc is None or result.returncode not in allowed_rc:
+        raise ValueError(
+            f"unexpected systemd is-enabled result for {unit}: state={state!r} rc={result.returncode}"
+        )
+    return state
+
+
+def _is_runtime_enabled(unit: str, repo: Path) -> bool:
+    result = _run(["systemctl", "is-enabled", unit], cwd=repo, check=False)
+    return result.returncode == 0 and result.stdout.strip() == "enabled-runtime"
 
 
 def _web_healthy(config: dict[str, object]) -> bool:
@@ -1220,8 +1278,39 @@ def _systemd_artifacts(
     for relative in sorted(changed_paths):
         if not relative.startswith(f"{SYSTEMD_SOURCE_ROOT}/"):
             continue
+        targets = _systemd_targets(relative)
+        if not targets:
+            continue
         source = repo / relative
-        for target in _systemd_targets(relative):
+        if source.is_symlink() or (source.exists() and not source.is_file()):
+            raise ValueError(f"unsupported non-regular systemd source: {relative}")
+        if source.is_file() and os.lstat(source).st_size == 0:
+            raise ValueError(f"refusing to install empty systemd source: {relative}")
+        if source.is_file():
+            raw_text = source.read_text(encoding="utf-8", errors="ignore")
+            if "\ufeff" in raw_text:
+                raise ValueError(
+                    f"refusing to install systemd unit containing UTF-8 BOM: {relative}"
+                )
+            buf = ""
+            for raw_ln in raw_text.splitlines():
+                if raw_ln.lstrip().startswith(("#", ";")):
+                    continue
+                trailing_bs = len(raw_ln) - len(raw_ln.rstrip("\\"))
+                if trailing_bs % 2 == 1:
+                    buf += raw_ln[:-1] + " "
+                    continue
+                logical = (buf + raw_ln).strip()
+                buf = ""
+                if logical and re.match(r"^Also\s*=", logical):
+                    raise ValueError(
+                        f"refusing to install systemd unit with [Install] Also=: {relative}"
+                    )
+            if buf.strip() and re.match(r"^Also\s*=", buf.strip()):
+                raise ValueError(
+                    f"refusing to install systemd unit with [Install] Also=: {relative}"
+                )
+        for target in targets:
             desired[target] = source if source.is_file() else None
     if not desired:
         raise ValueError(
@@ -1278,39 +1367,254 @@ def _systemd_deleted_units(artifacts: dict[Path, Path | None]) -> set[str]:
     }
 
 
+def _systemd_show_props(
+    unit: str, props: tuple[str, ...], repo: Path,
+) -> dict[str, str]:
+    """Fail-closed systemd property query; refuses non-zero exit or missing keys."""
+    result = _run(
+        ["systemctl", "show", unit, f"--property={','.join(props)}"],
+        cwd=repo, check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError(
+            f"failed to query systemd properties for {unit} (rc={result.returncode})"
+        )
+    parsed: dict[str, str] = {}
+    expected = set(props)
+    for line in result.stdout.splitlines():
+        if not line:
+            continue
+        if "=" not in line:
+            raise ValueError(f"malformed systemd property line for {unit}: {line!r}")
+        key, value = line.split("=", 1)
+        if key not in expected:
+            raise ValueError(f"unexpected systemd property {key} for {unit}")
+        if key in parsed:
+            raise ValueError(f"duplicate systemd property {key} for {unit}")
+        parsed[key] = value.strip()
+    missing = [prop for prop in props if prop not in parsed]
+    if missing:
+        raise ValueError(
+            f"incomplete systemd properties for {unit}: missing {','.join(missing)}"
+        )
+    return parsed
+
+
+def _systemd_list_jobs(unit: str, repo: Path) -> list[str]:
+    """Fail-closed systemd job query; refuses non-zero exit."""
+    result = _run(
+        ["systemctl", "list-jobs", "--no-legend", "--no-pager", unit],
+        cwd=repo, check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError(
+            f"failed to query systemd jobs for {unit} (rc={result.returncode})"
+        )
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
 def _systemd_enablement_links(unit: str) -> list[Path]:
     links: list[Path] = []
-    for pattern in (f"*.wants/{unit}", f"*.requires/{unit}"):
-        links.extend(sorted(SYSTEMD_UNIT_ROOT.glob(pattern)))
-    return links
+    roots = (SYSTEMD_UNIT_ROOT, SYSTEMD_RUNTIME_ROOT)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pattern in (f"*.wants/{unit}", f"*.requires/{unit}", f"*.upholds/{unit}"):
+            links.extend(sorted(root.glob(pattern)))
+        for entry in sorted(root.iterdir()):
+            if not entry.is_symlink() or entry.name == unit:
+                continue
+            try:
+                target = Path(os.readlink(entry))
+            except OSError as exc:
+                raise ValueError(f"failed to read systemd symlink {entry}: {exc}") from exc
+            if target.name == unit:
+                links.append(entry)
+    return sorted(dict.fromkeys(links))
+
+
+def _require_safe_target_parents(target: Path, unit: str) -> None:
+    """Refuse symlinked or non-directory intermediate parents under managed systemd/etc roots."""
+    managed_root: Path | None = None
+    for root in (SYSTEMD_UNIT_ROOT, QSYS_ETC_ROOT):
+        try:
+            target.relative_to(root)
+            managed_root = root
+            break
+        except ValueError:
+            continue
+    if managed_root is None:
+        return
+    try:
+        root_st = os.lstat(managed_root)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise ValueError(
+            f"refusing to traverse symlinked or non-directory systemd parent: {unit} ({managed_root})"
+        )
+    rel_parts = target.parent.relative_to(managed_root).parts
+    current = managed_root
+    for part in rel_parts:
+        current = current / part
+        try:
+            pst = os.lstat(current)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+            raise ValueError(
+                f"refusing to traverse symlinked or non-directory systemd parent: {unit} ({current})"
+            )
+
+
+def _require_safe_delete_target(target: Path, unit: str) -> bool:
+    """Validate retired unit file identity before deletion; refuse masks and symlinks."""
+    _require_safe_target_parents(target, unit)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"refusing to delete symlink or mask systemd unit: {unit} ({target})")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing to delete non-regular systemd unit: {unit} ({target})")
+    if st.st_size == 0:
+        raise ValueError(f"refusing to delete zero-byte mask systemd unit: {unit} ({target})")
+    return True
+
+
+def _systemd_residual_dropins(
+    unit: str, artifacts: dict[Path, Path | None],
+) -> list[Path]:
+    planned_deletions = {target for target, source in artifacts.items() if source is None}
+    residuals: list[Path] = []
+    for root in (SYSTEMD_UNIT_ROOT, SYSTEMD_RUNTIME_ROOT):
+        dropin_dir = root / f"{unit}.d"
+        if not dropin_dir.is_dir():
+            continue
+        for conf in sorted(dropin_dir.glob("*.conf")):
+            if conf not in planned_deletions:
+                residuals.append(conf)
+    return residuals
+
+
+def _require_no_runtime_mask(target: Path, unit: str) -> None:
+    """Refuse installing an /etc unit that would shadow a /run runtime mask."""
+    if target.parent != SYSTEMD_UNIT_ROOT or target.suffix not in {".service", ".timer"}:
+        return
+    runtime_target = SYSTEMD_RUNTIME_ROOT / unit
+    try:
+        st = os.lstat(runtime_target)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+        raise ValueError(
+            f"refusing to shadow runtime mask for systemd unit: {unit} ({runtime_target})"
+        )
 
 
 def _require_retired_units_idle(
     artifacts: dict[Path, Path | None], repo: Path,
-) -> None:
-    """Refuse deleting any systemd unit that is still enabled, active, or queued."""
-    for unit in sorted(_systemd_deleted_units(artifacts)):
-        if _enabled(unit, repo):
-            raise ValueError(f"cannot delete enabled systemd unit: {unit}")
-        links = _systemd_enablement_links(unit)
-        if links:
+    *, target_units: set[str] | None = None,
+) -> tuple[dict[str, bool], dict[str, list[str]]]:
+    """Fail-closed preflight for deleting retired systemd units."""
+    deleted_units = _systemd_deleted_units(artifacts)
+    allowed_triggers = deleted_units
+    planned_deletions = {str(target) for target, source in artifacts.items() if source is None}
+    if target_units is None:
+        for target, source in sorted(artifacts.items(), key=lambda pair: str(pair[0])):
+            if source is None and target.name not in deleted_units:
+                _require_safe_delete_target(target, target.name)
+    units_to_check = sorted(deleted_units if target_units is None else (deleted_units & target_units))
+    existed: dict[str, bool] = {}
+    observed_names: dict[str, list[str]] = {}
+    allowed_file_states = {"", "disabled", "static", "not-found"}
+    for unit in units_to_check:
+        existed[unit] = _require_safe_delete_target(SYSTEMD_UNIT_ROOT / unit, unit)
+        _require_no_runtime_mask(SYSTEMD_UNIT_ROOT / unit, unit)
+        residuals = _systemd_residual_dropins(unit, artifacts)
+        if residuals:
             raise ValueError(
-                f"cannot delete systemd unit with enablement symlink: {unit} ({links[0]})"
+                f"retired systemd unit still has residual drop-in: {unit} ({residuals[0]})"
             )
-        state = _run(
-            ["systemctl", "show", unit, "--property=ActiveState", "--value"],
-            cwd=repo, check=False,
-        ).stdout.strip()
-        if state not in {"", "inactive"}:
+        props = _systemd_show_props(
+            unit,
+            ("Id", "Names", "LoadState", "ActiveState", "SubState", "UnitFileState",
+             "FragmentPath", "TriggeredBy", "DropInPaths"),
+            repo,
+        )
+        if not props["Id"]:
+            raise ValueError(f"systemd returned empty Id for retired unit: {unit}")
+        names_tokens = shlex.split(props["Names"])
+        if unit not in names_tokens or (props["Id"] != unit and props["Id"] not in names_tokens):
             raise ValueError(
-                f"cannot delete non-inactive systemd unit: {unit} ({state})"
+                f"systemd Id/Names mismatch for retired unit {unit}: id={props['Id']} names={props['Names']}"
             )
-        jobs = _run(
-            ["systemctl", "list-jobs", "--no-legend", "--no-pager", unit],
-            cwd=repo, check=False,
-        ).stdout.strip()
-        if jobs:
-            raise ValueError(f"cannot delete systemd unit with queued jobs: {unit}")
+        if props["LoadState"] == "masked" or props["FragmentPath"] == "/dev/null":
+            raise ValueError(f"refusing to delete masked systemd unit: {unit}")
+        if props["LoadState"] not in {"loaded", "not-found"}:
+            raise ValueError(
+                f"refusing to delete systemd unit with LoadState={props['LoadState'] or 'empty'}: {unit}"
+            )
+        expected_fragment = str(SYSTEMD_UNIT_ROOT / unit)
+        if props["LoadState"] == "loaded" and props["FragmentPath"] != expected_fragment:
+            raise ValueError(
+                f"retired systemd unit loads from unexpected fragment: {unit} ({props['FragmentPath'] or 'empty'})"
+            )
+        if props["UnitFileState"] not in allowed_file_states:
+            raise ValueError(
+                f"cannot delete systemd unit with UnitFileState={props['UnitFileState']}: {unit}"
+            )
+        if props["ActiveState"] != "inactive" or props["SubState"] != "dead":
+            raise ValueError(
+                f"cannot delete non-inactive systemd unit: {unit} "
+                f"({props['ActiveState']}/{props['SubState']})"
+            )
+        for dropin in shlex.split(props["DropInPaths"]):
+            if dropin not in planned_deletions:
+                raise ValueError(
+                    f"retired systemd unit still loads drop-in: {unit} ({dropin})"
+                )
+        for trigger in shlex.split(props["TriggeredBy"]):
+            if trigger not in allowed_triggers:
+                raise ValueError(
+                    f"cannot delete systemd unit while trigger remains: {unit} ({trigger})"
+                )
+            trig_props = _systemd_show_props(
+                trigger, ("ActiveState", "SubState", "UnitFileState"), repo,
+            )
+            if trig_props["ActiveState"] != "inactive" or trig_props["SubState"] != "dead":
+                raise ValueError(
+                    f"cannot delete systemd unit while trigger is active: {unit} ({trigger})"
+                )
+            if trig_props["UnitFileState"] not in allowed_file_states:
+                raise ValueError(
+                    f"cannot delete systemd unit while trigger has UnitFileState={trig_props['UnitFileState']}: {unit} ({trigger})"
+                )
+            if _systemd_enablement_links(trigger):
+                raise ValueError(
+                    f"cannot delete systemd unit while trigger has enablement symlink: {unit} ({trigger})"
+                )
+            if _systemd_list_jobs(trigger, repo):
+                raise ValueError(
+                    f"cannot delete systemd unit while trigger has queued jobs: {unit} ({trigger})"
+                )
+        names_to_check = list(dict.fromkeys((
+            unit,
+            props["Id"],
+            *names_tokens,
+        )))
+        observed_names[unit] = names_to_check
+        for name in names_to_check:
+            links = _systemd_enablement_links(name)
+            if links:
+                raise ValueError(
+                    f"cannot delete systemd unit with enablement symlink: {name} ({links[0]})"
+                )
+            jobs = _systemd_list_jobs(name, repo)
+            if jobs:
+                raise ValueError(f"cannot delete systemd unit with queued jobs: {name}")
+    return existed, observed_names
 
 
 def _systemd_restart_units(artifacts: dict[Path, Path | None]) -> list[str]:
@@ -1334,7 +1638,7 @@ def _systemd_restart_units(artifacts: dict[Path, Path | None]) -> list[str]:
             and target.suffix in {".service", ".timer"}
         ):
             units.add(target.name)
-    return sorted(units)
+    return sorted(units - _systemd_deleted_units(artifacts))
 
 
 def _prepare_systemd_runtime(artifacts: dict[Path, Path | None], repo: Path) -> None:
@@ -1373,6 +1677,21 @@ def _verify_systemd_runtime(unit: str, repo: Path) -> None:
             raise ValueError(f"systemd required writable path missing: {unit}: {value}")
 
 
+def _unit_is_pre_inactive(unit: str, is_active: bool, repo: Path) -> bool:
+    if is_active:
+        return False
+    st_res = _run(
+        ["systemctl", "show", unit, "--property=ActiveState", "--value"],
+        cwd=repo, check=False,
+    )
+    st_val = st_res.stdout.strip()
+    unit_absent = not (SYSTEMD_UNIT_ROOT / unit).exists() and not (SYSTEMD_UNIT_ROOT / unit).is_symlink()
+    return (
+        (st_res.returncode == 0 and st_val == "inactive")
+        or (unit_absent and st_res.returncode == 0 and st_val in {"", "loaded", "simple"})
+    )
+
+
 def _preview_systemd(
     repo: Path, target: str, changed_paths: list[str],
 ) -> dict[str, list[str]]:
@@ -1382,15 +1701,27 @@ def _preview_systemd(
         _run(["git", "worktree", "add", "--detach", str(worktree), target], cwd=repo)
         try:
             artifacts = _systemd_artifacts(worktree, changed_paths)
+            for target in sorted(artifacts, key=str):
+                _require_safe_target_parents(target, target.name)
             _require_platform_component_boundary(artifacts)
             _require_retired_units_idle(artifacts, repo)
+            for target, source in sorted(artifacts.items(), key=lambda pair: str(pair[0])):
+                if source is not None:
+                    _require_safe_target_parents(target, target.name)
+                    _require_no_runtime_mask(target, target.name)
+                    if target.exists() or target.is_symlink():
+                        _require_safe_delete_target(target, target.name)
             units = _systemd_restart_units(artifacts)
-            active_units = [unit for unit in units if _active(unit, repo)]
+            active_map = {unit: _active(unit, repo) for unit in units}
+            active_units = [unit for unit in units if active_map[unit]]
+            pre_inactive = {unit: _unit_is_pre_inactive(unit, active_map[unit], repo) for unit in units}
             enable_units = sorted(
                 unit for unit in units
                 if unit in SYSTEMD_ENABLE_ON_INSTALL
                 and artifacts.get(SYSTEMD_UNIT_ROOT / unit) is not None
-                and not _enabled(unit, repo)
+                and not _is_runtime_enabled(unit, repo)
+                and (active_map[unit] or pre_inactive[unit])
+                and (not _enabled(unit, repo) or not active_map[unit])
             )
             return {
                 "targets": sorted(str(target_path) for target_path in artifacts),
@@ -1416,12 +1747,18 @@ def _backup_systemd(
     root.mkdir(parents=True, exist_ok=False)
     entries: list[dict[str, object]] = []
     for target in sorted(artifacts, key=str):
-        existed = target.is_file()
-        entries.append({"path": str(target), "existed": existed})
+        existed = target.is_file() and not target.is_symlink()
+        entry: dict[str, object] = {"path": str(target), "existed": existed}
         if existed:
+            st = os.lstat(target)
+            entry["mode"] = f"{st.st_mode & 0o7777:04o}"
+            entry["uid"] = st.st_uid
+            entry["gid"] = st.st_gid
+            entry["sha256"] = _sha256(target)
             backup = root / target.relative_to("/")
             backup.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, backup)
+        entries.append(entry)
     manifest: dict[str, object] = {
         "schema_version": 2,
         "targets": entries,
@@ -1434,63 +1771,147 @@ def _backup_systemd(
     return root, manifest
 
 
+KNOWN_SERVICE_TYPES = frozenset({
+    "simple", "exec", "forking", "oneshot", "dbus", "notify", "notify-reload", "idle",
+})
+
+
+def _systemd_show_value(unit: str, prop: str, repo: Path) -> str:
+    """Fail-closed single-property query using --value; refuses non-zero, blank, or multi-line output."""
+    result = _run(
+        ["systemctl", "show", unit, f"--property={prop}", "--value"],
+        cwd=repo, check=False,
+    )
+    if result.returncode != 0:
+        raise ValueError(
+            f"failed to query systemd property {prop} for {unit} (rc={result.returncode})"
+        )
+    raw = result.stdout
+    if raw.endswith("\n"):
+        raw = raw[:-1]
+    if raw.endswith("\r"):
+        raw = raw[:-1]
+    if "\n" in raw or "\r" in raw:
+        raise ValueError(f"unexpected systemd property {prop} output for {unit}: {result.stdout!r}")
+    value = raw.strip()
+    if not value:
+        raise ValueError(f"empty systemd property {prop} output for {unit}: {result.stdout!r}")
+    return value
+
+
 def _restart_previously_active(
     units: list[str], active: dict[str, bool], repo: Path,
-) -> None:
+    *, window_guard: Any | None = None, restarted_out: list[str] | None = None,
+) -> list[str]:
+    restarted = restarted_out if restarted_out is not None else []
     for unit in units:
         if not active.get(unit, False):
             continue
         if unit.endswith(".service"):
-            service_type = _run(
-                ["systemctl", "show", unit, "--property=Type", "--value"],
-                cwd=repo, check=False,
-            ).stdout.strip()
+            service_type = _systemd_show_value(unit, "Type", repo)
+            if service_type not in KNOWN_SERVICE_TYPES:
+                raise ValueError(f"unknown systemd service Type for {unit}: {service_type}")
             if service_type == "oneshot":
                 continue
+        if window_guard is not None and not window_guard():
+            raise ValueError("production restart is prohibited during the trading window")
+        restarted.append(unit)
         _run(["sudo", "-n", "systemctl", "restart", unit], cwd=repo)
+    return restarted
+
+
+def _verify_retired_units_absent(
+    artifacts: dict[Path, Path | None], repo: Path,
+    *, pre_names: dict[str, list[str]] | None = None,
+) -> None:
+    for unit in sorted(_systemd_deleted_units(artifacts)):
+        residuals = _systemd_residual_dropins(unit, artifacts)
+        if residuals:
+            raise ValueError(
+                f"deleted systemd unit still has residual drop-in: {unit} ({residuals[0]})"
+            )
+        props = _systemd_show_props(
+            unit,
+            ("Id", "Names", "LoadState", "ActiveState", "SubState",
+             "UnitFileState", "TriggeredBy", "DropInPaths"),
+            repo,
+        )
+        if not props["Id"]:
+            raise ValueError(f"deleted systemd unit returned empty Id: {unit}")
+        if props["LoadState"] != "not-found":
+            raise ValueError(
+                f"deleted systemd unit is still loaded: {unit} ({props['LoadState']})"
+            )
+        if props["ActiveState"] != "inactive" or props["SubState"] != "dead":
+            raise ValueError(
+                f"deleted systemd unit is still active: {unit} "
+                f"({props['ActiveState']}/{props['SubState']})"
+            )
+        if props["UnitFileState"] not in {"", "not-found"}:
+            raise ValueError(
+                f"deleted systemd unit retains UnitFileState={props['UnitFileState']}: {unit}"
+            )
+        if props["TriggeredBy"]:
+            raise ValueError(
+                f"deleted systemd unit still triggered by: {unit} ({props['TriggeredBy']})"
+            )
+        if props["DropInPaths"]:
+            raise ValueError(
+                f"deleted systemd unit still loads drop-in: {unit} ({props['DropInPaths']})"
+            )
+        names_to_check = list(dict.fromkeys((
+            unit,
+            props["Id"],
+            *shlex.split(props["Names"]),
+            *((pre_names or {}).get(unit, ())),
+        )))
+        for name in names_to_check:
+            if name != unit:
+                alias_props = _systemd_show_props(name, ("LoadState", "ActiveState"), repo)
+                if alias_props["LoadState"] != "not-found" or alias_props["ActiveState"] != "inactive":
+                    raise ValueError(
+                        f"deleted systemd alias is still present: {name} "
+                        f"({alias_props['LoadState']}/{alias_props['ActiveState']})"
+                    )
+            links = _systemd_enablement_links(name)
+            if links:
+                raise ValueError(
+                    f"deleted systemd unit still has enablement symlink: {name} ({links[0]})"
+                )
+            jobs = _systemd_list_jobs(name, repo)
+            if jobs:
+                raise ValueError(f"deleted systemd unit still has queued jobs: {name}")
 
 
 def _verify_systemd_artifacts(
     artifacts: dict[Path, Path | None], units: list[str],
     active: dict[str, bool], repo: Path,
+    *, pre_names: dict[str, list[str]] | None = None,
+    expected_enable_units: set[str] | None = None,
 ) -> None:
     for target, source in artifacts.items():
         if source is None:
             if target.exists() or target.is_symlink():
                 raise ValueError(f"deleted systemd artifact still exists: {target}")
-        elif not target.is_file() or _sha256(target) != _sha256(source):
+        elif not target.is_file() or target.is_symlink() or _sha256(target) != _sha256(source):
             raise ValueError(f"installed systemd artifact differs from target: {target}")
-    for unit in sorted(_systemd_deleted_units(artifacts)):
-        links = _systemd_enablement_links(unit)
-        if links:
-            raise ValueError(
-                f"deleted systemd unit still has enablement symlink: {unit} ({links[0]})"
-            )
-        if _enabled(unit, repo):
-            raise ValueError(f"deleted systemd unit is still enabled: {unit}")
-        if _active(unit, repo):
-            raise ValueError(f"deleted systemd unit is still active: {unit}")
-        load_state = _run(
-            ["systemctl", "show", unit, "--property=LoadState", "--value"],
-            cwd=repo, check=False,
-        ).stdout.strip()
-        if load_state not in {"", "not-found"}:
-            raise ValueError(
-                f"deleted systemd unit is still loaded: {unit} ({load_state})"
-            )
-    installed_units = sorted(
-        str(target) for target, source in artifacts.items()
-        if source is not None and target.parent == SYSTEMD_UNIT_ROOT
-        and target.suffix in {".service", ".timer"}
-    )
-    if installed_units:
-        _run(["systemd-analyze", "verify", *installed_units], cwd=repo)
+    _verify_retired_units_absent(artifacts, repo, pre_names=pre_names)
+    verify_targets = sorted({
+        *(
+            str(target) for target, source in artifacts.items()
+            if source is not None and target.parent == SYSTEMD_UNIT_ROOT
+            and target.suffix in {".service", ".timer"}
+        ),
+        *(
+            str(SYSTEMD_UNIT_ROOT / unit) for unit in units
+            if (SYSTEMD_UNIT_ROOT / unit).is_file()
+        ),
+    })
+    if verify_targets:
+        _run(["systemd-analyze", "verify", *verify_targets], cwd=repo)
     for unit in units:
         _verify_systemd_runtime(unit, repo)
-        load_state = _run(
-            ["systemctl", "show", unit, "--property=LoadState", "--value"],
-            cwd=repo, check=False,
-        ).stdout.strip()
+        load_state = _systemd_show_value(unit, "LoadState", repo)
         if load_state != "loaded":
             raise ValueError(f"systemd unit is not loaded: {unit} ({load_state or 'unknown'})")
         if active.get(unit, False) and not _active(unit, repo):
@@ -1498,6 +1919,8 @@ def _verify_systemd_artifacts(
         if (
             unit in SYSTEMD_ENABLE_ON_INSTALL
             and artifacts.get(SYSTEMD_UNIT_ROOT / unit) is not None
+            and not _is_runtime_enabled(unit, repo)
+            and (expected_enable_units is None or unit in expected_enable_units)
             and (not _enabled(unit, repo) or not _active(unit, repo))
         ):
             raise ValueError(f"systemd unit was not enabled and started: {unit}")
@@ -1522,119 +1945,532 @@ def _verify_systemd_artifacts(
             )
 
 
+def _validate_systemd_manifest(
+    manifest: object, mutated_targets: set[Path] | None,
+) -> tuple[list[dict[str, object]], dict[str, bool], dict[str, bool], dict[str, bool]] | None:
+    if mutated_targets is None or not isinstance(manifest, dict):
+        return None
+    raw_targets = manifest.get("targets")
+    raw_active = manifest.get("active_units")
+    raw_enabled = manifest.get("enabled_units")
+    if (
+        not isinstance(raw_targets, list)
+        or not isinstance(raw_active, dict)
+        or not isinstance(raw_enabled, dict)
+    ):
+        return None
+    if any(not isinstance(v, bool) for v in raw_active.values()):
+        return None
+    if any(not isinstance(v, bool) for v in raw_enabled.values()):
+        return None
+    if set(raw_active.keys()) != set(raw_enabled.keys()):
+        return None
+    raw_pre_inactive = manifest.get("pre_inactive_units")
+    if (
+        not isinstance(raw_pre_inactive, dict)
+        or set(raw_pre_inactive.keys()) != set(raw_active.keys())
+        or any(not isinstance(v, bool) for v in raw_pre_inactive.values())
+    ):
+        return None
+    seen: set[Path] = set()
+    items: list[dict[str, object]] = []
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            return None
+        raw_path = item.get("path")
+        existed = item.get("existed")
+        if not isinstance(raw_path, str) or not raw_path or not isinstance(existed, bool):
+            return None
+        path = Path(raw_path)
+        if path in seen:
+            return None
+        seen.add(path)
+        if existed:
+            sha = item.get("sha256")
+            if not isinstance(sha, str) or not SHA256_PATTERN.fullmatch(sha):
+                return None
+        if path in mutated_targets:
+            applied_action = item.get("applied_action")
+            if not isinstance(applied_action, str) or applied_action not in {
+                "delete", "install", "install_partial", "install_unreadable",
+            }:
+                return None
+            if applied_action in {"install", "install_partial"}:
+                applied_sha = item.get("applied_sha256")
+                if not isinstance(applied_sha, str) or not SHA256_PATTERN.fullmatch(applied_sha):
+                    return None
+            elif item.get("applied_sha256") is not None:
+                return None
+            items.append(item)
+    if {Path(str(item["path"])) for item in items} != mutated_targets:
+        return None
+    pre_inactive = {str(k): v for k, v in raw_pre_inactive.items()}
+    return (
+        items,
+        {str(k): v for k, v in raw_active.items()},
+        {str(k): v for k, v in raw_enabled.items()},
+        pre_inactive,
+    )
+
+
 def _restore_systemd_state(
     units: list[str], active: dict[str, bool], enabled: dict[str, bool], repo: Path,
-) -> None:
+    *, started_units: set[str] | None = None,
+    restarted_units: set[str] | None = None,
+    pre_inactive: dict[str, bool] | None = None,
+    window_guard: Any | None = None,
+) -> bool:
+    started = started_units if started_units is not None else set()
+    restarted = restarted_units if restarted_units is not None else set()
+    inactive_map = pre_inactive if pre_inactive is not None else {u: not active.get(u, False) for u in units}
     for unit in units:
-        action = "enable" if enabled.get(unit, False) else "disable"
-        _run(["sudo", "-n", "systemctl", action, unit], cwd=repo)
-    _restart_previously_active(units, active, repo)
+        want_enabled = enabled.get(unit, False)
+        if want_enabled and not _enabled(unit, repo):
+            _run(["sudo", "-n", "systemctl", "enable", unit], cwd=repo)
+        elif not want_enabled and unit in started:
+            en_state = _strict_is_enabled_query(unit, repo)
+            if en_state == "enabled":
+                _run(["sudo", "-n", "systemctl", "disable", unit], cwd=repo)
+            elif en_state == "enabled-runtime":
+                _run(["sudo", "-n", "systemctl", "disable", "--runtime", unit], cwd=repo)
+    actually_restarted = set(_restart_previously_active(units, active, repo, window_guard=window_guard))
+    # Protect N-03: if a unit was restarted during apply (e.g. converted to resident)
+    # but restored to Type=oneshot so _restart_previously_active skipped it, fail closed.
+    for unit in restarted:
+        if active.get(unit, False) and unit not in actually_restarted:
+            return False
     for unit in units:
-        if not active.get(unit, False):
-            _run(["sudo", "-n", "systemctl", "stop", unit], cwd=repo)
+        if inactive_map.get(unit, False) and (bool(started) or bool(restarted)):
+            cur_state = _systemd_show_value(unit, "ActiveState", repo)
+            if cur_state != "inactive":
+                if window_guard is not None and not window_guard():
+                    return False
+                _run(["sudo", "-n", "systemctl", "stop", unit], cwd=repo)
+    return True
 
 
 def _restore_systemd(
     backup_root: Path, manifest: dict[str, object], units: list[str], repo: Path,
+    *, mutated_targets: set[Path] | None = None,
+    started_units: set[str] | None = None,
+    restarted_units: set[str] | None = None,
+    restart_state: bool = True,
+    stop_new_units: bool | None = None,
+    window_guard: Any | None = None,
 ) -> bool:
     try:
-        for item in manifest["targets"]:
+        validated = _validate_systemd_manifest(manifest, mutated_targets)
+        if validated is None:
+            return False
+        items, active, enabled, pre_inactive = validated
+        started = set(started_units) if started_units is not None else set()
+        # Verify backup integrity AND current on-disk target ownership BEFORE touching
+        # runtime state (disable/stop) or writing anything back to /etc.
+        unverified_targets: set[Path] = set()
+        for item in items:
             target = Path(str(item["path"]))
+            _require_safe_target_parents(target, target.name)
             if item["existed"]:
+                backup = backup_root / target.relative_to("/")
+                if not backup.is_file() or backup.is_symlink():
+                    return False
+                if _sha256(backup) != str(item["sha256"]):
+                    return False
+                _require_no_runtime_mask(target, target.name)
+            applied_action = item["applied_action"]
+            if applied_action == "delete":
+                if target.exists() or target.is_symlink():
+                    return False
+            elif applied_action == "install_unreadable":
+                try:
+                    st = os.lstat(target)
+                except FileNotFoundError:
+                    return False
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    return False
+                unverified_targets.add(target)
+            else:
+                try:
+                    st = os.lstat(target)
+                except FileNotFoundError:
+                    return False
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    return False
+                if applied_action == "install" and st.st_size == 0:
+                    return False
+                if _sha256(target) != str(item["applied_sha256"]):
+                    return False
+        restorable_items = [item for item in items if Path(str(item["path"])) not in unverified_targets]
+        allow_stop_new = restart_state if stop_new_units is None else stop_new_units
+        retained_new_targets: set[Path] = set()
+        cannot_stop_started = bool(started) and (not allow_stop_new or bool(unverified_targets))
+        # Disable/stop ALL units that this apply actually started/enabled (whether pre-existing
+        # or newly installed) BEFORE removing any newly installed files.
+        if not cannot_stop_started:
+            for unit in sorted(started):
+                en_state = _strict_is_enabled_query(unit, repo)
+                if not enabled.get(unit, False) and en_state == "enabled":
+                    _run(["sudo", "-n", "systemctl", "disable", unit], cwd=repo)
+                elif not enabled.get(unit, False) and en_state == "enabled-runtime":
+                    _run(["sudo", "-n", "systemctl", "disable", "--runtime", unit], cwd=repo)
+                if pre_inactive.get(unit, False):
+                    cur_state = _systemd_show_value(unit, "ActiveState", repo)
+                    if cur_state != "inactive":
+                        if window_guard is not None and not window_guard():
+                            cannot_stop_started = True
+                            break
+                        _run(["sudo", "-n", "systemctl", "stop", unit], cwd=repo)
+        # Fail closed: never delete any newly installed unit that is still non-inactive
+        # (e.g. pulled up indirectly via Requires=/Wants= of a started or restarted unit).
+        if not cannot_stop_started and (started or restarted_units):
+            for item in restorable_items:
+                if item["existed"]:
+                    continue
+                target = Path(str(item["path"]))
+                if target.parent == SYSTEMD_UNIT_ROOT and target.suffix in {".service", ".timer"}:
+                    if _systemd_show_value(target.name, "ActiveState", repo) != "inactive":
+                        cannot_stop_started = True
+                        break
+        if cannot_stop_started:
+            # Fail closed: when any unit started by this deploy (directly or indirectly)
+            # cannot be confirmed stopped/disabled, retain ALL newly installed artifacts in
+            # this batch and mark rollback failed.
+            for item in restorable_items:
+                if not item["existed"]:
+                    retained_new_targets.add(Path(str(item["path"])))
+        file_restore_items = [
+            item for item in restorable_items
+            if Path(str(item["path"])) not in retained_new_targets
+        ]
+        for item in file_restore_items:
+            target = Path(str(item["path"]))
+            _require_safe_target_parents(target, target.name)
+            if item["existed"]:
+                _require_no_runtime_mask(target, target.name)
                 source = backup_root / target.relative_to("/")
+                owner = str(item.get("uid", "root"))
+                group = str(item.get("gid", "root"))
+                mode = str(item.get("mode", "0644"))
                 _run([
-                    "sudo", "-n", "install", "-D", "-o", "root", "-g", "root",
-                    "-m", "0644", str(source), str(target),
+                    "sudo", "-n", "install", "-D", "-o", owner, "-g", group,
+                    "-m", mode, str(source), str(target),
                 ], cwd=repo)
             else:
                 _run(["sudo", "-n", "rm", "-f", "--", str(target)], cwd=repo)
         _run(["sudo", "-n", "systemctl", "daemon-reload"], cwd=repo)
-        active = {str(key): bool(value) for key, value in manifest["active_units"].items()}
-        enabled = {
-            str(key): bool(value) for key, value in manifest["enabled_units"].items()
-        }
-        _restore_systemd_state(units, active, enabled, repo)
-        for item in manifest["targets"]:
+        # Verify restored files & metadata BEFORE touching runtime service state.
+        for item in file_restore_items:
             target = Path(str(item["path"]))
+            _require_safe_target_parents(target, target.name)
             if item["existed"]:
                 backup = backup_root / target.relative_to("/")
-                if not target.is_file() or _sha256(target) != _sha256(backup):
+                if not target.is_file() or target.is_symlink() or _sha256(target) != _sha256(backup):
                     return False
-            elif target.exists():
+                _verify_target_matches_backup(target, item)
+            else:
+                if target.exists() or target.is_symlink():
+                    return False
+                if (
+                    target.parent == SYSTEMD_UNIT_ROOT
+                    and target.suffix in {".service", ".timer"}
+                    and _systemd_enablement_links(target.name)
+                ):
+                    return False
+        if restart_state and not unverified_targets and not retained_new_targets and not cannot_stop_started:
+            state_ok = _restore_systemd_state(
+                units, active, enabled, repo,
+                started_units=started,
+                restarted_units=restarted_units,
+                pre_inactive=pre_inactive,
+                window_guard=window_guard,
+            )
+            if not state_ok:
                 return False
-        return all(
-            _active(unit, repo) == active.get(unit, False)
-            and _enabled(unit, repo) == enabled.get(unit, False)
-            for unit in units
-        )
+            for unit in units:
+                if _active(unit, repo) != active.get(unit, False):
+                    return False
+                if pre_inactive.get(unit, False) and (bool(started) or bool(restarted_units)):
+                    if _systemd_show_value(unit, "ActiveState", repo) != "inactive":
+                        return False
+                if unit in started:
+                    en_state = _strict_is_enabled_query(unit, repo)
+                    if (en_state == "enabled") != enabled.get(unit, False):
+                        return False
+                    if not enabled.get(unit, False) and en_state == "enabled-runtime":
+                        return False
+                elif _enabled(unit, repo) != enabled.get(unit, False):
+                    return False
+            return True
+        return not unverified_targets and not retained_new_targets and not cannot_stop_started
     except (OSError, subprocess.CalledProcessError, ValueError):
         return False
 
 
+def _verify_target_matches_backup(target: Path, entry: dict[str, object]) -> None:
+    _require_safe_target_parents(target, target.name)
+    if not entry["existed"]:
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"systemd target appeared after backup: {target}")
+        return
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError as exc:
+        raise ValueError(f"systemd target disappeared after backup: {target}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"systemd target changed type after backup: {target}")
+    if _sha256(target) != str(entry["sha256"]):
+        raise ValueError(f"systemd target content changed after backup: {target}")
+    if "mode" in entry and f"{st.st_mode & 0o7777:04o}" != str(entry["mode"]):
+        raise ValueError(f"systemd target mode changed after backup: {target}")
+    if "uid" in entry and st.st_uid != int(entry["uid"]):
+        raise ValueError(f"systemd target uid changed after backup: {target}")
+    if "gid" in entry and st.st_gid != int(entry["gid"]):
+        raise ValueError(f"systemd target gid changed after backup: {target}")
+
+
 def _apply_systemd(
     config: dict[str, object], repo: Path, run_id: str, changed_paths: list[str],
+    *, allow_runtime_disruption: bool = True, defer_rollback: bool = False,
+    window_guard: Any | None = None, tx_out: dict[str, Any] | None = None,
 ) -> tuple[dict[str, str], Path]:
     """Install, reload and verify the declared systemd state, rolling back on failure."""
     artifacts = _systemd_artifacts(repo, changed_paths)
+    for target in sorted(artifacts, key=str):
+        _require_safe_target_parents(target, target.name)
     _require_platform_component_boundary(artifacts)
-    _require_retired_units_idle(artifacts, repo)
+    retired_existed, retired_names = _require_retired_units_idle(artifacts, repo)
+    for target, source in sorted(artifacts.items(), key=lambda pair: str(pair[0])):
+        if source is not None:
+            _require_safe_target_parents(target, target.name)
+            _require_no_runtime_mask(target, target.name)
+            if target.exists() or target.is_symlink():
+                _require_safe_delete_target(target, target.name)
     units = _systemd_restart_units(artifacts)
-    deleted_units = _systemd_deleted_units(artifacts)
     active = {unit: _active(unit, repo) for unit in units}
     enabled = {unit: _enabled(unit, repo) for unit in units}
+    pre_inactive: dict[str, bool] = {}
+    runtime_enabled: set[str] = set()
+    for unit in units:
+        if _is_runtime_enabled(unit, repo):
+            runtime_enabled.add(unit)
+        pre_inactive[unit] = _unit_is_pre_inactive(unit, active[unit], repo)
+    enable_units = sorted(
+        unit for unit in units
+        if unit in SYSTEMD_ENABLE_ON_INSTALL
+        and artifacts.get(SYSTEMD_UNIT_ROOT / unit) is not None
+        and unit not in runtime_enabled
+        and (active.get(unit, False) or pre_inactive.get(unit, False))
+        and (not enabled.get(unit, False) or not active.get(unit, False))
+    )
+    if not allow_runtime_disruption and (any(active.values()) or enable_units):
+        raise ValueError("production restart is prohibited during the trading window")
     backup_root, manifest = _backup_systemd(
         config, run_id, artifacts, active, enabled,
     )
+    manifest["pre_inactive_units"] = pre_inactive
+    manifest_by_path = {
+        str(item["path"]): item
+        for item in manifest["targets"]
+        if isinstance(item, dict)
+    }
+    _prepare_systemd_runtime(artifacts, repo)
+    # Re-verify retired targets immediately before first write; refusal here has
+    # zero write side effects and must NOT invoke rollback (protects new masks).
+    if retired_existed:
+        retired_existed, retired_names = _require_retired_units_idle(artifacts, repo)
+    mutated_targets: set[Path] = set()
+    started_units: set[str] = set()
+    restarted_units: list[str] = []
+    removed_count = 0
+    already_absent_count = 0
+    deleted_unit_names = _systemd_deleted_units(artifacts)
+    if tx_out is not None:
+        tx_out["mutated_targets"] = mutated_targets
+        tx_out["started_units"] = started_units
+        tx_out["restarted_units"] = restarted_units
+        tx_out["artifacts"] = artifacts
+        tx_out["retired_names"] = retired_names
+        tx_out["manifest"] = manifest
     try:
-        _prepare_systemd_runtime(artifacts, repo)
         for target, source in artifacts.items():
+            entry = manifest_by_path.get(str(target))
+            if entry is None:
+                raise ValueError(f"missing backup entry for target: {target}")
             if source is None:
-                _run(["sudo", "-n", "rm", "-f", "--", str(target)], cwd=repo)
+                if not entry["existed"]:
+                    _verify_target_matches_backup(target, entry)
+                    if target.name in deleted_unit_names:
+                        already_absent_count += 1
+                    continue
+                _require_safe_delete_target(target, target.name)
+                if target.name in deleted_unit_names:
+                    _, single_names = _require_retired_units_idle(
+                        artifacts, repo, target_units={target.name},
+                    )
+                    retired_names[target.name] = list(dict.fromkeys((
+                        *retired_names.get(target.name, ()),
+                        *single_names.get(target.name, ()),
+                    )))
+                # Final identity/hash bind immediately before rm.
+                _verify_target_matches_backup(target, entry)
+                try:
+                    _run(["sudo", "-n", "rm", "-f", "--", str(target)], cwd=repo)
+                except (OSError, subprocess.CalledProcessError):
+                    try:
+                        _verify_target_matches_backup(target, entry)
+                    except (OSError, ValueError):
+                        entry["applied_action"] = "delete"
+                        entry["applied_sha256"] = None
+                        mutated_targets.add(target)
+                    raise
+                entry["applied_action"] = "delete"
+                entry["applied_sha256"] = None
+                mutated_targets.add(target)
+                if target.name in deleted_unit_names:
+                    removed_count += 1
             else:
-                _run([
-                    "sudo", "-n", "install", "-D", "-o", "root", "-g", "root",
-                    "-m", "0644", str(source), str(target),
-                ], cwd=repo)
+                source_sha = _sha256(source)
+                _require_safe_target_parents(target, target.name)
+                _require_no_runtime_mask(target, target.name)
+                if target.exists() or target.is_symlink():
+                    _require_safe_delete_target(target, target.name)
+                # Final identity/hash bind immediately before install.
+                _verify_target_matches_backup(target, entry)
+                try:
+                    _run([
+                        "sudo", "-n", "install", "-D", "-o", "root", "-g", "root",
+                        "-m", "0644", str(source), str(target),
+                    ], cwd=repo)
+                except (OSError, subprocess.CalledProcessError):
+                    try:
+                        _verify_target_matches_backup(target, entry)
+                    except (OSError, ValueError):
+                        try:
+                            cur_st = os.lstat(target)
+                        except FileNotFoundError:
+                            entry["applied_action"] = "delete"
+                            entry["applied_sha256"] = None
+                        else:
+                            if not stat.S_ISLNK(cur_st.st_mode) and stat.S_ISREG(cur_st.st_mode):
+                                try:
+                                    observed_sha = _sha256(target)
+                                except OSError:
+                                    entry["applied_action"] = "install_unreadable"
+                                    entry["applied_sha256"] = None
+                                else:
+                                    entry["applied_action"] = "install_partial"
+                                    entry["applied_sha256"] = observed_sha
+                            else:
+                                entry["applied_action"] = "install"
+                                entry["applied_sha256"] = source_sha
+                        mutated_targets.add(target)
+                    raise
+                entry["applied_action"] = "install"
+                entry["applied_sha256"] = source_sha
+                mutated_targets.add(target)
         _run(["sudo", "-n", "systemctl", "daemon-reload"], cwd=repo)
         for unit in units:
             _verify_systemd_runtime(unit, repo)
-        _restart_previously_active(units, active, repo)
-        for unit in units:
-            if (
-                unit in SYSTEMD_ENABLE_ON_INSTALL
-                and artifacts.get(SYSTEMD_UNIT_ROOT / unit) is not None
-            ):
-                _run(
-                    ["sudo", "-n", "systemctl", "enable", "--now", unit],
-                    cwd=repo,
-                )
-        _verify_systemd_artifacts(artifacts, units, active, repo)
+        pre_verify_targets = sorted({
+            *(
+                str(target) for target, source in artifacts.items()
+                if source is not None and target.parent == SYSTEMD_UNIT_ROOT
+                and target.suffix in {".service", ".timer"}
+            ),
+            *(
+                str(SYSTEMD_UNIT_ROOT / unit) for unit in units
+                if (SYSTEMD_UNIT_ROOT / unit).is_file()
+            ),
+        })
+        if pre_verify_targets:
+            _run(["systemd-analyze", "verify", *pre_verify_targets], cwd=repo)
+        _restart_previously_active(
+            units, active, repo, window_guard=window_guard, restarted_out=restarted_units,
+        )
+        for unit in enable_units:
+            if window_guard is not None and not window_guard():
+                raise ValueError("production restart is prohibited during the trading window")
+            started_units.add(unit)
+            _run(
+                ["sudo", "-n", "systemctl", "enable", "--now", unit],
+                cwd=repo,
+            )
+        _verify_systemd_artifacts(
+            artifacts, units, active, repo,
+            pre_names=retired_names, expected_enable_units=set(enable_units),
+        )
+        (backup_root / "apply-state.json").write_text(
+            json.dumps({
+                "mutated_targets": sorted(str(p) for p in mutated_targets),
+                "started_units": sorted(started_units),
+                "restarted_units": sorted(restarted_units),
+            }, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-        rollback_ok = _restore_systemd(backup_root, manifest, units, repo)
+        if defer_rollback:
+            raise SystemdApplyError(
+                f"systemd apply failed; deferring coordinated rollback: {exc}",
+                backup_root=backup_root,
+                rolled_back=False,
+                mutated_targets=mutated_targets,
+                started_units=started_units,
+                restarted_units=restarted_units,
+                manifest=manifest,
+            ) from exc
+        can_restore_runtime = True
+        if window_guard is not None:
+            try:
+                can_restore_runtime = bool(window_guard())
+            except Exception:
+                can_restore_runtime = False
+        rollback_ok = _restore_systemd(
+            backup_root, manifest, units, repo,
+            mutated_targets=mutated_targets,
+            started_units=started_units,
+            restarted_units=set(restarted_units),
+            restart_state=can_restore_runtime,
+            window_guard=window_guard,
+        )
+        if not can_restore_runtime and (restarted_units or started_units):
+            rollback_ok = False
         raise SystemdApplyError(
             f"systemd apply failed; rollback={'succeeded' if rollback_ok else 'failed'}: {exc}",
             backup_root=backup_root,
+            rolled_back=rollback_ok,
+            mutated_targets=mutated_targets,
+            started_units=started_units,
+            restarted_units=restarted_units,
+            manifest=manifest,
         ) from exc
+    installed_count = sum(1 for source in artifacts.values() if source is not None)
     return ({
         "name": "systemd-verify", "status": "passed",
         "detail": (
-            f"installed and byte-verified {len(artifacts)} targets; "
+            f"installed and byte-verified {installed_count} targets; "
             f"preserved prior state for {len(units)} affected units; "
-            f"removed {len(deleted_units)} retired units; "
-            f"enabled {sum(unit in SYSTEMD_ENABLE_ON_INSTALL for unit in units)} units"
+            f"removed {removed_count} retired units ({already_absent_count} already absent); "
+            f"enabled {len(enable_units)} units"
         ),
     }, backup_root)
 
 
 def _restore(
     config: dict[str, object], repo: Path, before: str, units: list[str],
+    *, window_guard: Any | None = None,
 ) -> bool:
     try:
         _run(["git", "reset", "--hard", before], cwd=repo)
         _run([str(config["uv_bin"]), "sync", "--frozen"], cwd=repo)
         for unit in units:
+            if window_guard is not None:
+                try:
+                    if not window_guard():
+                        return False
+                except Exception:
+                    return False
             _run(["sudo", "-n", "systemctl", "restart", unit], cwd=repo)
-    except subprocess.CalledProcessError:
+    except (OSError, subprocess.CalledProcessError):
         return False
     return True
 
@@ -2247,7 +3083,11 @@ def deploy(args: argparse.Namespace, config: dict[str, object]) -> int:
     if args.dry_run:
         print(json.dumps(preview, ensure_ascii=False))
         return 0
-    if active_units and not restart_window["restart_allowed"] and not restart_authorization:
+    systemd_disrupts_runtime = bool(
+        systemd_preview
+        and (systemd_preview.get("restart_units") or systemd_preview.get("enable_units"))
+    )
+    if (active_units or systemd_disrupts_runtime) and not restart_window["restart_allowed"] and not restart_authorization:
         raise ValueError("production restart is prohibited during the trading window")
     if not resources["ok"]:
         raise ValueError("production node lacks minimum disk or memory headroom")
@@ -2264,6 +3104,23 @@ def deploy(args: argparse.Namespace, config: dict[str, object]) -> int:
     rollback_ok = False
     fingerprints: dict[str, str] = {}
     systemd_backup: Path | None = None
+    systemd_already_rolled_back: bool | None = None
+    systemd_tx: dict[str, Any] = {}
+    systemd_mutated_targets: set[Path] | None = None
+    systemd_started_units: set[str] | None = None
+    systemd_manifest_mem: dict[str, object] | None = None
+    systemd_restarted: set[str] = set()
+    manifest_restarted: list[str] = []
+
+    def _window_allows_disruption() -> bool:
+        win = _restart_window(repo)
+        if win["restart_allowed"]:
+            return True
+        try:
+            return _emergency_restart_authorization(args) is not None
+        except (ValueError, TypeError, KeyError, OSError):
+            return False
+
     try:
         if before != args.sha:
             _run(["git", "reset", "--hard", args.sha], cwd=repo)
@@ -2279,13 +3136,32 @@ def deploy(args: argparse.Namespace, config: dict[str, object]) -> int:
         if "linux-systemd" in components:
             systemd_check, systemd_backup = _apply_systemd(
                 config, repo, args.run_id, list(plan["changed_paths"]),
+                allow_runtime_disruption=_window_allows_disruption(),
+                defer_rollback=(before != args.sha),
+                window_guard=_window_allows_disruption,
+                tx_out=systemd_tx,
             )
             checks.append(systemd_check)
-        for unit in active_units:
-            _run(["sudo", "-n", "systemctl", "restart", unit], cwd=repo)
+            systemd_mutated_targets = set(systemd_tx.get("mutated_targets", ()))
+            systemd_started_units = set(systemd_tx.get("started_units", ()))
+            systemd_restarted.update(systemd_tx.get("restarted_units", ()))
+            systemd_manifest_mem = systemd_tx.get("manifest")
+        remaining_manifest_restarts = [u for u in active_units if u not in systemd_restarted]
+        if remaining_manifest_restarts:
+            for unit in remaining_manifest_restarts:
+                if not _window_allows_disruption():
+                    raise ValueError("production restart is prohibited during the trading window")
+                manifest_restarted.append(unit)
+                _run(["sudo", "-n", "systemctl", "restart", unit], cwd=repo)
+        if systemd_tx.get("artifacts"):
+            _verify_retired_units_absent(
+                systemd_tx["artifacts"], repo, pre_names=systemd_tx.get("retired_names"),
+            )
         if args.failure_point == "linux-health":
             raise RuntimeError("injected Linux health failure after switch")
-        healthy = _wait_healthy(config, active_units, repo)
+        healthy = _wait_healthy(
+            config, sorted(set(active_units) | systemd_restarted | set(systemd_started_units or ())), repo,
+        )
         success = (
             _head(repo) == args.sha and healthy
             and all(item["status"] == "passed" for item in checks)
@@ -2297,31 +3173,96 @@ def deploy(args: argparse.Namespace, config: dict[str, object]) -> int:
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, SystemdApplyError):
             systemd_backup = exc.backup_root
+            systemd_already_rolled_back = exc.rolled_back
+            systemd_mutated_targets = exc.mutated_targets
+            systemd_started_units = exc.started_units
+            systemd_restarted.update(exc.restarted_units)
+            systemd_manifest_mem = exc.manifest
+        elif systemd_tx:
+            systemd_mutated_targets = set(systemd_tx.get("mutated_targets", ()))
+            systemd_started_units = set(systemd_tx.get("started_units", ()))
+            systemd_restarted.update(systemd_tx.get("restarted_units", ()))
+            systemd_manifest_mem = systemd_tx.get("manifest")
         checks.append({"name": "deploy-command", "status": "failed", "detail": str(exc)[:500]})
     code_rollback_ok = True
+    systemd_rollback_active_units: list[str] = []
+    can_restart_on_rollback = True
+    if not success:
+        try:
+            can_restart_on_rollback = _window_allows_disruption()
+        except Exception:
+            can_restart_on_rollback = False
     if not success and _head(repo) != before:
-        code_rollback_ok = _restore(config, repo, before, active_units)
+        # Restore code without restarting yet when systemd also needs rollback or
+        # when the trading window forbids restarts.
+        if (systemd_backup is not None and not systemd_already_rolled_back) or not can_restart_on_rollback:
+            code_rollback_ok = _restore(config, repo, before, [])
+            if not can_restart_on_rollback and manifest_restarted:
+                code_rollback_ok = False
+        else:
+            code_rollback_ok = _restore(
+                config, repo, before, active_units, window_guard=_window_allows_disruption,
+            )
     systemd_rollback_ok = True
     if not success and systemd_backup is not None:
-        try:
-            systemd_manifest = json.loads(
-                (systemd_backup / "manifest.json").read_text(encoding="utf-8")
-            )
-            systemd_units = sorted(systemd_manifest["active_units"])
-            systemd_rollback_ok = _restore_systemd(
-                systemd_backup, systemd_manifest, systemd_units, repo,
-            )
-        except (OSError, ValueError, json.JSONDecodeError):
-            systemd_rollback_ok = False
+        if systemd_already_rolled_back:
+            systemd_rollback_ok = True
+        else:
+            try:
+                if not isinstance(systemd_manifest_mem, dict) or not isinstance(systemd_manifest_mem.get("active_units"), dict):
+                    raise ValueError("in-memory systemd rollback manifest unavailable")
+                systemd_manifest = systemd_manifest_mem
+                systemd_all_units = sorted(systemd_manifest["active_units"])
+                systemd_rollback_active_units = sorted(
+                    u for u, was_active in systemd_manifest["active_units"].items() if was_active
+                )
+                allow_systemd_state_restore = (
+                    code_rollback_ok
+                    and _head(repo) == before
+                    and can_restart_on_rollback
+                )
+                systemd_rollback_ok = _restore_systemd(
+                    systemd_backup, systemd_manifest, systemd_all_units, repo,
+                    mutated_targets=systemd_mutated_targets,
+                    started_units=systemd_started_units,
+                    restarted_units=systemd_restarted | set(manifest_restarted),
+                    restart_state=allow_systemd_state_restore,
+                    stop_new_units=can_restart_on_rollback,
+                    window_guard=_window_allows_disruption,
+                )
+                if not allow_systemd_state_restore and (systemd_restarted or systemd_started_units):
+                    systemd_rollback_ok = False
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                systemd_rollback_ok = False
         checks.append({
             "name": "systemd-rollback",
             "status": "passed" if systemd_rollback_ok else "failed",
             "detail": f"restore /etc artifacts and active state from {systemd_backup}",
         })
+        if (
+            code_rollback_ok
+            and systemd_rollback_ok
+            and _head(repo) == before
+            and not systemd_already_rolled_back
+            and can_restart_on_rollback
+        ):
+            remaining_units = [u for u in active_units if u not in set(systemd_rollback_active_units)]
+            try:
+                for unit in remaining_units:
+                    try:
+                        allowed = _window_allows_disruption()
+                    except Exception:
+                        allowed = False
+                    if not allowed:
+                        code_rollback_ok = False
+                        break
+                    _run(["sudo", "-n", "systemctl", "restart", unit], cwd=repo)
+            except (OSError, subprocess.CalledProcessError):
+                code_rollback_ok = False
     if not success:
         rollback_ok = (
             code_rollback_ok and systemd_rollback_ok and _head(repo) == before
-            and _wait_healthy(config, active_units, repo)
+            and _wait_healthy(config, sorted(set(active_units) | set(systemd_rollback_active_units)), repo)
         )
     state = "success" if success else ("rolled_back" if rollback_ok else "failure")
     after = _head(repo)

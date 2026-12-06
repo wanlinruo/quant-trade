@@ -1474,9 +1474,9 @@ def test_production_status_declares_fixed_entrypoint_capabilities(monkeypatch, t
 
     state = entrypoint.status({"production_repo": str(tmp_path)})
 
-    assert state["entrypoint_version"] == 42
+    assert state["entrypoint_version"] == 43
     assert set(state["capabilities"]) == {
-        "systemd-apply-v1", "systemd-component-boundary-v1", "systemd-changed-artifacts-v1",
+        "systemd-apply-v1", "systemd-retire-v1", "systemd-component-boundary-v1", "systemd-changed-artifacts-v1",
         "systemd-preview-v1", "systemd-runtime-paths-v1", "systemd-rollback-v1",
         "release-checklist-v1", "controlled-failure-injection-v1",
         "successful-release-index-v1",
@@ -2538,7 +2538,128 @@ def test_systemd_verify_failure_restores_installed_files(monkeypatch, tmp_path) 
     assert target.read_bytes() == old
 
 
-def test_systemd_apply_deletes_retired_units_and_keeps_active_unit_verified(
+def _strict_systemd_runner(
+    target_root: Path,
+    *,
+    commands: list[list[str]],
+    props_by_unit: dict[str, dict[str, str]],
+    active_units: set[str] | None = None,
+    enabled_units: set[str] | None = None,
+    runtime_enabled_units: set[str] | None = None,
+    jobs_by_unit: dict[str, str] | None = None,
+    show_rc_by_unit: dict[str, int] | None = None,
+    jobs_rc_by_unit: dict[str, int] | None = None,
+    post_delete_props: dict[str, dict[str, str]] | None = None,
+):
+    active_set = set(active_units or ())
+    enabled_set = set(enabled_units or ())
+    runtime_enabled_set = set(runtime_enabled_units or ())
+    jobs_map = dict(jobs_by_unit or {})
+    show_rc = dict(show_rc_by_unit or {})
+    jobs_rc = dict(jobs_rc_by_unit or {})
+    post_props = dict(post_delete_props or {})
+
+    def fake_run(command: list[str], *, cwd, check: bool = True):
+        commands.append(list(command))
+        if command[:4] == ["sudo", "-n", "install", "-D"]:
+            target = Path(command[-1])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(Path(command[-2]), target)
+            if "-m" in command:
+                mode_str = command[command.index("-m") + 1]
+                os.chmod(target, int(mode_str, 8))
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:4] == ["sudo", "-n", "rm", "-f"]:
+            Path(command[-1]).unlink(missing_ok=True)
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command == ["sudo", "-n", "systemctl", "daemon-reload"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:4] == ["sudo", "-n", "systemctl", "restart"]:
+            active_set.add(command[4])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:4] == ["sudo", "-n", "systemctl", "stop"]:
+            active_set.discard(command[4])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:5] == ["sudo", "-n", "systemctl", "enable", "--now"]:
+            active_set.add(command[5])
+            enabled_set.add(command[5])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:4] == ["sudo", "-n", "systemctl", "enable"]:
+            enabled_set.add(command[4])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:5] == ["sudo", "-n", "systemctl", "disable", "--runtime"]:
+            runtime_enabled_set.discard(command[5])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:4] == ["sudo", "-n", "systemctl", "disable"]:
+            enabled_set.discard(command[4])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:2] == ["systemd-analyze", "verify"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[:2] == ["systemctl", "is-active"]:
+            unit = command[2]
+            is_act = unit in active_set
+            return subprocess.CompletedProcess(command, 0 if is_act else 3, "active\n" if is_act else "inactive\n", "")
+        if command[:2] == ["systemctl", "is-enabled"]:
+            unit = command[2]
+            if unit in enabled_set:
+                return subprocess.CompletedProcess(command, 0, "enabled\n", "")
+            if unit in runtime_enabled_set:
+                return subprocess.CompletedProcess(command, 0, "enabled-runtime\n", "")
+            return subprocess.CompletedProcess(command, 1, "disabled\n", "")
+        if command[:2] == ["systemctl", "list-jobs"]:
+            unit = command[-1]
+            rc = jobs_rc.get(unit, 0)
+            return subprocess.CompletedProcess(command, rc, jobs_map.get(unit, ""), "")
+        if command[:2] == ["systemctl", "show"]:
+            unit = command[2]
+            rc = show_rc.get(unit, 0)
+            if rc != 0:
+                return subprocess.CompletedProcess(command, rc, "", "dbus error")
+            if "--value" in command:
+                prop = next(arg.split("=", 1)[1] for arg in command if arg.startswith("--property="))
+                if prop == "ReadWritePaths":
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                if prop == "LoadState":
+                    loaded = (target_root / unit).exists()
+                    return subprocess.CompletedProcess(command, 0, "loaded\n" if loaded else "not-found\n", "")
+                if prop == "Type":
+                    return subprocess.CompletedProcess(command, 0, "simple\n", "")
+                if prop == "ActiveState":
+                    return subprocess.CompletedProcess(
+                        command, 0, "active\n" if unit in active_set else "inactive\n", "",
+                    )
+                if prop == "Unit":
+                    return subprocess.CompletedProcess(
+                        command, 0, f"{props_by_unit.get(unit, {}).get('Unit', '')}\n", "",
+                    )
+                raise AssertionError(f"unexpected --value property: {command}")
+            prop_arg = next(arg.split("=", 1)[1] for arg in command if arg.startswith("--property="))
+            req_props = prop_arg.split(",")
+            unit_exists = (target_root / unit).exists() or (target_root / unit).is_symlink()
+            base = {
+                "Id": unit,
+                "Names": unit,
+                "Type": "simple",
+                "LoadState": "loaded" if unit_exists else "not-found",
+                "ActiveState": "active" if unit in active_set else "inactive",
+                "SubState": "running" if unit in active_set else "dead",
+                "UnitFileState": "enabled" if unit in enabled_set else ("disabled" if unit_exists else "not-found"),
+                "FragmentPath": str(target_root / unit) if unit_exists else "",
+                "TriggeredBy": "",
+                "DropInPaths": "",
+            }
+            if unit_exists:
+                base.update(props_by_unit.get(unit, {}))
+            else:
+                base.update(post_props.get(unit, {}))
+            body = "\n".join(f"{k}={base[k]}" for k in req_props) + "\n"
+            return subprocess.CompletedProcess(command, 0, body, "")
+        raise AssertionError(f"unexpected command in strict systemd runner: {command}")
+
+    return fake_run
+
+
+def test_systemd_apply_deletes_retired_units_distinguishes_absent_and_verifies_kept(
     monkeypatch, tmp_path,
 ) -> None:
     entrypoint = _production_entrypoint_module()
@@ -2549,58 +2670,26 @@ def test_systemd_apply_deletes_retired_units_and_keeps_active_unit_verified(
     kept_source.write_text("[Timer]\nOnCalendar=19:35\n", encoding="utf-8")
 
     target_root = tmp_path / "etc" / "systemd" / "system"
+    runtime_root = tmp_path / "run" / "systemd" / "system"
     target_root.mkdir(parents=True)
+    runtime_root.mkdir(parents=True)
     retired_service = target_root / "qsys-retired.service"
-    retired_timer = target_root / "qsys-retired.timer"
     kept_target = target_root / "qsys-kept.timer"
     retired_service.write_text("[Service]\nType=oneshot\nExecStart=/bin/true\n", encoding="utf-8")
-    retired_timer.write_text("[Timer]\nOnCalendar=19:35\n", encoding="utf-8")
     kept_target.write_text("[Timer]\nOnCalendar=19:30\n", encoding="utf-8")
 
     commands: list[list[str]] = []
-
-    def fake_run(command, *, cwd, check=True):
-        commands.append(command)
-        if command[:4] == ["sudo", "-n", "install", "-D"]:
-            target = Path(command[-1])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(Path(command[-2]), target)
-            return subprocess.CompletedProcess(command, 0, "", "")
-        if command[:4] == ["sudo", "-n", "rm", "-f"]:
-            Path(command[-1]).unlink(missing_ok=True)
-            return subprocess.CompletedProcess(command, 0, "", "")
-        if command[:2] == ["systemctl", "is-active"]:
-            unit = command[2]
-            return subprocess.CompletedProcess(
-                command, 0 if unit == "qsys-kept.timer" else 3,
-                "active\n" if unit == "qsys-kept.timer" else "inactive\n", "",
-            )
-        if command[:2] == ["systemctl", "is-enabled"]:
-            unit = command[2]
-            return subprocess.CompletedProcess(
-                command, 0 if unit == "qsys-kept.timer" else 1,
-                "enabled\n" if unit == "qsys-kept.timer" else "disabled\n", "",
-            )
-        if command[:2] == ["systemctl", "list-jobs"]:
-            return subprocess.CompletedProcess(command, 0, "", "")
-        if command[:2] == ["systemctl", "show"]:
-            unit = command[2]
-            if "--property=ActiveState" in command:
-                return subprocess.CompletedProcess(
-                    command, 0, "active\n" if unit == "qsys-kept.timer" else "inactive\n", "",
-                )
-            if "--property=LoadState" in command:
-                loaded = (target_root / unit).exists()
-                return subprocess.CompletedProcess(
-                    command, 0, "loaded\n" if loaded else "not-found\n", "",
-                )
-            if "--property=ReadWritePaths" in command:
-                return subprocess.CompletedProcess(command, 0, "", "")
-        return subprocess.CompletedProcess(command, 0, "", "")
-
+    runner = _strict_systemd_runner(
+        target_root,
+        commands=commands,
+        props_by_unit={"qsys-retired.service": {"TriggeredBy": "qsys-retired.timer"}},
+        active_units={"qsys-kept.timer"},
+        enabled_units={"qsys-kept.timer"},
+    )
     monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_RUNTIME_ROOT", runtime_root)
     monkeypatch.setattr(entrypoint, "QSYS_ETC_ROOT", tmp_path / "etc" / "qsys")
-    monkeypatch.setattr(entrypoint, "_run", fake_run)
+    monkeypatch.setattr(entrypoint, "_run", runner)
 
     check, backup = entrypoint._apply_systemd(
         {"production_record_root": str(tmp_path / "records" / "github")},
@@ -2614,61 +2703,92 @@ def test_systemd_apply_deletes_retired_units_and_keeps_active_unit_verified(
     )
 
     assert check["status"] == "passed"
-    assert "removed 2 retired units" in check["detail"]
+    assert "removed 1 retired units (1 already absent)" in check["detail"]
     assert not retired_service.exists()
-    assert not retired_timer.exists()
     assert kept_target.read_bytes() == kept_source.read_bytes()
     assert ["sudo", "-n", "systemctl", "restart", "qsys-kept.timer"] in commands
     assert ["sudo", "-n", "systemctl", "restart", "qsys-retired.timer"] not in commands
     assert ["sudo", "-n", "systemctl", "restart", "qsys-retired.service"] not in commands
     assert (backup / retired_service.relative_to("/")).is_file()
-    assert (backup / retired_timer.relative_to("/")).is_file()
 
 
 @pytest.mark.parametrize(
     ("case", "error_pattern"),
     [
-        ("enabled", "cannot delete enabled systemd unit"),
-        ("symlink", "enablement symlink"),
+        ("show_fail", "failed to query systemd properties"),
+        ("jobs_fail", "failed to query systemd jobs"),
+        ("mask_symlink", "symlink or mask"),
+        ("zero_mask", "zero-byte mask"),
+        ("masked_state", "masked systemd unit"),
+        ("enabled_runtime", "UnitFileState=enabled-runtime"),
+        ("runtime_wants", "enablement symlink"),
+        ("alias_symlink", "enablement symlink"),
         ("activating", "non-inactive systemd unit"),
         ("failed", "non-inactive systemd unit"),
         ("queued", "queued jobs"),
+        ("remaining_trigger", "trigger remains"),
+        ("residual_dropin", "residual drop-in"),
+        ("loaded_empty_fragment", "unexpected fragment"),
     ],
 )
-def test_systemd_retire_rejects_unsafe_unit_before_modifying_etc(
+def test_systemd_retire_rejects_unsafe_or_unobservable_unit_with_zero_writes(
     monkeypatch, tmp_path, case: str, error_pattern: str,
 ) -> None:
     entrypoint = _production_entrypoint_module()
     repo = tmp_path / "repo"
     (repo / "deploy" / "systemd").mkdir(parents=True)
     target_root = tmp_path / "etc" / "systemd" / "system"
+    runtime_root = tmp_path / "run" / "systemd" / "system"
     target_root.mkdir(parents=True)
+    runtime_root.mkdir(parents=True)
     retired = target_root / "qsys-retired.service"
     original = b"[Service]\nType=oneshot\nExecStart=/bin/true\n"
-    retired.write_bytes(original)
-    if case == "symlink":
-        wants = target_root / "timers.target.wants"
+
+    if case == "mask_symlink":
+        retired.symlink_to("/dev/null")
+    elif case == "zero_mask":
+        retired.write_bytes(b"")
+    else:
+        retired.write_bytes(original)
+
+    if case == "runtime_wants":
+        wants = runtime_root / "multi-user.target.wants"
         wants.mkdir()
         (wants / retired.name).symlink_to(retired)
+    elif case == "alias_symlink":
+        (target_root / "qsys-alias.service").symlink_to(retired.name)
+    elif case == "residual_dropin":
+        dropin_dir = target_root / f"{retired.name}.d"
+        dropin_dir.mkdir()
+        (dropin_dir / "zz-isolated-release.conf").write_text("[Service]\n", encoding="utf-8")
 
-    def fake_run(command, *, cwd, check=True):
-        if command[:2] == ["systemctl", "is-enabled"]:
-            return subprocess.CompletedProcess(
-                command, 0 if case == "enabled" else 1,
-                "enabled\n" if case == "enabled" else "disabled\n", "",
-            )
-        if command[:2] == ["systemctl", "show"] and "--property=ActiveState" in command:
-            state = "activating" if case == "activating" else "failed" if case == "failed" else "inactive"
-            return subprocess.CompletedProcess(command, 0, f"{state}\n", "")
-        if command[:2] == ["systemctl", "list-jobs"]:
-            return subprocess.CompletedProcess(
-                command, 0, "42 qsys-retired.service start waiting\n" if case == "queued" else "", "",
-            )
-        return subprocess.CompletedProcess(command, 0, "", "")
+    props: dict[str, dict[str, str]] = {}
+    if case == "masked_state":
+        props[retired.name] = {"LoadState": "masked", "UnitFileState": "masked"}
+    elif case == "enabled_runtime":
+        props[retired.name] = {"UnitFileState": "enabled-runtime"}
+    elif case == "activating":
+        props[retired.name] = {"ActiveState": "activating", "SubState": "start"}
+    elif case == "failed":
+        props[retired.name] = {"ActiveState": "failed", "SubState": "failed"}
+    elif case == "remaining_trigger":
+        props[retired.name] = {"TriggeredBy": "qsys-active.timer"}
+    elif case == "loaded_empty_fragment":
+        props[retired.name] = {"LoadState": "loaded", "FragmentPath": ""}
 
+    commands: list[list[str]] = []
+    runner = _strict_systemd_runner(
+        target_root,
+        commands=commands,
+        props_by_unit=props,
+        jobs_by_unit={retired.name: "42 qsys-retired.service start waiting\n"} if case == "queued" else {},
+        show_rc_by_unit={retired.name: 1} if case == "show_fail" else {},
+        jobs_rc_by_unit={retired.name: 1} if case == "jobs_fail" else {},
+    )
     monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_RUNTIME_ROOT", runtime_root)
     monkeypatch.setattr(entrypoint, "QSYS_ETC_ROOT", tmp_path / "etc" / "qsys")
-    monkeypatch.setattr(entrypoint, "_run", fake_run)
+    monkeypatch.setattr(entrypoint, "_run", runner)
 
     with pytest.raises(ValueError, match=error_pattern):
         entrypoint._apply_systemd(
@@ -2677,75 +2797,327 @@ def test_systemd_retire_rejects_unsafe_unit_before_modifying_etc(
             f"github-retire-refuse-{case}",
             ["deploy/systemd/qsys-retired.service"],
         )
-    assert retired.read_bytes() == original
+    # Zero write side effects: no sudo/rm/install issued, original target untouched.
+    assert not any(cmd[0] == "sudo" for cmd in commands)
+    if case == "mask_symlink":
+        assert retired.is_symlink() and os.readlink(retired) == "/dev/null"
+    elif case == "zero_mask":
+        assert retired.read_bytes() == b""
+    else:
+        assert retired.read_bytes() == original
 
 
-def test_systemd_retire_failure_restores_deleted_unit_bytes(
+def test_systemd_retire_failure_restores_deleted_unit_with_original_mode_and_marks_rolled_back(
     monkeypatch, tmp_path,
 ) -> None:
     entrypoint = _production_entrypoint_module()
     repo = tmp_path / "repo"
     (repo / "deploy" / "systemd").mkdir(parents=True)
     target_root = tmp_path / "etc" / "systemd" / "system"
+    runtime_root = tmp_path / "run" / "systemd" / "system"
     target_root.mkdir(parents=True)
+    runtime_root.mkdir(parents=True)
     retired = target_root / "qsys-retired.service"
     original = b"[Service]\nType=oneshot\nExecStart=/bin/true\n"
     retired.write_bytes(original)
+    retired.chmod(0o640)
 
-    def fake_run(command, *, cwd, check=True):
-        if command[:4] == ["sudo", "-n", "install", "-D"]:
-            target = Path(command[-1])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(Path(command[-2]), target)
-            return subprocess.CompletedProcess(command, 0, "", "")
-        if command[:4] == ["sudo", "-n", "rm", "-f"]:
-            Path(command[-1]).unlink(missing_ok=True)
-            return subprocess.CompletedProcess(command, 0, "", "")
-        if command[:2] == ["systemctl", "is-enabled"]:
-            return subprocess.CompletedProcess(command, 1, "disabled\n", "")
-        if command[:2] == ["systemctl", "is-active"]:
-            return subprocess.CompletedProcess(command, 3, "inactive\n", "")
-        if command[:2] == ["systemctl", "list-jobs"]:
-            return subprocess.CompletedProcess(command, 0, "", "")
-        if command[:2] == ["systemctl", "show"]:
-            if "--property=ActiveState" in command:
-                return subprocess.CompletedProcess(command, 0, "inactive\n", "")
-            if "--property=LoadState" in command:
-                # Simulate a stale drop-in/override keeping the retired unit loaded.
-                return subprocess.CompletedProcess(command, 0, "loaded\n", "")
-        return subprocess.CompletedProcess(command, 0, "", "")
-
+    commands: list[list[str]] = []
+    runner = _strict_systemd_runner(
+        target_root,
+        commands=commands,
+        props_by_unit={},
+        # Simulate another fragment on disk keeping the deleted unit loaded after rm.
+        post_delete_props={retired.name: {"LoadState": "loaded"}},
+    )
     monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_RUNTIME_ROOT", runtime_root)
     monkeypatch.setattr(entrypoint, "QSYS_ETC_ROOT", tmp_path / "etc" / "qsys")
-    monkeypatch.setattr(entrypoint, "_run", fake_run)
+    monkeypatch.setattr(entrypoint, "_run", runner)
 
-    with pytest.raises(RuntimeError, match="rollback=succeeded.*still loaded"):
+    with pytest.raises(entrypoint.SystemdApplyError, match="rollback=succeeded.*still loaded") as excinfo:
         entrypoint._apply_systemd(
             {"production_record_root": str(tmp_path / "records" / "github")},
             repo,
             "github-retire-rollback",
             ["deploy/systemd/qsys-retired.service"],
         )
+    assert excinfo.value.rolled_back is True
     assert retired.read_bytes() == original
+    restore_installs = [cmd for cmd in commands if cmd[:4] == ["sudo", "-n", "install", "-D"]]
+    assert restore_installs and "0640" in restore_installs[-1]
+
+
+def test_platform_component_boundary_requires_migrated_legacy_dropin_removed_first(
+    monkeypatch, tmp_path,
+) -> None:
+    entrypoint = _production_entrypoint_module()
+    dropin_dir = tmp_path / "qsys-monitor.service.d"
+    dropin_dir.mkdir(parents=True)
+    owned = dropin_dir / "zz-isolated-release.conf"
+    owned.write_text("[Service]\nExecStart=/opt/qsys/components/web/current/venv/bin/qsys-web\n", encoding="utf-8")
+    legacy = dropin_dir / "zz-limit-up-shadow.conf"
+    legacy.write_text("[Service]\nExecStart=\nExecStart=/old/cmd\n", encoding="utf-8")
+    monkeypatch.setattr(
+        entrypoint,
+        "COMPONENT_RELEASES",
+        {"web": {"dropin": str(owned), "dropin_lines": ["ExecStart=/opt/qsys/components/web/current/venv/bin/qsys-web"]}},
+    )
+
+    # While conflicting legacy drop-in still exists on disk, platform deletion is refused.
+    with pytest.raises(ValueError, match="platform conflicts with isolated component web"):
+        entrypoint._require_platform_component_boundary({legacy: None})
+    # Once migrated off the node, deleting the retired repository source is permitted.
+    legacy.unlink()
+    entrypoint._require_platform_component_boundary({legacy: None})
+    # Deleting the component-owned drop-in is always refused.
+    with pytest.raises(ValueError, match="cannot replace component-owned drop-in"):
+        entrypoint._require_platform_component_boundary({owned: None})
+
+
+def test_deploy_blocks_systemd_dynamic_restart_or_enable_during_trading_window(
+    monkeypatch, tmp_path,
+) -> None:
+    entrypoint = _production_entrypoint_module()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    sha = "a" * 40
+    monkeypatch.setattr(entrypoint, "load_config", lambda: {"production_repo": str(repo)})
+    monkeypatch.setattr(entrypoint, "_branch", lambda r: "main")
+    monkeypatch.setattr(entrypoint, "_dirty", lambda r: False)
+    monkeypatch.setattr(entrypoint, "_head", lambda r: sha)
+    monkeypatch.setattr(entrypoint, "_fetch_and_validate_target", lambda r, s: "b" * 40)
+    monkeypatch.setattr(entrypoint, "_successful_test_run", lambda c, t: 101)
+    monkeypatch.setattr(entrypoint, "_plan", lambda r, b, s: {
+        "components": ["linux-systemd"],
+        "linux_units": [],
+        "changed_paths": ["deploy/systemd/qsys-storage-report.timer"],
+        "health_checks": ["preflight"],
+        "unknown_paths": [],
+        "deployable": True,
+    })
+    monkeypatch.setattr(entrypoint, "_restart_window", lambda r: {"restart_allowed": False, "reason": "trading"})
+    monkeypatch.setattr(entrypoint, "_emergency_restart_authorization", lambda a: None)
+    monkeypatch.setattr(entrypoint, "_resources", lambda c: {"ok": True})
+    monkeypatch.setattr(entrypoint, "_rollback_ready", lambda c, b: True)
+    monkeypatch.setattr(entrypoint, "_preview_systemd", lambda r, s, p: {
+        "targets": ["/etc/systemd/system/qsys-storage-report.timer"],
+        "restart_units": [],
+        "inactive_units": ["qsys-storage-report.timer"],
+        "enable_units": ["qsys-storage-report.timer"],
+    })
+
+    args = entrypoint.argparse.Namespace(
+        sha=sha, components=["linux-systemd"], run_id="r-window",
+        actor="tester", repository="wanlinruo/quant-trade", pr_number=1,
+        dry_run=False, failure_point="none", emergency_restart_reason=None,
+    )
+    with pytest.raises(ValueError, match="prohibited during the trading window"):
+        entrypoint.deploy(args, {
+            "production_repo": str(repo),
+            "production_record_root": str(tmp_path / "records"),
+        })
+
+
+def test_systemd_retire_prewrite_mask_race_refuses_without_overwriting_mask(
+    monkeypatch, tmp_path,
+) -> None:
+    """Protect B-1: a mask introduced after backup and before rm must NOT be overwritten by rollback."""
+    entrypoint = _production_entrypoint_module()
+    repo = tmp_path / "repo"
+    (repo / "deploy" / "systemd").mkdir(parents=True)
+    target_root = tmp_path / "etc" / "systemd" / "system"
+    runtime_root = tmp_path / "run" / "systemd" / "system"
+    target_root.mkdir(parents=True)
+    runtime_root.mkdir(parents=True)
+    retired = target_root / "qsys-retired.service"
+    retired.write_text("[Service]\nType=oneshot\nExecStart=/bin/true\n", encoding="utf-8")
+
+    commands: list[list[str]] = []
+    runner = _strict_systemd_runner(target_root, commands=commands, props_by_unit={})
+
+    def inject_mask_during_prepare(artifacts, r):
+        retired.unlink()
+        retired.symlink_to("/dev/null")
+
+    monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_RUNTIME_ROOT", runtime_root)
+    monkeypatch.setattr(entrypoint, "QSYS_ETC_ROOT", tmp_path / "etc" / "qsys")
+    monkeypatch.setattr(entrypoint, "_prepare_systemd_runtime", inject_mask_during_prepare)
+    monkeypatch.setattr(entrypoint, "_run", runner)
+
+    with pytest.raises(ValueError, match="symlink or mask"):
+        entrypoint._apply_systemd(
+            {"production_record_root": str(tmp_path / "records" / "github")},
+            repo,
+            "github-mask-race",
+            ["deploy/systemd/qsys-retired.service"],
+        )
+    assert retired.is_symlink() and os.readlink(retired) == "/dev/null"
+    assert not any(cmd[0] == "sudo" for cmd in commands)
+
+
+def test_systemd_rollback_disables_newly_installed_timer_before_removing_unit_file(
+    monkeypatch, tmp_path,
+) -> None:
+    """Protect H-3: rollback disables/stops newly installed unit BEFORE rm so no dangling .wants link remains."""
+    entrypoint = _production_entrypoint_module()
+    repo = tmp_path / "repo"
+    source_root = repo / "deploy" / "systemd"
+    source_root.mkdir(parents=True)
+    source = source_root / "qsys-new.timer"
+    source.write_text("[Timer]\nOnCalendar=19:35\n", encoding="utf-8")
+    target_root = tmp_path / "etc" / "systemd" / "system"
+    runtime_root = tmp_path / "run" / "systemd" / "system"
+    target_root.mkdir(parents=True)
+    runtime_root.mkdir(parents=True)
+
+    commands: list[list[str]] = []
+    runner = _strict_systemd_runner(target_root, commands=commands, props_by_unit={})
+    verify_calls = 0
+
+    def fail_post_enable_verify(command: list[str], *, cwd, check: bool = True):
+        nonlocal verify_calls
+        if command[:2] == ["systemd-analyze", "verify"]:
+            verify_calls += 1
+            if verify_calls == 2:
+                raise subprocess.CalledProcessError(1, command, stderr="post-enable check failed")
+        return runner(command, cwd=cwd, check=check)
+
+    monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_RUNTIME_ROOT", runtime_root)
+    monkeypatch.setattr(entrypoint, "QSYS_ETC_ROOT", tmp_path / "etc" / "qsys")
+    monkeypatch.setattr(entrypoint, "SYSTEMD_ENABLE_ON_INSTALL", frozenset({source.name}))
+    monkeypatch.setattr(entrypoint, "_run", fail_post_enable_verify)
+
+    with pytest.raises(entrypoint.SystemdApplyError, match="rollback=succeeded"):
+        entrypoint._apply_systemd(
+            {"production_record_root": str(tmp_path / "records" / "github")},
+            repo,
+            "github-disable-before-rm",
+            ["deploy/systemd/qsys-new.timer"],
+        )
+    disable_idx = commands.index(["sudo", "-n", "systemctl", "disable", source.name])
+    rm_idx = commands.index(["sudo", "-n", "rm", "-f", "--", str(target_root / source.name)])
+    assert disable_idx < rm_idx
+    assert not (target_root / source.name).exists()
+
+
+def test_deployment_contract_changed_paths_emits_both_paths_on_rename(
+    monkeypatch, tmp_path,
+) -> None:
+    """Protect H-6: git rename must emit both old and new paths so retired units are never skipped."""
+    import importlib
+    contract = importlib.import_module("scripts.deployment_contract")
+    repo = tmp_path / "gitrepo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "old.service").write_text("[Service]\nExecStart=/bin/true\n", encoding="utf-8")
+    subprocess.run(["git", "add", "old.service"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+    base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run(["git", "mv", "old.service", "new.service"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "rename"], cwd=repo, check=True)
+    target = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    monkeypatch.chdir(repo)
+    paths = contract._changed_paths(base, target)
+    assert paths == ["new.service", "old.service"] or set(paths) == {"old.service", "new.service"}
+
+
+def test_systemd_apply_refuses_to_overwrite_existing_mask_symlink(
+    monkeypatch, tmp_path,
+) -> None:
+    """Protect B-01: install path must never overwrite an existing /dev/null mask symlink."""
+    entrypoint = _production_entrypoint_module()
+    repo = tmp_path / "repo"
+    source_root = repo / "deploy" / "systemd"
+    source_root.mkdir(parents=True)
+    (source_root / "qsys-masked.timer").write_text("[Timer]\nOnCalendar=19:35\n", encoding="utf-8")
+    target_root = tmp_path / "etc" / "systemd" / "system"
+    runtime_root = tmp_path / "run" / "systemd" / "system"
+    target_root.mkdir(parents=True)
+    runtime_root.mkdir(parents=True)
+    masked = target_root / "qsys-masked.timer"
+    masked.symlink_to("/dev/null")
+
+    commands: list[list[str]] = []
+    runner = _strict_systemd_runner(target_root, commands=commands, props_by_unit={})
+    monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_RUNTIME_ROOT", runtime_root)
+    monkeypatch.setattr(entrypoint, "QSYS_ETC_ROOT", tmp_path / "etc" / "qsys")
+    monkeypatch.setattr(entrypoint, "_run", runner)
+
+    with pytest.raises(ValueError, match="symlink or mask"):
+        entrypoint._apply_systemd(
+            {"production_record_root": str(tmp_path / "records" / "github")},
+            repo,
+            "github-install-mask",
+            ["deploy/systemd/qsys-masked.timer"],
+        )
+    assert masked.is_symlink() and os.readlink(masked) == "/dev/null"
+    assert not any(cmd[0] == "sudo" for cmd in commands)
+
+
+def test_systemd_apply_refuses_to_shadow_runtime_mask(monkeypatch, tmp_path) -> None:
+    """Protect B-01: installing an /etc unit must not shadow a /run runtime mask."""
+    entrypoint = _production_entrypoint_module()
+    repo = tmp_path / "repo"
+    source_root = repo / "deploy" / "systemd"
+    source_root.mkdir(parents=True)
+    (source_root / "qsys-runtime-masked.timer").write_text("[Timer]\nOnCalendar=19:35\n", encoding="utf-8")
+    target_root = tmp_path / "etc" / "systemd" / "system"
+    runtime_root = tmp_path / "run" / "systemd" / "system"
+    target_root.mkdir(parents=True)
+    runtime_root.mkdir(parents=True)
+    (runtime_root / "qsys-runtime-masked.timer").symlink_to("/dev/null")
+
+    commands: list[list[str]] = []
+    runner = _strict_systemd_runner(target_root, commands=commands, props_by_unit={})
+    monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_RUNTIME_ROOT", runtime_root)
+    monkeypatch.setattr(entrypoint, "QSYS_ETC_ROOT", tmp_path / "etc" / "qsys")
+    monkeypatch.setattr(entrypoint, "_run", runner)
+
+    with pytest.raises(ValueError, match="shadow runtime mask"):
+        entrypoint._apply_systemd(
+            {"production_record_root": str(tmp_path / "records" / "github")},
+            repo,
+            "github-runtime-mask",
+            ["deploy/systemd/qsys-runtime-masked.timer"],
+        )
+    assert not (target_root / "qsys-runtime-masked.timer").exists()
+    assert not any(cmd[0] == "sudo" for cmd in commands)
 
 
 def test_systemd_preview_rejects_active_retired_unit(monkeypatch, tmp_path) -> None:
     entrypoint = _production_entrypoint_module()
     target_root = tmp_path / "etc" / "systemd" / "system"
+    runtime_root = tmp_path / "run" / "systemd" / "system"
     target_root.mkdir(parents=True)
+    runtime_root.mkdir(parents=True)
     retired = target_root / "qsys-retired.timer"
     retired.write_text("[Timer]\nOnCalendar=19:35\n", encoding="utf-8")
 
-    def fake_run(command, *, cwd, check=True):
-        if command[:2] == ["systemctl", "is-enabled"]:
-            return subprocess.CompletedProcess(command, 1, "disabled\n", "")
-        if command[:2] == ["systemctl", "show"] and "--property=ActiveState" in command:
-            return subprocess.CompletedProcess(command, 0, "active\n", "")
-        return subprocess.CompletedProcess(command, 0, "", "")
+    commands: list[list[str]] = []
+    runner = _strict_systemd_runner(
+        target_root,
+        commands=commands,
+        props_by_unit={retired.name: {"ActiveState": "active", "SubState": "waiting"}},
+        active_units={retired.name},
+    )
+
+    def preview_run(command: list[str], *, cwd, check: bool = True):
+        if command[:2] == ["git", "worktree"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return runner(command, cwd=cwd, check=check)
 
     monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_RUNTIME_ROOT", runtime_root)
     monkeypatch.setattr(entrypoint, "_systemd_artifacts", lambda repo, paths: {retired: None})
-    monkeypatch.setattr(entrypoint, "_run", fake_run)
+    monkeypatch.setattr(entrypoint, "_run", preview_run)
 
     with pytest.raises(ValueError, match="non-inactive systemd unit"):
         entrypoint._preview_systemd(
@@ -3646,3 +4018,371 @@ def test_attestation_is_validated_written_once_and_exposed(tmp_path) -> None:
     assert latest["attestation"]["deployment_id"] == "7994114972" and latest["attestation"]["main_sha"] == "c" * 40
     assert latest["checks"] == [{"name": "test-tree-evidence", "status": "passed"}]   # 不带 detail
     assert "/secret/path" not in json.dumps(summary)
+
+
+def test_systemd_batch_retire_unit_with_planned_dropin_and_partial_install_rollback(
+    tmp_path, monkeypatch,
+) -> None:
+    """#785 PR1b r10 回归：同批退役 unit+drop-in 不误拒；第二条命令写前失败不阻断第一条回滚；非法 manifest 被拒。"""
+    entrypoint = _production_entrypoint_module()
+    target_root = tmp_path / "etc-systemd"
+    target_root.mkdir()
+    monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_RUNTIME_ROOT", tmp_path / "run-systemd")
+
+    repo = tmp_path / "repo"
+    (repo / "deploy" / "systemd").mkdir(parents=True)
+    unit_file = target_root / "qsys-monitor.service"
+    dropin_dir = target_root / "qsys-monitor.service.d"
+    dropin_dir.mkdir()
+    dropin_file = dropin_dir / "limit-up-shadow.conf"
+    unit_file.write_text("[Unit]\nDescription=old\n", encoding="utf-8")
+    dropin_file.write_text("[Service]\nEnvironment=A=1\n", encoding="utf-8")
+
+    commands: list[list[str]] = []
+    runner = _strict_systemd_runner(
+        target_root,
+        commands=commands,
+        props_by_unit={
+            "qsys-monitor.service": {
+                "Id": "qsys-monitor.service",
+                "Names": "qsys-monitor.service",
+                "LoadState": "loaded",
+                "ActiveState": "inactive",
+                "SubState": "dead",
+                "UnitFileState": "disabled",
+                "FragmentPath": str(unit_file),
+                "TriggeredBy": "",
+                "DropInPaths": str(dropin_file),
+            },
+        },
+        post_delete_props={
+            "qsys-monitor.service": {
+                "Id": "qsys-monitor.service",
+                "Names": "qsys-monitor.service",
+                "LoadState": "not-found",
+                "ActiveState": "inactive",
+                "SubState": "dead",
+                "UnitFileState": "",
+                "FragmentPath": "",
+                "TriggeredBy": "",
+                "DropInPaths": "",
+            },
+        },
+    )
+    monkeypatch.setattr(entrypoint, "_run", runner)
+    config = {"production_record_root": str(tmp_path / "records" / "github")}
+
+    # 1. H3: 同批退役 unit 与其 drop-in 应通过逐文件复核并完成删除
+    result, _ = entrypoint._apply_systemd(
+        config,
+        repo,
+        "github-retire-dropin",
+        ["deploy/systemd/qsys-monitor.service", "deploy/systemd/qsys-limit-up-shadow-web.conf"],
+    )
+    assert "removed 1 retired units" in result["detail"]
+    assert not unit_file.exists() and not dropin_file.exists()
+
+    # 2. H2: 第一条安装成功、第二条写前 sudo 拒绝，第一条必须成功回滚
+    u1_src = repo / "deploy" / "systemd" / "qsys-a.service"
+    u2_src = repo / "deploy" / "systemd" / "qsys-b.service"
+    u1_src.write_text("[Unit]\nDescription=a-new\n", encoding="utf-8")
+    u2_src.write_text("[Unit]\nDescription=b-new\n", encoding="utf-8")
+    u1_dst = target_root / "qsys-a.service"
+    u2_dst = target_root / "qsys-b.service"
+    u1_dst.write_text("[Unit]\nDescription=a-old\n", encoding="utf-8")
+    u2_dst.write_text("[Unit]\nDescription=b-old\n", encoding="utf-8")
+
+    def fail_second_install(command: list[str], *, cwd, check: bool = True):
+        if command[:4] == ["sudo", "-n", "install", "-D"] and command[-1] == str(u2_dst):
+            raise subprocess.CalledProcessError(1, command, "", "sudo rejected")
+        return runner(command, cwd=cwd, check=check)
+
+    monkeypatch.setattr(entrypoint, "_run", fail_second_install)
+    with pytest.raises(entrypoint.SystemdApplyError, match="rollback=succeeded"):
+        entrypoint._apply_systemd(
+            config,
+            repo,
+            "github-second-install-fail",
+            ["deploy/systemd/qsys-a.service", "deploy/systemd/qsys-b.service"],
+        )
+    assert u1_dst.read_text(encoding="utf-8") == "[Unit]\nDescription=a-old\n"
+    assert u2_dst.read_text(encoding="utf-8") == "[Unit]\nDescription=b-old\n"
+
+    # 3. M1: _validate_systemd_manifest 拒绝 delete 带哈希及非字符串 applied_action（不抛 TypeError）
+    p = target_root / "qsys-a.service"
+    base_manifest = {
+        "active_units": {},
+        "enabled_units": {},
+        "pre_inactive_units": {},
+        "targets": [{"path": str(p), "existed": True, "sha256": "a" * 64, "applied_action": "delete", "applied_sha256": "b" * 64}],
+    }
+    assert entrypoint._validate_systemd_manifest(base_manifest, {p}) is None
+    bad_action_manifest = {
+        "active_units": {},
+        "enabled_units": {},
+        "pre_inactive_units": {},
+        "targets": [{"path": str(p), "existed": True, "sha256": "a" * 64, "applied_action": ["delete"]}],
+    }
+    assert entrypoint._validate_systemd_manifest(bad_action_manifest, {p}) is None
+
+    # 4. r11 High 1: 字节相同但权限被 install 改成 0600 后失败，必须触发回滚恢复 0644
+    u1_src.write_text("[Unit]\nDescription=same\n", encoding="utf-8")
+    u1_dst.write_text("[Unit]\nDescription=same\n", encoding="utf-8")
+    os.chmod(u1_dst, 0o644)
+
+    def chmod_then_fail(command: list[str], *, cwd, check: bool = True):
+        if command[:4] == ["sudo", "-n", "install", "-D"] and command[-1] == str(u1_dst):
+            if str(u1_src) == command[-2]:
+                os.chmod(u1_dst, 0o600)
+                raise subprocess.CalledProcessError(1, command, "", "chmod failed")
+        return runner(command, cwd=cwd, check=check)
+
+    monkeypatch.setattr(entrypoint, "_run", chmod_then_fail)
+    with pytest.raises(entrypoint.SystemdApplyError, match="rollback=succeeded"):
+        entrypoint._apply_systemd(
+            config, repo, "github-mode-change-fail", ["deploy/systemd/qsys-a.service"],
+        )
+    assert (u1_dst.stat().st_mode & 0o7777) == 0o644
+
+    # 5. r11 High 2: drop-in 父目录为符号链接时必须拒绝，不得删除外部目录内文件
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "limit-up-shadow.conf"
+    outside_file.write_text("[Service]\nEnvironment=KEEP=1\n", encoding="utf-8")
+    shutil.rmtree(dropin_dir)
+    dropin_dir.symlink_to(outside_dir)
+    monkeypatch.setattr(entrypoint, "_run", runner)
+    with pytest.raises(ValueError, match="symlinked or non-directory systemd parent"):
+        entrypoint._apply_systemd(
+            config, repo, "github-symlink-parent", ["deploy/systemd/qsys-limit-up-shadow-web.conf"],
+        )
+    assert outside_file.exists()
+
+    # 6. r12 High 1: 第二条安装中途写入截断字节后失败，两条目标均应成功回滚到原内容
+    u1_src.write_text("[Unit]\nDescription=a-v2\n", encoding="utf-8")
+    u2_src.write_text("[Unit]\nDescription=b-v2\n", encoding="utf-8")
+    u1_dst.write_text("[Unit]\nDescription=a-v1\n", encoding="utf-8")
+    u2_dst.write_text("[Unit]\nDescription=b-v1\n", encoding="utf-8")
+
+    def partial_second_install(command: list[str], *, cwd, check: bool = True):
+        if command[:4] == ["sudo", "-n", "install", "-D"] and command[-1] == str(u2_dst) and command[-2] == str(u2_src):
+            u2_dst.write_text("[Un", encoding="utf-8")
+            raise subprocess.CalledProcessError(1, command, "", "ENOSPC")
+        return runner(command, cwd=cwd, check=check)
+
+    monkeypatch.setattr(entrypoint, "_run", partial_second_install)
+    with pytest.raises(entrypoint.SystemdApplyError, match="rollback=succeeded"):
+        entrypoint._apply_systemd(
+            config, repo, "github-partial-second-install",
+            ["deploy/systemd/qsys-a.service", "deploy/systemd/qsys-b.service"],
+        )
+    assert u1_dst.read_text(encoding="utf-8") == "[Unit]\nDescription=a-v1\n"
+    assert u2_dst.read_text(encoding="utf-8") == "[Unit]\nDescription=b-v1\n"
+
+    # 7. r12 High 2: 受管根目录 SYSTEMD_UNIT_ROOT 本身为符号链接时必须拦截
+    symlink_root = tmp_path / "etc-systemd-link"
+    symlink_root.symlink_to(outside_dir)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", symlink_root)
+    monkeypatch.setattr(entrypoint, "_run", runner)
+    with pytest.raises(ValueError, match="symlinked or non-directory systemd parent"):
+        entrypoint._apply_systemd(
+            config, repo, "github-symlink-root", ["deploy/systemd/qsys-a.service"],
+        )
+
+    # 8. r13/r14 High 1: 第二条安装留下不可读文件（模拟 root:root 0600），第一条恢复、未验明 active 服务不重启、整批报 rollback=failed
+    monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
+    u1_src.write_text("[Unit]\nDescription=a-v3\n", encoding="utf-8")
+    u2_src.write_text("[Unit]\nDescription=b-v3\n", encoding="utf-8")
+    u1_dst.write_text("[Unit]\nDescription=a-v1\n", encoding="utf-8")
+    u2_dst.write_text("[Unit]\nDescription=b-v1\n", encoding="utf-8")
+    os.chmod(u2_dst, 0o644)
+    unreadable_cmds: list[list[str]] = []
+    active_runner = _strict_systemd_runner(
+        target_root,
+        commands=unreadable_cmds,
+        props_by_unit={},
+        active_units={"qsys-b.service"},
+    )
+    orig_sha256 = entrypoint._sha256
+    block_u2_read = False
+
+    def guarded_sha256(path: Path) -> str:
+        if block_u2_read and path == u2_dst:
+            raise PermissionError("simulated root:root 0600")
+        return orig_sha256(path)
+
+    def unreadable_second_install(command: list[str], *, cwd, check: bool = True):
+        nonlocal block_u2_read
+        if command[:4] == ["sudo", "-n", "install", "-D"] and command[-1] == str(u2_dst) and command[-2] == str(u2_src):
+            u2_dst.write_text("[Un", encoding="utf-8")
+            block_u2_read = True
+            raise subprocess.CalledProcessError(1, command, "", "ENOSPC")
+        return active_runner(command, cwd=cwd, check=check)
+
+    monkeypatch.setattr(entrypoint, "_sha256", guarded_sha256)
+    monkeypatch.setattr(entrypoint, "_run", unreadable_second_install)
+    try:
+        with pytest.raises(entrypoint.SystemdApplyError, match="rollback=failed"):
+            entrypoint._apply_systemd(
+                config, repo, "github-unreadable-second-install",
+                ["deploy/systemd/qsys-a.service", "deploy/systemd/qsys-b.service"],
+            )
+        assert u1_dst.read_text(encoding="utf-8") == "[Unit]\nDescription=a-v1\n"
+        assert u2_dst.read_text(encoding="utf-8") == "[Un"
+        assert ["sudo", "-n", "systemctl", "restart", "qsys-b.service"] not in unreadable_cmds
+    finally:
+        block_u2_read = False
+        monkeypatch.setattr(entrypoint, "_sha256", orig_sha256)
+
+    # 9. r13 High 2: 零字节候选 unit 文件必须在任何写入前被拒绝
+    u2_src.write_text("", encoding="utf-8")
+    monkeypatch.setattr(entrypoint, "_run", runner)
+    with pytest.raises(ValueError, match="refusing to install empty systemd source"):
+        entrypoint._apply_systemd(
+            config, repo, "github-empty-unit",
+            ["deploy/systemd/qsys-a.service", "deploy/systemd/qsys-b.service"],
+        )
+    assert u1_dst.read_text(encoding="utf-8") == "[Unit]\nDescription=a-v1\n"
+
+    # 10. r17/r18 High 1: 门禁禁止停止新增 timer 时，回滚必须保留显式异名（含等号前空白）与 drop-in 覆盖的目标 .service 及 drop-in，且不发出 rm
+    timer_dst = target_root / "qsys-newpair.timer"
+    timer_dropin_dir = target_root / "qsys-newpair.timer.d"
+    timer_dropin_dir.mkdir(exist_ok=True)
+    timer_dropin = timer_dropin_dir / "override.conf"
+    svc_custom = target_root / "qsys-custom-worker.service"
+    svc_dropin = target_root / "qsys-dropin-worker.service"
+    timer_dst.write_text("[Timer]\nOnCalendar=19:35\nUnit = qsys-custom-worker.service\n", encoding="utf-8")
+    timer_dropin.write_text("[Timer]\nUnit = qsys-dropin-worker.service\n", encoding="utf-8")
+    svc_custom.write_text("[Service]\nExecStart=/bin/true\n", encoding="utf-8")
+    svc_dropin.write_text("[Service]\nExecStart=/bin/true\n", encoding="utf-8")
+    pair_cmds: list[list[str]] = []
+    pair_runner = _strict_systemd_runner(
+        target_root,
+        commands=pair_cmds,
+        props_by_unit={},
+    )
+    monkeypatch.setattr(entrypoint, "_run", pair_runner)
+    pair_manifest = {
+        "active_units": {
+            "qsys-newpair.timer": False,
+            "qsys-custom-worker.service": False,
+            "qsys-dropin-worker.service": False,
+        },
+        "enabled_units": {
+            "qsys-newpair.timer": False,
+            "qsys-custom-worker.service": False,
+            "qsys-dropin-worker.service": False,
+        },
+        "pre_inactive_units": {
+            "qsys-newpair.timer": True,
+            "qsys-custom-worker.service": True,
+            "qsys-dropin-worker.service": True,
+        },
+        "targets": [
+            {
+                "path": str(p),
+                "existed": False,
+                "applied_action": "install",
+                "applied_sha256": entrypoint._sha256(p),
+            }
+            for p in (timer_dst, timer_dropin, svc_custom, svc_dropin)
+        ],
+    }
+    restored = entrypoint._restore_systemd(
+        tmp_path / "unused-backup",
+        pair_manifest,
+        ["qsys-newpair.timer", "qsys-custom-worker.service", "qsys-dropin-worker.service"],
+        repo,
+        mutated_targets={timer_dst, timer_dropin, svc_custom, svc_dropin},
+        started_units={"qsys-newpair.timer"},
+        restart_state=False,
+        stop_new_units=False,
+    )
+    assert restored is False
+    assert all(p.exists() for p in (timer_dst, timer_dropin, svc_custom, svc_dropin))
+    assert not any(cmd[:3] == ["sudo", "-n", "rm"] for cmd in pair_cmds)
+
+    # 11. r19 High 3: /run 存在同 unit runtime mask 时，退役预检必须在删除前拒绝
+    runtime_root = tmp_path / "run-systemd"
+    runtime_root.mkdir(exist_ok=True)
+    masked_retire_unit = target_root / "qsys-masked-retire.service"
+    masked_retire_unit.write_text("[Unit]\nDescription=old\n", encoding="utf-8")
+    (runtime_root / "qsys-masked-retire.service").symlink_to("/dev/null")
+    with pytest.raises(ValueError, match="runtime mask"):
+        entrypoint._apply_systemd(
+            config, repo, "github-retire-runtime-mask", ["deploy/systemd/qsys-masked-retire.service"],
+        )
+    assert masked_retire_unit.exists()
+
+    # 12. r19/r21/r22 High: 候选 unit 含 [Install] Also=（含 BOM/注释后 BOM/偶数反斜杠/反斜杠续行夹注释 LF/CRLF）必须在写入前拒绝
+    also_src = repo / "deploy" / "systemd" / "qsys-also.timer"
+    for payload in (
+        "[Timer]\nOnCalendar=19:35\n[Install]\nAlso=other.service\n",
+        "\ufeff[Install]\nAlso\\\n# comment\n=other.service\n",
+        "[Install]\r\nAlso\\\r\n; comment\r\n=other.service\r\n",
+        "[Unit]\nDescription=x\\\\\n[Install]\nAlso=other.service\n",
+        "# leading comment\n\ufeff[Install]\nAlso=other.service\n",
+    ):
+        also_src.write_bytes(payload.encode("utf-8"))
+        with pytest.raises(ValueError, match=r"\[Install\] Also=|UTF-8 BOM"):
+            entrypoint._apply_systemd(
+                config, repo, "github-install-also", ["deploy/systemd/qsys-also.timer"],
+            )
+
+    # 13. r21 High 2: 仅 restart（started 为空）间接拉起同批新增 active service 时，回滚必须保留新增文件并返回 False
+    indirect_svc = target_root / "qsys-indirect-new.service"
+    indirect_svc.write_text("[Service]\nExecStart=/bin/true\n", encoding="utf-8")
+    indirect_cmds: list[list[str]] = []
+    indirect_runner = _strict_systemd_runner(
+        target_root,
+        commands=indirect_cmds,
+        props_by_unit={},
+        active_units={"qsys-indirect-new.service"},
+    )
+    monkeypatch.setattr(entrypoint, "_run", indirect_runner)
+    indirect_manifest = {
+        "active_units": {"qsys-a.service": True, "qsys-indirect-new.service": False},
+        "enabled_units": {"qsys-a.service": True, "qsys-indirect-new.service": False},
+        "pre_inactive_units": {"qsys-a.service": False, "qsys-indirect-new.service": True},
+        "targets": [
+            {
+                "path": str(indirect_svc),
+                "existed": False,
+                "applied_action": "install",
+                "applied_sha256": entrypoint._sha256(indirect_svc),
+            },
+        ],
+    }
+    assert entrypoint._restore_systemd(
+        tmp_path / "unused-backup-2",
+        indirect_manifest,
+        ["qsys-a.service", "qsys-indirect-new.service"],
+        repo,
+        mutated_targets={indirect_svc},
+        started_units=set(),
+        restarted_units={"qsys-a.service"},
+        restart_state=True,
+    ) is False
+    assert indirect_svc.exists()
+    assert not any(cmd[:3] == ["sudo", "-n", "rm"] for cmd in indirect_cmds)
+
+    # 14. r22 High 2: 同批既有 inactive service B 被重启的 A 间接拉起后，回滚必须将其 stop 恢复为 inactive
+    stop_cmds: list[list[str]] = []
+    stop_runner = _strict_systemd_runner(
+        target_root,
+        commands=stop_cmds,
+        props_by_unit={},
+        active_units={"qsys-a.service", "qsys-b.service"},
+    )
+    monkeypatch.setattr(entrypoint, "_run", stop_runner)
+    assert entrypoint._restore_systemd_state(
+        ["qsys-a.service", "qsys-b.service"],
+        {"qsys-a.service": True, "qsys-b.service": False},
+        {"qsys-a.service": True, "qsys-b.service": False},
+        repo,
+        started_units=set(),
+        restarted_units={"qsys-a.service"},
+        pre_inactive={"qsys-a.service": False, "qsys-b.service": True},
+    ) is True
+    assert ["sudo", "-n", "systemctl", "stop", "qsys-b.service"] in stop_cmds
