@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from qsys.webapp.contracts.alerts import AckResult, AlertCenter, AlertDetail, AlertsDisabled
-from qsys.webapp.contracts.ailu import ArenaBoard, ArenaErrorLedger, ResearchBoard, ShadowBoard
+from qsys.webapp.contracts.ailu import ArenaBoard, ArenaErrorLedger
 from qsys.webapp.contracts.board import (
     Board, BoardRelay, BoardSentimentLatest, BoardSeries, BoardUnavailable,
 )
@@ -36,8 +36,6 @@ EXPORTED: tuple[type[Contract], ...] = (
     SearchIndex,
     MarketOverview,
     MarketDisabled,
-    ShadowBoard,
-    ResearchBoard,
     ArenaBoard,
     ArenaErrorLedger,
     Board,

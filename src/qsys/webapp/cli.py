@@ -26,11 +26,7 @@ from qsys.webapp.preview import create_readonly_preview_app
 from qsys.webapp.activation import paper_activation
 from qsys.webapp.app import WebappDeps, create_app
 from qsys.webapp.queries.board_reader import LimitUpBoardReader
-from qsys.research.limit_up_shadow_store import LimitUpShadowReader
-from qsys.research.limit_up_research_store import (
-    HistoricalSecurityNameLookup,
-    LimitUpResearchReader,
-)
+from qsys.research.limit_up_research_store import HistoricalSecurityNameLookup
 from qsys.research.job_console import ResearchJobConsole, ResearchSubmissionProfile
 from qsys.backtest.workbench import WorkbenchStore
 from qsys.research.jobs import JobLimits
@@ -117,19 +113,14 @@ def build_app(
     from qsys.webapp.queries.market import MarketQuery
 
     names = HistoricalSecurityNameLookup(warehouse_root)
-    shadow_reader = LimitUpShadowReader(
-        limit_up_shadow_state_path or Path("var/limit-up-shadow.sqlite3")
-    )
+    # 兼容过渡（#785）：保留已废弃参数签名以兼容旧 drop-in 启动参数，不再构造旧影子/研究读取器。
+    _ = (limit_up_shadow_state_path, limit_up_research_run_path)
     live_kill = LiveKillReader(
         transport if strategy_mode == "live" else None,
         live_kill_path if strategy_mode == "live" else None,
         heartbeat_prefix=(deploy.streams.heartbeat
                           if transport is not None and strategy_mode == "live"
                           else config.heartbeat_prefix),
-    )
-    research_reader = LimitUpResearchReader(
-        limit_up_research_run_path or Path("var/research/issue-210"),
-        name_lookup=names,
     )
     arena_reader = None
     if limit_up_arena_state_path is not None:
@@ -161,7 +152,6 @@ def build_app(
             transport, warehouse, snapshot_key=market_snapshot_key,
             schedule_key=market_schedule_key, limit_check_prefix=f"{limits_prefix}_check",
             health=health_reader),
-        shadow=shadow_reader, research=research_reader,
         arena=arena_reader, name_lookup=names,
         board=LimitUpBoardReader(
             limit_up_board_root or Path("var/limit-up-board"),
