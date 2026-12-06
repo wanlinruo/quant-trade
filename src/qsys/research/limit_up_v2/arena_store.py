@@ -1082,6 +1082,131 @@ class ArenaReader:
             out.append(item)
         return out
 
+    def list_pending_outcome_picks(
+        self,
+        *,
+        max_prediction_days: int | None = None,
+        max_rows: int | None = None,
+        con: sqlite3.Connection | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return minimal unsettled pick keys (SQL-filtered, no attribution JSON).
+
+        When ``max_prediction_days`` is bounded, reserves half of the day budget for the
+        newest pending prediction dates and half for the oldest so permanently incomplete
+        historical dates can never starve recent sessions.
+        """
+        if max_prediction_days is not None and (
+            isinstance(max_prediction_days, bool)
+            or not isinstance(max_prediction_days, int)
+            or max_prediction_days < 1
+        ):
+            raise ValueError("max_prediction_days must be an int >= 1")
+        if max_rows is not None and (
+            isinstance(max_rows, bool)
+            or not isinstance(max_rows, int)
+            or max_rows < 1
+        ):
+            raise ValueError("max_rows must be an int >= 1")
+        params: list[Any] = []
+        day_clause = ""
+        if max_prediction_days is not None:
+            recent_quota = max(1, (max_prediction_days + 1) // 2)
+            oldest_quota = max_prediction_days - recent_quota
+            if oldest_quota > 0:
+                day_clause = """
+                    AND s.prediction_date IN (
+                        SELECT prediction_date FROM (
+                            SELECT DISTINCT s2.prediction_date
+                            FROM arena_snapshots s2
+                            JOIN arena_picks p2
+                              ON p2.prediction_date = s2.prediction_date AND p2.model_id = s2.model_id
+                            LEFT JOIN arena_outcomes o2
+                              ON o2.prediction_date = p2.prediction_date
+                             AND o2.model_id = p2.model_id
+                             AND o2.symbol = p2.symbol
+                            WHERE o2.prediction_date IS NULL
+                            ORDER BY s2.prediction_date DESC
+                            LIMIT ?
+                        )
+                        UNION
+                        SELECT prediction_date FROM (
+                            SELECT DISTINCT s3.prediction_date
+                            FROM arena_snapshots s3
+                            JOIN arena_picks p3
+                              ON p3.prediction_date = s3.prediction_date AND p3.model_id = s3.model_id
+                            LEFT JOIN arena_outcomes o3
+                              ON o3.prediction_date = p3.prediction_date
+                             AND o3.model_id = p3.model_id
+                             AND o3.symbol = p3.symbol
+                            WHERE o3.prediction_date IS NULL
+                            ORDER BY s3.prediction_date ASC
+                            LIMIT ?
+                        )
+                    )
+                """
+                params.extend([recent_quota, oldest_quota])
+            else:
+                day_clause = """
+                    AND s.prediction_date IN (
+                        SELECT DISTINCT s2.prediction_date
+                        FROM arena_snapshots s2
+                        JOIN arena_picks p2
+                          ON p2.prediction_date = s2.prediction_date AND p2.model_id = s2.model_id
+                        LEFT JOIN arena_outcomes o2
+                          ON o2.prediction_date = p2.prediction_date
+                         AND o2.model_id = p2.model_id
+                         AND o2.symbol = p2.symbol
+                        WHERE o2.prediction_date IS NULL
+                        ORDER BY s2.prediction_date DESC
+                        LIMIT ?
+                    )
+                """
+                params.append(recent_quota)
+        limit_clause = ""
+        if max_rows is not None:
+            limit_clause = "LIMIT ?"
+            params.append(max_rows)
+        sql = f"""
+            SELECT s.prediction_date, s.target_session, s.model_id, p.symbol, p.rank
+            FROM arena_snapshots s
+            JOIN arena_picks p
+              ON p.prediction_date = s.prediction_date AND p.model_id = s.model_id
+            LEFT JOIN arena_outcomes o
+              ON o.prediction_date = p.prediction_date
+             AND o.model_id = p.model_id
+             AND o.symbol = p.symbol
+            WHERE o.prediction_date IS NULL
+            {day_clause}
+            ORDER BY s.prediction_date DESC, s.model_id ASC, p.rank ASC
+            {limit_clause}
+        """
+        with self._use_con(con) as c:
+            rows = c.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_pending_outcome_picks(
+        self,
+        *,
+        con: sqlite3.Connection | None = None,
+    ) -> tuple[int, date | None]:
+        """Return (pending_count, oldest_pending_prediction_date) without scanning JSON blobs."""
+        sql = """
+            SELECT COUNT(*) AS cnt, MIN(s.prediction_date) AS oldest
+            FROM arena_snapshots s
+            JOIN arena_picks p
+              ON p.prediction_date = s.prediction_date AND p.model_id = s.model_id
+            LEFT JOIN arena_outcomes o
+              ON o.prediction_date = p.prediction_date
+             AND o.model_id = p.model_id
+             AND o.symbol = p.symbol
+            WHERE o.prediction_date IS NULL
+        """
+        with self._use_con(con) as c:
+            row = c.execute(sql).fetchone()
+        cnt = int(row["cnt"]) if row is not None else 0
+        oldest = date.fromisoformat(row["oldest"]) if (row is not None and row["oldest"]) else None
+        return cnt, oldest
+
     def list_snapshots(
         self,
         *,

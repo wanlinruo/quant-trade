@@ -338,11 +338,19 @@ def test_backfill_skips_missing_flags_and_uses_first_board_label(tmp_path: Path)
 
     # Minimal warehouse with 2 symbols on d_target; 600002.SH is missing from daily_flags
     for name, df in (
+        ("trading_calendar", pl.DataFrame({
+            "dt": [d_pred, d_target, d_exit],
+            "is_open": [True, True, True],
+        })),
         ("market_regime", pl.DataFrame({"dt": [d_pred, d_target, d_exit]})),
         ("daily_flags", pl.DataFrame({
-            "dt": [d_target], "symbol": ["600001.SH"],
-            "touched_limit_up": [True], "is_limit_up": [True],
-            "is_first_board": [False], "is_st": [False],
+            "dt": [d_target, d_exit], "symbol": ["600001.SH", "600001.SH"],
+            "touched_limit_up": [True, False], "is_limit_up": [True, False],
+            "is_first_board": [False, False], "is_st": [False, False],
+        })),
+        ("security_status_daily", pl.DataFrame({
+            "dt": [d_target, d_exit], "symbol": ["600001.SH", "600001.SH"],
+            "is_suspended": [False, False], "is_delisting": [False, False],
         })),
         ("bar_daily", pl.DataFrame({
             "dt": [d_target, d_exit], "symbol": ["600001.SH", "600001.SH"],

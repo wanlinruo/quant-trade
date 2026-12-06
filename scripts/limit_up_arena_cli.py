@@ -152,10 +152,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "observe":
-        writer = ArenaWriter(args.state)
         reader = ArenaReader(args.state)
         count = backfill_arena_outcomes(
-            args.warehouse, writer, reader,
+            args.warehouse, None, reader,
             warehouse_lock=args.warehouse_lock,
             lock_timeout_s=args.lock_timeout_s,
         )

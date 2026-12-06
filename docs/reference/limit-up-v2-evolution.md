@@ -2,7 +2,7 @@
 
 本文档记录 `qsys.research.limit_up_v2`（Phase 1–4）的技术架构、数据契约、交易微观结构仿真口径、自适应融合与不可变影子赛马场规范，与当前实现逐项对齐。
 
-> **安全与发布边界**：本体系当前处于**隔离研究与影子验证阶段**，完全隔离于现役 `#210`（`limit_up_ranking.py`）、`#212`（`limit_up_shadow.py`）、Web 监控、Paper 模拟与 `live-core` 实盘链路。`src/qsys/research/limit_up_v2/` 尚未纳入生产 `deploy/deployment.toml` 白名单，不生成 `strategies/` 实盘策略文件，所有 Champion 切换须经维护者显式审批。
+> **安全与发布边界**：本体系已随 `#780` / `#785` 接管生产 Web「AI 涨停」页面与每日 19:35 定时任务（`qsys-limit-up-arena.timer`），旧版 `#212` 影子服务已彻底退役。本体系仍**完全隔离于 Paper 模拟盘与 `live-core` 实盘交易链路**，不生成 `strategies/` 实盘策略文件；所有 Champion 切换须经维护者显式审批。
 
 ---
 
@@ -61,9 +61,11 @@
   - `score_arena_day` 对多专家集成包从账本读取 `exit_date < prediction_date` 的已全部闭环历史观察日送入 `OnlineExpertWeighter`（对称归一化损失 + `min_weight=0.05` 下限），并计算专家分歧度 `disagreement_std` 扣减 `utility`；
   - 当模型元数据包含 `drift_reference` 时，实时计算全量合格池 `p_close` 的 PSI 写入 `drift_psi`。
 - **前瞻时点、防误指与并发安全**：
-  - `ArenaWriter` 启动前检查 `arena_meta` 哨兵表，拒绝打开任何非 Arena 既有 SQLite 库（防误指 `#212` 或交易库）；
-  - `score_arena_day` 拒绝 `generated_at >= target_session 09:15` 的事后快照，并在交易日历存在时校验 `target_session` 为严格下一交易日；
-  - `backfill_arena_outcomes` 要求个股 `daily_flags` 与日线/限价完备，按池别对齐标签（`first_board` 用 `is_first_board`，`continuation` 用 `is_limit_up`），绝不固化 `window_end_unclosed`；
+  - `ArenaWriter` 启动前检查 `arena_meta` 哨兵表，拒绝打开任何非 Arena 既有 SQLite 库（防误指交易库）；零待写回填时延迟构造 writer，避免无谓写事务；
+  - `score_arena_day` 拒绝 `generated_at >= target_session 09:15` 的事后快照，并在交易日历存在时校验 `target_session` 为严格下一交易日；漏跑的前瞻批次超过截止时点后不可补建；
+  - `backfill_arena_outcomes` / `backfill_arena_outcomes_detailed` 启用严格完整性门禁（`strict_completeness=True`）：以权威 `trading_calendar` 为准，逐键校验日线、直取限价、ST/停牌/退市状态、分钟线检查点及除权送配一致性，按池别对齐标签（`first_board` 用 `is_first_board`，`continuation` 用 `is_limit_up`），绝不固化 `window_end_unclosed` 或任何缺数/未决状态；采用 SQL 端过滤未结算键 + 有界批次短持共享锁读取 + 锁外内存仿真 + 单次 `BEGIN IMMEDIATE` 跨模型原子提交，避免长持 `warehouse-write.lock` 影响 19:40 `catalog-verify`；
+  - `qsys-limit-up-arena.timer`（工作日 19:35 CST）运行 `score-daily`：先解析交易日历（休市跳过）→ 独立执行有界历史已结算回填（不受当日涨停名单延迟阻断）→ 等待当日 `limit_list_daily` 就绪 → 幂等发布当日隔夜前瞻评分；
+  - PIT 观察日统一转换至 `Asia/Shanghai` 本地日期比较：同日晚回填的历史结算对同日评分的 Hedge 历史严格不可见，于次一交易日起生效；`replay-score` 写入独立按日旁库并使用当前 warehouse 重算特征，主库统计与晋级始终只读原始前瞻账本；
   - `arena_models` 通过槽位级部分唯一索引 `WHERE role = 'champion'` + `BEGIN IMMEDIATE` + 条件 `UPDATE` 彻底杜绝并发双 Champion；
   - `approve_promotion` 在数据库事务内强制复核双方同槽位、≥ 60 个前瞻闭环日、≥ 30 笔成交、Bonferroni Block Bootstrap CI > 0 及全部 checks 为真，才原子切换 Champion。
 
