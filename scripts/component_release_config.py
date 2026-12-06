@@ -87,6 +87,8 @@ def _validate_component(name: str, value: object) -> dict[str, Any]:
         }:
             raise ValueError(f"component seed is invalid: {name}")
         if name == "limit-up-shadow":
+            # N-1 compat (#785): nodes not yet rotated off legacy /etc/qsys/component-releases.json
+            # still list the retired limit-up-shadow entry with its fixed legacy seed path.
             if seed["source"] != "/data/qsys/var-prod/limit-up-shadow.sqlite3":
                 raise ValueError("limit-up-shadow seed must use the fixed legacy state")
         else:

@@ -383,7 +383,6 @@ def test_web_evidence_maintenance_is_upgrade_only_and_protects_eight_peers(monke
 @pytest.mark.parametrize("component,label,guard_name", [
     ("service-checks", "service_checks", "_service_checks_maintenance_identity"),
     ("daily-archive", "daily_archive", "_daily_archive_maintenance_identity"),
-    ("limit-up-shadow", "limit_up_shadow", "_limit_up_shadow_maintenance_identity"),
 ])
 @pytest.mark.parametrize("installed", [True, False])
 def test_service_checks_maintenance_preserves_terminal_and_never_starts_units(monkeypatch, tmp_path, component, label, guard_name, installed):

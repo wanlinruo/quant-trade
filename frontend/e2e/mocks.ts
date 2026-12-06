@@ -1,8 +1,6 @@
 import type { Page } from '@playwright/test'
 import market from './fixtures/market.json' with { type: 'json' }
 import ailuArena from './fixtures/ailu-arena.json' with { type: 'json' }
-import research from './fixtures/research.json' with { type: 'json' }
-import shadow from './fixtures/shadow.json' with { type: 'json' }
 import board from './fixtures/board.json' with { type: 'json' }
 import boardSeries from './fixtures/board-series.json' with { type: 'json' }
 import boardRelay from './fixtures/board-relay.json' with { type: 'json' }
@@ -47,8 +45,6 @@ export async function mockApi(page: Page) {
       worst_selected_losses_top5: [], missed_topk_winners_top5: [], no_trade_audits: [],
     },
   }))
-  await page.route('**/api/app/ailu/shadow*', (r) => r.fulfill({ json: shadow }))
-  await page.route('**/api/app/ailu/research*', (r) => r.fulfill({ json: research }))
   await page.route('**/api/app/board/series*', (r) => r.fulfill({ json: boardSeries }))
   await page.route('**/api/app/data/arrival', (r) => r.fulfill({ json: dataArrival }))
   await page.route('**/api/app/board/relay', (r) => r.fulfill({ json: boardRelay }))
