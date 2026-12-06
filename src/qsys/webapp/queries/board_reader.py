@@ -173,11 +173,12 @@ def _parse(value: str | None) -> datetime | None:
 
 class LimitUpBoardReader:
     def __init__(self, root: Path, *, names: Callable[[str, date], str] | None = None,
-                 shadow=None, today: Callable[[], date] = date.today) -> None:
+                 shadow=None, arena=None, today: Callable[[], date] = date.today) -> None:
         self.root = Path(root)
         self.path = self.root / "board.sqlite3"
         self.names = names
         self.shadow = shadow
+        self.arena = arena
         self.today = today
 
     # ---- 连接 ----
@@ -514,15 +515,70 @@ class LimitUpBoardReader:
         unknown = sum(1 for h in prev.values() if h is None)
         return out, unknown
 
+    def _arena_shadow(self, prediction_date: date, mode: Mode,
+                      groups: list[CompareGroup]) -> ShadowInfo:
+        """Read prospective AI predictions from limit_up_v2 Arena (champion preferred)."""
+        try:
+            with self.arena.read_session() as con:
+                models = self.arena.list_models(con=con)
+                champions = sorted(
+                    (m for m in models if m.pool == "continuation" and m.role == "champion"),
+                    key=lambda m: (m.entry_mode, m.exit_policy, m.model_id),
+                )
+                if not champions:
+                    return ShadowInfo(
+                        state="empty", message="新版 AI 预测涨停暂无连板晋级主模型",
+                        prediction_date=prediction_date,
+                    )
+                primary = champions[0]
+                snap = self.arena.get_snapshot(prediction_date, primary.model_id, con=con)
+        except FileNotFoundError:
+            return ShadowInfo(
+                state="unavailable", message="新版 AI 预测涨停数据库尚未初始化",
+                prediction_date=prediction_date,
+            )
+        except Exception as exc:
+            return ShadowInfo(
+                state="unavailable", message=f"新版 AI 预测涨停不可用：{type(exc).__name__}",
+                prediction_date=prediction_date,
+            )
+        if snap is None:
+            return ShadowInfo(
+                state="empty",
+                message=f"新版 AI 预测涨停暂无 {prediction_date.isoformat()} 评分",
+                prediction_date=prediction_date,
+            )
+        scores = {p.symbol: p.p_close for p in snap.picks}
+        hits = 0
+        for group in groups:
+            for item in group.items:
+                if mode == "live":
+                    item.prediction = scores.get(item.symbol)
+                    if item.prediction is not None and item.status == "promoted":
+                        hits += 1
+                elif item.status == "promoted":
+                    item.prediction = scores.get(item.symbol)
+        return ShadowInfo(
+            state="ready",
+            message="新版 AI 预测涨停（赛马场主模型）",
+            prediction_date=prediction_date,
+            model_version=snap.model_id,
+            precision_at_20=None,
+            scored=len(scores),
+            hits=hits if mode == "live" else None,
+        )
+
     def _shadow(self, day: date, meta: Mapping, mode: Mode,
                 groups: list[CompareGroup]) -> ShadowInfo | None:
-        """盘中：昨日对今日的预测；盘后/历史：今日对明日的预测。只读影子榜单，不计算。"""
-        if self.shadow is None:
+        """盘中：昨日对今日的预测；盘后/历史：今日对明日的预测。只读新版 Arena，不计算。"""
+        if self.arena is None and self.shadow is None:
             return None
         prediction_date = (date.fromisoformat(meta["prev_day"]) if meta["prev_day"] else None) \
             if mode == "live" else day
         if prediction_date is None:
             return ShadowInfo(state="unavailable", message="缺前一交易日")
+        if self.arena is not None:
+            return self._arena_shadow(prediction_date, mode, groups)
         try:
             view = self.shadow.view(prediction_date)
         except Exception as exc:

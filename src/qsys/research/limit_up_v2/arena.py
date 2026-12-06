@@ -35,8 +35,7 @@ import numpy as np
 import polars as pl
 
 from qsys.data.query import connect_warehouse_query
-from qsys.research.limit_up_ranking import file_sha256
-from qsys.research.limit_up_shadow import DriftReference, prediction_psi
+from qsys.research.limit_up_v2.common import DriftReference, file_sha256, prediction_psi
 from qsys.research.limit_up_v2.arena_store import (
     ArenaModelRecord,
     ArenaOutcomeRecord,

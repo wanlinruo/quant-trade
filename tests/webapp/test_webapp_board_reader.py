@@ -88,3 +88,134 @@ def test_reader_never_writes(tmp_path):
     assert (tmp_path / "board.sqlite3").read_bytes() == before
     con = sqlite3.connect(tmp_path / "board.sqlite3")
     assert con.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+
+def test_board_reader_uses_limit_up_v2_arena_predictions(tmp_path):
+    from datetime import datetime, timezone
+    from qsys.research.limit_up_v2.arena_store import (
+        ArenaModelRecord, ArenaPickRecord, ArenaReader, ArenaSnapshotRecord, ArenaWriter,
+    )
+    from qsys.webapp.queries.board_reader import LimitUpBoardReader
+
+    build(tmp_path)
+    arena_db = tmp_path / "arena.sqlite3"
+    store = ArenaWriter(arena_db)
+    store.register_model(ArenaModelRecord(
+        model_id="cont_v2_champ",
+        role="champion",
+        pool="continuation",
+        entry_mode="overnight_limit_queue",
+        exit_policy="two_stage_limit_hold",
+        artifact_path="/tmp/model.joblib",
+        artifact_sha="a" * 64,
+        config_sha="b" * 64,
+        registered_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+    ))
+    store.publish_snapshot(ArenaSnapshotRecord(
+        prediction_date=PREV,
+        target_session=DAY,
+        model_id="cont_v2_champ",
+        model_role="champion",
+        generated_at=datetime(2026, 11, 11, 19, 35, tzinfo=timezone.utc),
+        sentiment_regime="neutral",
+        action="TRADE",
+        eligible_count=10,
+        drift_psi=0.05,
+        data_sha="c" * 64,
+        expert_weights={"lgb": 1.0},
+        picks=(
+            ArenaPickRecord(
+                rank=1, symbol="A.SH", pool_tier="main",
+                p_fill=0.5, expected_net_return=0.02, q10_return=-0.03,
+                p_touch=0.6, p_seal_given_touch=0.7, p_close=0.42,
+                utility=0.015, disagreement_std=0.01, uncertainty_level="low",
+                selected_for_trade=True, attribution={},
+            ),
+        ),
+    ))
+
+    r = LimitUpBoardReader(tmp_path, arena=ArenaReader(arena_db), today=lambda: DAY)
+    v = r.view()
+    assert v.shadow is not None
+    assert v.shadow.state == "ready"
+    assert v.shadow.model_version == "cont_v2_champ"
+    assert v.shadow.prediction_date == PREV
+    assert v.shadow.scored == 1
+    assert v.shadow.hits == 1
+    by_sym = {i.symbol: i for g in v.compare for i in g.items}
+    assert by_sym["A.SH"].prediction == 0.42
+
+    # 历史/盘后查 DAY 尚无评分时，如实返回 empty
+    v_post = LimitUpBoardReader(tmp_path, arena=ArenaReader(arena_db), today=lambda: date(2026, 11, 14)).view()
+    assert v_post.shadow is not None
+    assert v_post.shadow.state == "empty"
+    assert v_post.shadow.prediction_date == DAY
+
+
+def test_board_compare_arena_shadow_requires_continuation_champion(tmp_path):
+    """#785 PR2 回归：打板看板只消费 continuation champion，不跨池匹配 first_board 也不回退 challenger/retired。"""
+    from datetime import datetime, timezone
+    from qsys.research.limit_up_v2.arena_store import (
+        ArenaModelRecord, ArenaPickRecord, ArenaReader, ArenaSnapshotRecord, ArenaWriter,
+    )
+    from qsys.webapp.queries.board_reader import LimitUpBoardReader
+
+    build(tmp_path)
+    arena_db = tmp_path / "arena_other.sqlite3"
+    store = ArenaWriter(arena_db)
+    store.register_model(ArenaModelRecord(
+        model_id="fb_champ", role="champion", pool="first_board",
+        entry_mode="auction_limit_gate", exit_policy="two_stage_limit_hold",
+        artifact_path="/tmp/fb.joblib", artifact_sha="a" * 64, config_sha="b" * 64,
+        registered_at=datetime(2026, 11, 1, tzinfo=timezone.utc),
+    ))
+    store.register_model(ArenaModelRecord(
+        model_id="cont_chal", role="challenger", pool="continuation",
+        entry_mode="overnight_limit_queue", exit_policy="two_stage_limit_hold",
+        artifact_path="/tmp/chal.joblib", artifact_sha="a" * 64, config_sha="b" * 64,
+        registered_at=datetime(2026, 11, 1, 1, tzinfo=timezone.utc),
+    ))
+    store.publish_snapshot(ArenaSnapshotRecord(
+        prediction_date=PREV, target_session=DAY, model_id="fb_champ", model_role="champion",
+        generated_at=datetime(2026, 11, 11, 19, 35, tzinfo=timezone.utc),
+        sentiment_regime="neutral", action="TRADE", eligible_count=10, drift_psi=0.05,
+        data_sha="c" * 64, expert_weights={"lgb": 1.0},
+        picks=(ArenaPickRecord(
+            rank=1, symbol="A.SH", pool_tier="main",
+            p_fill=0.5, expected_net_return=0.02, q10_return=-0.03,
+            p_touch=0.7, p_seal_given_touch=0.8, p_close=0.56,
+            utility=0.015, disagreement_std=0.01, uncertainty_level="low",
+            selected_for_trade=True, attribution={},
+        ),),
+    ))
+
+    r = LimitUpBoardReader(tmp_path, arena=ArenaReader(arena_db), today=lambda: DAY)
+    v_empty = r.view()
+    assert v_empty.shadow is not None
+    assert v_empty.shadow.state == "empty"
+    assert v_empty.shadow.model_version is None
+
+    # 注册 continuation champion 后，即使 first_board champion 排在前面也必须选用 continuation champion
+    store.register_model(ArenaModelRecord(
+        model_id="cont_champ", role="champion", pool="continuation",
+        entry_mode="overnight_limit_queue", exit_policy="two_stage_limit_hold",
+        artifact_path="/tmp/cont.joblib", artifact_sha="a" * 64, config_sha="b" * 64,
+        registered_at=datetime(2026, 11, 1, 2, tzinfo=timezone.utc),
+    ))
+    store.publish_snapshot(ArenaSnapshotRecord(
+        prediction_date=PREV, target_session=DAY, model_id="cont_champ", model_role="champion",
+        generated_at=datetime(2026, 11, 11, 19, 36, tzinfo=timezone.utc),
+        sentiment_regime="neutral", action="TRADE", eligible_count=10, drift_psi=0.05,
+        data_sha="c" * 64, expert_weights={"lgb": 1.0},
+        picks=(ArenaPickRecord(
+            rank=1, symbol="A.SH", pool_tier="main",
+            p_fill=0.5, expected_net_return=0.02, q10_return=-0.03,
+            p_touch=0.6, p_seal_given_touch=0.7, p_close=0.42,
+            utility=0.015, disagreement_std=0.01, uncertainty_level="low",
+            selected_for_trade=True, attribution={},
+        ),),
+    ))
+    v_ready = r.view()
+    assert v_ready.shadow is not None
+    assert v_ready.shadow.state == "ready"
+    assert v_ready.shadow.model_version == "cont_champ"

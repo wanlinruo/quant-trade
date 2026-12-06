@@ -166,7 +166,7 @@ def build_app(
         board=LimitUpBoardReader(
             limit_up_board_root or Path("var/limit-up-board"),
             names=names,
-            shadow=shadow_reader,
+            arena=arena_reader,
         ),
         board_relay=_warehouse_relay(warehouse),
         workbench=workbench,

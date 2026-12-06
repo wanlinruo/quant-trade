@@ -453,11 +453,11 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
   const head = (
     <>
       <PageHead>
-        <Space size={8}>
+        <Space size={8} wrap>
           {v && v.history.length > 0 && (
             <Select
               size="small"
-              style={{ width: 220 }}
+              style={{ width: 220, maxWidth: '100%' }}
               value={v.prediction_date ?? undefined}
               onChange={(val) => onPickDay(val === v.history[0]?.prediction_date ? null : val)}
               options={v.history.map((h) => ({
@@ -471,7 +471,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       </PageHead>
       {day && (
         <div style={{ marginBottom: 8 }}>
-          <Space size={8}>
+          <Space size={8} wrap>
             <span style={{ color: p.warn }}>▲ 正在回看 {day} 的历史 PIT 隔夜简报</span>
             <Button size="small" onClick={() => onPickDay(null)}>回到最新</Button>
           </Space>
@@ -496,7 +496,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
     return (
       <>
         {head}
-        <Hero s={st.s} statusText={st.text} title={v.message} subtitle="仅读取隔离影子赛马场 SQLite，不影响现有影子榜单与实盘/模拟账户。" />
+        <Hero s={st.s} statusText={st.text} title={v.message} subtitle="仅读取隔离 AI 预测涨停赛马场 SQLite，不影响实盘与模拟账户。" />
       </>
     )
   }
@@ -608,7 +608,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       />
 
       {/* 多槽位切换条 */}
-      <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.max(v.champion_pools.length, 1)}, minmax(0, 1fr))`, gap: 10, marginBottom: 10 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10, marginBottom: 10 }}>
         {v.champion_pools.map((pool) => {
           const active = pool.slot_key === activePool.slot_key
           return (
@@ -626,16 +626,19 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
                 padding: '10px 14px',
                 cursor: 'pointer',
                 display: 'flex',
+                flexWrap: 'wrap',
+                gap: 8,
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                minWidth: 0,
               }}
             >
-              <div>
-                <Space size={8}>
+              <div style={{ minWidth: 0 }}>
+                <Space size={8} wrap>
                   <span style={{ fontWeight: 600, color: p.head }}>{POOL_LABEL[pool.pool] ?? pool.pool} · {ENTRY_LABEL[pool.entry_mode] ?? pool.entry_mode}</span>
                   <Tag color={pool.action === 'TRADE' ? 'green' : 'orange'}>{pool.action} ({pool.selected_cards.length}/{pool.eligible_count})</Tag>
                 </Space>
-                <div style={{ fontSize: 11, color: p.muted, marginTop: 2 }}>{pool.slot_key} · {EXIT_LABEL[pool.exit_policy] ?? pool.exit_policy}</div>
+                <div style={{ fontSize: 11, color: p.muted, marginTop: 2, overflowWrap: 'anywhere' }}>{pool.slot_key} · {EXIT_LABEL[pool.exit_policy] ?? pool.exit_policy}</div>
               </div>
               <div style={{ textAlign: 'right' }}>
                 <div style={{ fontSize: 11, color: p.muted }}>建议仓位</div>
@@ -687,6 +690,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
               size="small"
               rowKey="symbol"
               pagination={false}
+              scroll={{ x: 'max-content' }}
               columns={pickCols}
               dataSource={activePool.selected_cards}
               rowClassName={(r) => (r.symbol === activePick?.symbol ? 'qs-row-sel' : '')}
@@ -740,7 +744,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       {/* Row 3: 赛马场排行榜 + 情绪仓位 & PSI 双轴监控 */}
       <div className="qs-grid-32" style={{ marginBottom: 10 }}>
         <Panel title="影子赛马场排行榜（Champion vs Challengers）" flush info="晋级硬门槛：前瞻闭环 ≥ 60 日且限槽成交 ≥ 30 笔且累计净收益显著优于主模型（纯只读）。">
-          <Table size="small" rowKey="model_id" pagination={false} columns={standingCols} dataSource={slotStandings} />
+          <Table size="small" rowKey="model_id" pagination={false} scroll={{ x: 'max-content' }} columns={standingCols} dataSource={slotStandings} />
         </Panel>
         <Panel title="情绪仓位系数 & p_close 分布 PSI 监控" info="独立于已结算净值序列，当日及未结算快照也会实时展示；警戒虚线 0.20。">
           <MonitorChart points={slotMonitor} />
@@ -762,11 +766,11 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 12 }}>
             <div>
               <div style={{ fontWeight: 600, color: p.head, marginBottom: 6 }}>高分大面 Top-5</div>
-              <Table size="small" rowKey={(r) => `${r.prediction_date}-${r.symbol}`} pagination={false} columns={errorCols} dataSource={ledger.worst_selected_losses_top5} />
+              <Table size="small" rowKey={(r) => `${r.prediction_date}-${r.symbol}`} pagination={false} scroll={{ x: 'max-content' }} columns={errorCols} dataSource={ledger.worst_selected_losses_top5} />
             </div>
             <div>
               <div style={{ fontWeight: 600, color: p.head, marginBottom: 6 }}>未入选大涨 Top-5</div>
-              <Table size="small" rowKey={(r) => `${r.prediction_date}-${r.symbol}`} pagination={false} columns={errorCols} dataSource={ledger.missed_topk_winners_top5} />
+              <Table size="small" rowKey={(r) => `${r.prediction_date}-${r.symbol}`} pagination={false} scroll={{ x: 'max-content' }} columns={errorCols} dataSource={ledger.missed_topk_winners_top5} />
             </div>
             <div>
               <div style={{ fontWeight: 600, color: p.head, marginBottom: 6 }}>TRADE 日实得 vs NO_TRADE 日假设 Top-3</div>

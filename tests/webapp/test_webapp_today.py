@@ -111,7 +111,7 @@ def test_evening_phase_uses_managed_service_plan_and_marks_overdue_missing_run_u
     services = operations.services(DAY)
     phases = TodayQuery._phases(DAY, datetime(2026, 11, 19, 20, 40, tzinfo=TZ), [], services)
     evening = next(item for item in phases if item.id == "evening")
-    assert evening.recorded == 6  # 5 个交易日晚间 timer + 每日汇报；月度任务当日不应运行
+    assert evening.recorded == 5  # 4 个交易日晚间 timer + 每日汇报；月度任务当日不应运行（#785 退役 limit-up-shadow）
     assert evening.completed == 0
     assert evening.state == "unknown"  # 已过 due 仍无 ServiceRun，不能显示“进行中”
 

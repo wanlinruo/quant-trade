@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "state": "ready",
+  "message": "已加载 2026-12-03 隔夜简报与赛马场只读视图",
+  "historical": false,
+  "prediction_date": "2026-12-03",
+  "overall_action": "TRADE",
+  "sentiment_regime": "neutral",
+  "replayed_at": null,
+  "champion_pools": [
+    {
+      "slot_key": "continuation:overnight_limit_queue:two_stage_limit_hold",
+      "pool": "continuation",
+      "entry_mode": "overnight_limit_queue",
+      "exit_policy": "two_stage_limit_hold",
+      "model_id": "cont_h120",
+      "target_session": "2026-12-04",
+      "sentiment_regime": "neutral",
+      "action": "TRADE",
+      "suggested_position_scale": 0.5,
+      "recent_20d_drawdown": -0.025,
+      "drift_psi": 0.084,
+      "eligible_count": 48,
+      "frontier_count": 1,
+      "gate_thresholds": {
+        "min_fill_prob": 0.2,
+        "min_utility": 0.002,
+        "max_tail_loss": 0.06,
+        "max_picks_per_day": 3
+      },
+      "selected_cards": [
+        {
+          "rank": 1,
+          "symbol": "002156.SZ",
+          "name": "通富微电",
+          "name_is_fallback": false,
+          "sw_l1_name": "半导体",
+          "pool_tier": "main",
+          "p_fill": 0.52,
+          "expected_net_return": 0.021,
+          "q10_return": -0.032,
+          "p_close": 0.317,
+          "utility": 0.013,
+          "disagreement_std": 0.018,
+          "uncertainty_level": "low",
+          "attribution_method": "lightgbm_treeshap",
+          "attribution_scope": "primary_expert",
+          "positive_drivers": [
+            { "feature": "封单强度", "contribution": 0.14 }
+          ],
+          "negative_drivers": [
+            { "feature": "换手率", "contribution": -0.05 }
+          ]
+        }
+      ],
+      "candidate_points": [
+        {
+          "symbol": "002156.SZ",
+          "name": "通富微电",
+          "p_fill": 0.52,
+          "utility": 0.013,
+          "expected_net_return": 0.021,
+          "q10_return": -0.032,
+          "selected": true,
+          "gate_passed": true,
+          "filter_reason": ""
+        }
+      ],
+      "checklist": ["核对晚间公告与减持风险", "核对板块龙头封单与情绪一致性"]
+    }
+  ],
+  "standings": [
+    {
+      "slot_key": "continuation:overnight_limit_queue:two_stage_limit_hold",
+      "model_id": "cont_h120",
+      "role": "champion",
+      "pool": "continuation",
+      "entry_mode": "overnight_limit_queue",
+      "exit_policy": "two_stage_limit_hold",
+      "settled_sessions": 62,
+      "min_sessions_required": 60,
+      "settled_fills": 35,
+      "min_fills_required": 30,
+      "cum_return": 0.145,
+      "max_drawdown": -0.042,
+      "sharpe": 1.82,
+      "brier_fill": 0.141,
+      "brier_close": 0.118,
+      "latest_drift_psi": 0.084,
+      "proposal_status": null
+    }
+  ],
+  "equity_series": [
+    {
+      "prediction_date": "2026-12-02",
+      "target_session": "2026-12-03",
+      "model_id": "cont_h120",
+      "slot_key": "continuation:overnight_limit_queue:two_stage_limit_hold",
+      "cum_return": 0.14,
+      "drawdown": -0.01
+    },
+    {
+      "prediction_date": "2026-12-03",
+      "target_session": "2026-12-04",
+      "model_id": "cont_h120",
+      "slot_key": "continuation:overnight_limit_queue:two_stage_limit_hold",
+      "cum_return": 0.145,
+      "drawdown": 0.0
+    }
+  ],
+  "monitor_series": [
+    {
+      "prediction_date": "2026-12-03",
+      "slot_key": "continuation:overnight_limit_queue:two_stage_limit_hold",
+      "sentiment_regime": "neutral",
+      "action": "TRADE",
+      "suggested_position_scale": 0.5,
+      "drift_psi": 0.084
+    }
+  ],
+  "sector_overlaps": [],
+  "history": [
+    {
+      "prediction_date": "2026-12-03",
+      "target_session": "2026-12-04",
+      "sentiment_regime": "neutral",
+      "action": "TRADE",
+      "selected_count": 1
+    }
+  ]
+}

@@ -102,10 +102,23 @@ export const BASELINE: Record<string, PageBaseline> = {
     ],
   },
   ailu: {
-    path: '/app/ailu', hero: 4, strips: ['ailu-notice', 'ailu-tab'],
+    path: '/app/ailu', hero: 4, strips: ['ailu-notice'],
     rows: [
-      [{ title: '模型最近准不准？', span: F3, el: ['chart'] }, { title: '概率可信吗？', span: F2, el: ['chart'] }],
-      [{ title: '今日榜单', span: 1, el: ['table:#|标的|板块|触板概率|触板后封板|收盘封板|市场状态|实际结果'] }],
+      [
+        { title: 'Champion vs Challengers 累计净值与水下回撤', span: F3, el: ['chart'] },
+        { title: '今日候选池 · 风险收益门控象限', span: F2, el: ['chart'] },
+      ],
+      [
+        { title: /精选标的/, span: F3, el: ['table'] },
+        { title: '特征归因解释与盘后人工排雷', span: F2, el: ['chart'] },
+      ],
+      [
+        { title: '影子赛马场排行榜（Champion vs Challengers）', span: F3, el: ['table'] },
+        { title: '情绪仓位系数 & p_close 分布 PSI 监控', span: F2, el: ['chart'] },
+      ],
+      [
+        { title: /近 20 日误差复盘账本/, span: 1, el: [] },
+      ],
     ],
   },
   dataov: {

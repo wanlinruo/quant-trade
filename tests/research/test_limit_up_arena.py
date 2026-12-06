@@ -586,3 +586,21 @@ def test_hardening_symlink_unknown_policy_atomic_batch_lock_and_positive_return_
     )
     with pytest.raises(ValueError, match="strictly positive"):
         writer.create_promotion_proposal(neg_prop)
+
+
+def test_frozen_probability_calibrator_joblib_roundtrip_compat(tmp_path: Path) -> None:
+    """Protect B3 (#785): frozen artifacts referencing limit_up_ranking._ProbabilityCalibrator still load."""
+    import joblib
+    import numpy as np
+    from qsys.research.limit_up_ranking import _ProbabilityCalibrator
+
+    cal = _ProbabilityCalibrator().fit(
+        np.array([0.05, 0.15, 0.3, 0.5, 0.7, 0.9]),
+        np.array([0, 0, 0, 1, 1, 1]),
+    )
+    out = tmp_path / "frozen_calibrator.joblib"
+    joblib.dump(cal, out)
+    loaded = joblib.load(out)
+    probe = np.array([0.1, 0.4, 0.8])
+    assert type(loaded).__module__ == "qsys.research.limit_up_ranking"
+    assert np.allclose(loaded.predict(probe), cal.predict(probe))

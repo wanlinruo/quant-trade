@@ -21,7 +21,7 @@ export const NAV: NavGroup[] = [
   { group: '研究', pages: [
     { key: 'strategies', label: '策略', legacy: '/strategies', phase: 3, kw: '策略 源码 参数' },
     { key: 'backtest', label: '回测', legacy: '/backtests', phase: 3, kw: '回测 研究任务' },
-    { key: 'ailu', label: 'AI 涨停', legacy: '/market/limit-up-shadow', phase: 3, kw: '影子 榜单 模型' },
+    { key: 'ailu', label: 'AI 涨停', legacy: '/market/limit-up-shadow', phase: 3, kw: '预测 涨停 赛马场 简报 模型' },
   ] },
   { group: '数据', pages: [
     { key: 'dataov', label: '数据总览', legacy: '/data', phase: 4, kw: '血缘 健康' },

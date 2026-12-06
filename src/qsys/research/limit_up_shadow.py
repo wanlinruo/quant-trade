@@ -22,9 +22,15 @@ from qsys.research.limit_up_shadow_store import (
     LimitUpShadowSnapshot,
 )
 
+from qsys.research.limit_up_v2.common import (
+    DRIFT_BINS,
+    DRIFT_SCHEMA_VERSION,
+    DriftReference,
+    _probability_histogram,
+    prediction_psi,
+)
+
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-DRIFT_SCHEMA_VERSION = 1
-DRIFT_BINS = (0.0, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,50 +40,6 @@ class PromotedModel:
     source_sha: str
     artifact_sha: str
     research_data_sha: str
-
-
-@dataclass(frozen=True, slots=True)
-class DriftReference:
-    """Compact OBS prediction distribution; never contains per-symbol scores."""
-
-    source_sha: str
-    rows: int
-    bin_edges: tuple[float, ...]
-    proportions: tuple[float, ...]
-    schema_version: int = DRIFT_SCHEMA_VERSION
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "schema_version": self.schema_version,
-            "source": "issue-210 OBS lightgbm p_close",
-            "source_sha": self.source_sha,
-            "rows": self.rows,
-            "bin_edges": list(self.bin_edges),
-            "proportions": list(self.proportions),
-        }
-
-
-def _probability_histogram(
-    probabilities: list[float], edges: tuple[float, ...],
-) -> tuple[float, ...]:
-    if len(edges) < 2 or edges[0] != 0 or edges[-1] != 1:
-        raise ValueError("drift bin edges must span 0 through 1")
-    if any(left >= right for left, right in zip(edges, edges[1:])):
-        raise ValueError("drift bin edges must be strictly increasing")
-    if not probabilities:
-        raise ValueError("drift distribution is empty")
-    counts = [0] * (len(edges) - 1)
-    for raw in probabilities:
-        value = float(raw)
-        if not math.isfinite(value) or not 0 <= value <= 1:
-            raise ValueError("drift distribution contains an invalid probability")
-        index = len(counts) - 1
-        for candidate, upper in enumerate(edges[1:]):
-            if value < upper:
-                index = candidate
-                break
-        counts[index] += 1
-    return tuple(count / len(probabilities) for count in counts)
 
 
 def build_drift_reference(predictions_path: Path) -> DriftReference:
@@ -118,17 +80,6 @@ def load_drift_reference(path: Path) -> DriftReference:
     if not math.isclose(sum(reference.proportions), 1.0, abs_tol=1e-9):
         raise ValueError("drift reference proportions do not sum to one")
     return reference
-
-
-def prediction_psi(probabilities: list[float], reference: DriftReference) -> float:
-    """Population Stability Index for the full eligible-universe p_close."""
-    current = _probability_histogram(probabilities, reference.bin_edges)
-    epsilon = 1e-6
-    return float(sum(
-        (actual - expected) * math.log(actual / expected)
-        for raw_actual, raw_expected in zip(current, reference.proportions, strict=True)
-        for actual, expected in ((max(raw_actual, epsilon), max(raw_expected, epsilon)),)
-    ))
 
 
 def load_promoted_model(run: Path) -> PromotedModel:

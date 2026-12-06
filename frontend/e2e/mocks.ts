@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test'
 import market from './fixtures/market.json' with { type: 'json' }
+import ailuArena from './fixtures/ailu-arena.json' with { type: 'json' }
 import research from './fixtures/research.json' with { type: 'json' }
 import shadow from './fixtures/shadow.json' with { type: 'json' }
 import board from './fixtures/board.json' with { type: 'json' }
@@ -37,6 +38,15 @@ export async function mockApi(page: Page) {
   await page.route('**/healthz', (r) => r.fulfill({ json: { status: 'ok' } }))
   await page.route('**/api/app/shell/status', (r) => r.fulfill({ json: CLEAR }))
   await page.route('**/api/app/market', (r) => r.fulfill({ json: market }))
+  await page.route('**/api/app/ailu/arena/briefing*', (r) => r.fulfill({ json: ailuArena }))
+  await page.route('**/api/app/ailu/arena/error-ledger*', (r) => r.fulfill({
+    json: {
+      schema_version: 1, state: 'empty', message: '窗口内尚无完整结算交易日',
+      slot_key: 'continuation:overnight_limit_queue:two_stage_limit_hold',
+      model_id: 'cont_h120', lookback_days: 20, settled_days: 0,
+      worst_selected_losses_top5: [], missed_topk_winners_top5: [], no_trade_audits: [],
+    },
+  }))
   await page.route('**/api/app/ailu/shadow*', (r) => r.fulfill({ json: shadow }))
   await page.route('**/api/app/ailu/research*', (r) => r.fulfill({ json: research }))
   await page.route('**/api/app/board/series*', (r) => r.fulfill({ json: boardSeries }))

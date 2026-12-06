@@ -9,7 +9,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from qsys.research.limit_up_ranking import file_sha256
+from qsys.research.limit_up_v2.common import file_sha256
 from qsys.research.limit_up_v2.arena import (
     PromotionGateConfig,
     _policy_from_metadata,

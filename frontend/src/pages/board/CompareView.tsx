@@ -74,11 +74,11 @@ function ShadowHead({ shadow, live }: { shadow: BoardShadow | null | undefined; 
   const p = usePalette()
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 12, color: p.muted, marginBottom: 6 }}>
-      <span style={{ color: p.info, border: `1px solid ${p.info}66`, padding: '0 6px', borderRadius: 3 }}>AI 影子 · 非交易信号</span>
-      {!shadow ? <span>影子榜单未配置</span> : shadow.state !== 'ready' ? <span>{shadow.message}</span> : (
+      <span style={{ color: p.info, border: `1px solid ${p.info}66`, padding: '0 6px', borderRadius: 3 }}>AI 预测涨停 · 非交易信号</span>
+      {!shadow ? <span>AI 预测涨停未配置</span> : shadow.state !== 'ready' ? <span>{shadow.message}</span> : (
         <>
           <span>模型 {shadow.model_version}</span>
-          <span>滚动 P@20 {pct(shadow.precision_at_20) ?? '未知'}</span>
+          {shadow.precision_at_20 !== null && <span>滚动 P@20 {pct(shadow.precision_at_20)}</span>}
           <span>{live ? `右列为昨日预测（${shadow.prediction_date}）的今日晋级概率` : '右列为今日晋级者的明日晋级概率'}</span>
           {live && shadow.hits !== null && <span>昨日预测已晋级 {shadow.hits} 只</span>}
         </>
