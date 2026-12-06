@@ -4,22 +4,14 @@ from datetime import date
 
 from fastapi import APIRouter
 
-from qsys.webapp.contracts.ailu import ArenaBoard, ArenaErrorLedger, ResearchBoard, ShadowBoard
-from qsys.webapp.queries.ailu import arena_board, arena_error_ledger, research_board, shadow_board
+from qsys.webapp.contracts.ailu import ArenaBoard, ArenaErrorLedger
+from qsys.webapp.queries.ailu import arena_board, arena_error_ledger
 
 
-def ailu_router(shadow, research, arena=None, name_lookup=None) -> APIRouter:
+def ailu_router(arena=None, name_lookup=None) -> APIRouter:
     from qsys.webapp.app import no_store
 
     router = APIRouter()
-
-    @router.get("/api/app/ailu/shadow", response_model=ShadowBoard)
-    def ailu_shadow(day: date | None = None):
-        return no_store(shadow_board(shadow, day))
-
-    @router.get("/api/app/ailu/research", response_model=ResearchBoard)
-    def ailu_research(day: date | None = None):
-        return no_store(research_board(research, day))
 
     @router.get("/api/app/ailu/arena/briefing", response_model=ArenaBoard)
     def ailu_arena_briefing(day: date | None = None):
