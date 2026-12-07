@@ -50,6 +50,7 @@ ignored_paths = [
   "scripts/research_first_board_auction_pilot.py",
   "scripts/research_first_board_opening_minute.py",
   "scripts/research_first_board_quality.py",
+  "scripts/research_first_board_v2.py",
   "scripts/build_first_board_quality_forward_features.py",
   "scripts/score_first_board_quality_forward.py",
   "scripts/adjudicate_first_board_quality_forward.py",
@@ -67,6 +68,7 @@ ignored_paths = [
   "src/qsys/research/first_board_auction_pilot.py",
   "src/qsys/research/first_board_quality.py",
   "src/qsys/research/first_board_outcomes.py",
+  "src/qsys/research/first_board_v2/**",
   "src/qsys/research/auction_parity.py",
   "tests/**",
 ]
