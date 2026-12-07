@@ -127,7 +127,8 @@ def test_qmt_high_registers_only_the_exact_source_difference_rules():
     metric = BY_ID["minute_bars.high"]
     assert "A3.minute_known_source_difference" in metric.checks
     assert "A3.minute_known_source_difference_issue724" in metric.checks
-    assert metric.known_issues == ("D-24", "#724")
+    assert "A3.minute_known_source_difference_issue799" in metric.checks
+    assert metric.known_issues == ("D-24", "#724", "#799")
     assert BY_ID["minute_bars.open"].known_issues == ()
 
 

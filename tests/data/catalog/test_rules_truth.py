@@ -317,6 +317,39 @@ def test_exact_issue724_minute_difference_is_warning_not_global_bypass(
     assert known["known_issue"] == "#724"
 
 
+def test_exact_issue799_minute_difference_is_warning_not_global_bypass(
+    warehouse, tmp_path,
+):
+    day = date(2026, 12, 7)
+    _daily([
+        {"symbol": "920675.BJ", "dt": day, "open": 6.29, "high": 6.32,
+         "low": 6.27, "close": 6.30, "volume": 135.0, "amount": 85_027.0},
+        {"symbol": "920674.BJ", "dt": day, "open": 6.29, "high": 6.32,
+         "low": 6.27, "close": 6.30, "volume": 135.0, "amount": 85_027.0},
+    ], warehouse)
+    minute = pl.DataFrame({
+        "symbol": ["920675.BJ", "920675.BJ", "920674.BJ", "920674.BJ"],
+        "dt": [
+            datetime(2026, 12, 7, 9, 40), datetime(2026, 12, 7, 9, 41),
+            datetime(2026, 12, 7, 9, 40), datetime(2026, 12, 7, 9, 41),
+        ],
+        "open": [6.29, 6.29, 6.29, 6.29], "high": [6.29, 6.31, 6.29, 6.31],
+        "low": [6.27, 6.29, 6.27, 6.29], "close": [6.27, 6.30, 6.27, 6.30],
+        "volume": [75, 60, 75, 60], "amount": [47_106.0, 37_921.0, 47_106.0, 37_921.0],
+    })
+    warehouse.write("minute_bars", minute.to_arrow().cast(schema.MINUTE_BARS), year=2026)
+    exact = C.CheckContext(WarehouseQuery(warehouse), warehouse, day, day)
+
+    # 920675.BJ 被 #799 豁免为 warning，但同批另一只 920674.BJ 仍阻断
+    blocking = _run("A3.minute_vs_daily", exact, tmp_path)
+    assert blocking["violations"] == 1
+    assert blocking["severity"] == "blocking"
+    known = _run("A3.minute_known_source_difference_issue799", exact, tmp_path)
+    assert known["violations"] == 1
+    assert known["severity"] == "warning"
+    assert known["known_issue"] == "#799"
+
+
 def test_truth_rules_are_registered():
     expected = {
         "A1.dimension.amount_vs_volume_close", "A3.change_identity",
@@ -325,6 +358,7 @@ def test_truth_rules_are_registered():
         "A3.limit_price_vs_selfcalc", "A3.minute_vs_daily",
         "A3.minute_known_source_difference",
         "A3.minute_known_source_difference_issue724",
+        "A3.minute_known_source_difference_issue799",
     }
     assert expected <= set(C.CHECKS)
     assert all(C.CHECKS[item].category is C.Category.TRUTHFULNESS for item in expected)
