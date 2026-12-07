@@ -1227,3 +1227,184 @@ def label_counterfactual_outcomes(
             )
 
     return _finalize_outcomes(indexed, results, active, sessions, positions, config, fee_model)
+
+
+STAMP_DUTY_HALVING_DATE = date(2023, 8, 28)
+
+_EXIT_REASON_TO_TIME: dict[str, time] = {
+    "next_open_exit": time(9, 30),
+    "two_stage_1125_exit": CHECK_1125,
+    "two_stage_1425_exit": CHECK_1425,
+    "two_stage_daily_close_fallback": time(15, 0),
+    "max_hold_close_exit": time(15, 0),
+    "forced_mark_to_market": time(15, 0),
+}
+
+
+def simulate_exit_from_entry(
+    warehouse: Path,
+    entries: pl.DataFrame,
+    *,
+    exit_policy: ExitPolicy = "two_stage_limit_hold",
+    slippage_rate: float = 0.0005,
+    max_hold_sessions: int = 15,
+    forced_mtm_haircut: float = 0.05,
+    strict_completeness: bool = False,
+    historical_stamp_duty: bool = True,
+) -> pl.DataFrame:
+    """Shared exit simulation starting from externally decided filled entries.
+
+    Reuses the exact ``_simulate_day`` / ``_finalize_outcomes`` state machine so
+    ``first_board_v2`` and ``limit_up_v2`` share one exit/corporate-action/limit-down
+    implementation without divergence.
+    """
+    required = {
+        "prediction_date",
+        "target_session",
+        "symbol",
+        "outcome_entry_price",
+        "outcome_entry_qty",
+    }
+    if missing := required - set(entries.columns):
+        raise ValueError(f"entries miss required columns: {sorted(missing)}")
+    if entries.is_empty():
+        return entries.with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("outcome_net_return"),
+            pl.lit(None, dtype=pl.Date).alias("outcome_exit_date"),
+            pl.lit(None, dtype=pl.Time).alias("outcome_exit_time"),
+            pl.lit(None, dtype=pl.Float64).alias("outcome_exit_price"),
+            pl.lit("").alias("outcome_exit_reason"),
+            pl.lit(False).alias("outcome_sell_blocked"),
+            pl.lit(None, dtype=pl.Int64).alias("outcome_holding_days"),
+            pl.lit(None, dtype=pl.Float64).alias("outcome_mae"),
+        )
+
+    cfg = OutcomeConfig(
+        entry_mode="overnight_limit_queue",
+        exit_policy=exit_policy,
+        slippage_rate=slippage_rate,
+        max_hold_sessions=max_hold_sessions,
+        forced_mtm_haircut=forced_mtm_haircut,
+        strict_completeness=strict_completeness,
+    )
+    inputs = load_outcome_inputs(
+        warehouse,
+        entries.select("prediction_date", "target_session", "symbol"),
+        cfg,
+        need_minutes=(exit_policy == "two_stage_limit_hold"),
+    )
+    indexed = entries.with_row_index("row_index")
+    fee_model = AShareFeeModel(
+        commission_rate=ACCOUNT_COMMISSION_RATE,
+        min_commission=ACCOUNT_MIN_COMMISSION,
+    )
+    fee_model_pre_halving = AShareFeeModel(
+        commission_rate=ACCOUNT_COMMISSION_RATE,
+        min_commission=ACCOUNT_MIN_COMMISSION,
+        stamp_duty_rate=0.001,
+    )
+    slippage = FixedRateSlippage(slippage_rate)
+    entry_rule = EntryFill(
+        EntryFillMode.CONTINUOUS,
+        minute_at=ENTRY_AT,
+        price_stress=cfg.cost_stress,
+        fallback_on_missing=False,
+    )
+    positions = {day: idx for idx, day in enumerate(inputs.sessions)}
+
+    results: list[dict[str, object]] = []
+    entries_by_day: dict[date, list[_Lot]] = {}
+    for row in indexed.iter_rows(named=True):
+        idx = int(row["row_index"])
+        entry_day: date = row["target_session"]
+        sym = str(row["symbol"])
+        px = float(row["outcome_entry_price"])
+        qty = int(row["outcome_entry_qty"])
+        gross = px * qty
+        committed = gross + fee_model.fee_for(Side.BUY, gross)
+        results.append({
+            "row_index": idx,
+            "outcome_filled": True,
+            "outcome_fill_reason": str(row.get("outcome_fill_reason") or "external_entry"),
+            "outcome_entry_price": px,
+            "outcome_entry_qty": qty,
+            "outcome_net_return": None,
+            "outcome_exit_date": None,
+            "outcome_exit_price": None,
+            "outcome_exit_reason": "",
+            "outcome_sell_blocked": False,
+            "outcome_holding_days": None,
+            "outcome_mae": None,
+        })
+        if entry_day in positions and qty > 0 and px > 0:
+            daily_entry = inputs.daily_by_key.get((entry_day, sym))
+            close_px = (
+                float(daily_entry["close"])
+                if (daily_entry is not None and daily_entry.get("close") is not None and float(daily_entry["close"]) > 0)
+                else px
+            )
+            lot = _Lot(
+                idx, sym, entry_day, px, qty, committed,
+                last_known_price=close_px, last_known_day=entry_day,
+            )
+            entries_by_day.setdefault(entry_day, []).append(lot)
+
+    active: list[_Lot] = []
+    for day in inputs.sessions:
+        day_fee = (
+            fee_model_pre_halving
+            if (historical_stamp_duty and day < STAMP_DUTY_HALVING_DATE)
+            else fee_model
+        )
+        active = _simulate_day(
+            day,
+            entering=None,
+            active=active,
+            results=results,
+            positions=positions,
+            daily_by_key=inputs.daily_by_key,
+            limits_by_key=inputs.limits_by_key,
+            st_flags_by_key=inputs.st_flags_by_key,
+            status_by_key=inputs.status_by_key,
+            actions_by_key=inputs.actions_by_key,
+            minute=inputs.minute_by_day.get(day, pl.DataFrame()),
+            minute_partition_present=(day in inputs.minute_partition_days),
+            has_corporate_actions_table=inputs.has_corporate_actions_table,
+            config=cfg,
+            fee_model=day_fee,
+            slippage=slippage,
+            entry_rule=entry_rule,
+        )
+        if day in entries_by_day:
+            active.extend(entries_by_day[day])
+
+    final_fee = (
+        fee_model_pre_halving
+        if (historical_stamp_duty and inputs.sessions and inputs.sessions[-1] < STAMP_DUTY_HALVING_DATE)
+        else fee_model
+    )
+    finalized = _finalize_outcomes(
+        indexed.select("row_index"),
+        results,
+        active,
+        inputs.sessions,
+        positions,
+        cfg,
+        final_fee,
+    )
+    exit_times: list[time | None] = []
+    for row_out in finalized.iter_rows(named=True):
+        reason = str(row_out["outcome_exit_reason"] or "")
+        exit_dt = row_out["outcome_exit_date"]
+        exit_times.append(_EXIT_REASON_TO_TIME.get(reason) if exit_dt is not None else None)
+
+    return entries.with_columns(
+        finalized["outcome_net_return"].alias("outcome_net_return"),
+        finalized["outcome_exit_date"].alias("outcome_exit_date"),
+        pl.Series("outcome_exit_time", exit_times, dtype=pl.Time),
+        finalized["outcome_exit_price"].alias("outcome_exit_price"),
+        finalized["outcome_exit_reason"].alias("outcome_exit_reason"),
+        finalized["outcome_sell_blocked"].alias("outcome_sell_blocked"),
+        finalized["outcome_holding_days"].alias("outcome_holding_days"),
+        finalized["outcome_mae"].alias("outcome_mae"),
+    )
