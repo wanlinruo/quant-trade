@@ -24,7 +24,8 @@ import io
 import math
 import random
 import time as time_mod
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -70,7 +71,12 @@ from qsys.research.limit_up_v2.models import (
     apply_regime_gate,
     classify_regime_series,
 )
-from qsys.research.limit_up_v2.outcomes import OutcomeConfig, label_counterfactual_outcomes
+from qsys.research.limit_up_v2.outcomes import (
+    OutcomeConfig,
+    PreloadedOutcomeInputs,
+    evaluate_outcome_inputs,
+    load_outcome_inputs,
+)
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -356,12 +362,18 @@ def score_arena_day(
     threads: int = 2,
     min_observations: int = 60,
     generated_at: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
     warehouse_lock: Path | None = None,
     lock_timeout_s: float = 60.0,
     require_fresh_limit_list: bool = False,
 ) -> dict[str, bool]:
     """Score all active champions & challengers prospectively and publish atomically."""
-    now = generated_at or datetime.now(SHANGHAI)
+    if generated_at is not None and clock is not None:
+        raise ValueError("specify at most one of generated_at or clock")
+    if generated_at is not None and generated_at.tzinfo is None:
+        raise ValueError("generated_at must include timezone")
+    now_fn = clock if clock is not None else (lambda: datetime.now(SHANGHAI))
+    now = (generated_at or now_fn()).astimezone(SHANGHAI)
     with shared_warehouse_lock(warehouse_lock, timeout_s=lock_timeout_s):
         _verify_prospective_timing(warehouse, prediction_date, target_session, now)
     active_models = [m for m in reader.list_models() if m.role in {"champion", "challenger"}]
@@ -373,10 +385,10 @@ def score_arena_day(
         warehouse_lock=warehouse_lock, lock_timeout_s=lock_timeout_s,
         require_fresh_limit_list=require_fresh_limit_list,
     )
-    # P0-4: re-check 09:15 cutoff right before atomic batch commit when using wall-clock time.
-    commit_time = generated_at or datetime.now(SHANGHAI)
+    # P0-4: re-check 09:15 cutoff right before atomic batch commit when using live/clock time.
+    commit_time = (generated_at or now_fn()).astimezone(SHANGHAI)
     cutoff = datetime.combine(target_session, PROSPECTIVE_CUTOFF_TIME, tzinfo=SHANGHAI)
-    if commit_time.astimezone(SHANGHAI) >= cutoff:
+    if commit_time >= cutoff:
         raise ValueError(
             f"prospective cutoff crossed before atomic commit: {commit_time.isoformat()} >= {cutoff.isoformat()}"
         )
@@ -543,123 +555,318 @@ def _build_arena_snapshots(
     return batch
 
 
+_INCOMPLETE_FILL_REASONS: frozenset[str] = frozenset({
+    "not_evaluated",
+    "missing_daily_or_limit",
+    "missing_pre_close",
+    "missing_entry_minute",
+    "missing_status_or_flags",
+})
+_INCOMPLETE_EXIT_REASONS: frozenset[str] = frozenset({
+    "",
+    "missing_exit_data",
+    "missing_corporate_action",
+})
+
+
+@dataclass(frozen=True)
+class BackfillSummary:
+    """Structured outcome-backfill telemetry for ServiceRun and diagnostics."""
+
+    recorded: int
+    pending_unclosed: int
+    pending_incomplete: int
+    pending_remaining: int
+    oldest_pending_date: date | None
+    batches_processed: int
+    stopped_by_budget: bool
+
+
+def backfill_arena_outcomes_detailed(
+    warehouse: Path,
+    writer: ArenaWriter | None,
+    reader: ArenaReader,
+    *,
+    observed_at: datetime | None = None,
+    warehouse_lock: Path | None = None,
+    lock_timeout_s: float = 60.0,
+    max_prediction_days: int | None = None,
+    batch_prediction_days: int = 5,
+    max_rows: int | None = None,
+    time_budget_s: float | None = None,
+) -> BackfillSummary:
+    """Backfill immutable outcomes with strict completeness, short locks, and single-tx batch commits."""
+    if observed_at is not None and observed_at.tzinfo is None:
+        raise ValueError("observed_at must include timezone")
+    now = (observed_at or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
+    if (
+        isinstance(batch_prediction_days, bool)
+        or not isinstance(batch_prediction_days, int)
+        or batch_prediction_days < 1
+    ):
+        raise ValueError("batch_prediction_days must be an int >= 1")
+    if time_budget_s is not None and (
+        isinstance(time_budget_s, bool)
+        or not isinstance(time_budget_s, (int, float))
+        or not math.isfinite(float(time_budget_s))
+        or float(time_budget_s) < 0.0
+    ):
+        raise ValueError("time_budget_s must be a finite number >= 0")
+
+    pending = reader.list_pending_outcome_picks(
+        max_prediction_days=max_prediction_days,
+        max_rows=max_rows,
+    )
+    if not pending:
+        remaining, oldest = reader.count_pending_outcome_picks()
+        return BackfillSummary(
+            recorded=0,
+            pending_unclosed=0,
+            pending_incomplete=0,
+            pending_remaining=remaining,
+            oldest_pending_date=oldest,
+            batches_processed=0,
+            stopped_by_budget=False,
+        )
+
+    models_by_id = {m.model_id: m for m in reader.list_models()}
+    by_pred_day: dict[str, list[dict[str, Any]]] = {}
+    for row in pending:
+        by_pred_day.setdefault(str(row["prediction_date"]), []).append(row)
+    # H1: process newest pending prediction dates first so historical backlog never starves recent days.
+    pred_days = sorted(by_pred_day.keys(), reverse=True)
+
+    # H3: split batches on large date gaps (> 30 calendar days) as well as batch_prediction_days
+    # so sparse recent+historical selections never share one wide warehouse read window.
+    day_batches: list[list[str]] = []
+    cur_batch: list[str] = []
+    for d_iso in pred_days:
+        if cur_batch:
+            first_d = date.fromisoformat(cur_batch[0])
+            cur_d = date.fromisoformat(d_iso)
+            if len(cur_batch) >= batch_prediction_days or abs((first_d - cur_d).days) > 30:
+                day_batches.append(cur_batch)
+                cur_batch = [d_iso]
+                continue
+        cur_batch.append(d_iso)
+    if cur_batch:
+        day_batches.append(cur_batch)
+
+    flags_paths = list((Path(warehouse) / "daily_flags").glob("year=*/part.parquet"))
+    deadline = (time_mod.monotonic() + float(time_budget_s)) if time_budget_s is not None else None
+
+    total_recorded = 0
+    pending_unclosed = 0
+    pending_incomplete = 0
+    batches_processed = 0
+    stopped_by_budget = False
+    active_writer = writer
+
+    for batch_idx, batch_days in enumerate(day_batches):
+        if deadline is not None and batches_processed > 0 and time_mod.monotonic() >= deadline:
+            stopped_by_budget = True
+            break
+        batch_rows = [r for d in batch_days for r in by_pred_day[d]]
+        batch_targets = sorted({date.fromisoformat(r["target_session"]) for r in batch_rows})
+        batch_symbols = sorted({str(r["symbol"]) for r in batch_rows})
+
+        # Short-lock phase: read consistent warehouse inputs once per batch, then release immediately.
+        flag_map: dict[tuple[date, str], tuple[Any, Any, Any]] = {}
+        preloaded: PreloadedOutcomeInputs | None = None
+        model_candidates: dict[str, tuple[ArenaModelRecord, pl.DataFrame]] = {}
+
+        if not flags_paths:
+            pending_incomplete += len(batch_rows)
+            batches_processed += 1
+            if deadline is not None and time_mod.monotonic() >= deadline and batch_idx + 1 < len(day_batches):
+                stopped_by_budget = True
+                break
+            continue
+
+        effective_lock_timeout = lock_timeout_s
+        budget_clamped_lock = False
+        if deadline is not None:
+            remaining_s = deadline - time_mod.monotonic()
+            if batches_processed > 0 and remaining_s <= 0:
+                stopped_by_budget = True
+                break
+            if remaining_s < lock_timeout_s:
+                budget_clamped_lock = True
+                effective_lock_timeout = max(0.1, remaining_s)
+
+        with ExitStack() as lock_stack:
+            try:
+                lock_stack.enter_context(
+                    shared_warehouse_lock(warehouse_lock, timeout_s=effective_lock_timeout)
+                )
+            except TimeoutError:
+                if budget_clamped_lock:
+                    stopped_by_budget = True
+                    break
+                raise
+            flags_df = (
+                pl.scan_parquet(flags_paths)
+                .filter(
+                    pl.col("dt").is_in(batch_targets)
+                    & pl.col("symbol").is_in(batch_symbols)
+                )
+                .select("dt", "symbol", "touched_limit_up", "is_limit_up", "is_first_board")
+                .collect()
+            )
+            flag_map = {
+                (r["dt"], r["symbol"]): (
+                    r["touched_limit_up"], r["is_limit_up"], r["is_first_board"]
+                )
+                for r in flags_df.iter_rows(named=True)
+            }
+
+            by_model: dict[str, list[dict[str, Any]]] = {}
+            all_valid_rows: list[dict[str, Any]] = []
+            for row in batch_rows:
+                model_id = str(row["model_id"])
+                if model_id not in models_by_id:
+                    pending_incomplete += 1
+                    continue
+                by_model.setdefault(model_id, []).append(row)
+                all_valid_rows.append(row)
+
+            if all_valid_rows:
+                any_needs_minutes = any(
+                    models_by_id[mid].entry_mode == "auction_limit_gate"
+                    or models_by_id[mid].exit_policy == "two_stage_limit_hold"
+                    for mid in by_model
+                )
+                merged_df = pl.DataFrame({
+                    "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in all_valid_rows],
+                    "target_session": [date.fromisoformat(r["target_session"]) for r in all_valid_rows],
+                    "symbol": [str(r["symbol"]) for r in all_valid_rows],
+                }).unique()
+                shared_cfg = OutcomeConfig(
+                    require_minute_entry=True,
+                    strict_completeness=True,
+                )
+                preloaded = load_outcome_inputs(
+                    warehouse, merged_df, shared_cfg, need_minutes=any_needs_minutes,
+                )
+                for model_id, rows in by_model.items():
+                    model_rec = models_by_id[model_id]
+                    cand_df = pl.DataFrame({
+                        "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in rows],
+                        "target_session": [date.fromisoformat(r["target_session"]) for r in rows],
+                        "symbol": [str(r["symbol"]) for r in rows],
+                    })
+                    model_candidates[model_id] = (model_rec, cand_df)
+
+        # Lock-free phase: run deterministic simulation in memory and commit batch in one tx.
+        batch_outcomes: list[ArenaOutcomeRecord] = []
+        obs_day = now.date()
+        if preloaded is not None:
+            for model_id, (model_rec, cand_df) in model_candidates.items():
+                cfg = OutcomeConfig(
+                    entry_mode=model_rec.entry_mode,
+                    exit_policy=model_rec.exit_policy,
+                    require_minute_entry=True,
+                    strict_completeness=True,
+                )
+                labelled = evaluate_outcome_inputs(cand_df, preloaded, cfg)
+                for item in labelled.iter_rows(named=True):
+                    fill_reason = str(item["outcome_fill_reason"] or "")
+                    exit_reason = str(item["outcome_exit_reason"] or "")
+                    if fill_reason in _INCOMPLETE_FILL_REASONS:
+                        pending_incomplete += 1
+                        continue
+                    if item["outcome_filled"]:
+                        if exit_reason == "window_end_unclosed":
+                            pending_unclosed += 1
+                            continue
+                        if (
+                            exit_reason in _INCOMPLETE_EXIT_REASONS
+                            or item["outcome_exit_date"] is None
+                            or item["outcome_net_return"] is None
+                        ):
+                            pending_incomplete += 1
+                            continue
+                    target = item["target_session"]
+                    exit_dt = item["outcome_exit_date"]
+                    if obs_day < target or (exit_dt is not None and obs_day < exit_dt):
+                        raise ValueError(
+                            f"observed_at date {obs_day.isoformat()} precedes settlement "
+                            f"(target={target.isoformat()}, exit={exit_dt})"
+                        )
+                    sym = str(item["symbol"])
+                    flag_vals = flag_map.get((target, sym))
+                    if flag_vals is None or flag_vals[0] is None or flag_vals[1] is None:
+                        # Fail-closed: never infer actual_touch/actual_close when daily_flags is missing
+                        # (security_status_daily.is_suspended includes intraday halts).
+                        pending_incomplete += 1
+                        continue
+                    touched_raw, is_lu_raw, is_fb_raw = flag_vals
+                    if model_rec.pool == "first_board":
+                        if is_fb_raw is None:
+                            pending_incomplete += 1
+                            continue
+                        actual_close = bool(is_fb_raw)
+                    else:
+                        actual_close = bool(is_lu_raw)
+                    batch_outcomes.append(
+                        ArenaOutcomeRecord(
+                            prediction_date=item["prediction_date"],
+                            model_id=model_id,
+                            symbol=sym,
+                            observed_at=now,
+                            outcome_filled=bool(item["outcome_filled"]),
+                            outcome_fill_reason=fill_reason,
+                            outcome_net_return=(
+                                float(item["outcome_net_return"])
+                                if item["outcome_net_return"] is not None else None
+                            ),
+                            outcome_exit_date=exit_dt,
+                            outcome_exit_reason=exit_reason,
+                            outcome_sell_blocked=bool(item["outcome_sell_blocked"]),
+                            actual_touch=bool(touched_raw),
+                            actual_close=actual_close,
+                        )
+                    )
+
+        if batch_outcomes:
+            if active_writer is None:
+                active_writer = ArenaWriter(reader.path)
+            total_recorded += active_writer.record_outcomes(batch_outcomes)
+        batches_processed += 1
+        if deadline is not None and time_mod.monotonic() >= deadline and batch_idx + 1 < len(day_batches):
+            stopped_by_budget = True
+            break
+
+    remaining, oldest = reader.count_pending_outcome_picks()
+    return BackfillSummary(
+        recorded=total_recorded,
+        pending_unclosed=pending_unclosed,
+        pending_incomplete=pending_incomplete,
+        pending_remaining=remaining,
+        oldest_pending_date=oldest,
+        batches_processed=batches_processed,
+        stopped_by_budget=stopped_by_budget,
+    )
+
+
 def backfill_arena_outcomes(
     warehouse: Path,
-    writer: ArenaWriter,
+    writer: ArenaWriter | None,
     reader: ArenaReader,
     *,
     observed_at: datetime | None = None,
     warehouse_lock: Path | None = None,
     lock_timeout_s: float = 60.0,
 ) -> int:
-    """Backfill immutable outcome facts using targeted key queries under shared lock (P0-1/P0-4)."""
-    now = observed_at or datetime.now(SHANGHAI)
-    models_by_id = {m.model_id: m for m in reader.list_models()}
-    pending = [
-        r for r in reader.fetch_joined_records()
-        if r["outcome_filled"] is None
-    ]
-    if not pending:
-        return 0
-
-    pending_targets = sorted({date.fromisoformat(r["target_session"]) for r in pending})
-    pending_symbols = sorted({str(r["symbol"]) for r in pending})
-
-    flags_paths = list((Path(warehouse) / "daily_flags").glob("year=*/part.parquet"))
-    if not flags_paths:
-        return 0
-
-    with shared_warehouse_lock(warehouse_lock, timeout_s=lock_timeout_s):
-        flags_df = (
-            pl.scan_parquet(flags_paths)
-            .filter(
-                pl.col("dt").is_in(pending_targets)
-                & pl.col("symbol").is_in(pending_symbols)
-            )
-            .select("dt", "symbol", "touched_limit_up", "is_limit_up", "is_first_board")
-            .collect()
-        )
-        flag_map = {
-            (r["dt"], r["symbol"]): (
-                r["touched_limit_up"], r["is_limit_up"], r["is_first_board"]
-            )
-            for r in flags_df.iter_rows(named=True)
-        }
-
-        by_model: dict[str, list[dict[str, Any]]] = {}
-        for row in pending:
-            target = date.fromisoformat(row["target_session"])
-            sym = str(row["symbol"])
-            flag_vals = flag_map.get((target, sym))
-            if flag_vals is None or flag_vals[0] is None or flag_vals[1] is None:
-                continue
-            by_model.setdefault(row["model_id"], []).append(row)
-
-        labelled_by_model: dict[str, tuple[ArenaModelRecord, pl.DataFrame]] = {}
-        for model_id, rows in by_model.items():
-            model_rec = models_by_id.get(model_id)
-            if model_rec is None:
-                continue
-            candidates = pl.DataFrame({
-                "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in rows],
-                "target_session": [date.fromisoformat(r["target_session"]) for r in rows],
-                "symbol": [str(r["symbol"]) for r in rows],
-            })
-            labelled_by_model[model_id] = (
-                model_rec,
-                label_counterfactual_outcomes(
-                    warehouse,
-                    candidates,
-                    OutcomeConfig(
-                        entry_mode=model_rec.entry_mode,
-                        exit_policy=model_rec.exit_policy,
-                    ),
-                ),
-            )
-
-    total_recorded = 0
-    for model_id, (model_rec, labelled) in labelled_by_model.items():
-        outcomes_to_write: list[ArenaOutcomeRecord] = []
-        for item in labelled.iter_rows(named=True):
-            # P0-2: never freeze missing daily/limit/exit data or window-end unclosed trades.
-            if item["outcome_fill_reason"] == "missing_daily_or_limit":
-                continue
-            if item["outcome_filled"] and item["outcome_exit_reason"] in {
-                "window_end_unclosed", "missing_exit_data",
-            }:
-                continue
-            target = item["target_session"]
-            sym = str(item["symbol"])
-            touched_raw, is_lu_raw, is_fb_raw = flag_map[(target, sym)]
-            # P0-2: match training label semantics (is_first_board for first_board pool).
-            if model_rec.pool == "first_board":
-                if is_fb_raw is None:
-                    continue
-                actual_close = bool(is_fb_raw)
-            else:
-                actual_close = bool(is_lu_raw)
-            outcomes_to_write.append(
-                ArenaOutcomeRecord(
-                    prediction_date=item["prediction_date"],
-                    model_id=model_id,
-                    symbol=sym,
-                    observed_at=now,
-                    outcome_filled=bool(item["outcome_filled"]),
-                    outcome_fill_reason=str(item["outcome_fill_reason"] or ""),
-                    outcome_net_return=(
-                        float(item["outcome_net_return"])
-                        if item["outcome_net_return"] is not None else None
-                    ),
-                    outcome_exit_date=item["outcome_exit_date"],
-                    outcome_exit_reason=str(item["outcome_exit_reason"] or ""),
-                    outcome_sell_blocked=bool(item["outcome_sell_blocked"]),
-                    actual_touch=bool(touched_raw),
-                    actual_close=actual_close,
-                )
-            )
-        if outcomes_to_write:
-            total_recorded += writer.record_outcomes(outcomes_to_write)
-    return total_recorded
+    """Backfill immutable outcome facts using targeted key queries under short shared locks."""
+    return backfill_arena_outcomes_detailed(
+        warehouse,
+        writer,
+        reader,
+        observed_at=observed_at,
+        warehouse_lock=warehouse_lock,
+        lock_timeout_s=lock_timeout_s,
+    ).recorded
 
 
 def _paired_block_bootstrap_ci_low(
@@ -710,7 +917,7 @@ def _settled_daily_metrics(
     for snap in snaps:
         day = date.fromisoformat(snap["prediction_date"])
         target = date.fromisoformat(snap["target_session"])
-        if observed_before is not None and day >= observed_before:
+        if observed_before is not None and (day >= observed_before or target >= observed_before):
             continue
         if require_prospective:
             gen_dt = datetime.fromisoformat(snap["generated_at"]).astimezone(SHANGHAI)
@@ -724,10 +931,14 @@ def _settled_daily_metrics(
         if not rows or any(r["outcome_filled"] is None for r in rows):
             continue
         if observed_before is not None:
-            # Ensure every pick's exit/observation was strictly known before ``observed_before``.
+            # Ensure every pick's exit/observation was strictly known before ``observed_before``
+            # in Asia/Shanghai local date semantics.
             if any(
                 (r["outcome_exit_date"] is not None and date.fromisoformat(r["outcome_exit_date"]) >= observed_before)
-                or (r["observed_at"] is not None and datetime.fromisoformat(r["observed_at"]).date() >= observed_before)
+                or (
+                    r["observed_at"] is not None
+                    and datetime.fromisoformat(r["observed_at"]).astimezone(SHANGHAI).date() >= observed_before
+                )
                 for r in rows
             ):
                 continue
