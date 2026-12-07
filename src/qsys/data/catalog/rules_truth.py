@@ -512,6 +512,19 @@ register(Check(
 ))
 
 
+def _minute_known_source_difference_issue799(ctx: CheckContext) -> CheckResult:
+    """#799：920675.BJ 的精确源差异。"""
+    return _known_minute_source_difference(ctx, "#799")
+
+
+register(Check(
+    "A3.minute_known_source_difference_issue799", Category.TRUTHFULNESS, Scope.INCREMENTAL,
+    ("minute_bars.high",), ("#799",),
+    "#799 精确登记的 QMT 分钟源差异保持可见，但不放宽其它差异的门禁",
+    _minute_known_source_difference_issue799,
+))
+
+
 def sampling_worklist(ctx: CheckContext, limit: int = 200) -> pl.DataFrame:
     """A4：按可疑度导出待人工核验的因子清单。"""
     result = _missed_exdiv(ctx)

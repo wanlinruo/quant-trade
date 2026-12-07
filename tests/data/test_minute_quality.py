@@ -159,6 +159,48 @@ def test_issue724_does_not_hide_another_symbol(warehouse, write_daily_bars):
     assert issue.known_issue is None
 
 
+def test_only_the_exact_issue799_source_difference_is_known(warehouse, write_daily_bars):
+    day = date(2026, 12, 7)
+    seed(
+        warehouse, write_daily_bars,
+        [(9, 40, 6.29, 6.29, 6.27, 6.27, 75), (9, 41, 6.29, 6.31, 6.29, 6.30, 60)],
+        daily=(6.28, 6.32, 6.05, 6.13, 135),
+        symbol="920675.BJ",
+        day=day,
+    )
+    issues = check_minute_bars(warehouse, day)
+    high_issue = next(i for i in issues if i.rule == "high_vs_daily")
+    open_issue = next(i for i in issues if i.rule == "first_bar_open")
+    assert high_issue.known_issue == "#799"
+    assert open_issue.known_issue is None
+
+
+def test_issue799_does_not_hide_another_symbol_or_day(warehouse, write_daily_bars):
+    day = date(2026, 12, 7)
+    seed(
+        warehouse, write_daily_bars,
+        [(9, 40, 6.29, 6.29, 6.27, 6.27, 75), (9, 41, 6.29, 6.31, 6.29, 6.30, 60)],
+        daily=(6.28, 6.32, 6.05, 6.13, 135),
+        symbol="920674.BJ",
+        day=day,
+    )
+    issue = next(i for i in check_minute_bars(warehouse, day) if i.rule == "high_vs_daily")
+    assert issue.known_issue is None
+
+    other_day = date(2026, 12, 8)
+    seed(
+        warehouse, write_daily_bars,
+        [(9, 40, 6.29, 6.29, 6.27, 6.27, 75), (9, 41, 6.29, 6.31, 6.29, 6.30, 60)],
+        daily=(6.28, 6.32, 6.05, 6.13, 135),
+        symbol="920675.BJ",
+        day=other_day,
+    )
+    issue_other = next(
+        i for i in check_minute_bars(warehouse, other_day) if i.rule == "high_vs_daily"
+    )
+    assert issue_other.known_issue is None
+
+
 def test_first_bar_open_must_equal_the_daily_open(warehouse, write_daily_bars):
     """竞价成交价即开盘价，2-1a 已实测。对不上说明时间戳约定错了。"""
     seed(
