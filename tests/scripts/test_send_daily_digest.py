@@ -249,3 +249,156 @@ def test_digest_run_reads_structured_events_and_legacy_ledger(monkeypatch, tmp_p
     records = captured["deliveries"]
     assert all(isinstance(r, dict) for r in records)
     assert sorted(r["title"] for r in records) == ["实盘核心连续故障熔断", "旧"]
+
+
+# ---- #747 Live 专用绑定 fail-closed、域值校验与 _run 端到端投递 ----
+
+def _make_degradation_db(path: Path, rows: list[tuple]) -> Path:
+    with sqlite3.connect(path) as con:
+        con.execute("""
+            CREATE TABLE live_degradation_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL,
+                ended_at TEXT NOT NULL, failure_class TEXT NOT NULL,
+                held_s REAL NOT NULL, failures INTEGER NOT NULL,
+                outcome TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT ''
+            )
+        """)
+        con.execute("""
+            CREATE TABLE live_strategy_runs (
+                event_key TEXT PRIMARY KEY, session TEXT NOT NULL,
+                phase TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+                orders INTEGER NOT NULL DEFAULT 0, rejects INTEGER NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT ''
+            )
+        """)
+        con.executemany(
+            "INSERT INTO live_degradation_events "
+            "(started_at, ended_at, failure_class, held_s, failures, outcome, reason, last_error) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+    return path
+
+
+def test_live_stability_binding_missing_fails_closed_even_if_legacy_db_exists(monkeypatch, tmp_path):
+    from qsys.ops import daily_digest_cli
+    from qsys.live import state_binding
+
+    legacy = tmp_path / "legacy.sqlite3"
+    _make_degradation_db(legacy, [])
+    monkeypatch.setattr(daily_digest_cli, "_LEGACY_LIVE_PATHS", frozenset({legacy.resolve()}))
+    monkeypatch.setattr(state_binding, "current_binding", lambda: None)
+
+    res = daily_digest_cli.live_stability(legacy, date(2026, 12, 2), require_binding=True)
+    assert res["available"] is False
+    assert res["error_kind"] == "binding_missing"
+
+
+def test_live_stability_handles_utc_cross_day_malformed_and_preserves_fused(tmp_path):
+    from qsys.ops import daily_digest_cli
+
+    db = _make_degradation_db(tmp_path / "live.sqlite3", [
+        # 有效 fused（12-02 上海时间）
+        ("2026-12-02T14:57:52+08:00", "2026-12-02T14:58:56", "quote", 63.6, 4, "fused", "超时", ""),
+        # 12-02 16:15 UTC = 12-03 00:15 上海时间 -> 不应归入 12-02！
+        ("2026-12-02T16:15:00+00:00", "2026-12-02T16:15:10+00:00", "quote", 10.0, 1, "recovered", "", ""),
+        # 坏行 1: failures=0
+        ("2026-12-02T10:00:00", "2026-12-02T10:00:05", "quote", 5.0, 0, "recovered", "", ""),
+        # 坏行 2: ended_at < started_at（混杂 offset 与 naive，绝不抛 TypeError）
+        ("2026-12-02T11:00:00+08:00", "2026-12-02T10:59:00", "quote", 1.0, 1, "recovered", "", ""),
+        # 坏行 3: held_s="NaN"
+        ("2026-12-02T11:25:00", "2026-12-02T11:25:02", "quote", "NaN", 1, "recovered", "", ""),
+    ])
+    # 坏行 4: 非法 UTF-8 字节（不能让 SELECT 抛 OperationalError 吞掉同日有效 fused！）
+    with sqlite3.connect(db) as con:
+        con.execute(
+            "INSERT INTO live_degradation_events "
+            "(started_at, ended_at, failure_class, held_s, failures, outcome, reason, last_error) "
+            "VALUES ('2026-12-02T11:30:00', '2026-12-02T11:30:05', 'quote', 5.0, 1, 'recovered', CAST(X'FF' AS TEXT), '')"
+        )
+    res = daily_digest_cli.live_stability(db, date(2026, 12, 2), require_binding=False)
+    assert res["available"] is True
+    assert res["fused"] == 1
+    assert res["streaks"] == 1
+    assert res["malformed_count"] == 4
+
+
+def test_live_stability_rejects_unbound_custom_path_and_symlink_escape(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from qsys.ops import daily_digest_cli
+    from qsys.live import state_binding
+
+    custom_db = _make_degradation_db(tmp_path / "custom.sqlite3", [])
+    # 1) require_binding=True 时，即使传自定义路径也必须核验 current_binding()
+    monkeypatch.setattr(state_binding, "current_binding", lambda: None)
+    r1 = daily_digest_cli.live_stability(custom_db, date(2026, 12, 2), require_binding=True)
+    assert r1["available"] is False and r1["error_kind"] == "binding_missing"
+
+    # 2) binding 目标指向软链越出受管根时必须拒绝
+    managed_root = tmp_path / "managed"
+    (managed_root / "var").mkdir(parents=True)
+    link_target = managed_root / "var" / "live-state.sqlite3"
+    link_target.symlink_to(custom_db)
+    monkeypatch.setattr(state_binding, "STATE_ROOT", managed_root)
+    monkeypatch.setattr(state_binding, "current_binding", lambda: SimpleNamespace(state=link_target))
+    r2 = daily_digest_cli.live_stability(link_target, date(2026, 12, 2), require_binding=True)
+    assert r2["available"] is False and r2["error_kind"] == "invalid_binding"
+
+
+def test_live_stability_dangling_symlink_and_missing_table(tmp_path):
+    from qsys.ops import daily_digest_cli
+
+    dangling = tmp_path / "dangling.sqlite3"
+    dangling.symlink_to(tmp_path / "absent.sqlite3")
+    res_d = daily_digest_cli.live_stability(dangling, date(2026, 12, 2), require_binding=False)
+    assert res_d["available"] is False and res_d["error_kind"] == "dangling_symlink"
+
+    n_minus_1 = tmp_path / "n1.sqlite3"
+    sqlite3.connect(n_minus_1).close()
+    res_t = daily_digest_cli.live_stability(n_minus_1, date(2026, 12, 2), require_binding=False)
+    assert res_t["available"] is False and res_t["error_kind"] == "missing_table"
+
+
+def test_run_still_sends_email_when_live_binding_is_invalid(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from qsys.ops import daily_digest_cli
+    from qsys.live import state_binding
+
+    legacy = tmp_path / "legacy-live.sqlite3"
+    monkeypatch.setattr(daily_digest_cli, "_LEGACY_LIVE_PATHS", frozenset({legacy.resolve()}))
+    monkeypatch.setattr(
+        state_binding, "current_binding",
+        lambda: (_ for _ in ()).throw(ValueError("bad marker")),
+    )
+    sent = []
+    email_cfg = SimpleNamespace(configured=True, recipients=["ops@example.com"])
+    cfg = SimpleNamespace(
+        safety=SimpleNamespace(mode="live", orders_enabled=True),
+        email=email_cfg,
+    )
+    monkeypatch.setattr("qsys.live.config.load_deploy_config", lambda _: cfg)
+    monkeypatch.setattr("qsys.ops.alerts.send_email", lambda cfg, subj, txt, html: sent.append((subj, txt)))
+    monkeypatch.setattr(daily_digest_cli, "checks_and_missing", lambda *a: ([{"name": "ok", "status": "succeeded"}], []))
+    monkeypatch.setattr(daily_digest_cli, "quality", lambda *a: {})
+    monkeypatch.setattr(daily_digest_cli, "infrastructure", lambda *a, **k: {})
+    monkeypatch.setattr(daily_digest_cli, "_kill_reason", lambda _: None)
+    monkeypatch.setattr(daily_digest_cli, "_agent_beat", lambda _: {"state": "fresh", "age_s": 1.0})
+
+    class Step:
+        def __enter__(self):
+            return SimpleNamespace(detail="", rows=0)
+
+        def __exit__(self, *exc):
+            return False
+
+    run = SimpleNamespace(step=lambda *a, **k: Step(), skip=lambda *a: None)
+    args = SimpleNamespace(
+        config="c", shadow_state=tmp_path / "s.db", live_state=legacy,
+        service_runs=tmp_path, workbench=tmp_path / "wb.db",
+        warehouse=None, storage_base=tmp_path, tls_site=None, tls_port=443,
+        alert_ledger=tmp_path / "alerts", print=False, allow_unbound_live_state=False,
+    )
+    assert daily_digest_cli._run(args, date(2026, 12, 2), True, run) == 0
+    assert len(sent) == 1
+    assert "状态绑定 marker 无效" in sent[0][1]

@@ -406,3 +406,46 @@ def test_a_store_failure_never_breaks_the_loop(monkeypatch, tmp_path):
 def test_without_graded_fuse_nothing_is_recorded(monkeypatch, tmp_path):
     _run_plan(monkeypatch, tmp_path, [(0, _stale()), (1, None)], graded=False)
     assert _degradation_rows(tmp_path) == []
+
+
+def test_degraded_alert_formats_subject_through_real_alert_bus(monkeypatch, tmp_path):
+    """使用真实 AlertBus 验证 live.core.degraded 模板不再触发 alert.build_failed（#747）。"""
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from qsys.live.degradation import Degradation
+    from qsys.ops.alert_events import Severity
+    from qsys.ops.alerts import AlertBus
+
+    delivered = []
+
+    class MemorySink:
+        def send(self, event):
+            delivered.append(event)
+
+    bus = AlertBus(source="live-core", sinks=[MemorySink()])
+    runtime = SimpleNamespace(alerts=bus)
+    deg = Degradation()
+    t0 = core_cli._now()
+    deg.record_failure(_stale(), t0)
+    sent = core_cli._degraded_alert(runtime, deg, _stale(), t0 + timedelta(seconds=12), None)
+    assert sent == "quote"
+    core_cli._alert(
+        runtime,
+        "live.core.degraded",
+        "已恢复正常 tick，未落闸",
+        subject=sent,
+        params={"subject": sent},
+        state="resolved",
+        severity=Severity.INFO,
+    )
+
+    assert len(delivered) == 2
+    firing, resolved = delivered
+    assert firing.key == "live.core.degraded"
+    assert firing.title == "实盘降级：quote"
+    assert firing.severity == Severity.WARNING
+    assert firing.state == "firing"
+    assert resolved.key == "live.core.degraded"
+    assert resolved.title == "实盘降级：quote"
+    assert resolved.severity == Severity.INFO
+    assert resolved.state == "resolved"

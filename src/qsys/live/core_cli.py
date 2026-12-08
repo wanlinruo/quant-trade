@@ -125,8 +125,8 @@ def main(argv: list[str] | None = None) -> int:
                                      previous=degradation.state)
                         if degraded_alert is not None and not degradation.fused:
                             _alert(runtime, "live.core.degraded", "已恢复正常 tick，未落闸",
-                                   subject=degraded_alert, state="resolved",
-                                   severity=Severity.INFO)
+                                   subject=degraded_alert, params={"subject": degraded_alert},
+                                   state="resolved", severity=Severity.INFO)
                         degraded_alert = None
                         now = _now()
                         if degradation.streak_started_at is not None and not degradation.fused:
@@ -204,7 +204,8 @@ def _degraded_alert(runtime, degradation, exc, now, sent: str | None) -> str | N
     limit = degradation.account_escalate if kind is FailureClass.ACCOUNT else degradation.quote_escalate
     _alert(runtime, "live.core.degraded",
            f"{kind.value} 类故障已持续 {held:.0f}s，未落闸；持续 {limit:.0f}s 将落闸：{exc}",
-           subject=kind.value, state="firing", severity=Severity.WARNING,
+           subject=kind.value, params={"subject": kind.value}, state="firing",
+           severity=Severity.WARNING,
            evidence=dict(getattr(exc, "evidence", {}) or {}, held_s=round(held, 1)))
     return kind.value
 
