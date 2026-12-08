@@ -385,14 +385,19 @@ def score_arena_day(
         warehouse_lock=warehouse_lock, lock_timeout_s=lock_timeout_s,
         require_fresh_limit_list=require_fresh_limit_list,
     )
-    # P0-4: re-check 09:15 cutoff right before atomic batch commit when using live/clock time.
-    commit_time = (generated_at or now_fn()).astimezone(SHANGHAI)
+    # P0-4 / #792: re-check 09:15 cutoff both before acquiring the SQLite write lock (fast fail)
+    # and inside the BEGIN IMMEDIATE transaction before any new INSERT & before COMMIT.
     cutoff = datetime.combine(target_session, PROSPECTIVE_CUTOFF_TIME, tzinfo=SHANGHAI)
-    if commit_time >= cutoff:
-        raise ValueError(
-            f"prospective cutoff crossed before atomic commit: {commit_time.isoformat()} >= {cutoff.isoformat()}"
-        )
-    return writer.publish_snapshots_batch(batch)
+
+    def _check_commit_deadline() -> None:
+        commit_time = (generated_at or now_fn()).astimezone(SHANGHAI)
+        if commit_time >= cutoff:
+            raise ValueError(
+                f"prospective cutoff crossed before atomic commit: {commit_time.isoformat()} >= {cutoff.isoformat()}"
+            )
+
+    _check_commit_deadline()
+    return writer.publish_snapshots_batch(batch, before_insert=_check_commit_deadline)
 
 
 def _build_arena_snapshots(

@@ -21,6 +21,7 @@ import json
 import os
 import sqlite3
 import stat
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -379,15 +380,15 @@ def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
 
 
 @contextmanager
-def _immediate_tx(path: Path) -> Iterator[sqlite3.Connection]:
-    """Open SQLite with sentinel re-check + explicit BEGIN IMMEDIATE to serialize writers."""
+def _immediate_tx(path: Path, *, exclusive: bool = False) -> Iterator[sqlite3.Connection]:
+    """Open SQLite with sentinel re-check + explicit BEGIN IMMEDIATE/EXCLUSIVE to serialize writers."""
     _verify_existing_db_is_arena(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
     con.row_factory = sqlite3.Row
     try:
         con.execute("PRAGMA foreign_keys=ON")
-        con.execute("BEGIN IMMEDIATE")
+        con.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE")
         yield con
         con.execute("COMMIT")
     except BaseException:
@@ -612,7 +613,11 @@ class ArenaWriter:
                 ) from exc
 
     def _insert_snapshot_in_tx(
-        self, con: sqlite3.Connection, snapshot: ArenaSnapshotRecord,
+        self,
+        con: sqlite3.Connection,
+        snapshot: ArenaSnapshotRecord,
+        *,
+        before_insert: Callable[[], None] | None = None,
     ) -> bool:
         pred_iso = snapshot.prediction_date.isoformat()
         digest = snapshot.content_sha()
@@ -629,6 +634,8 @@ class ArenaWriter:
             raise ValueError(
                 f"immutable snapshot conflict for ({pred_iso}, {snapshot.model_id})"
             )
+        if before_insert is not None:
+            before_insert()
         con.execute(
             """
             INSERT INTO arena_snapshots (
@@ -679,19 +686,40 @@ class ArenaWriter:
             )
         return True
 
-    def publish_snapshot(self, snapshot: ArenaSnapshotRecord) -> bool:
+    def publish_snapshot(
+        self,
+        snapshot: ArenaSnapshotRecord,
+        *,
+        before_insert: Callable[[], None] | None = None,
+    ) -> bool:
         """Persist an immutable snapshot; exact content_sha match is idempotent, any diff raises."""
-        with _immediate_tx(self.path) as con:
-            return self._insert_snapshot_in_tx(con, snapshot)
+        with _immediate_tx(self.path, exclusive=(before_insert is not None)) as con:
+            inserted = self._insert_snapshot_in_tx(con, snapshot, before_insert=before_insert)
+            if inserted and before_insert is not None:
+                before_insert()
+            return inserted
 
     def publish_snapshots_batch(
-        self, snapshots: Sequence[ArenaSnapshotRecord],
+        self,
+        snapshots: Sequence[ArenaSnapshotRecord],
+        *,
+        before_insert: Callable[[], None] | None = None,
     ) -> dict[str, bool]:
-        """Atomically publish all model snapshots for a day in one BEGIN IMMEDIATE transaction (P0-4)."""
+        """Atomically publish all model snapshots for a day in one transaction (P0-4/#792).
+
+        When ``before_insert`` is provided, uses ``BEGIN EXCLUSIVE`` so concurrent readers cannot
+        block ``COMMIT`` past the deadline; invokes ``before_insert`` right before any new INSERT
+        (skipping pure idempotent hits) and once more immediately before COMMIT.
+        """
         results: dict[str, bool] = {}
-        with _immediate_tx(self.path) as con:
+        inserted_any = False
+        with _immediate_tx(self.path, exclusive=(before_insert is not None)) as con:
             for snap in snapshots:
-                results[snap.model_id] = self._insert_snapshot_in_tx(con, snap)
+                inserted = self._insert_snapshot_in_tx(con, snap, before_insert=before_insert)
+                results[snap.model_id] = inserted
+                inserted_any = inserted_any or inserted
+            if inserted_any and before_insert is not None:
+                before_insert()
         return results
 
     def record_outcomes(self, outcomes: list[ArenaOutcomeRecord]) -> int:

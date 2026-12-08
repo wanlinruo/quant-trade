@@ -119,6 +119,16 @@ class _Lot:
     last_known_day: date | None = None
 
 
+def _is_finite_positive(val: object) -> bool:
+    if val is None:
+        return False
+    try:
+        f = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(f) and f > 0.0
+
+
 def _latest_prices(
     frame: pl.DataFrame,
     day: date,
@@ -141,7 +151,7 @@ def _latest_prices(
     return {
         row["symbol"]: float(row["close"])
         for row in rows.iter_rows(named=True)
-        if row["close"] is not None and float(row["close"]) > 0
+        if _is_finite_positive(row["close"])
     }
 
 
@@ -740,9 +750,9 @@ def _simulate_day(
                 lot.last_known_price = max(0.01, (lot.last_known_price - cash_ps) / (1.0 + stock_ps))
         if daily_row is not None:
             # For next_open exits, avoid counting post-exit intraday lows on the exit day.
-            if config.exit_policy != "next_open" and daily_row["low"] is not None:
+            if config.exit_policy != "next_open" and _is_finite_positive(daily_row.get("low")):
                 _update_lot_mae(lot, float(daily_row["low"]))
-            if daily_row["close"] is not None and float(daily_row["close"]) > 0:
+            if _is_finite_positive(daily_row.get("close")):
                 lot.last_known_price = float(daily_row["close"])
                 lot.last_known_day = day
 
@@ -750,10 +760,10 @@ def _simulate_day(
         missing_price_fields = (
             daily_row is None
             or limit is None
-            or daily_row.get("open") is None
-            or daily_row.get("close") is None
-            or limit.get("limit_up") is None
-            or limit.get("limit_down") is None
+            or not _is_finite_positive(daily_row.get("open"))
+            or not _is_finite_positive(daily_row.get("close"))
+            or not _is_finite_positive(limit.get("limit_up"))
+            or not _is_finite_positive(limit.get("limit_down"))
         )
         if missing_price_fields:
             is_susp = bool(st_day is not None and st_day.get("is_suspended") is True)
@@ -843,17 +853,19 @@ def _simulate_day(
             _settle_lot(lot, exit_price, day, exit_reason)
             continue
 
-        # P0-3 + P2: cap held positions at max_hold_sessions; distinguish limit-down
-        # lock-in (conservative haircut) from continuous limit-up hold (close mark).
+        # P0-3 + P2 + #797: cap held positions at max_hold_sessions; distinguish limit-down
+        # lock-in (including late-day collapse after 14:25 limit-up hold) from tradeable close exit.
         if held_days >= config.max_hold_sessions:
-            if lot.sell_blocked:
-                base_px = min(float(daily_row["close"]), down)
+            closed_px = float(daily_row["close"])
+            if lot.sell_blocked or closed_px <= down + SEALED_TOLERANCE:
+                lot.sell_blocked = True
+                base_px = min(closed_px, down)
                 mtm_px = max(0.01, base_px * (1.0 - config.forced_mtm_haircut))
                 _settle_lot(lot, mtm_px, day, "forced_mark_to_market")
             else:
                 _settle_lot(
                     lot,
-                    slippage.adjust(Side.SELL, float(daily_row["close"])),
+                    slippage.adjust(Side.SELL, closed_px),
                     day,
                     "max_hold_close_exit",
                 )
@@ -924,15 +936,15 @@ def _simulate_day(
         if (
             daily_row is None
             or limit is None
+            or not _is_finite_positive(daily_row.get("open"))
+            or not _is_finite_positive(daily_row.get("low"))
+            or not _is_finite_positive(limit.get("limit_up"))
             or (
                 config.strict_completeness
                 and (
-                    daily_row.get("open") is None
-                    or daily_row.get("low") is None
-                    or daily_row.get("close") is None
-                    or daily_row.get("pre_close") is None
-                    or limit.get("limit_up") is None
-                    or limit.get("limit_down") is None
+                    not _is_finite_positive(daily_row.get("close"))
+                    or not _is_finite_positive(daily_row.get("pre_close"))
+                    or not _is_finite_positive(limit.get("limit_down"))
                 )
             )
         ):
@@ -962,12 +974,13 @@ def _simulate_day(
             "outcome_entry_price": float(price),
             "outcome_entry_qty": int(qty),
         })
+        entry_last_px = float(daily_row["close"]) if _is_finite_positive(daily_row.get("close")) else float(price)
         lot = _Lot(
             idx, symbol, day, float(price), int(qty), float(committed),
-            last_known_price=float(daily_row["close"]), last_known_day=day,
+            last_known_price=entry_last_px, last_known_day=day,
         )
         # P1-6: include entry-day intraday low in MAE so broken-board crashes are captured.
-        if daily_row["low"] is not None:
+        if _is_finite_positive(daily_row.get("low")):
             _update_lot_mae(lot, float(daily_row["low"]))
         remaining.append(lot)
 
@@ -1318,29 +1331,31 @@ def simulate_exit_from_entry(
         idx = int(row["row_index"])
         entry_day: date = row["target_session"]
         sym = str(row["symbol"])
-        px = float(row["outcome_entry_price"])
-        qty = int(row["outcome_entry_qty"])
-        gross = px * qty
-        committed = gross + fee_model.fee_for(Side.BUY, gross)
+        raw_px = row["outcome_entry_price"]
+        qty = int(row["outcome_entry_qty"] or 0)
+        valid_entry = _is_finite_positive(raw_px) and qty > 0
+        px = float(raw_px) if valid_entry else None
         results.append({
             "row_index": idx,
-            "outcome_filled": True,
+            "outcome_filled": valid_entry,
             "outcome_fill_reason": str(row.get("outcome_fill_reason") or "external_entry"),
             "outcome_entry_price": px,
-            "outcome_entry_qty": qty,
+            "outcome_entry_qty": qty if valid_entry else 0,
             "outcome_net_return": None,
             "outcome_exit_date": None,
             "outcome_exit_price": None,
-            "outcome_exit_reason": "",
+            "outcome_exit_reason": "" if valid_entry else "invalid_entry_price",
             "outcome_sell_blocked": False,
             "outcome_holding_days": None,
             "outcome_mae": None,
         })
-        if entry_day in positions and qty > 0 and px > 0:
+        if valid_entry and px is not None and entry_day in positions:
+            gross = px * qty
+            committed = gross + fee_model.fee_for(Side.BUY, gross)
             daily_entry = inputs.daily_by_key.get((entry_day, sym))
             close_px = (
                 float(daily_entry["close"])
-                if (daily_entry is not None and daily_entry.get("close") is not None and float(daily_entry["close"]) > 0)
+                if (daily_entry is not None and _is_finite_positive(daily_entry.get("close")))
                 else px
             )
             lot = _Lot(

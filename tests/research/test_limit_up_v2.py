@@ -733,3 +733,100 @@ def test_freeze_as_of_model_builds_purged_artifact_and_drift_reference(tmp_path:
     assert manifest["drift_status"] == "ready"
     assert sum(manifest["drift_reference"]["proportions"]) == pytest.approx(1.0)
     assert manifest["boundaries"]["train_cutoff_exclusive"] < manifest["boundaries"]["drift_holdout_start"]
+
+
+def test_max_hold_day_late_collapse_to_limit_down_and_invalid_price_guard_797(tmp_path: Path):
+    """#797: on max_hold_sessions day, 14:25 limit-up hold followed by close at limit-down MUST
+    settle as forced_mark_to_market (sell_blocked=True), normal close stays max_hold_close_exit,
+    and NaN/non-positive close fails closed to missing_exit_data."""
+    from datetime import time as dt_time
+    from qsys.research.limit_up_v2.outcomes import simulate_exit_from_entry
+
+    wh = tmp_path / "wh_797"
+    d_pred = date(2025, 3, 10)
+    d_entry = date(2025, 3, 11)
+    d_max = date(2025, 3, 12)  # max_hold_sessions=1 -> held_days=1 triggers max-hold exit
+    days = [d_pred, d_entry, d_max]
+
+    def _wp(table: str, df: pl.DataFrame) -> None:
+        p = wh / table / "year=2025"
+        p.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(p / "part.parquet")
+
+    _wp("trading_calendar", pl.DataFrame({
+        "market": ["SSE"] * 3, "dt": days, "is_open": [True] * 3,
+    }))
+    syms = ["600001.SH", "600002.SH", "600003.SH"]
+    # 600001.SH: 14:25 sealed at limit_up (11.00), collapses to limit_down (9.00) at close
+    # 600002.SH: 14:25 sealed at limit_up (11.00), closes normally at 10.80 -> max_hold_close_exit
+    # 600003.SH: NaN close on exit day -> missing_exit_data (never 0.01)
+    bar_rows, lim_rows, flg_rows, sts_rows = [], [], [], []
+    for d in days:
+        for s in syms:
+            if d == d_max:
+                close_px = 9.00 if s == "600001.SH" else (10.80 if s == "600002.SH" else float("nan"))
+            else:
+                close_px = 10.00
+            bar_rows.append({
+                "dt": d, "symbol": s, "open": 10.00, "high": 11.00, "low": 9.00,
+                "close": close_px, "pre_close": 10.00, "amount": 1e8,
+            })
+            lim_rows.append({"dt": d, "symbol": s, "pre_close": 10.00, "limit_up": 11.00, "limit_down": 9.00})
+            flg_rows.append({"dt": d, "symbol": s, "is_limit_up": False, "is_st": False})
+            sts_rows.append({"dt": d, "symbol": s, "is_suspended": False, "is_delisting": False})
+    _wp("bar_daily", pl.DataFrame(bar_rows))
+    _wp("price_limit_daily", pl.DataFrame(lim_rows))
+    _wp("daily_flags", pl.DataFrame(flg_rows))
+    _wp("security_status_daily", pl.DataFrame(sts_rows))
+    ca_dir = wh / "corporate_actions"
+    ca_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(schema={
+        "symbol": pl.String,
+        "ex_date": pl.Date,
+        "cash_per_share": pl.Float64,
+        "stock_per_share": pl.Float64,
+    }).write_parquet(ca_dir / "part.parquet")
+
+    # Strict-mode minute bars on d_max: 11:25 sealed at 11.00 (no exit), 14:25 sealed at 11.00 (no exit)
+    m_dir = wh / "bar_minute_1m" / "year=2025" / f"date={d_max:%Y%m%d}"
+    m_dir.mkdir(parents=True, exist_ok=True)
+    m_rows = []
+    for s in syms:
+        for t in (dt_time(11, 25), dt_time(14, 25)):
+            ts_dt = datetime.combine(d_max, t)
+            m_rows.append({
+                "symbol": s, "ts": ts_dt, "open": 11.00, "high": 11.00, "low": 11.00,
+                "close": 11.00, "volume": 1000, "amount": 1.1e6, "visible_at": ts_dt,
+            })
+    pl.DataFrame(m_rows).write_parquet(m_dir / "part.parquet")
+
+    entries = pl.DataFrame({
+        "prediction_date": [d_pred] * 3,
+        "target_session": [d_entry] * 3,
+        "symbol": syms,
+        "outcome_fill_reason": ["filled"] * 3,
+        "outcome_entry_price": [10.00] * 3,
+        "outcome_entry_qty": [1000] * 3,
+    })
+    out = simulate_exit_from_entry(
+        wh,
+        entries,
+        exit_policy="two_stage_limit_hold",
+        max_hold_sessions=1,
+        forced_mtm_haircut=0.10,
+        strict_completeness=True,
+    )
+    by_sym = {r["symbol"]: r for r in out.to_dicts()}
+
+    # 600001.SH: late-day collapse to limit_down -> forced_mark_to_market with 10% haircut (9.00 * 0.9 = 8.10)
+    assert by_sym["600001.SH"]["outcome_exit_reason"] == "forced_mark_to_market"
+    assert by_sym["600001.SH"]["outcome_sell_blocked"] is True
+    assert by_sym["600001.SH"]["outcome_exit_price"] == pytest.approx(8.10, abs=1e-6)
+
+    # 600002.SH: tradeable close -> max_hold_close_exit
+    assert by_sym["600002.SH"]["outcome_exit_reason"] == "max_hold_close_exit"
+    assert by_sym["600002.SH"]["outcome_sell_blocked"] is False
+
+    # 600003.SH: NaN close -> missing_exit_data (never 0.01)
+    assert by_sym["600003.SH"]["outcome_exit_reason"] == "missing_exit_data"
+    assert by_sym["600003.SH"]["outcome_exit_price"] is None
