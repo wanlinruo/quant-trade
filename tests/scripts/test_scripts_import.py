@@ -18,6 +18,7 @@ SCRIPTS = [
     "known_warnings_baseline",
     "prune_component_releases",
     "live_stability_report",
+    "live_execution_attribution",
     "drill_live_graded_fuse",
     "prepare_qmt_authorized_order",
     "prepare_qmt_signal_executor",
