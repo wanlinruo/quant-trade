@@ -357,7 +357,82 @@ def _readiness_section(readiness: dict) -> Section:
     else:
         # 「问不出来」不能写成「无心跳」——一次时区 bug 就让它天天报代理离线
         lines.append(Line("券商代理心跳", "问不出来", Level.WARN))
+
+    stability = readiness.get("stability")
+    if isinstance(stability, dict):
+        lines.extend(_stability_lines(stability))
     return Section("实盘就绪", lines)
+
+
+def _stability_lines(stability: dict) -> list[Line]:
+    """实盘链路稳定性摘要（#747）：单条坏行不得吞没同日已证实的熔断 BAD。"""
+    if not stability.get("available"):
+        kind = str(stability.get("error_kind") or "db_error")
+        detail = str(stability.get("detail") or "")
+        labels = {
+            "unconfigured": "未配置实盘状态库",
+            "binding_missing": "缺少现役状态绑定 marker（拒绝回退旧库）",
+            "invalid_binding": "状态绑定 marker 无效",
+            "dangling_symlink": "状态库为悬空软链",
+            "missing_db": "实盘状态库不存在",
+            "non_regular_file": "实盘状态库非普通文件",
+            "missing_table": "稳定性表不可用（缺 live_degradation_events）",
+            "db_locked": "状态库繁忙/锁冲突",
+            "open_or_permission_error": "状态库只读访问失败（权限或 sidecar 不可读）",
+            "malformed_data": "稳定性记录格式异常",
+            "db_error": "状态库读取失败",
+        }
+        msg = labels.get(kind, f"稳定性不可用（{kind}）")
+        if detail and kind not in labels:
+            msg = f"{msg}：{detail}"
+        return [Line("链路稳定性", msg, Level.WARN)]
+
+    streaks = int(stability.get("streaks") or 0)
+    fused = int(stability.get("fused") or 0)
+    malformed = int(stability.get("malformed_count") or 0)
+    held_max = (stability.get("held_s") or {}).get("max")
+    max_text = f"，最长 {float(held_max):.1f}s" if held_max is not None else ""
+    out: list[Line] = []
+
+    if fused > 0:
+        reasons = "、".join(str(r) for r in (stability.get("fuse_reasons") or ()) if r)
+        reason_text = f"；原因：{reasons}" if reasons else ""
+        suffix = f"；另发现 {malformed} 条异常记录，汇总不完整" if malformed > 0 else ""
+        out.append(Line(
+            "链路稳定性",
+            f"触发熔断决策 {fused} 次（已记录有效故障流 {streaks} 次{max_text}{reason_text}）{suffix}",
+            Level.BAD,
+        ))
+        if malformed > 0:
+            out.append(Line("链路稳定性·异常记录", f"发现 {malformed} 条畸形降级记录，汇总不完整", Level.WARN))
+        return out
+
+    if malformed > 0:
+        out.append(Line(
+            "链路稳定性",
+            f"已记录有效降级 {streaks} 次{max_text}；另发现 {malformed} 条异常记录，汇总不完整",
+            Level.WARN,
+        ))
+        return out
+
+    if streaks > 0:
+        by_class = stability.get("by_class") or {}
+        cls_text = "、".join(f"{k} {v}" for k, v in sorted(by_class.items()))
+        cls_suffix = f"，分类：{cls_text}" if cls_text else ""
+        out.append(Line(
+            "链路稳定性",
+            f"已记录降级 {streaks} 次（均已恢复{max_text}{cls_suffix}）",
+            Level.WARN,
+        ))
+        return out
+
+    # 无绑定报表日的采集完整性收据前，0 条记录统一标 WARN，不把未知完整性误报为「正常」
+    out.append(Line(
+        "链路稳定性",
+        "已记录故障流 0 次（按开始时间归属；无当日采集完整性收据，不含未终结或落库失败）",
+        Level.WARN,
+    ))
+    return out
 
 
 def build_digest(

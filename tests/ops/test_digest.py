@@ -491,3 +491,63 @@ def test_digest_section_text_unchanged_for_legacy_records():
     section = _notification_section(old)
     assert [(l.label, l.value) for l in section.lines] == [
         ("今日推送", "2 条（CRITICAL 1，WARNING 1）"), ("投递失败", "1 条，通道：WebhookAlertSink")]
+
+
+# ---- #747 实盘链路稳定性摘要 ----
+
+def test_stability_zero_streaks_warns_without_collection_receipt():
+    readiness = {
+        "mode": "live", "orders_enabled": True, "kill_switch": None,
+        "clean_streak": {"实盘": 3}, "agent_beat": {"state": "fresh", "age_s": 1.2},
+        "stability": {"available": True, "streaks": 0, "fused": 0, "malformed_count": 0,
+                      "by_class": {}, "fuse_reasons": [], "held_s": {"max": None}},
+    }
+    digest = build_digest(
+        DAY, trading=True,
+        strategy_runs=[{"engine": "实盘", "phase": "auction", "summary": "无"}],
+        checks=[{"name": "a", "status": "succeeded"}],
+        readiness=readiness,
+    )
+    assert digest.healthy is False
+    assert "告警 1" in digest.subject()
+    assert "无当日采集完整性收据" in digest.as_text()
+
+
+def test_stability_fused_keeps_bad_even_with_malformed_rows():
+    readiness = {
+        "mode": "live", "orders_enabled": True, "kill_switch": None,
+        "clean_streak": {"实盘": 0}, "agent_beat": {"state": "fresh", "age_s": 1.0},
+        "stability": {
+            "available": True, "streaks": 1, "fused": 1, "malformed_count": 2,
+            "by_class": {"quote": 1}, "fuse_reasons": ["live-core fuse[quote]: 超时"],
+            "held_s": {"max": 63.6},
+        },
+    }
+    digest = build_digest(
+        DAY, trading=True,
+        strategy_runs=[{"engine": "实盘", "phase": "auction", "summary": "无"}],
+        checks=[{"name": "a", "status": "succeeded"}],
+        readiness=readiness,
+    )
+    bad, warn = digest.tally()
+    assert bad == 1 and warn == 1
+    assert "失败 1，告警 1" in digest.subject()
+    assert "触发熔断决策 1 次" in digest.as_text()
+    assert "另发现 2 条异常记录" in digest.as_text()
+
+
+def test_stability_unavailable_errors_render_warn():
+    for kind in ("binding_missing", "invalid_binding", "missing_table", "db_locked", "open_or_permission_error"):
+        readiness = {
+            "mode": "live", "orders_enabled": True, "kill_switch": None,
+            "clean_streak": {}, "agent_beat": {"state": "fresh", "age_s": 1.0},
+            "stability": {"available": False, "error_kind": kind, "detail": "err"},
+        }
+        digest = build_digest(
+            DAY, trading=True,
+            strategy_runs=[{"engine": "实盘", "phase": "auction", "summary": "无"}],
+            checks=[{"name": "a", "status": "succeeded"}],
+            readiness=readiness,
+        )
+        bad, warn = digest.tally()
+        assert bad == 0 and warn == 1
