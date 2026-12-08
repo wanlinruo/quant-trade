@@ -612,3 +612,89 @@ def test_frozen_probability_calibrator_joblib_roundtrip_compat(tmp_path: Path) -
     probe = np.array([0.1, 0.4, 0.8])
     assert type(loaded).__module__ == "qsys.research.limit_up_ranking"
     assert np.allclose(loaded.predict(probe), cal.predict(probe))
+
+
+def test_arena_in_tx_0915_cutoff_rejects_under_write_lock_and_allows_idempotent_replay_792(tmp_path: Path) -> None:
+    """#792: if BEGIN IMMEDIATE lock wait crosses target_session 09:15:00 Asia/Shanghai, in-tx
+    before_insert guard rejects with zero rows in arena_snapshots & arena_picks; exact idempotent
+    replay after 09:15 still succeeds without triggering before_insert."""
+    import sqlite3
+    import threading
+    from qsys.research.limit_up_v2.arena import PROSPECTIVE_CUTOFF_TIME
+
+    db = tmp_path / "arena_792.sqlite3"
+    writer = ArenaWriter(db)
+    day = date(2026, 1, 5)
+    target = date(2026, 1, 6)
+    writer.register_model(ArenaModelRecord(
+        model_id="champ-792", pool="continuation",
+        entry_mode="overnight_limit_queue", exit_policy="two_stage_limit_hold",
+        role="champion", artifact_path=str(tmp_path / "m.joblib"),
+        artifact_sha="a" * 64, manifest_sha="b" * 64,
+        registered_at=datetime(2026, 1, 1, 12, 0, tzinfo=SHANGHAI),
+    ))
+    snap = ArenaSnapshotRecord(
+        prediction_date=day, target_session=target,
+        model_id="champ-792", model_role="champion",
+        generated_at=datetime(2026, 1, 6, 9, 14, 59, tzinfo=SHANGHAI),
+        sentiment_regime="strong", action="TRADE", eligible_count=1,
+        data_sha="1" * 64,
+        picks=(ArenaPickRecord(
+            rank=1, symbol="600001.SH", pool_tier="1to2",
+            p_fill=0.8, expected_net_return=0.03, q10_return=-0.02,
+            p_touch=0.7, p_seal_given_touch=0.6, p_close=0.42,
+            utility=0.02, disagreement_std=0.01, uncertainty_level="low",
+            selected_for_trade=True,
+        ),),
+    )
+
+    cutoff = datetime.combine(target, PROSPECTIVE_CUTOFF_TIME, tzinfo=SHANGHAI)
+    current_time = [datetime(2026, 1, 6, 9, 14, 59, tzinfo=SHANGHAI)]
+
+    def _deadline_check() -> None:
+        if current_time[0] >= cutoff:
+            raise ValueError(f"prospective cutoff crossed: {current_time[0].isoformat()} >= {cutoff.isoformat()}")
+
+    # Test both concurrent WRITE lock (BEGIN IMMEDIATE) and READ lock (BEGIN DEFERRED + SELECT)
+    # crossing exact 09:15:00 Asia/Shanghai: BEGIN EXCLUSIVE waits for lock release, then
+    # before_insert rejects with zero rows in arena_snapshots & arena_picks.
+    for lock_mode in ("write", "read"):
+        current_time[0] = datetime(2026, 1, 6, 9, 14, 59, tzinfo=SHANGHAI)
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_lock(mode: str = lock_mode) -> None:
+            b_con = sqlite3.connect(str(db), isolation_level=None)
+            try:
+                if mode == "write":
+                    b_con.execute("BEGIN IMMEDIATE")
+                else:
+                    b_con.execute("BEGIN DEFERRED")
+                    b_con.execute("SELECT COUNT(*) FROM arena_snapshots").fetchone()
+                lock_acquired.set()
+                release_lock.wait(timeout=5.0)
+                current_time[0] = datetime(2026, 1, 6, 9, 15, 0, tzinfo=SHANGHAI)
+                b_con.execute("ROLLBACK")
+            finally:
+                b_con.close()
+
+        t = threading.Thread(target=_hold_lock)
+        t.start()
+        assert lock_acquired.wait(timeout=2.0)
+        _deadline_check()  # Passes before lock wait at 09:14:59
+        threading.Timer(0.15, release_lock.set).start()
+
+        with pytest.raises(ValueError, match="prospective cutoff crossed"):
+            writer.publish_snapshots_batch([snap], before_insert=_deadline_check)
+        t.join(timeout=3.0)
+
+        con = sqlite3.connect(str(db))
+        assert con.execute("SELECT COUNT(*) FROM arena_snapshots").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM arena_picks").fetchone()[0] == 0
+        con.close()
+
+    # Now publish legally before 09:15, then verify exact idempotent replay AFTER 09:15 succeeds
+    current_time[0] = datetime(2026, 1, 6, 9, 14, 58, tzinfo=SHANGHAI)
+    assert writer.publish_snapshots_batch([snap], before_insert=_deadline_check) == {"champ-792": True}
+    current_time[0] = datetime(2026, 1, 6, 9, 15, 30, tzinfo=SHANGHAI)
+    assert writer.publish_snapshots_batch([snap], before_insert=_deadline_check) == {"champ-792": False}
