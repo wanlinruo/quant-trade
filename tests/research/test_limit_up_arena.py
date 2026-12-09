@@ -698,3 +698,183 @@ def test_arena_in_tx_0915_cutoff_rejects_under_write_lock_and_allows_idempotent_
     assert writer.publish_snapshots_batch([snap], before_insert=_deadline_check) == {"champ-792": True}
     current_time[0] = datetime(2026, 1, 6, 9, 15, 30, tzinfo=SHANGHAI)
     assert writer.publish_snapshots_batch([snap], before_insert=_deadline_check) == {"champ-792": False}
+
+
+def test_retire_model_preserves_metadata_rejects_pending_proposals_and_allows_replacement_814(tmp_path: Path):
+    """#814: retire_model atomically retires defective models, preserves metadata for PIT briefing,
+    auto-rejects only related pending proposals, and allows registering a replacement champion."""
+    import importlib.util
+    import json
+    from qsys.research.limit_up_v2.briefing import build_overnight_briefing
+
+    db = tmp_path / "arena_814.sqlite3"
+    writer = ArenaWriter(db)
+    reader = ArenaReader(db)
+
+    old_meta = {
+        "gate_policy": {
+            "min_fill_prob": 0.2,
+            "min_utility": 0.002,
+            "max_tail_loss": 0.06,
+            "allow_freezing": True,
+            "max_picks_per_day": 3,
+        },
+        "drift_reference": {"schema_version": 1, "bin_edges": [0.0, 1.0], "proportions": [1.0]},
+    }
+    writer.register_model(ArenaModelRecord(
+        model_id="champ-old", pool="continuation",
+        entry_mode="overnight_limit_queue", exit_policy="two_stage_limit_hold",
+        role="champion", artifact_path=str(tmp_path / "old.joblib"),
+        artifact_sha="a" * 64,
+        registered_at=datetime(2026, 12, 2, 16, 0, tzinfo=SHANGHAI),
+        metadata=old_meta,
+    ))
+    writer.register_model(ArenaModelRecord(
+        model_id="chall-1", pool="continuation",
+        entry_mode="overnight_limit_queue", exit_policy="two_stage_limit_hold",
+        role="challenger", artifact_path=str(tmp_path / "chall.joblib"),
+        artifact_sha="b" * 64,
+        registered_at=datetime(2026, 12, 2, 16, 0, tzinfo=SHANGHAI),
+        metadata=old_meta,
+    ))
+    writer.register_model(ArenaModelRecord(
+        model_id="other-champ", pool="first_board",
+        entry_mode="auction_limit_gate", exit_policy="next_open",
+        role="champion", artifact_path=str(tmp_path / "other_c.joblib"),
+        artifact_sha="d" * 64,
+        registered_at=datetime(2026, 12, 2, 16, 0, tzinfo=SHANGHAI),
+        metadata=old_meta,
+    ))
+    writer.register_model(ArenaModelRecord(
+        model_id="other-chall", pool="first_board",
+        entry_mode="auction_limit_gate", exit_policy="next_open",
+        role="challenger", artifact_path=str(tmp_path / "other_ch.joblib"),
+        artifact_sha="e" * 64,
+        registered_at=datetime(2026, 12, 2, 16, 0, tzinfo=SHANGHAI),
+        metadata=old_meta,
+    ))
+
+    # Historical snapshot for champ-old
+    day, target = date(2026, 12, 8), date(2026, 12, 9)
+    writer.publish_snapshot(ArenaSnapshotRecord(
+        prediction_date=day, target_session=target,
+        model_id="champ-old", model_role="champion",
+        generated_at=datetime(2026, 12, 8, 19, 36, tzinfo=SHANGHAI),
+        sentiment_regime="strong", action="NO_TRADE", eligible_count=10,
+        data_sha="1" * 64,
+        picks=(ArenaPickRecord(
+            rank=1, symbol="600001.SH", pool_tier="1to2",
+            p_fill=0.8, expected_net_return=0.01, q10_return=-0.08,
+            p_touch=0.7, p_seal_given_touch=0.6, p_close=0.42,
+            utility=0.005, disagreement_std=0.0, uncertainty_level="low",
+            selected_for_trade=False, gate_passed=False, filter_reason="q10<-6%",
+        ),),
+    ))
+
+    # Seed proposals directly: (1) proposed on champ-old->chall-1, (2) already approved on champ-old,
+    # (3) unrelated proposed on other-champ->other-chall
+    ev_json = json.dumps({"checks": {"min_sessions": True, "min_fills": True, "ci_positive": True}})
+    with sqlite3.connect(str(db)) as con:
+        con.execute(
+            """
+            INSERT INTO arena_promotions (
+                proposal_id, challenger_id, champion_id, created_at, window_sessions,
+                challenger_fills, challenger_cum_return, champion_cum_return,
+                bootstrap_ci_low, status, evidence_json, decided_by, decided_at
+            ) VALUES (?, ?, ?, ?, 60, 35, 0.12, 0.02, 0.01, ?, ?, ?, ?)
+            """,
+            ("prop-814", "chall-1", "champ-old", "2026-12-09T10:00:00+08:00", "proposed", ev_json, None, None),
+        )
+        con.execute(
+            """
+            INSERT INTO arena_promotions (
+                proposal_id, challenger_id, champion_id, created_at, window_sessions,
+                challenger_fills, challenger_cum_return, champion_cum_return,
+                bootstrap_ci_low, status, evidence_json, decided_by, decided_at
+            ) VALUES (?, ?, ?, ?, 60, 35, 0.12, 0.02, 0.01, ?, ?, ?, ?)
+            """,
+            ("prop-approved", "chall-1", "champ-old", "2026-12-08T10:00:00+08:00", "approved", ev_json, "prev-admin", "2026-12-08T11:00:00+08:00"),
+        )
+        con.execute(
+            """
+            INSERT INTO arena_promotions (
+                proposal_id, challenger_id, champion_id, created_at, window_sessions,
+                challenger_fills, challenger_cum_return, champion_cum_return,
+                bootstrap_ci_low, status, evidence_json, decided_by, decided_at
+            ) VALUES (?, ?, ?, ?, 60, 35, 0.12, 0.02, 0.01, ?, ?, ?, ?)
+            """,
+            ("prop-unrelated", "other-chall", "other-champ", "2026-12-09T10:00:00+08:00", "proposed", ev_json, None, None),
+        )
+
+    now = datetime(2026, 12, 9, 21, 0, tzinfo=SHANGHAI)
+    with pytest.raises(ValueError, match="reason"):
+        writer.retire_model("champ-old", reason="  ", retired_by="maintainer", retired_at=now)
+    with pytest.raises(ValueError, match="retired_by"):
+        writer.retire_model("champ-old", reason="bug", retired_by="", retired_at=now)
+    with pytest.raises(ValueError, match="timezone"):
+        writer.retire_model("champ-old", reason="bug", retired_by="maintainer", retired_at=datetime(2026, 12, 9, 21, 0))
+    with pytest.raises(KeyError):
+        writer.retire_model("nonexistent", reason="bug", retired_by="maintainer", retired_at=now)
+
+    res = writer.retire_model(
+        "champ-old",
+        reason="valid_stock_count time-proxy leak (#814)",
+        retired_by="maintainer",
+        retired_at=now,
+    )
+    assert res["previous_role"] == "champion"
+    assert res["role"] == "retired"
+    assert res["rejected_proposals"] == ["prop-814"]
+
+    # Double retire is rejected
+    with pytest.raises(ValueError, match="already retired"):
+        writer.retire_model("champ-old", reason="again", retired_by="maintainer", retired_at=now)
+
+    # Original gate_policy & drift_reference preserved; only related proposed proposal rejected
+    models_by_id = {m.model_id: m for m in reader.list_models()}
+    assert models_by_id["champ-old"].role == "retired"
+    assert models_by_id["champ-old"].metadata["gate_policy"] == old_meta["gate_policy"]
+    assert models_by_id["champ-old"].metadata["drift_reference"] == old_meta["drift_reference"]
+    assert models_by_id["champ-old"].metadata["retirement"]["retired_by"] == "maintainer"
+
+    props_by_id = {p.proposal_id: p for p in reader.list_proposals()}
+    assert props_by_id["prop-814"].status == "rejected"
+    assert props_by_id["prop-814"].decided_by == "maintainer"
+    assert props_by_id["prop-814"].evidence["auto_rejected_on_retirement"]["retired_model_id"] == "champ-old"
+    assert props_by_id["prop-approved"].status == "approved"
+    assert props_by_id["prop-approved"].decided_by == "prev-admin"
+    assert props_by_id["prop-unrelated"].status == "proposed"
+
+    # Retiring a challenger via CLI also auto-rejects any proposal where challenger_id matches
+    cli_path = Path(__file__).resolve().parents[2] / "scripts" / "limit_up_arena_cli.py"
+    spec = importlib.util.spec_from_file_location("limit_up_arena_cli_814", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli_mod)
+    rc = cli_mod.main([
+        "--state", str(db),
+        "retire-model",
+        "--model-id", "other-chall",
+        "--reason", "retire defective challenger",
+        "--actor", "maintainer-cli",
+    ])
+    assert rc == 0
+    assert {m.model_id: m for m in reader.list_models()}["other-chall"].role == "retired"
+    assert {p.proposal_id: p for p in reader.list_proposals()}["prop-unrelated"].status == "rejected"
+
+    # Replacement champion registers cleanly in the same slot
+    writer.register_model(ArenaModelRecord(
+        model_id="champ-new", pool="continuation",
+        entry_mode="overnight_limit_queue", exit_policy="two_stage_limit_hold",
+        role="champion", artifact_path=str(tmp_path / "new.joblib"),
+        artifact_sha="c" * 64,
+        registered_at=datetime(2026, 12, 9, 21, 5, tzinfo=SHANGHAI),
+        metadata=old_meta,
+    ))
+    active_cont_champs = [m for m in reader.list_models() if m.role == "champion" and m.pool == "continuation"]
+    assert [m.model_id for m in active_cont_champs] == ["champ-new"]
+
+    # Historical PIT briefing on 2026-12-08 still works cleanly using champ-old's preserved metadata
+    briefing = build_overnight_briefing(reader, day)
+    assert len(briefing["champion_pools"]) == 1
+    assert briefing["champion_pools"][0]["model_id"] == "champ-old"

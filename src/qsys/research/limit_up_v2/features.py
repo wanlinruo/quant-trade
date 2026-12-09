@@ -68,7 +68,16 @@ V2_EXTRA_FEATURES = (
     + SECTOR_RESONANCE_FEATURES
     + INTRADAY_MICRO_FEATURES
 )
-FEATURE_COLUMNS = BASE_FEATURE_COLUMNS + V2_EXTRA_FEATURES
+# Exclude strictly monotonic calendar-date proxies from v2 GBDT training (#814):
+# ``valid_stock_count`` grows monotonically with A-share IPOs, causing trees to
+# memorise calendar dates and trap out-of-sample months in a terminal leaf bias.
+# ``BASE_FEATURE_COLUMNS`` (56-dim legacy baseline) and ``dataset_sql`` retain
+# the column so legacy ablations and previously frozen 81-dim artifacts stay intact.
+NON_STATIONARY_EXCLUDED_FEATURES: tuple[str, ...] = ("valid_stock_count",)
+FEATURE_COLUMNS: tuple[str, ...] = tuple(
+    col for col in (BASE_FEATURE_COLUMNS + V2_EXTRA_FEATURES)
+    if col not in NON_STATIONARY_EXCLUDED_FEATURES
+)
 
 TIER_COLUMN = "pool_tier"
 

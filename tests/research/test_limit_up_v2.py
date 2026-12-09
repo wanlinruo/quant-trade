@@ -581,7 +581,9 @@ def _synthetic_walk_forward_dataset() -> pl.DataFrame:
                 "outcome_holding_days": 1 if filled else None,
                 "outcome_mae": -0.02 if filled else None,
             }
-            for col in FEATURE_COLUMNS:
+            from qsys.research.limit_up_v2.features import BASE_FEATURE_COLUMNS, V2_EXTRA_FEATURES
+
+            for col in (*BASE_FEATURE_COLUMNS, *V2_EXTRA_FEATURES):
                 row[col] = float(rng.normal(0.0, 1.0))
             row["fd_to_amount"] = signal * 2.0
             row["market_advance_ratio"] = 0.20 if freezing_day else 0.65
@@ -707,6 +709,7 @@ def test_outcomes_chunked_streaming_exact_parity(tmp_path: Path):
 def test_freeze_as_of_model_builds_purged_artifact_and_drift_reference(tmp_path: Path):
     """P0-3: independent as-of freeze produces purged artifact + dedicated drift_reference."""
     from qsys.research.limit_up_v2.freeze import FreezeConfig, freeze_as_of_model
+    from qsys.research.limit_up_v2.models import GatePolicy
 
     dataset = _synthetic_walk_forward_dataset()
     as_of = dataset["prediction_date"].max()
@@ -723,6 +726,10 @@ def test_freeze_as_of_model_builds_purged_artifact_and_drift_reference(tmp_path:
             n_estimators=10,
             min_child_samples=10,
             backend="sklearn",
+            gate_policy=GatePolicy(
+                min_fill_prob=0.20, min_utility=0.002, max_tail_loss=0.06,
+                allow_freezing=True, max_picks_per_day=3,
+            ),
         ),
         dataset_override=dataset,
         source_sha="a" * 40,
@@ -830,3 +837,137 @@ def test_max_hold_day_late_collapse_to_limit_down_and_invalid_price_guard_797(tm
     # 600003.SH: NaN close -> missing_exit_data (never 0.01)
     assert by_sym["600003.SH"]["outcome_exit_reason"] == "missing_exit_data"
     assert by_sym["600003.SH"]["outcome_exit_price"] is None
+
+
+def test_feature_columns_exclude_valid_stock_count_while_preserving_legacy_baseline_814(tmp_path: Path):
+    """#814: valid_stock_count is excluded from v2 FEATURE_COLUMNS while kept in legacy 56-dim & dataset SQL."""
+    from qsys.research.limit_up_v2.features import (
+        BASE_FEATURE_COLUMNS,
+        FEATURE_COLUMNS,
+        NON_STATIONARY_EXCLUDED_FEATURES,
+        V2DatasetConfig,
+        dataset_sql,
+    )
+
+    assert "valid_stock_count" in NON_STATIONARY_EXCLUDED_FEATURES
+    assert "valid_stock_count" not in FEATURE_COLUMNS
+    assert "valid_stock_count" in BASE_FEATURE_COLUMNS
+    assert len(BASE_FEATURE_COLUMNS) == 56
+    assert len(FEATURE_COLUMNS) == 80
+    _build_synthetic_warehouse(tmp_path)
+    sql = dataset_sql(tmp_path, V2DatasetConfig(pool="continuation", include_intraday_micro=False))
+    assert "valid_stock_count" in sql
+
+
+def test_freeze_as_of_model_oos_gate_selection_and_explicit_override_814(tmp_path: Path):
+    """#814: default gate_policy=None selects strictly OOS before drift_holdout with zero holdout leakage."""
+    from qsys.research.limit_up_v2.freeze import FreezeConfig, freeze_as_of_model
+    from qsys.research.limit_up_v2.models import GatePolicy
+
+    # Build a compact dataset (45 sessions) with positive fills so OOS selection runs quickly
+    # and genuinely chooses a non-fallback policy.
+    full_ds = _synthetic_walk_forward_dataset()
+    keep_days = sorted(full_ds["prediction_date"].unique().to_list())[-45:]
+    dataset = full_ds.filter(pl.col("prediction_date").is_in(keep_days)).with_columns(
+        pl.when(pl.col("outcome_filled"))
+        .then(pl.lit(0.04))
+        .otherwise(pl.col("outcome_net_return"))
+        .alias("outcome_net_return"),
+    )
+    as_of = dataset["prediction_date"].max()
+    assert isinstance(as_of, date)
+
+    m1 = freeze_as_of_model(
+        tmp_path,
+        tmp_path / "auto_oos_1",
+        FreezeConfig(
+            as_of=as_of,
+            half_life_days=120,
+            calibration_sessions=10,
+            drift_holdout_sessions=5,
+            gate_valid_sessions=15,
+            n_estimators=5,
+            min_child_samples=5,
+            backend="sklearn",
+            gate_policy=None,
+        ),
+        dataset_override=dataset,
+        source_sha="a" * 40,
+    )
+    assert m1["boundaries"]["gate_policy_source"] == "oos_selected"
+    assert m1["gate_policy"]["fallback_used"] is False
+    assert m1["boundaries"]["gate_valid_oos_rows"] > 0
+    assert m1["boundaries"]["gate_valid_end"] < m1["boundaries"]["drift_holdout_start"]
+    assert m1["gate_policy"] == m1["config"]["gate_policy"]
+    assert "valid_stock_count" not in m1["feature_columns"]
+
+    # Poison outcome_net_return inside drift_holdout: OOS gate selection must remain byte-identical.
+    drift_start = date.fromisoformat(m1["boundaries"]["drift_holdout_start"])
+    poisoned = dataset.with_columns(
+        pl.when(pl.col("prediction_date") >= drift_start)
+        .then(pl.lit(-0.99))
+        .otherwise(pl.col("outcome_net_return"))
+        .alias("outcome_net_return")
+    )
+    m2 = freeze_as_of_model(
+        tmp_path,
+        tmp_path / "auto_oos_2",
+        FreezeConfig(
+            as_of=as_of,
+            half_life_days=120,
+            calibration_sessions=10,
+            drift_holdout_sessions=5,
+            gate_valid_sessions=15,
+            n_estimators=5,
+            min_child_samples=5,
+            backend="sklearn",
+            gate_policy=None,
+        ),
+        dataset_override=poisoned,
+        source_sha="a" * 40,
+    )
+    assert m2["boundaries"]["gate_policy_source"] == "oos_selected"
+    assert m2["gate_policy"] == m1["gate_policy"]
+
+    # drift_holdout_sessions=0 + gate_valid_sessions=0 triggers oos_fallback cleanly without crashing.
+    m_fb = freeze_as_of_model(
+        tmp_path,
+        tmp_path / "fallback_zero_holdout",
+        FreezeConfig(
+            as_of=as_of,
+            half_life_days=120,
+            calibration_sessions=10,
+            drift_holdout_sessions=0,
+            gate_valid_sessions=0,
+            n_estimators=5,
+            min_child_samples=5,
+            backend="sklearn",
+            gate_policy=None,
+        ),
+        dataset_override=dataset,
+        source_sha="a" * 40,
+    )
+    assert m_fb["boundaries"]["gate_policy_source"] == "oos_fallback"
+    assert m_fb["gate_policy"]["fallback_used"] is True
+    assert m_fb["drift_status"] == "prospective_pending"
+
+    # Explicit GatePolicy override stays supported and recorded.
+    explicit_pol = GatePolicy(min_fill_prob=0.35, min_utility=0.005, max_tail_loss=0.10, allow_freezing=False)
+    m3 = freeze_as_of_model(
+        tmp_path,
+        tmp_path / "explicit",
+        FreezeConfig(
+            as_of=as_of,
+            half_life_days=120,
+            calibration_sessions=10,
+            drift_holdout_sessions=5,
+            n_estimators=5,
+            min_child_samples=5,
+            backend="sklearn",
+            gate_policy=explicit_pol,
+        ),
+        dataset_override=dataset,
+        source_sha="a" * 40,
+    )
+    assert m3["boundaries"]["gate_policy_source"] == "explicit"
+    assert m3["gate_policy"] == explicit_pol.as_dict()

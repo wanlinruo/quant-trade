@@ -904,6 +904,108 @@ class ArenaWriter:
             ).fetchone()
         return _row_to_proposal(updated)
 
+    def retire_model(
+        self,
+        model_id: str,
+        *,
+        reason: str,
+        retired_by: str,
+        retired_at: datetime,
+    ) -> dict[str, Any]:
+        """Atomically retire a champion or challenger while preserving history and metadata.
+
+        Any pending ``proposed`` promotion rows referencing the retired model are
+        atomically marked ``rejected`` so no orphaned proposals remain active.
+        """
+        clean_reason = reason.strip()
+        clean_actor = retired_by.strip()
+        if not clean_reason:
+            raise ValueError("reason is required when retiring an arena model")
+        if not clean_actor:
+            raise ValueError("retired_by is required when retiring an arena model")
+        if retired_at.tzinfo is None:
+            raise ValueError("retired_at must include timezone")
+
+        retired_iso = retired_at.isoformat()
+        with _immediate_tx(self.path) as con:
+            row = con.execute(
+                "SELECT role, metadata_json FROM arena_models WHERE model_id = ?",
+                (model_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"arena model not found: {model_id!r}")
+            prev_role = str(row["role"])
+            if prev_role == "retired":
+                raise ValueError(f"arena model {model_id!r} is already retired")
+
+            meta = json.loads(row["metadata_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+            meta["retirement"] = {
+                "reason": clean_reason,
+                "retired_by": clean_actor,
+                "retired_at": retired_iso,
+                "previous_role": prev_role,
+            }
+            c_model = con.execute(
+                """
+                UPDATE arena_models
+                SET role = 'retired', metadata_json = ?
+                WHERE model_id = ? AND role != 'retired'
+                """,
+                (json.dumps(meta, ensure_ascii=False, sort_keys=True), model_id),
+            )
+            if c_model.rowcount != 1:
+                raise ValueError(f"concurrent modification detected while retiring {model_id!r}")
+
+            pending = con.execute(
+                """
+                SELECT proposal_id, evidence_json
+                FROM arena_promotions
+                WHERE status = 'proposed' AND (champion_id = ? OR challenger_id = ?)
+                ORDER BY proposal_id
+                """,
+                (model_id, model_id),
+            ).fetchall()
+            rejected_ids: list[str] = []
+            for prop in pending:
+                prop_id = str(prop["proposal_id"])
+                ev = json.loads(prop["evidence_json"] or "{}")
+                if not isinstance(ev, dict):
+                    ev = {}
+                ev["auto_rejected_on_retirement"] = {
+                    "retired_model_id": model_id,
+                    "reason": clean_reason,
+                    "retired_by": clean_actor,
+                    "retired_at": retired_iso,
+                }
+                c_prop = con.execute(
+                    """
+                    UPDATE arena_promotions
+                    SET status = 'rejected', decided_by = ?, decided_at = ?, evidence_json = ?
+                    WHERE proposal_id = ? AND status = 'proposed'
+                    """,
+                    (
+                        clean_actor,
+                        retired_iso,
+                        json.dumps(ev, ensure_ascii=False, sort_keys=True),
+                        prop_id,
+                    ),
+                )
+                if c_prop.rowcount != 1:
+                    raise ValueError(f"concurrent modification detected while rejecting proposal {prop_id!r}")
+                rejected_ids.append(prop_id)
+
+        return {
+            "model_id": model_id,
+            "previous_role": prev_role,
+            "role": "retired",
+            "retired_by": clean_actor,
+            "retired_at": retired_iso,
+            "reason": clean_reason,
+            "rejected_proposals": rejected_ids,
+        }
+
 
 def _row_to_model(row: sqlite3.Row) -> ArenaModelRecord:
     return ArenaModelRecord(

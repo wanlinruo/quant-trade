@@ -24,14 +24,23 @@ from qsys.research.limit_up_v2.common import (
     write_json,
 )
 from qsys.research.limit_up_v2 import SCHEMA_VERSION
-from qsys.research.limit_up_v2.evaluate import purge_before_cutoff
+from qsys.research.limit_up_v2.evaluate import (
+    _month_floor,
+    _shift_month,
+    purge_before_cutoff,
+)
 from qsys.research.limit_up_v2.features import (
     FEATURE_COLUMNS,
     PoolKind,
     V2DatasetConfig,
     materialise_dataset,
 )
-from qsys.research.limit_up_v2.models import GatePolicy, MultiHeadLimitUpExpert
+from qsys.research.limit_up_v2.models import (
+    GatePolicy,
+    MultiHeadLimitUpExpert,
+    classify_regime_series,
+    select_gate_policy_on_valid,
+)
 from qsys.research.limit_up_v2.outcomes import (
     EntryMode,
     ExitPolicy,
@@ -53,6 +62,7 @@ class FreezeConfig:
     feature_start: date = date(2023, 4, 1)
     calibration_sessions: int = 60
     drift_holdout_sessions: int = 30
+    gate_valid_sessions: int = 120
     cost_stress: float = 0.005
     threads: int = 2
     random_seed: int = 260
@@ -60,13 +70,94 @@ class FreezeConfig:
     min_child_samples: int = 40
     backend: Literal["lightgbm", "sklearn"] = "lightgbm"
     include_intraday_micro: bool = True
-    gate_policy: GatePolicy = GatePolicy(
-        min_fill_prob=0.20,
-        min_utility=0.002,
-        max_tail_loss=0.06,
-        allow_freezing=True,
-        max_picks_per_day=3,
-    )
+    gate_policy: GatePolicy | None = None
+
+
+def _select_oos_gate_policy(
+    labelled: pl.DataFrame,
+    all_days: list[date],
+    fit_cutoff: date,
+    config: FreezeConfig,
+) -> tuple[GatePolicy, dict[str, Any]]:
+    """Select a frozen GatePolicy using strictly purged rolling OOS folds before ``fit_cutoff``."""
+    pre_cutoff_days = [d for d in all_days if d < fit_cutoff]
+    min_prior = config.calibration_sessions + 10
+    available_valid = max(len(pre_cutoff_days) - min_prior, 0)
+    valid_len = min(max(config.gate_valid_sessions, 0), available_valid)
+    if valid_len <= 0:
+        policy = GatePolicy(fallback_used=True)
+        return policy, {
+            "gate_valid_start": None,
+            "gate_valid_end": None,
+            "gate_valid_oos_rows": 0,
+            "gate_policy_source": "oos_fallback",
+        }
+
+    gate_valid_days = pre_cutoff_days[-valid_len:]
+    gate_valid_start = gate_valid_days[0]
+    gate_valid_end = gate_valid_days[-1]
+    pre_cutoff_df = purge_before_cutoff(labelled, fit_cutoff)
+    months = sorted({_month_floor(d) for d in gate_valid_days})
+    oos_parts: list[pl.DataFrame] = []
+
+    for month_start in months:
+        fold_start = max(month_start, gate_valid_start)
+        fold_end = min(_shift_month(month_start, 1), fit_cutoff)
+        fold_target = pre_cutoff_df.filter(
+            (pl.col("prediction_date") >= fold_start) & (pl.col("prediction_date") < fold_end)
+        )
+        if fold_target.is_empty():
+            continue
+        prior_days = [d for d in pre_cutoff_days if d < fold_start]
+        if len(prior_days) < min_prior:
+            continue
+        fold_cal_start = prior_days[-config.calibration_sessions]
+        fold_train = purge_before_cutoff(pre_cutoff_df, fold_cal_start)
+        fold_cal = purge_before_cutoff(
+            pre_cutoff_df.filter(pl.col("prediction_date") >= fold_cal_start), fold_start,
+        )
+        if fold_train.is_empty() or fold_cal.is_empty():
+            continue
+        fold_expert = MultiHeadLimitUpExpert(
+            feature_columns=FEATURE_COLUMNS,
+            half_life_days=config.half_life_days,
+            seed=config.random_seed,
+            threads=config.threads,
+            n_estimators=config.n_estimators,
+            min_child_samples=config.min_child_samples,
+            backend=config.backend,
+        )
+        fold_expert.fit(fold_train, fold_cal)
+        scores = fold_expert.predict(fold_target)
+        scored = fold_target.with_columns(
+            pl.Series("p_fill", scores["p_fill"], dtype=pl.Float64),
+            pl.Series("expected_net_return", scores["expected_net_return"], dtype=pl.Float64),
+            pl.Series("q10_return", scores["q10_return"], dtype=pl.Float64),
+            pl.Series("utility", scores["utility"], dtype=pl.Float64),
+        )
+        if "sentiment_regime" not in scored.columns:
+            scored = scored.with_columns(classify_regime_series(scored))
+        oos_parts.append(scored)
+
+    if not oos_parts:
+        policy = GatePolicy(fallback_used=True)
+        return policy, {
+            "gate_valid_start": gate_valid_start.isoformat(),
+            "gate_valid_end": gate_valid_end.isoformat(),
+            "gate_valid_oos_rows": 0,
+            "gate_policy_source": "oos_fallback",
+        }
+
+    oos_scored = pl.concat(oos_parts, how="vertical_relaxed")
+    resolved = select_gate_policy_on_valid(oos_scored)
+    actual_start = oos_scored["prediction_date"].min()
+    actual_end = oos_scored["prediction_date"].max()
+    return resolved, {
+        "gate_valid_start": actual_start.isoformat() if isinstance(actual_start, date) else gate_valid_start.isoformat(),
+        "gate_valid_end": actual_end.isoformat() if isinstance(actual_end, date) else gate_valid_end.isoformat(),
+        "gate_valid_oos_rows": oos_scored.height,
+        "gate_policy_source": "oos_fallback" if resolved.fallback_used else "oos_selected",
+    }
 
 
 def build_drift_reference_dict(
@@ -157,6 +248,19 @@ def freeze_as_of_model(
     if train.is_empty() or calibration.is_empty():
         raise ValueError("purged train or calibration slice is empty for freeze_as_of_model")
 
+    if config.gate_policy is None:
+        resolved_policy, gate_valid_meta = _select_oos_gate_policy(
+            labelled, all_days, fit_cutoff, config,
+        )
+    else:
+        resolved_policy = config.gate_policy
+        gate_valid_meta = {
+            "gate_valid_start": None,
+            "gate_valid_end": None,
+            "gate_valid_oos_rows": 0,
+            "gate_policy_source": "explicit",
+        }
+
     expert = MultiHeadLimitUpExpert(
         feature_columns=FEATURE_COLUMNS,
         half_life_days=config.half_life_days,
@@ -176,7 +280,7 @@ def freeze_as_of_model(
     if drift_start is not None:
         holdout = labelled.filter(pl.col("prediction_date") >= drift_start)
         if not holdout.is_empty():
-            scores = expert.predict(holdout, policy=config.gate_policy)
+            scores = expert.predict(holdout, policy=resolved_policy)
             drift_ref = build_drift_reference_dict(
                 [float(v) for v in scores["p_close"]],
                 model_sha=artifact_sha,
@@ -185,6 +289,9 @@ def freeze_as_of_model(
                 pool=config.pool,
             )
             write_json(out_dir / "drift_reference.json", drift_ref)
+
+    config_dict = {k: str(v) if isinstance(v, date) else v for k, v in asdict(config).items()}
+    config_dict["gate_policy"] = resolved_policy.as_dict()
 
     manifest = {
         "schema_version": SCHEMA_VERSION,
@@ -205,15 +312,16 @@ def freeze_as_of_model(
             "drift_holdout_end": all_days[-1].isoformat() if drift_start else None,
             "train_rows": train.height,
             "calibration_rows": calibration.height,
+            **gate_valid_meta,
         },
-        "gate_policy": config.gate_policy.as_dict(),
+        "gate_policy": resolved_policy.as_dict(),
         "artifact_path": str(model_path),
         "artifact_sha": artifact_sha,
         "dataset_sha": dataset_sha,
         "dataset": ds_manifest,
         "drift_reference": drift_ref,
         "drift_status": "ready" if drift_ref is not None else "prospective_pending",
-        "config": {k: str(v) if isinstance(v, date) else v for k, v in asdict(config).items()},
+        "config": config_dict,
     }
     write_json(out_dir / "manifest.json", manifest)
     return manifest
