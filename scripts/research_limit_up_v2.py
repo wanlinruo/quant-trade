@@ -11,6 +11,10 @@ from pathlib import Path
 
 import polars as pl
 
+from qsys.research.limit_up_v2.auction_features import (
+    AUCTION_0925_FEATURES,
+    attach_auction_0925_features,
+)
 from qsys.research.limit_up_v2.common import file_sha256, write_json
 from qsys.research.limit_up_v2 import SCHEMA_VERSION
 from qsys.research.limit_up_v2.evaluate import (
@@ -71,9 +75,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--bootstrap-samples", type=int, default=2_000)
     parser.add_argument("--no-intraday-micro", action="store_true")
+    parser.add_argument("--include-auction-0925", action="store_true")
+    parser.add_argument("--require-minute-entry", action="store_true")
+    parser.add_argument("--gap-min", type=float, default=-0.02)
+    parser.add_argument("--gap-max", type=float, default=0.07)
+    parser.add_argument("--max-gap-to-limit-ratio", type=float, default=None)
     parser.add_argument("--reuse-dataset", action="store_true")
     parser.add_argument("--source-sha")
     args = parser.parse_args(argv)
+
+    if args.include_auction_0925 and args.entry_mode != "auction_limit_gate":
+        raise ValueError("--include-auction-0925 requires --entry-mode auction_limit_gate")
 
     ds_config = V2DatasetConfig(
         pool=args.pool,
@@ -84,6 +96,10 @@ def main(argv: list[str] | None = None) -> int:
         entry_mode=args.entry_mode,
         exit_policy=args.exit_policy,
         cost_stress=max(args.cost_stress, 0.0),
+        gap_min=args.gap_min,
+        gap_max=args.gap_max,
+        max_gap_to_limit_ratio=args.max_gap_to_limit_ratio,
+        require_minute_entry=args.require_minute_entry,
     )
     eval_config = EvaluationConfig(
         half_life_days=max(args.half_life, 1),
@@ -91,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
         backend=args.backend,
         threads=max(args.threads, 1),
         bootstrap_samples=max(args.bootstrap_samples, 100),
+        include_auction_0925=args.include_auction_0925,
     )
 
     dataset_path = args.out / "dataset.parquet"
@@ -105,10 +122,17 @@ def main(argv: list[str] | None = None) -> int:
         dataset_record = materialise_dataset(args.warehouse, dataset_path, ds_config)
         dataset = pl.read_parquet(dataset_path)
 
-    labelled = label_counterfactual_outcomes(args.warehouse, dataset, outcome_config)
+    work_dataset = (
+        attach_auction_0925_features(args.warehouse, dataset, threads=max(args.threads, 1))
+        if eval_config.include_auction_0925
+        else dataset
+    )
+    labelled = label_counterfactual_outcomes(args.warehouse, work_dataset, outcome_config)
     labelled.write_parquet(args.out / "labelled_dataset.parquet", compression="zstd")
 
-    predictions, frozen_policy, models, last_month = run_walk_forward_ablation(labelled, eval_config)
+    predictions, frozen_policy, models, last_month = run_walk_forward_ablation(
+        labelled, eval_config, entry_mode=outcome_config.entry_mode,
+    )
     predictions.write_parquet(args.out / "predictions.parquet", compression="zstd")
 
     summary = summarise_ablation(predictions, eval_config)
@@ -129,13 +153,18 @@ def main(argv: list[str] | None = None) -> int:
         .sort(["prediction_date", "gate_rank"], descending=[True, False])
         .head(30)
     )
+    active_v2_features: tuple[str, ...] = (
+        tuple(models[VARIANT_V2_UTILITY].feature_columns)
+        if VARIANT_V2_UTILITY in models
+        else (FEATURE_COLUMNS + AUCTION_0925_FEATURES if eval_config.include_auction_0925 else FEATURE_COLUMNS)
+    )
     shap_examples: list[dict[str, object]] = []
     if not recent_selected.is_empty() and VARIANT_V2_UTILITY in models:
         feature_rows = recent_selected.select(
             "prediction_date", "target_session", "symbol", "p_fill",
             "expected_net_return", "q10_return", "utility", "outcome_net_return",
         ).join(
-            labelled.select("prediction_date", "target_session", "symbol", *FEATURE_COLUMNS),
+            labelled.select("prediction_date", "target_session", "symbol", *active_v2_features),
             on=["prediction_date", "target_session", "symbol"],
             how="inner",
         )
@@ -179,7 +208,14 @@ def main(argv: list[str] | None = None) -> int:
         "pool": ds_config.pool,
         "entry_mode": outcome_config.entry_mode,
         "exit_policy": outcome_config.exit_policy,
-        "feature_columns": list(FEATURE_COLUMNS),
+        "feature_columns": list(active_v2_features),
+        "outcome_config": {
+            "gap_min": outcome_config.gap_min,
+            "gap_max": outcome_config.gap_max,
+            "max_gap_to_limit_ratio": outcome_config.max_gap_to_limit_ratio,
+            "require_minute_entry": outcome_config.require_minute_entry,
+            "cost_stress": outcome_config.cost_stress,
+        },
         "dataset": dataset_record,
         "evaluation_config": config_dict(eval_config),
         "frozen_policy": frozen_policy.as_dict(),
