@@ -26,8 +26,8 @@ import sqlite3
 import stat
 import sys
 from collections import Counter, defaultdict, deque
-from contextlib import closing
-from dataclasses import dataclass
+from contextlib import closing, redirect_stdout
+from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,6 +36,11 @@ from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SCHEMA_VERSION = "live_execution_attribution.v1"
+SCHEMA_VERSION_V2 = "live_execution_attribution.v2"
+ALLOWED_REFERENCE_STRATEGIES = frozenset({"structural_v1_2"})
+ALLOWED_REFERENCE_ENTRY_FILLS = frozenset({"open"})
+MAX_REFERENCE_WINDOW_DAYS = 180
+KNOWN_BRANCH_TAGS = frozenset({"HIGH_MAIN", "HIGH_CHINEXT", "LOW_MAIN", "LOW_CHINEXT"})
 
 _VALID_SIDES = frozenset({"buy", "sell"})
 _EVENT_KEY_RE = re.compile(
@@ -398,6 +403,9 @@ class LiveSnapshot:
     strategy_runs: list[dict[str, Any]]
     optional_columns: dict[str, list[str]]
     missing_tables: list[str]
+    live_events: list[dict[str, Any]] = field(default_factory=list)
+    degradation_events: list[dict[str, Any]] = field(default_factory=list)
+    present_tables: frozenset[str] = field(default_factory=frozenset)
 
 
 def _sqlite_error_kind(exc: BaseException) -> str:
@@ -470,14 +478,30 @@ def load_live_snapshot(
                         for r in con.execute(f"SELECT * FROM {tbl} ORDER BY {order_by}")
                     ]
 
+                def _fetch_optional(tbl: str, preferred_order: str) -> list[dict[str, Any]]:
+                    if tbl not in tables:
+                        return []
+                    cols = {
+                        r[1] for r in con.execute(f"PRAGMA table_info({tbl})").fetchall()
+                    }
+                    order_cols = [c.strip() for c in preferred_order.split(",") if c.strip()]
+                    order_clause = preferred_order if all(c in cols for c in order_cols) else "rowid"
+                    return [
+                        dict(r)
+                        for r in con.execute(f"SELECT * FROM {tbl} ORDER BY {order_clause}")
+                    ]
+
                 orders = _fetch("live_orders", "created_at, order_id")
                 fills = _fetch("live_runtime_fills", "filled_at, id")
                 rejects = _fetch("live_runtime_rejects", "at, id")
                 transitions = _fetch("live_order_transitions", "at, id")
                 strategy_runs = _fetch("live_strategy_runs", "session, started_at, event_key")
+                live_events = _fetch_optional("live_events", "scheduled_at, event_key")
+                degradation_events = _fetch_optional("live_degradation_events", "started_at, id")
                 missing_tables = [
                     t for t, _ in _CORE_SNAPSHOT_TABLES if t not in tables
                 ]
+                present_tables = frozenset(tables)
             finally:
                 con.rollback()
     except (sqlite3.Error, OSError) as exc:
@@ -496,6 +520,9 @@ def load_live_snapshot(
             strategy_runs=strategy_runs,
             optional_columns=optional_columns,
             missing_tables=missing_tables,
+            live_events=live_events,
+            degradation_events=degradation_events,
+            present_tables=present_tables,
         ),
         None,
         None,
@@ -1821,6 +1848,1597 @@ def compute_attribution(
     }
 
 
+# =====================================================================
+# PR 2a: 内置受审 Structural V1.2 离线只读参考回测信号对齐（v2）
+# =====================================================================
+
+_STRUCTURAL_V1_2_PARAM_SPECS_RAW: dict[str, dict[str, Any]] = {
+    "require_auction_volume": {"type": "bool", "default": True},
+    "gate_enabled": {"type": "bool", "default": True},
+    "auction_at": {"type": "str", "default": "09:30", "choices": ["09:30", "09:25:10"]},
+    "entry_price_buffer": {"type": "float", "default": 0.002, "min": 0.0, "max": 0.2},
+    "sizing_price_buffer": {"type": "float", "default": 0.002, "min": 0.0, "max": 0.2},
+}
+
+_PUBLISHED_TRANSITION_STATES = frozenset({
+    "broker_accepted",
+    "accepted",
+    "partial_filled",
+    "partially_filled",
+    "filled",
+    "cancelled",
+    "canceled",
+    "expired",
+    "broker_rejected",
+    "rejected",
+})
+
+
+class _MissingRequiredMarketDataError(RuntimeError):
+    """必需行情或日历覆盖缺口，触发 fail-closed 拒绝对齐。"""
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"JSON 参数包含非法非有限常量：{token}")
+
+
+def _assert_all_finite_values(obj: Any, path: str = "params") -> None:
+    if isinstance(obj, bool) or obj is None or isinstance(obj, str):
+        return
+    if isinstance(obj, (int, float)):
+        if not math.isfinite(float(obj)):
+            raise ValueError(f"参数非有限数值：{path}={obj}")
+        return
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            _assert_all_finite_values(v, f"{path}.{k}")
+        return
+    if isinstance(obj, (list, tuple)):
+        for idx, v in enumerate(obj):
+            _assert_all_finite_values(v, f"{path}[{idx}]")
+        return
+
+
+def _read_regular_no_symlink_text(path: Path) -> str:
+    abs_p = Path(os.path.abspath(str(path)))
+    if _has_symlink_component(abs_p):
+        raise ValueError(f"参数文件路径包含软链接，拒绝读取：{path}")
+    try:
+        st = abs_p.lstat()
+    except OSError as exc:
+        raise ValueError(f"无法读取参数文件 {path}：{exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"参数路径不是普通文件：{path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(abs_p), flags)
+    except OSError as exc:
+        raise ValueError(f"无法打开参数文件 {path}：{exc}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"参数路径打开后非普通文件：{path}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8")
+    except OSError as exc:
+        raise ValueError(f"读取参数文件失败 {path}：{exc}") from exc
+    finally:
+        os.close(fd)
+
+
+def _load_reference_params(
+    *,
+    strategy_key: str,
+    params_file: Path | None,
+    params_json: str | None,
+    max_position_value: float | None,
+) -> dict[str, Any]:
+    """解析并严格校验内置受审策略参数（转换后再逐值检查 math.isfinite）。"""
+    if strategy_key not in ALLOWED_REFERENCE_STRATEGIES:
+        raise ValueError(
+            f"不支持的参考策略标识：{strategy_key}；允许值：{sorted(ALLOWED_REFERENCE_STRATEGIES)}"
+        )
+    if params_file is not None and params_json is not None:
+        raise ValueError("--reference-params-file 与 --reference-params-json 互斥")
+
+    raw_text: str | None = None
+    if params_file is not None:
+        raw_text = _read_regular_no_symlink_text(params_file)
+    elif params_json is not None:
+        raw_text = params_json
+
+    raw_params: dict[str, Any] = {}
+    if raw_text is not None:
+        parsed = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+        if not isinstance(parsed, dict):
+            raise ValueError("参考策略参数顶层必须为 JSON object")
+        _assert_all_finite_values(parsed)
+        for k, v in parsed.items():
+            spec_def = _STRUCTURAL_V1_2_PARAM_SPECS_RAW.get(str(k))
+            if spec_def is not None and spec_def["type"] in ("float", "int", "str") and isinstance(v, bool):
+                raise ValueError(f"参数 {k} 不允许传入布尔值：{v}")
+        raw_params = dict(parsed)
+
+    from qsys.strategy.parameters import ParameterSpec, validate_parameters
+
+    specs = tuple(
+        ParameterSpec(
+            name=name,
+            type=str(spec["type"]),
+            default=spec["default"],
+            label=name,
+            description="",
+            minimum=spec.get("min"),
+            maximum=spec.get("max"),
+            choices=tuple(spec["choices"]) if "choices" in spec else (),
+        )
+        for name, spec in _STRUCTURAL_V1_2_PARAM_SPECS_RAW.items()
+    )
+    typed = dict(validate_parameters(specs, raw_params))
+    _assert_all_finite_values(typed)
+
+    if max_position_value is not None:
+        if not _is_finite_pos(max_position_value):
+            raise ValueError(f"--reference-max-position-value 必须为有限正数：{max_position_value}")
+        typed["max_position_value"] = float(max_position_value)
+    return typed
+
+
+def _structural_code_fingerprint() -> str:
+    """对内置 qsys.strategy.structural 包核心源码计算规范 SHA-256。"""
+    import qsys.strategy.structural as pkg
+
+    pkg_dir = Path(pkg.__file__).resolve().parent
+    entries: list[list[str]] = []
+    for py_file in sorted(pkg_dir.rglob("*.py")):
+        if py_file.is_symlink():
+            raise ValueError(f"策略包目录存在软链接：{py_file}")
+        rel = py_file.relative_to(pkg_dir).as_posix()
+        entries.append([rel, _sha256_file(py_file)])
+    return _canonical_json_sha256(entries)
+
+
+def _sha256_file_nofollow(path: Path) -> tuple[int, str]:
+    """经 O_NOFOLLOW 打开普通文件并计算 (字节数, SHA-256)。"""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"路径打开后非普通文件：{path}")
+        h = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+        return total, h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _snapshot_warehouse_tree_digest(
+    warehouse_root: Path, *, verify_content_sha256: bool = False
+) -> dict[str, Any]:
+    """扫描只读 Warehouse 全量文件树，返回规范摘要与文件数（防并发读写撕裂）。
+
+    默认采用毫秒级全树元数据指纹（相对路径 + st_dev/st_ino/st_size/st_mtime_ns/st_ctime_ns），
+    避免对数十 GiB 离线仓库重复读取百 GiB 字节；显式开启 ``verify_content_sha256=True`` 时
+    经 ``O_NOFOLLOW`` 逐文件计算完整内容 SHA-256。
+    """
+    abs_root = Path(os.path.abspath(str(warehouse_root)))
+    if _has_symlink_component(abs_root):
+        raise ValueError(f"Warehouse 路径包含软链接，拒绝读取：{warehouse_root}")
+    if not abs_root.exists() or not abs_root.is_dir():
+        raise ValueError(f"Warehouse 目录不存在：{warehouse_root}")
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    records: list[list[Any]] = []
+    for dirpath, dirnames, filenames in os.walk(
+        abs_root, followlinks=False, onerror=_raise_walk_error
+    ):
+        dirnames.sort()
+        filenames.sort()
+        cur_dir = Path(dirpath)
+        for dn in dirnames:
+            sub = cur_dir / dn
+            if sub.is_symlink():
+                raise ValueError(f"Warehouse 目录内包含软链接：{sub}")
+        for fn in filenames:
+            fp = cur_dir / fn
+            st = fp.lstat()
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Warehouse 内包含软链接文件：{fp}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Warehouse 内包含非普通文件：{fp}")
+            rel = fp.relative_to(abs_root).as_posix()
+            if verify_content_sha256:
+                size_bytes, digest = _sha256_file_nofollow(fp)
+                records.append([rel, size_bytes, digest])
+            else:
+                records.append([
+                    rel,
+                    int(st.st_dev),
+                    int(st.st_ino),
+                    int(st.st_size),
+                    int(st.st_mtime_ns),
+                    int(st.st_ctime_ns),
+                ])
+    return {
+        "digest_mode": "content_sha256" if verify_content_sha256 else "metadata_stat",
+        "file_count": len(records),
+        "tree_sha256": _canonical_json_sha256(records),
+    }
+
+
+def _load_authoritative_calendar(
+    query: Any, start: date, end: date
+) -> tuple[Any, list[date], date | None, str | None]:
+    """用权威 SSE 交易日历（前扩 30 自然日）构造 AShareCalendar 并校验连续唯一性。"""
+    from qsys.core.calendar import AShareCalendar
+
+    cal_start = start - timedelta(days=30)
+    frame = query.trading_calendar(cal_start, end, market="SSE", open_only=False)
+    if frame is None or frame.height == 0:
+        return None, [], None, "missing_authoritative_calendar"
+
+    seen: dict[date, bool] = {}
+    for row in frame.iter_rows(named=True):
+        raw_dt = row.get("dt")
+        if isinstance(raw_dt, datetime):
+            d = raw_dt.date()
+        elif isinstance(raw_dt, date):
+            d = raw_dt
+        else:
+            try:
+                d = date.fromisoformat(str(raw_dt))
+            except ValueError:
+                return None, [], None, f"invalid_calendar_date:{raw_dt}"
+        if d in seen:
+            return None, [], None, f"duplicate_calendar_date:{d.isoformat()}"
+        raw_open = row.get("is_open")
+        if isinstance(raw_open, bool):
+            is_open = raw_open
+        elif isinstance(raw_open, int) and raw_open in (0, 1):
+            is_open = bool(raw_open)
+        else:
+            return None, [], None, f"invalid_calendar_is_open:{d.isoformat()}:{raw_open}"
+        seen[d] = is_open
+
+    expected_days = (end - cal_start).days + 1
+    for offset in range(expected_days):
+        d = cal_start + timedelta(days=offset)
+        if d not in seen:
+            return None, [], None, f"missing_calendar_date:{d.isoformat()}"
+
+    open_sessions = sorted(d for d, flag in seen.items() if flag)
+    calendar = AShareCalendar(open_sessions)
+    window_sessions = list(calendar.sessions_in_range(start, end))
+    if not window_sessions:
+        return calendar, [], None, "no_trading_sessions_in_window"
+    prev_sess = calendar.prev_session(window_sessions[0])
+    if prev_sess is None:
+        return calendar, window_sessions, None, "missing_prev_session_before_start"
+    return calendar, window_sessions, prev_sess, None
+
+
+def _verify_required_market_coverage(
+    market_data: Any,
+    query: Any,
+    calendar: Any,
+    prev_session: date,
+    window_sessions: Sequence[date],
+) -> str | None:
+    """校验 market_regime / flags / 日线在 [prev_session, end] 完整覆盖（缺口即 fail-closed）。"""
+    required_sessions = sorted({prev_session, *window_sessions})
+    req_set = set(required_sessions)
+    end_day = window_sessions[-1]
+
+    try:
+        regime = market_data.market_regime(prev_session, end_day)
+    except TypeError:
+        regime = market_data.market_regime()
+    except Exception as exc:
+        return f"market_regime_load_failed:{exc}"
+    if regime is None or regime.height == 0:
+        return "missing_market_regime_coverage"
+    regime_days = {
+        r.date() if isinstance(r, datetime) else r
+        for r in regime["dt"].to_list()
+        if r is not None
+    }
+    missing_regime = sorted(req_set - regime_days)
+    if missing_regime:
+        return f"missing_market_regime_days:{missing_regime[0].isoformat()}"
+
+    try:
+        flags = market_data.daily_flags(prev_session, end_day)
+    except Exception as exc:
+        return f"flags_load_failed:{exc}"
+    if flags is None or flags.height == 0:
+        return "missing_flags_coverage"
+    flag_days = {
+        r.date() if isinstance(r, datetime) else r
+        for r in flags["dt"].to_list()
+        if r is not None
+    }
+    missing_flags = sorted(req_set - flag_days)
+    if missing_flags:
+        return f"missing_flags_days:{missing_flags[0].isoformat()}"
+
+    try:
+        daily = market_data.daily_bars(None, prev_session, end_day)
+    except Exception as exc:
+        return f"daily_bars_load_failed:{exc}"
+    if daily is None or daily.height == 0:
+        return "missing_daily_bars_coverage"
+    daily_days = {
+        r.date() if isinstance(r, datetime) else r
+        for r in daily["dt"].to_list()
+        if r is not None
+    }
+    missing_daily = sorted(req_set - daily_days)
+    if missing_daily:
+        return f"missing_daily_bars_days:{missing_daily[0].isoformat()}"
+
+    return None
+
+
+@dataclass(frozen=True)
+class _CapturedIntent:
+    session: date
+    phase: str
+    scheduled_time: str
+    created_at: datetime
+    symbol: str
+    side: str
+    qty: int
+    limit_price: float | None
+    branch_tag: str
+
+
+class _OrderSubmitRecorder:
+    """透明转发 OrderApi，记录每笔 submit 瞬间的调度槽与四类分支标签。"""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        sink: list[_CapturedIntent],
+        session: date,
+        phase: str,
+        scheduled_time: str,
+        created_at: datetime,
+        state: Mapping[str, Any],
+    ) -> None:
+        self._inner = inner
+        self._sink = sink
+        self._session = session
+        self._phase = phase
+        self._scheduled_time = scheduled_time
+        self._created_at = created_at
+        self._state = state
+
+    def submit(
+        self,
+        symbol: Any,
+        side: Any,
+        qty: int,
+        order_type: Any = None,
+        limit_price: float | None = None,
+    ) -> None:
+        from qsys.core.trading import OrderType
+
+        ot = OrderType.MARKET if order_type is None else order_type
+        tags = self._state.get("tags")
+        raw_tag = tags.get(symbol) if isinstance(tags, Mapping) else None
+        if raw_tag is None and isinstance(tags, Mapping):
+            raw_tag = tags.get(str(symbol))
+        tag_str = str(raw_tag) if str(raw_tag) in KNOWN_BRANCH_TAGS else "unknown_branch"
+        side_str = side.value if hasattr(side, "value") else str(side).lower()
+        self._sink.append(
+            _CapturedIntent(
+                session=self._session,
+                phase=self._phase,
+                scheduled_time=self._scheduled_time,
+                created_at=self._created_at,
+                symbol=str(symbol),
+                side=side_str,
+                qty=int(qty),
+                limit_price=float(limit_price) if limit_price is not None else None,
+                branch_tag=tag_str,
+            )
+        )
+        self._inner.submit(symbol, side, qty, ot, limit_price)
+
+    def target_qty(self, symbol: Any, qty: int) -> None:
+        current = self._inner._portfolio.position(symbol).total_qty
+        diff = qty - current
+        if diff == 0:
+            return
+        from qsys.core.trading import Side
+
+        side = Side.BUY if diff > 0 else Side.SELL
+        self.submit(symbol, side, abs(diff))
+
+    def target_value(self, symbol: Any, value: float) -> None:
+        price = self._inner._price_of(symbol)
+        self.target_qty(symbol, int(value / price))
+
+    def target_weight(self, symbol: Any, weight: float) -> None:
+        if not 0.0 <= weight <= 1.0:
+            raise ValueError(f"weight must be in [0, 1]: {weight}")
+        self.target_value(symbol, self._inner._portfolio.total_value * weight)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _ProxyContext:
+    """替换 ctx.order 为透明记录代理，其余属性原样透传。"""
+
+    def __init__(self, inner: Any, order_proxy: _OrderSubmitRecorder) -> None:
+        self._inner = inner
+        self.order = order_proxy
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _ReferenceStrategyProxy:
+    """零侵入代理内置 StructuralStrategy，捕获意图槽、四类标签、收盘持仓与候选开盘价缺口。"""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        market_data: Any,
+        universe_symbols: Sequence[str],
+    ) -> None:
+        self._inner = inner
+        self._market_data = market_data
+        self._universe_set = frozenset(universe_symbols)
+        self.captured_intents: list[_CapturedIntent] = []
+        self.eod_positions_by_session: dict[date, dict[str, int]] = {}
+        self.auction_clock: dtime = dtime(9, 30)
+
+    def on_init(self, ctx: Any) -> None:
+        self._inner.on_init(ctx)
+        sched = getattr(ctx, "schedule", None)
+        if sched is not None:
+            raw_at = getattr(sched, "auction_time", None) or getattr(sched, "_auction_at", None)
+            if isinstance(raw_at, dtime):
+                self.auction_clock = raw_at
+
+    def on_session_start(self, ctx: Any) -> None:
+        hook = getattr(self._inner, "on_session_start", None)
+        if hook is None:
+            return
+        moment = ctx.now
+        session = moment.date()
+        proxy = _OrderSubmitRecorder(
+            ctx.order,
+            sink=self.captured_intents,
+            session=session,
+            phase="session_start",
+            scheduled_time=moment.strftime("%H:%M:%S"),
+            created_at=moment,
+            state=ctx.state,
+        )
+        hook(_ProxyContext(ctx, proxy))
+
+    def _check_tradable_candidate_open_coverage(self, ctx: Any, session: date) -> None:
+        """H2 编码放行条件：非权威确认停牌的可交易候选（含昨日选股候选池与当日池）缺当日开盘价时 fail-closed。"""
+        prev_sess = ctx.calendar.prev_session(session) if getattr(ctx, "calendar", None) is not None else None
+        cand_syms_set: set[str] = set()
+        for check_day in [d for d in (prev_sess, session) if d is not None]:
+            flags_df = self._market_data.daily_flags(check_day, check_day)
+            if flags_df is None or flags_df.height == 0:
+                raise _MissingRequiredMarketDataError(f"{check_day}: 缺少 daily_flags 记录")
+            for row in flags_df.iter_rows(named=True):
+                sym = str(row.get("symbol") or "")
+                if sym in self._universe_set:
+                    cand_syms_set.add(sym)
+        cand_syms = sorted(cand_syms_set)
+        if not cand_syms:
+            return
+        suspended = set(self._market_data.suspended_symbols(cand_syms, session))
+        tradable_syms = set(cand_syms) - suspended
+        if not tradable_syms:
+            return
+        bars_df = self._market_data.daily_bars(sorted(tradable_syms), session, session)
+        valid_open_syms: set[str] = set()
+        if bars_df is not None and bars_df.height > 0:
+            for row in bars_df.iter_rows(named=True):
+                sym = str(row.get("symbol") or "")
+                op = row.get("open")
+                if _is_finite_pos(op):
+                    valid_open_syms.add(sym)
+        missing_open = sorted(tradable_syms - valid_open_syms)
+        if missing_open:
+            sample = ", ".join(missing_open[:5])
+            raise _MissingRequiredMarketDataError(
+                f"{session}: 非停牌可交易候选缺当日开盘价（共 {len(missing_open)} 只，如 {sample}）"
+            )
+
+    def _check_selection_missing_data_traces(self, session: date) -> None:
+        """H2 闭环：核查 StructuralSelection.traces，禁止因缺历史日线/历史空值/缺开盘价静默跳过。"""
+        sel = getattr(self._inner, "_selection", None)
+        traces = getattr(sel, "traces", None) if sel is not None else None
+        if not traces:
+            return
+        missing_reasons = {"missing_history", "missing_open", "history_has_nulls"}
+        bad_traces = [
+            t for t in traces
+            if str(t.get("terminal_reason") or "") in missing_reasons
+        ]
+        if not bad_traces:
+            return
+        bad_syms = sorted({str(t.get("symbol") or "") for t in bad_traces if t.get("symbol")})
+        suspended = set(self._market_data.suspended_symbols(bad_syms, session)) if bad_syms else set()
+        non_suspended_bad = [
+            f"{t.get('symbol')}:{t.get('terminal_reason')}"
+            for t in bad_traces
+            if str(t.get("symbol") or "") not in suspended
+        ]
+        if non_suspended_bad:
+            raise _MissingRequiredMarketDataError(
+                f"{session}: 选股阶段发现非停牌候选必需行情缺口（{', '.join(non_suspended_bad[:5])}）"
+            )
+
+    def on_auction(self, ctx: Any) -> None:
+        moment = ctx.now
+        session = moment.date()
+        self.auction_clock = moment.time()
+        self._check_tradable_candidate_open_coverage(ctx, session)
+        proxy = _OrderSubmitRecorder(
+            ctx.order,
+            sink=self.captured_intents,
+            session=session,
+            phase="auction",
+            scheduled_time=moment.strftime("%H:%M:%S"),
+            created_at=moment,
+            state=ctx.state,
+        )
+        self._inner.on_auction(_ProxyContext(ctx, proxy))
+        self._check_selection_missing_data_traces(session)
+
+    def on_checkpoint(self, ctx: Any, at: dtime) -> None:
+        moment = ctx.now
+        session = moment.date()
+        proxy = _OrderSubmitRecorder(
+            ctx.order,
+            sink=self.captured_intents,
+            session=session,
+            phase="checkpoint",
+            scheduled_time=at.strftime("%H:%M:%S"),
+            created_at=moment,
+            state=ctx.state,
+        )
+        self._inner.on_checkpoint(_ProxyContext(ctx, proxy), at)
+
+    def on_fill(self, ctx: Any, fill: Any) -> None:
+        hook = getattr(self._inner, "on_fill", None)
+        if hook is None:
+            return
+        moment = ctx.now
+        session = moment.date()
+        proxy = _OrderSubmitRecorder(
+            ctx.order,
+            sink=self.captured_intents,
+            session=session,
+            phase="fill",
+            scheduled_time=moment.strftime("%H:%M:%S"),
+            created_at=moment,
+            state=ctx.state,
+        )
+        hook(_ProxyContext(ctx, proxy), fill)
+
+    def on_bar(self, ctx: Any, bars: Any) -> None:
+        hook = getattr(self._inner, "on_bar", None)
+        if hook is None:
+            return
+        moment = ctx.now
+        session = moment.date()
+        proxy = _OrderSubmitRecorder(
+            ctx.order,
+            sink=self.captured_intents,
+            session=session,
+            phase="bar",
+            scheduled_time=moment.strftime("%H:%M:%S"),
+            created_at=moment,
+            state=ctx.state,
+        )
+        hook(_ProxyContext(ctx, proxy), bars)
+
+    def on_session_end(self, ctx: Any) -> None:
+        hook = getattr(self._inner, "on_session_end", None)
+        if hook is not None:
+            hook(ctx)
+        session = ctx.now.date()
+        pos_map: dict[str, int] = {}
+        for sym in ctx.portfolio.symbols:
+            qty = int(ctx.portfolio.position(sym).total_qty)
+            if qty > 0:
+                pos_map[str(sym)] = qty
+        self.eod_positions_by_session[session] = pos_map
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+_BROKER_REJECT_PREFIXES = ("broker:", "qmt:", "gateway:", "exchange:")
+
+
+def _canonical_slot(phase: str, clock_str: str, *, backtest_auction_clock: str = "09:30:00") -> str:
+    """精确事件槽规范化：仅受控映射实盘 09:25:10 与回测实际竞价调度槽。"""
+    if phase == "auction" and clock_str in {"09:25:10", backtest_auction_clock}:
+        return "auction"
+    return f"{phase}:{clock_str}"
+
+
+def _audit_live_orders_for_alignment(
+    snapshot: LiveSnapshot,
+    *,
+    start: date,
+    end: date,
+    as_of: datetime,
+    last_session: date,
+    backtest_auction_clock: str = "09:30:00",
+    now_sh: datetime | None = None,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """H1/H2/H3/H4/H7：截点内全量盘点、终态与字段守恒证明及严格分流。"""
+    as_of_sh = as_of.astimezone(SHANGHAI)
+    cur_now = now_sh.astimezone(SHANGHAI) if now_sh is not None else datetime.now(SHANGHAI)
+    if as_of_sh > cur_now:
+        return None, "future_as_of_rejected", f"as_of ({as_of_sh.isoformat()}) 晚于当前上海时间"
+
+    min_as_of = datetime.combine(last_session, dtime(15, 30), tzinfo=SHANGHAI)
+    if as_of_sh < min_as_of:
+        return (
+            None,
+            "intraday_or_unsettled_orders_at_as_of",
+            f"as_of ({as_of_sh.isoformat()}) 早于窗口末交易日收盘后门槛 ({min_as_of.isoformat()})",
+        )
+
+    malformed_timestamps: list[str] = []
+    tr_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for tr in snapshot.transitions:
+        dt = parse_shanghai_dt(tr.get("at"))
+        if dt is None:
+            malformed_timestamps.append(f"transition:{tr.get('id')}:{tr.get('order_id')}")
+            continue
+        if dt <= as_of_sh:
+            tr_by_order[str(tr["order_id"])].append({**tr, "_dt": dt})
+
+    fills_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    orphan_fills_in_window: list[int] = []
+    known_order_ids = {str(o["order_id"]) for o in snapshot.orders}
+    for f in snapshot.fills:
+        dt = parse_shanghai_dt(f.get("filled_at"))
+        if dt is None:
+            malformed_timestamps.append(f"fill:{f.get('id')}:{f.get('order_id')}")
+            continue
+        if dt > as_of_sh:
+            continue
+        oid = str(f["order_id"])
+        fills_by_order[oid].append({**f, "_dt": dt})
+        if oid not in known_order_ids and start <= dt.date() <= end:
+            orphan_fills_in_window.append(int(f["id"]))
+
+    rejects_by_order: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    orphan_rejects_in_window: list[int] = []
+    for r in snapshot.rejects:
+        dt = parse_shanghai_dt(r.get("at"))
+        if dt is None:
+            malformed_timestamps.append(f"reject:{r.get('id')}:{r.get('order_id')}")
+            continue
+        if dt > as_of_sh:
+            continue
+        oid = str(r["order_id"])
+        rejects_by_order[oid].append({**r, "_dt": dt})
+        if oid not in known_order_ids and start <= dt.date() <= end:
+            orphan_rejects_in_window.append(int(r["id"]))
+
+    if malformed_timestamps:
+        return (
+            None,
+            "unsettled_or_conflicting_orders_at_as_of",
+            f"存在畸形时间戳记录，拒绝放行对齐：{', '.join(malformed_timestamps[:10])}",
+        )
+
+    if orphan_fills_in_window or orphan_rejects_in_window:
+        return (
+            None,
+            "unsettled_or_conflicting_orders_at_as_of",
+            (
+                f"窗口内存在孤儿回报（orphan_fills={len(orphan_fills_in_window)}, "
+                f"orphan_rejects={len(orphan_rejects_in_window)}），无法证明完整对齐"
+            ),
+        )
+
+    published_orders: list[dict[str, Any]] = []
+    locally_blocked_orders: list[dict[str, Any]] = []
+    unknown_dispatch_orders: list[dict[str, Any]] = []
+    unsettled_or_conflicting: list[str] = []
+
+    for o in snapshot.orders:
+        oid = str(o["order_id"])
+        ev = parse_event_key(o.get("event_key"))
+        ev_day = ev.get("day")
+        trs = sorted(tr_by_order.get(oid, []), key=lambda x: (x["_dt"], int(x.get("id", 0))))
+        created_trs = [t for t in trs if str(t.get("state") or "").lower() == "created"]
+        created_dt = created_trs[0]["_dt"] if created_trs else None
+        o_fills = fills_by_order.get(oid, [])
+        o_rejects = rejects_by_order.get(oid, [])
+
+        # 判断是否落入目标窗口（含缺 event_key 日期与缺 created 但有窗口内 created_at/成交/拒单者）
+        header_created_dt = parse_shanghai_dt(o.get("created_at"))
+        candidate_days = [
+            d for d in (
+                ev_day,
+                created_dt.date() if created_dt is not None else None,
+                header_created_dt.date() if header_created_dt is not None else None,
+                *(f["_dt"].date() for f in o_fills),
+                *(r["_dt"].date() for r in o_rejects),
+            )
+            if d is not None
+        ]
+        if not any(start <= d <= end for d in candidate_days):
+            continue
+
+        order_day = ev_day or (created_dt.date() if created_dt is not None else None)
+        if created_dt is None or order_day is None:
+            unsettled_or_conflicting.append(f"{oid}:missing_created_transition")
+            continue
+
+        qty = o.get("qty")
+        side = str(o.get("side") or "").lower()
+        order_sym = str(o.get("symbol") or "")
+        if not _is_pos_int(qty) or side not in _VALID_SIDES or not order_sym:
+            unsettled_or_conflicting.append(f"{oid}:invalid_order_header")
+            continue
+
+        # 逐笔成交字段一致性与合法性校验（H1）
+        bad_fill = False
+        filled_qty = 0
+        filled_notional = 0.0
+        for f in o_fills:
+            f_sym = str(f.get("symbol") or "")
+            f_side = str(f.get("side") or "").lower()
+            f_qty = f.get("qty")
+            f_px = f.get("price")
+            if f_sym != order_sym or f_side != side or not _is_pos_int(f_qty) or not _is_finite_pos(f_px):
+                unsettled_or_conflicting.append(f"{oid}:conflicting_or_invalid_fill:{f.get('id')}")
+                bad_fill = True
+                break
+            filled_qty += int(f_qty)
+            filled_notional += int(f_qty) * float(f_px)
+        if bad_fill:
+            continue
+
+        if filled_qty > int(qty):
+            unsettled_or_conflicting.append(f"{oid}:overfilled({filled_qty}>{qty})")
+            continue
+
+        # 拒单字段一致性与余量守恒校验（H1）
+        bad_reject = False
+        rejected_qty_total = 0
+        for r in o_rejects:
+            r_sym = str(r.get("symbol") or "")
+            r_side = str(r.get("side") or "").lower()
+            r_qty = r.get("qty")
+            if r_sym != order_sym or r_side != side or not _is_pos_int(r_qty):
+                unsettled_or_conflicting.append(f"{oid}:conflicting_or_invalid_reject:{r.get('id')}")
+                bad_reject = True
+                break
+            rejected_qty_total += int(r_qty)
+        if bad_reject:
+            continue
+
+        states = {str(t.get("state") or "").lower() for t in trs}
+        has_cancel_or_expire = bool(states & {"cancelled", "canceled", "expired"})
+        has_reject_state = bool(states & {"rejected", "broker_rejected"}) or bool(o_rejects)
+        if filled_qty < int(qty):
+            if has_cancel_or_expire:
+                pass
+            elif has_reject_state:
+                # 若存在拒单记录，校验剩余未成交量守恒（允许单笔拒单记录全量或精确余量）
+                rem_unfilled = int(qty) - filled_qty
+                if o_rejects and rejected_qty_total not in (rem_unfilled, int(qty)):
+                    unsettled_or_conflicting.append(
+                        f"{oid}:reject_qty_mismatch(filled={filled_qty},rejected={rejected_qty_total},qty={qty})"
+                    )
+                    continue
+                if filled_qty > 0 and not has_cancel_or_expire and rejected_qty_total != rem_unfilled:
+                    unsettled_or_conflicting.append(
+                        f"{oid}:partial_fill_unconserved_reject(filled={filled_qty},rejected={rejected_qty_total},qty={qty})"
+                    )
+                    continue
+            else:
+                unsettled_or_conflicting.append(
+                    f"{oid}:unsettled_at_as_of(filled={filled_qty},qty={qty})"
+                )
+                continue
+
+        # 先分流（H2/H7 严格优先级 + 统一 .lower()，未知来源拒单归 unknown_dispatch_state）
+        local_rejects = [
+            r for r in o_rejects
+            if any(str(r.get("reason") or "").strip().lower().startswith(p) for p in _LOCAL_BLOCK_PREFIXES)
+        ]
+        explicit_broker_rejects = [
+            r for r in o_rejects
+            if any(str(r.get("reason") or "").strip().lower().startswith(p) for p in _BROKER_REJECT_PREFIXES)
+        ]
+        unknown_source_rejects = [
+            r for r in o_rejects
+            if r not in local_rejects and r not in explicit_broker_rejects
+        ]
+        has_local_tr = any(
+            any(str(t.get("detail") or "").strip().lower().startswith(p) for p in _LOCAL_BLOCK_PREFIXES)
+            for t in trs
+        )
+        has_broker_positive = bool(o_fills) or bool(
+            states & (_PUBLISHED_TRANSITION_STATES - {"rejected"})
+        ) or bool(explicit_broker_rejects)
+
+        if has_broker_positive and (local_rejects or has_local_tr):
+            unsettled_or_conflicting.append(f"{oid}:conflicting_local_and_broker_evidence")
+            continue
+
+        if has_broker_positive:
+            dispatch_class = "published_to_transport"
+        elif (local_rejects or has_local_tr) and filled_qty == 0 and not unknown_source_rejects:
+            dispatch_class = "created_locally_blocked"
+        else:
+            dispatch_class = "unknown_dispatch_state"
+
+        avg_fill_price = (filled_notional / filled_qty) if filled_qty > 0 else None
+        total_fee = sum(
+            float(f["fee"]) for f in o_fills if _is_finite_nonneg(f.get("fee"))
+        )
+        phase = str(ev.get("kind") or "unrecognized")
+        clock_str = str(ev.get("clock") or "")
+        item = {
+            "order_id": oid,
+            "session": order_day.isoformat(),
+            "event_key": str(o.get("event_key") or ""),
+            "phase": phase,
+            "clock": clock_str,
+            "canonical_slot": _canonical_slot(
+                phase, clock_str, backtest_auction_clock=backtest_auction_clock
+            ),
+            "symbol": order_sym,
+            "side": side,
+            "qty": int(qty),
+            "filled_qty": filled_qty,
+            "avg_fill_price": round(avg_fill_price, 6) if avg_fill_price is not None else None,
+            "total_fee": round(total_fee, 4),
+            "dispatch_class": dispatch_class,
+            "reject_reasons": [str(r.get("reason") or "") for r in o_rejects],
+        }
+        if dispatch_class == "published_to_transport":
+            published_orders.append(item)
+        elif dispatch_class == "created_locally_blocked":
+            locally_blocked_orders.append(item)
+        else:
+            unknown_dispatch_orders.append(item)
+
+    if unsettled_or_conflicting:
+        return (
+            None,
+            "unsettled_or_conflicting_orders_at_as_of",
+            f"窗口内存在未终结或冲突委托：{', '.join(unsettled_or_conflicting[:10])}",
+        )
+
+    return (
+        {
+            "published": published_orders,
+            "locally_blocked": locally_blocked_orders,
+            "unknown_dispatch": unknown_dispatch_orders,
+        },
+        None,
+        None,
+    )
+
+
+def _bind_backtest_orders_to_intents(
+    orders: Sequence[Any],
+    intents: Sequence[_CapturedIntent],
+    *,
+    backtest_auction_clock: str = "09:30:00",
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """H5：按 (created_at, symbol, side, qty, limit_price) 非顺序绑定；同键多标签污染全桶并验数量守恒。"""
+    def _norm_price(p: float | None) -> float | None:
+        return round(float(p), 6) if p is not None else None
+
+    intent_buckets: dict[tuple[Any, ...], deque[_CapturedIntent]] = defaultdict(deque)
+    for it in intents:
+        key = (it.created_at, it.symbol, it.side, int(it.qty), _norm_price(it.limit_price))
+        intent_buckets[key].append(it)
+
+    # 预计算每键标签集合，确保同键多标签歧义污染全桶所有订单（H5）
+    ambiguous_keys = {
+        k for k, q in intent_buckets.items() if len({x.branch_tag for x in q}) > 1
+    }
+
+    bound: dict[str, dict[str, Any]] = {}
+    ambiguous_tag_count = 0
+    for o in orders:
+        side_str = o.side.value if hasattr(o.side, "value") else str(o.side).lower()
+        key = (
+            o.created_at,
+            str(o.symbol),
+            side_str,
+            int(o.qty),
+            _norm_price(o.limit_price),
+        )
+        bucket = intent_buckets.get(key)
+        if not bucket:
+            bound[o.order_id] = {
+                "session": o.created_at.date().isoformat(),
+                "phase": "unknown",
+                "clock": o.created_at.strftime("%H:%M:%S"),
+                "canonical_slot": f"unknown:{o.created_at.strftime('%H:%M:%S')}",
+                "branch_tag": "unknown_branch",
+            }
+            ambiguous_tag_count += 1
+            continue
+        picked = bucket.popleft()
+        if key in ambiguous_keys:
+            tag = "unknown_branch"
+            ambiguous_tag_count += 1
+        else:
+            tag = picked.branch_tag
+        bound[o.order_id] = {
+            "session": picked.session.isoformat(),
+            "phase": picked.phase,
+            "clock": picked.scheduled_time,
+            "canonical_slot": _canonical_slot(
+                picked.phase, picked.scheduled_time, backtest_auction_clock=backtest_auction_clock
+            ),
+            "branch_tag": tag,
+        }
+
+    # 数量守恒校验：未消耗意图余额计入歧义计数
+    unconsumed = sum(len(q) for q in intent_buckets.values())
+    ambiguous_tag_count += unconsumed
+    return bound, ambiguous_tag_count
+
+
+def _build_backtest_audit_fifo(
+    fills: Sequence[Any],
+    order_meta: Mapping[str, Mapping[str, Any]],
+    corporate_actions_source: Mapping[date, Sequence[Any]] | Sequence[Any],
+    eod_positions_by_session: Mapping[date, Mapping[str, int]],
+) -> dict[str, Any]:
+    """B1/H6/M3：兼容 dict[date, list[CorporateAction]] 与列表；除权后整标的隔离至已知收盘持仓清零。"""
+    ca_dates_by_sym: dict[str, set[date]] = defaultdict(set)
+    if isinstance(corporate_actions_source, Mapping):
+        for ex_d, cas in corporate_actions_source.items():
+            for ca in cas:
+                ca_dates_by_sym[str(ca.symbol)].add(getattr(ca, "ex_date", ex_d))
+    else:
+        for ca in corporate_actions_source:
+            ca_dates_by_sym[str(ca.symbol)].add(ca.ex_date)
+
+    fills_by_day: dict[date, list[Any]] = defaultdict(list)
+    for f in fills:
+        fills_by_day[f.filled_at.date()].append(f)
+
+    all_ca_days = {d for ds in ca_dates_by_sym.values() for d in ds}
+    all_days = sorted(
+        set(eod_positions_by_session.keys()) | set(fills_by_day.keys()) | all_ca_days
+    )
+    lots: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
+    isolated_ca_symbols: set[str] = set()
+    ca_affected_symbols_seen: set[str] = set()
+    round_trips: list[dict[str, Any]] = []
+
+    for day in all_days:
+        for sym in list(lots.keys()):
+            if lots[sym] and day in ca_dates_by_sym.get(sym, ()):
+                isolated_ca_symbols.add(sym)
+                ca_affected_symbols_seen.add(sym)
+                lots[sym].clear()
+
+        for f in sorted(fills_by_day.get(day, []), key=lambda x: (x.filled_at, x.order_id)):
+            sym = str(f.symbol)
+            side = f.side.value if hasattr(f.side, "value") else str(f.side).lower()
+            meta = order_meta.get(f.order_id, {})
+            tag = str(meta.get("branch_tag") or "unknown_branch")
+            if sym in isolated_ca_symbols:
+                continue
+            if side == "buy":
+                lots[sym].append({
+                    "order_id": f.order_id,
+                    "qty": int(f.qty),
+                    "price": float(f.price),
+                    "fee": float(f.fee),
+                    "orig_qty": int(f.qty),
+                    "branch_tag": tag,
+                    "entry_session": day.isoformat(),
+                })
+            elif side == "sell":
+                rem = int(f.qty)
+                while rem > 0 and lots[sym]:
+                    lot = lots[sym][0]
+                    take = min(rem, int(lot["qty"]))
+                    buy_fee_part = float(lot["fee"]) * (take / int(lot["orig_qty"]))
+                    sell_fee_part = float(f.fee) * (take / int(f.qty))
+                    gross_pnl = (float(f.price) - float(lot["price"])) * take
+                    net_pnl = gross_pnl - buy_fee_part - sell_fee_part
+                    round_trips.append({
+                        "symbol": sym,
+                        "entry_session": lot["entry_session"],
+                        "exit_session": day.isoformat(),
+                        "branch_tag": lot["branch_tag"],
+                        "qty": take,
+                        "gross_pnl": round(gross_pnl, 4),
+                        "net_pnl": round(net_pnl, 4),
+                    })
+                    lot["qty"] = int(lot["qty"]) - take
+                    rem -= take
+                    if lot["qty"] == 0:
+                        lots[sym].popleft()
+                if rem > 0:
+                    isolated_ca_symbols.add(sym)
+                    ca_affected_symbols_seen.add(sym)
+
+        # M3：仅当存在当日收盘持仓快照且真实持仓明确为 0 时才解除除权隔离
+        if day in eod_positions_by_session:
+            eod_pos = eod_positions_by_session[day]
+            for sym in list(isolated_ca_symbols):
+                if int(eod_pos.get(sym, 0)) == 0:
+                    isolated_ca_symbols.remove(sym)
+                    lots[sym].clear()
+
+    return {
+        "round_trips": round_trips,
+        "corporate_action_affected_symbols": sorted(ca_affected_symbols_seen),
+    }
+
+
+def _branch_group(tag: str) -> str:
+    if tag.startswith("HIGH_"):
+        return "HIGH"
+    if tag.startswith("LOW_"):
+        return "LOW"
+    return "unknown_branch"
+
+
+def _run_reference_backtest_alignment(
+    snapshot: LiveSnapshot,
+    *,
+    warehouse: Path,
+    start: date,
+    end: date,
+    as_of: datetime,
+    strategy_key: str,
+    entry_fill: str,
+    initial_cash: float,
+    params_file: Path | None,
+    params_json: str | None,
+    max_position_value: float | None,
+    verify_warehouse_content_sha256: bool = False,
+    now_sh: datetime | None = None,
+) -> dict[str, Any]:
+    """执行 PR 2a 内置受审 Structural V1.2 离线只读参考回测与事件级信号对齐。"""
+    if entry_fill not in ALLOWED_REFERENCE_ENTRY_FILLS:
+        raise ValueError(
+            f"PR 2a 仅支持 --reference-entry-fill={sorted(ALLOWED_REFERENCE_ENTRY_FILLS)}，收到：{entry_fill}"
+        )
+    if not _is_finite_pos(initial_cash):
+        raise ValueError(f"--reference-initial-cash 必须为有限正数：{initial_cash}")
+    if (end - start).days > MAX_REFERENCE_WINDOW_DAYS:
+        raise ValueError(
+            f"参考回测窗口超过最大限制 {MAX_REFERENCE_WINDOW_DAYS} 自然日（当前 {(end - start).days} 天）"
+        )
+
+    typed_params = _load_reference_params(
+        strategy_key=strategy_key,
+        params_file=params_file,
+        params_json=params_json,
+        max_position_value=max_position_value,
+    )
+    code_sha = _structural_code_fingerprint()
+    params_sha = _canonical_json_sha256(typed_params)
+
+    digest_mode_str = "content_sha256" if verify_warehouse_content_sha256 else "metadata_stat"
+
+    def _unavail(reason: str, detail: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "alignment_available": False,
+            "unavailable_reason": reason,
+            "detail": detail,
+            "reference_strategy": strategy_key,
+            "reference_entry_fill": entry_fill,
+            "reference_initial_cash": float(initial_cash),
+            "warehouse_digest_mode": digest_mode_str,
+            "strategy_code_sha256": code_sha,
+            "params_sha256": params_sha,
+            "as_of_truncation_basis": "business_event_time",
+            **extra,
+        }
+
+    # 前置全量 Warehouse 目录树指纹（H8）
+    try:
+        wh_before = _snapshot_warehouse_tree_digest(
+            warehouse, verify_content_sha256=verify_warehouse_content_sha256
+        )
+    except Exception as exc:
+        return _unavail("warehouse_scan_failed", f"Warehouse 前置扫描失败：{exc}")
+
+    prev_dont_write_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        from qsys.backtest.engine import BacktestEngine
+        from qsys.backtest.runner import corporate_actions as load_corporate_actions
+        from qsys.backtest.runner import cost_model, price_limit_loader
+        from qsys.core.types import Symbol
+        from qsys.data.cutover import CutoverConfig, CutoverMarketData
+        from qsys.data.feed import HistoricalFeed
+        from qsys.data.market_feed import MarketFeed
+        from qsys.data.query import WarehouseQuery
+        from qsys.data.query_budget import query_budget
+        from qsys.data.storage import Warehouse
+        from qsys.markets.ashare import ashare_pipeline
+        from qsys.strategy.deps import MissingIntradayDataError, build_universe, intraday_quotes
+        from qsys.strategy.loader import StrategyDeps
+        from qsys.strategy.structural.selection import StructuralSelection
+        from qsys.strategy.structural.strategy import StructuralStrategy
+
+        with TemporaryDirectory(prefix="qsys-attr-ref-") as tmp_dir:
+            with query_budget(
+                memory_limit_mb=512,
+                temp_root=Path(tmp_dir),
+                max_temp_directory_mb=512,
+                threads=1,
+            ):
+                wh = Warehouse(Path(warehouse))
+                query = WarehouseQuery(wh)
+                market_data = CutoverMarketData(query, CutoverConfig.from_env())
+
+                calendar, window_sessions, prev_session, cal_err = _load_authoritative_calendar(
+                    query, start, end
+                )
+                if cal_err is not None or calendar is None or prev_session is None:
+                    return _unavail(cal_err or "calendar_error", f"权威交易日历校验失败：{cal_err}")
+
+                bt_auction_clock = str(typed_params.get("auction_at", "09:30"))
+                if len(bt_auction_clock) == 5:
+                    bt_auction_clock = f"{bt_auction_clock}:00"
+                # 截点内实盘全量盘点与终态证明（H1/H2/H3/H4/H7）
+                live_audited, audit_err, audit_detail = _audit_live_orders_for_alignment(
+                    snapshot,
+                    start=start,
+                    end=end,
+                    as_of=as_of,
+                    last_session=window_sessions[-1],
+                    backtest_auction_clock=bt_auction_clock,
+                    now_sh=now_sh,
+                )
+                if audit_err is not None or live_audited is None:
+                    return _unavail(audit_err or "live_audit_failed", audit_detail or "")
+
+                cov_err = _verify_required_market_coverage(
+                    market_data, query, calendar, prev_session, window_sessions
+                )
+                if cov_err is not None:
+                    return _unavail("missing_required_market_data", f"必需行情覆盖不足：{cov_err}")
+
+                feed = HistoricalFeed(query, calendar, market_data)
+                market = MarketFeed(query, calendar, market_data)
+                instruments = market_data.instruments()
+                universe, boards = build_universe(instruments)
+                deps = StrategyDeps(
+                    feed=feed,
+                    market=market,
+                    query=query,
+                    calendar=calendar,
+                    params=dict(typed_params),
+                )
+                inner_strategy = StructuralStrategy(
+                    StructuralSelection(
+                        deps.feed,
+                        deps.market,
+                        deps.query,
+                        require_auction_volume=bool(typed_params.get("require_auction_volume", True)),
+                        gate_enabled=bool(typed_params.get("gate_enabled", True)),
+                        capture_candidate_traces=True,
+                    ),
+                    calendar=deps.calendar,
+                )
+                proxy_strategy = _ReferenceStrategyProxy(
+                    inner_strategy,
+                    market_data=market_data,
+                    universe_symbols=[str(s) for s in universe],
+                )
+
+                def _validate_schedule(checkpoints: Any, auction_at: Any) -> None:
+                    if not checkpoints:
+                        return
+                    bounds = query.intraday_bounds()
+                    if bounds is None:
+                        raise _MissingRequiredMarketDataError("策略声明了盘中检查点，但仓库无分钟行情")
+                    first, last = bounds
+                    first_day = first.date() if hasattr(first, "date") else first
+                    last_day = last.date() if hasattr(last, "date") else last
+                    if window_sessions[0] < first_day or window_sessions[-1] > last_day:
+                        raise _MissingRequiredMarketDataError(
+                            f"分钟行情仅覆盖 {first_day} ~ {last_day}，无法覆盖回测交易日区间"
+                        )
+
+                fees, slippage, cost_label = cost_model(False)
+                ca_list = load_corporate_actions(query, start, end)
+                engine = BacktestEngine(
+                    proxy_strategy,
+                    feed=feed,
+                    calendar=calendar,
+                    universe=universe,
+                    initial_cash=float(initial_cash),
+                    pipeline=ashare_pipeline(),
+                    fees=fees,
+                    slippage=slippage,
+                    price_limits=price_limit_loader(query),
+                    intraday=intraday_quotes(market),
+                    market=market,
+                    corporate_actions=ca_list,
+                    boards={Symbol.parse(k): v for k, v in boards.items()},
+                    params={"strategy": type(inner_strategy).__name__, **typed_params},
+                    schedule_validator=_validate_schedule,
+                    entry_fill=None,
+                )
+                try:
+                    with redirect_stdout(sys.stderr):
+                        result = engine.run(start, end)
+                except (_MissingRequiredMarketDataError, MissingIntradayDataError) as exc:
+                    return _unavail("missing_required_market_data", str(exc))
+    finally:
+        sys.dont_write_bytecode = prev_dont_write_bytecode
+
+    # 后置全量 Warehouse 目录树指纹校验（H8）
+    try:
+        wh_after = _snapshot_warehouse_tree_digest(
+            warehouse, verify_content_sha256=verify_warehouse_content_sha256
+        )
+    except Exception as exc:
+        return _unavail("warehouse_scan_failed", f"Warehouse 后置扫描失败：{exc}")
+    if wh_before != wh_after:
+        return _unavail(
+            "warehouse_mutated_during_backtest",
+            "参考回测期间 Warehouse 目录树发生变化，拒绝发布对齐指标",
+            warehouse_before=wh_before,
+            warehouse_after=wh_after,
+        )
+
+    bt_auction_clock_actual = proxy_strategy.auction_clock.strftime("%H:%M:%S")
+    order_meta, ambiguous_tag_count = _bind_backtest_orders_to_intents(
+        result.orders,
+        proxy_strategy.captured_intents,
+        backtest_auction_clock=bt_auction_clock_actual,
+    )
+    bt_fills_by_order: dict[str, list[Any]] = defaultdict(list)
+    for f in result.fills:
+        bt_fills_by_order[f.order_id].append(f)
+
+    bt_orders_items: list[dict[str, Any]] = []
+    for o in result.orders:
+        meta = order_meta[o.order_id]
+        o_fills = bt_fills_by_order.get(o.order_id, [])
+        f_qty = sum(int(f.qty) for f in o_fills)
+        f_notional = sum(int(f.qty) * float(f.price) for f in o_fills)
+        f_fee = sum(float(f.fee) for f in o_fills)
+        side_str = o.side.value if hasattr(o.side, "value") else str(o.side).lower()
+        bt_orders_items.append({
+            "order_id": o.order_id,
+            "session": meta["session"],
+            "phase": meta["phase"],
+            "clock": meta["clock"],
+            "canonical_slot": meta["canonical_slot"],
+            "symbol": str(o.symbol),
+            "side": side_str,
+            "qty": int(o.qty),
+            "filled_qty": f_qty,
+            "avg_fill_price": round(f_notional / f_qty, 6) if f_qty > 0 else None,
+            "total_fee": round(f_fee, 4),
+            "branch_tag": meta["branch_tag"],
+        })
+
+    # 构建实盘槽级直接证据索引（H4/H7：严格按 <= as_of 过滤且排除未结束 running 态）
+    as_of_sh = as_of.astimezone(SHANGHAI)
+    live_events_by_slot: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for ev in snapshot.live_events:
+        sched_dt = parse_shanghai_dt(ev.get("scheduled_at"))
+        comp_raw = ev.get("completed_at")
+        comp_dt = parse_shanghai_dt(comp_raw) if str(comp_raw or "").strip() else None
+        if sched_dt is None or sched_dt > as_of_sh:
+            continue
+        if comp_dt is not None and comp_dt > as_of_sh:
+            continue
+        ev_status = str(ev.get("status") or "").lower()
+        if ev_status in {"", "running", "pending"}:
+            continue
+        parsed_ev = parse_event_key(ev.get("event_key"))
+        if parsed_ev.get("day") is None:
+            continue
+        slot_k = (
+            parsed_ev["day"].isoformat(),
+            _canonical_slot(
+                str(parsed_ev["kind"]),
+                str(parsed_ev["clock"]),
+                backtest_auction_clock=bt_auction_clock_actual,
+            ),
+        )
+        live_events_by_slot[slot_k].append(ev_status)
+
+    live_runs_by_slot: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for run in snapshot.strategy_runs:
+        fin_dt = parse_shanghai_dt(run.get("finished_at"))
+        if fin_dt is None or fin_dt > as_of_sh:
+            continue
+        parsed_ev = parse_event_key(run.get("event_key"))
+        if parsed_ev.get("day") is None:
+            continue
+        slot_k = (
+            parsed_ev["day"].isoformat(),
+            _canonical_slot(
+                str(parsed_ev["kind"]),
+                str(parsed_ev["clock"]),
+                backtest_auction_clock=bt_auction_clock_actual,
+            ),
+        )
+        live_runs_by_slot[slot_k].append(run)
+
+    # 窗口内降级时段仅作附注列示（不强行做标的级因果归因）
+    degradation_notes: list[dict[str, Any]] = []
+    for deg in snapshot.degradation_events:
+        s_dt = parse_shanghai_dt(deg.get("started_at"))
+        e_dt = parse_shanghai_dt(deg.get("ended_at"))
+        if s_dt is None or s_dt > as_of_sh:
+            continue
+        if not (start <= s_dt.date() <= end):
+            continue
+        degradation_notes.append({
+            "started_at": s_dt.isoformat(),
+            "ended_at": e_dt.isoformat() if e_dt is not None else None,
+            "failure_class": str(deg.get("failure_class") or ""),
+            "outcome": str(deg.get("outcome") or ""),
+            "held_s": deg.get("held_s"),
+        })
+
+    # 按 (session, canonical_slot, symbol, side) 聚合配对
+    def _slot_key(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
+        return (str(item["session"]), str(item["canonical_slot"]), str(item["symbol"]), str(item["side"]))
+
+    bt_by_key: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for item in bt_orders_items:
+        bt_by_key[_slot_key(item)].append(item)
+
+    live_pub_by_key: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for item in live_audited["published"]:
+        live_pub_by_key[_slot_key(item)].append(item)
+
+    live_blk_by_key: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for item in live_audited["locally_blocked"]:
+        live_blk_by_key[_slot_key(item)].append(item)
+
+    live_unk_by_key: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for item in live_audited["unknown_dispatch"]:
+        live_unk_by_key[_slot_key(item)].append(item)
+
+    all_keys = sorted(set(bt_by_key) | set(live_pub_by_key) | set(live_unk_by_key))
+    matched_both: list[dict[str, Any]] = []
+    ambiguous_multi_order: list[dict[str, Any]] = []
+    ambiguous_dispatch_state: list[dict[str, Any]] = []
+    backtest_only: list[dict[str, Any]] = []
+    live_only: list[dict[str, Any]] = []
+    backtest_only_causes: Counter[str] = Counter()
+
+    for key in all_keys:
+        sess_s, slot_s, sym_s, side_s = key
+        bt_list = bt_by_key.get(key, [])
+        pub_list = live_pub_by_key.get(key, [])
+        blk_list = live_blk_by_key.get(key, [])
+        unk_list = live_unk_by_key.get(key, [])
+
+        if unk_list:
+            ambiguous_dispatch_state.append({
+                "session": sess_s,
+                "canonical_slot": slot_s,
+                "symbol": sym_s,
+                "side": side_s,
+                "unknown_live_order_ids": [x["order_id"] for x in unk_list],
+                "backtest_order_ids": [x["order_id"] for x in bt_list],
+            })
+            continue
+
+        if bt_list and pub_list:
+            if len(bt_list) == 1 and len(pub_list) == 1:
+                bo = bt_list[0]
+                lo = pub_list[0]
+                price_diff_bps: float | None = None
+                if _is_finite_pos(bo["avg_fill_price"]) and _is_finite_pos(lo["avg_fill_price"]):
+                    b_px = float(bo["avg_fill_price"])
+                    l_px = float(lo["avg_fill_price"])
+                    signed = (l_px - b_px) if side_s == "buy" else (b_px - l_px)
+                    price_diff_bps = round((signed / b_px) * 10000.0, 4)
+                matched_both.append({
+                    "session": sess_s,
+                    "canonical_slot": slot_s,
+                    "symbol": sym_s,
+                    "side": side_s,
+                    "branch_tag": bo["branch_tag"],
+                    "branch_group": _branch_group(bo["branch_tag"]),
+                    "live_order_id": lo["order_id"],
+                    "live_clock": lo["clock"],
+                    "live_qty": lo["qty"],
+                    "live_filled_qty": lo["filled_qty"],
+                    "live_avg_price": lo["avg_fill_price"],
+                    "live_fee": lo["total_fee"],
+                    "backtest_order_id": bo["order_id"],
+                    "backtest_clock": bo["clock"],
+                    "backtest_qty": bo["qty"],
+                    "backtest_filled_qty": bo["filled_qty"],
+                    "backtest_avg_price": bo["avg_fill_price"],
+                    "backtest_fee": bo["total_fee"],
+                    "live_vs_backtest_slippage_bps": price_diff_bps,
+                })
+            else:
+                ambiguous_multi_order.append({
+                    "session": sess_s,
+                    "canonical_slot": slot_s,
+                    "symbol": sym_s,
+                    "side": side_s,
+                    "live_order_ids": [x["order_id"] for x in pub_list],
+                    "backtest_order_ids": [x["order_id"] for x in bt_list],
+                })
+        elif bt_list and not pub_list:
+            # 保守因果归因（H7）
+            ev_statuses = live_events_by_slot.get((sess_s, slot_s), [])
+            slot_runs = live_runs_by_slot.get((sess_s, slot_s), [])
+            has_halted_terminal = any(
+                s in {"failed", "skipped", "halted", "aborted", "cancelled", "canceled"}
+                for s in ev_statuses
+            ) or any(bool(r.get("error")) for r in slot_runs)
+            if blk_list:
+                cause = "rejected_or_blocked"
+            elif has_halted_terminal:
+                cause = "halted_or_missing_run"
+            else:
+                cause = "unexplained_miss"
+            backtest_only_causes[cause] += len(bt_list)
+            for bo in bt_list:
+                backtest_only.append({
+                    "session": sess_s,
+                    "canonical_slot": slot_s,
+                    "symbol": sym_s,
+                    "side": side_s,
+                    "branch_tag": bo["branch_tag"],
+                    "branch_group": _branch_group(bo["branch_tag"]),
+                    "backtest_order_id": bo["order_id"],
+                    "backtest_qty": bo["qty"],
+                    "backtest_filled_qty": bo["filled_qty"],
+                    "cause": cause,
+                    "blocked_live_order_ids": [x["order_id"] for x in blk_list],
+                })
+        elif pub_list and not bt_list:
+            for lo in pub_list:
+                live_only.append({
+                    "session": sess_s,
+                    "canonical_slot": slot_s,
+                    "symbol": sym_s,
+                    "side": side_s,
+                    "live_order_id": lo["order_id"],
+                    "live_qty": lo["qty"],
+                    "live_filled_qty": lo["filled_qty"],
+                    "live_avg_price": lo["avg_fill_price"],
+                })
+
+    # 汇总滑点与分支统计
+    matched_bps = [
+        float(m["live_vs_backtest_slippage_bps"])
+        for m in matched_both
+        if m["live_vs_backtest_slippage_bps"] is not None
+    ]
+    by_branch_exact: dict[str, dict[str, Any]] = {}
+    by_branch_group: dict[str, dict[str, Any]] = {}
+
+    def _agg_branch(items: Sequence[dict[str, Any]], key_field: str) -> dict[str, dict[str, Any]]:
+        buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for it in items:
+            buckets[str(it[key_field])].append(it)
+        out: dict[str, dict[str, Any]] = {}
+        for k in sorted(buckets):
+            rows = buckets[k]
+            bps_vals = [
+                float(r["live_vs_backtest_slippage_bps"])
+                for r in rows
+                if r["live_vs_backtest_slippage_bps"] is not None
+            ]
+            out[k] = {
+                "matched_orders": len(rows),
+                "median_slippage_bps": round(m, 4) if (m := _median(bps_vals)) is not None else None,
+                "live_filled_qty": sum(int(r["live_filled_qty"]) for r in rows),
+                "backtest_filled_qty": sum(int(r["backtest_filled_qty"]) for r in rows),
+            }
+        return out
+
+    by_branch_exact = _agg_branch(matched_both, "branch_tag")
+    by_branch_group = _agg_branch(matched_both, "branch_group")
+
+    bt_fifo = _build_backtest_audit_fifo(
+        result.fills,
+        order_meta,
+        ca_list,
+        proxy_strategy.eod_positions_by_session,
+    )
+
+    return {
+        "alignment_available": True,
+        "reference_strategy": strategy_key,
+        "reference_entry_fill": entry_fill,
+        "reference_initial_cash": float(initial_cash),
+        "reference_params": typed_params,
+        "strategy_code_sha256": code_sha,
+        "params_sha256": params_sha,
+        "cost_model": cost_label,
+        "warehouse_digest_mode": wh_before["digest_mode"],
+        "warehouse_tree_sha256": wh_before["tree_sha256"],
+        "warehouse_file_count": wh_before["file_count"],
+        "as_of_truncation_basis": "business_event_time",
+        "window_trading_sessions": len(window_sessions),
+        "first_trading_session": window_sessions[0].isoformat(),
+        "last_trading_session": window_sessions[-1].isoformat(),
+        "prev_trading_session": prev_session.isoformat(),
+        "assumptions": {
+            "empty_opening_position": True,
+            "selection_clock_backtest": proxy_strategy.auction_clock.strftime("%H:%M:%S"),
+            "auction_slot_mapping": f"live 09:25:10 <-> backtest {proxy_strategy.auction_clock.strftime('%H:%M:%S')}",
+            "sim_broker_volume_cap_basis": "full_day_volume",
+            "selection_price_basis": "pit_forward_adjusted",
+            "execution_and_valuation_price_basis": "raw_unadjusted",
+        },
+        "summary": {
+            "backtest_orders_count": len(bt_orders_items),
+            "live_published_orders_count": len(live_audited["published"]),
+            "live_locally_blocked_orders_count": len(live_audited["locally_blocked"]),
+            "live_unknown_dispatch_orders_count": len(live_audited["unknown_dispatch"]),
+            "matched_both_count": len(matched_both),
+            "backtest_only_count": len(backtest_only),
+            "live_only_count": len(live_only),
+            "ambiguous_multi_order_count": len(ambiguous_multi_order),
+            "ambiguous_dispatch_state_count": len(ambiguous_dispatch_state),
+            "ambiguous_branch_tag_orders": ambiguous_tag_count,
+            "matched_median_slippage_bps": round(m, 4) if (m := _median(matched_bps)) is not None else None,
+            "matched_p95_slippage_bps": round(p, 4) if (p := _percentile(matched_bps, 95.0)) is not None else None,
+            "backtest_only_causes": dict(sorted(backtest_only_causes.items())),
+        },
+        "by_branch_exact": by_branch_exact,
+        "by_branch_group": by_branch_group,
+        "backtest_audit_fifo": {
+            "round_trips_count": len(bt_fifo["round_trips"]),
+            "corporate_action_affected_symbols": bt_fifo["corporate_action_affected_symbols"],
+            "round_trips": bt_fifo["round_trips"],
+        },
+        "matched_both": matched_both,
+        "backtest_only": backtest_only,
+        "live_only": live_only,
+        "ambiguous_multi_order": ambiguous_multi_order,
+        "ambiguous_dispatch_state": ambiguous_dispatch_state,
+        "window_degradation_notes": degradation_notes,
+    }
+
+
 def render_markdown(report: Mapping[str, Any]) -> str:
     """将归因报告渲染为简洁可读的中文 Markdown 摘要。"""
     if not report.get("available"):
@@ -1870,6 +3488,28 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"- 闭环配对：`{fifo['round_trips_count']}` 段｜未平仓：`{fifo['open_lots_count']}` 批｜未匹配卖出：`{fifo['unmatched_sells_count']}` 笔",
         f"- 买卖双侧整数分守恒：买侧 `{fifo['fee_conservation_cents']['buy_conserved']}`，卖侧 `{fifo['fee_conservation_cents']['sell_conserved']}`",
     ]
+    align = report.get("backtest_alignment")
+    if isinstance(align, Mapping):
+        lines.extend(["", "## 5. 同区间严格回测参考对齐（PR 2a · v2）"])
+        if not align.get("alignment_available"):
+            lines.append(
+                f"- 状态：不可用（`{align.get('unavailable_reason')}`）：{align.get('detail')}"
+            )
+        else:
+            sm = align["summary"]
+            assump = align["assumptions"]
+            lines.extend([
+                f"- 参考策略：`{align['reference_strategy']}`（`entry_fill={align['reference_entry_fill']}`，空仓起跑资金 `{align['reference_initial_cash']}` 元，映射 `{assump['auction_slot_mapping']}`）",
+                f"- 仓库只读快照指纹：`{align['warehouse_tree_sha256'][:16]}...`（`mode={align.get('warehouse_digest_mode')}`，`{align['warehouse_file_count']}` 文件，前后校验一致）",
+                f"- 信号对齐：双侧配对 `{sm['matched_both_count']}`｜仅回测 `{sm['backtest_only_count']}`（原因 `{sm['backtest_only_causes']}`）｜仅实盘 `{sm['live_only_count']}`｜多笔歧义 `{sm['ambiguous_multi_order_count']}`｜派发未知阻断 `{sm['ambiguous_dispatch_state_count']}`",
+                f"- 配对滑点（实盘 vs 回测）：中位 `{_fmt(sm['matched_median_slippage_bps'], ' bps')}`，P95 `{_fmt(sm['matched_p95_slippage_bps'], ' bps')}`",
+                f"- 分支拆解（聚合）：`{align['by_branch_group']}`",
+                f"- 回测独立审计 FIFO：闭环 `{align['backtest_audit_fifo']['round_trips_count']}` 段｜除权隔离标的 `{align['backtest_audit_fifo']['corporate_action_affected_symbols']}`",
+            ])
+            if align.get("window_degradation_notes"):
+                lines.append(
+                    f"- 窗口内熔断/降级附注（仅列示，不作标的级归因）：`{len(align['window_degradation_notes'])}` 条"
+                )
     return "\n".join(lines) + "\n"
 
 
@@ -1914,12 +3554,61 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="仅执行一致性离线快照导出并输出逐表逐行 SHA-256 回执",
     )
+    parser.add_argument(
+        "--backtest-mode",
+        choices=("off", "reference"),
+        default="off",
+        help="off 保持阶段一 v1 纯描述性审计；reference 启用 PR 2a 内置受审 Structural V1.2 参考回测对齐（v2）",
+    )
+    parser.add_argument(
+        "--reference-strategy",
+        type=str,
+        default="structural_v1_2",
+        help="内置受审参考策略白名单标识（PR 2a 仅支持 structural_v1_2）",
+    )
+    parser.add_argument(
+        "--reference-entry-fill",
+        type=str,
+        default="open",
+        help="参考回测撮合模式（PR 2a 仅支持 open）",
+    )
+    parser.add_argument(
+        "--reference-initial-cash",
+        type=float,
+        default=None,
+        help="参考回测空仓起跑资金（--backtest-mode reference 时必填且须为有限正数）",
+    )
+    parser.add_argument(
+        "--reference-max-position-value",
+        type=float,
+        default=None,
+        help="可选参考单票最大仓位金额（独立运行参数，有限正数）",
+    )
+    parser.add_argument(
+        "--reference-params-file",
+        type=Path,
+        default=None,
+        help="可选 JSON 参数文件路径（无软链普通文件，与 --reference-params-json 互斥）",
+    )
+    parser.add_argument(
+        "--reference-params-json",
+        type=str,
+        default=None,
+        help="可选 JSON 参数文本（与 --reference-params-file 互斥）",
+    )
+    parser.add_argument(
+        "--verify-warehouse-content-sha256",
+        action="store_true",
+        help="可选：开启全量 Warehouse 逐文件字节 SHA-256 校验（默认使用毫秒级全树元数据指纹）",
+    )
     return parser
 
 
-def _emit_error(fmt: str, error_kind: str, detail: str) -> int:
+def _emit_error(
+    fmt: str, error_kind: str, detail: str, *, schema_version: str = SCHEMA_VERSION
+) -> int:
     out = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": schema_version,
         "available": False,
         "error_kind": error_kind,
         "detail": detail,
@@ -1934,8 +3623,17 @@ def _emit_error(fmt: str, error_kind: str, detail: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    ref_mode = args.backtest_mode == "reference"
+    err_schema = SCHEMA_VERSION_V2 if ref_mode else SCHEMA_VERSION
 
     if args.snapshot_to is not None:
+        if ref_mode:
+            return _emit_error(
+                args.format,
+                "invalid_parameter",
+                "--backtest-mode reference 与 --snapshot-to 互斥",
+                schema_version=err_schema,
+            )
         try:
             receipt = snapshot_sqlite_with_row_digests(
                 args.state, args.snapshot_to, require_binding=args.require_binding
@@ -1945,9 +3643,48 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"available": True, **receipt}, ensure_ascii=False, indent=2, allow_nan=False))
         return 0
 
+    if ref_mode:
+        if args.warehouse is None:
+            return _emit_error(
+                args.format,
+                "invalid_parameter",
+                "--backtest-mode reference 必须显式提供 --warehouse",
+                schema_version=err_schema,
+            )
+        if args.start is None or args.end is None:
+            return _emit_error(
+                args.format,
+                "invalid_parameter",
+                "--backtest-mode reference 必须显式提供 --start 与 --end",
+                schema_version=err_schema,
+            )
+        if args.reference_initial_cash is None or not _is_finite_pos(args.reference_initial_cash):
+            return _emit_error(
+                args.format,
+                "invalid_parameter",
+                "--backtest-mode reference 必须显式提供有限正数 --reference-initial-cash",
+                schema_version=err_schema,
+            )
+        if args.reference_strategy not in ALLOWED_REFERENCE_STRATEGIES:
+            return _emit_error(
+                args.format,
+                "invalid_parameter",
+                f"不支持的 --reference-strategy：{args.reference_strategy}",
+                schema_version=err_schema,
+            )
+        if args.reference_entry_fill not in ALLOWED_REFERENCE_ENTRY_FILLS:
+            return _emit_error(
+                args.format,
+                "invalid_parameter",
+                f"PR 2a 仅支持 --reference-entry-fill=open，收到：{args.reference_entry_fill}",
+                schema_version=err_schema,
+            )
+
     as_of = parse_shanghai_dt(args.as_of) if args.as_of else datetime.now(SHANGHAI)
     if as_of is None:
-        return _emit_error(args.format, "invalid_as_of", f"无法解析 as_of: {args.as_of}")
+        return _emit_error(
+            args.format, "invalid_as_of", f"无法解析 as_of: {args.as_of}", schema_version=err_schema
+        )
 
     for name, val in (
         ("commission_rate", args.commission_rate),
@@ -1956,41 +3693,83 @@ def main(argv: list[str] | None = None) -> int:
         ("transfer_fee_rate", args.transfer_fee_rate),
     ):
         if val is not None and not _is_finite_nonneg(val):
-            return _emit_error(args.format, "invalid_parameter", f"非法费率参数：{name}={val}")
+            return _emit_error(
+                args.format, "invalid_parameter", f"非法费率参数：{name}={val}", schema_version=err_schema
+            )
 
     snapshot, err_kind, err_detail = load_live_snapshot(
         args.state, require_binding=args.require_binding
     )
     if snapshot is None:
-        return _emit_error(args.format, err_kind or "db_error", err_detail or "")
+        return _emit_error(
+            args.format, err_kind or "db_error", err_detail or "", schema_version=err_schema
+        )
 
     inferred_start, inferred_end = _infer_date_range(snapshot, as_of)
     start = args.start or inferred_start
     end = args.end or inferred_end
     if start > end:
-        return _emit_error(args.format, "invalid_date_range", f"start ({start}) 不能晚于 end ({end})")
+        return _emit_error(
+            args.format,
+            "invalid_date_range",
+            f"start ({start}) 不能晚于 end ({end})",
+            schema_version=err_schema,
+        )
 
     benchmarks: BenchmarkBundle | None = None
-    if args.warehouse is not None:
-        visible_orders, _ = _visible_orders_at_as_of(snapshot, as_of)
-        benchmarks = load_market_benchmarks(
-            args.warehouse, snapshot.fills, visible_orders, as_of=as_of
-        )
-
+    prev_dbc = sys.dont_write_bytecode
+    if ref_mode:
+        sys.dont_write_bytecode = True
     try:
-        report = compute_attribution(
-            snapshot,
-            start=start,
-            end=end,
-            as_of=as_of,
-            benchmarks=benchmarks,
-            commission_rate=args.commission_rate,
-            min_commission=args.min_commission,
-            stamp_duty_rate=args.stamp_duty_rate,
-            transfer_fee_rate=args.transfer_fee_rate,
-        )
-    except ValueError as exc:
-        return _emit_error(args.format, "invalid_input", str(exc))
+        if args.warehouse is not None:
+            visible_orders, _ = _visible_orders_at_as_of(snapshot, as_of)
+            benchmarks = load_market_benchmarks(
+                args.warehouse, snapshot.fills, visible_orders, as_of=as_of
+            )
+
+        try:
+            report = compute_attribution(
+                snapshot,
+                start=start,
+                end=end,
+                as_of=as_of,
+                benchmarks=benchmarks,
+                commission_rate=args.commission_rate,
+                min_commission=args.min_commission,
+                stamp_duty_rate=args.stamp_duty_rate,
+                transfer_fee_rate=args.transfer_fee_rate,
+            )
+        except ValueError as exc:
+            return _emit_error(args.format, "invalid_input", str(exc), schema_version=err_schema)
+
+        if ref_mode:
+            try:
+                alignment = _run_reference_backtest_alignment(
+                    snapshot,
+                    warehouse=args.warehouse,
+                    start=start,
+                    end=end,
+                    as_of=as_of,
+                    strategy_key=args.reference_strategy,
+                    entry_fill=args.reference_entry_fill,
+                    initial_cash=float(args.reference_initial_cash),
+                    params_file=args.reference_params_file,
+                    params_json=args.reference_params_json,
+                    max_position_value=args.reference_max_position_value,
+                    verify_warehouse_content_sha256=args.verify_warehouse_content_sha256,
+                )
+            except (ValueError, OSError) as exc:
+                return _emit_error(
+                    args.format, "invalid_parameter", str(exc), schema_version=SCHEMA_VERSION_V2
+                )
+            report["schema_version"] = SCHEMA_VERSION_V2
+            report["calibration_gate"]["recommendation"] = (
+                "stage2a_reference_alignment_only_keep_params_frozen"
+            )
+            report["backtest_alignment"] = alignment
+    finally:
+        if ref_mode:
+            sys.dont_write_bytecode = prev_dbc
 
     if args.format == "markdown":
         print(render_markdown(report))
