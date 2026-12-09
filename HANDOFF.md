@@ -1,5 +1,16 @@
 # 项目交接入口
 
+## 12-09（周三）：#747 Linux 侧双组件发布、#804 阶段一合入与赛马场静默积累（以本节为准）
+
+- **代码与分支**：`main` 与 `test` 对齐于 `4ce550c3`（PR `#808` 已合入，0 个开放 PR）；生产 checkout `/home/ubuntu/qsys` 为 `e4a7342`（clean）。
+- **#747 双组件生产发布（维护者 12-09 授权）**：PR `#808` 修复线上 `live.core.degraded` 告警缺 `subject` 参数的 Bug，并将 `live_degradation_events` 只读接入 `daily-digest`；基于 6 日实测 `transport_lag_s=31~36ms` 暂缓 Windows 通道改造。按独立组件流程在非交易时段完成发布：
+  - `daily-digest`（`issue747-daily-digest-20261209-r1`）：dry-run `48114891255`、正式 `48115061335`、Deployment `8385582144` 三方一致；待 **12-09 20:30** 自然日报验收首份 `live_stability` 区块。
+  - `live-core`（`issue747-live-core-20261209-r1`）：dry-run `48115680932`、正式 `48115890058`、Deployment `8385689563` 三方一致；发布后受管只读复核 `Review production live`（run `48116540895`，`issue747-post-release-review-20261209-r1`）确认三道急停闸 clear、执行端 `live/orders_enabled`、对账 `consistent`、未终结委托与异常派发均为 0。
+- **#804 阶段一（PR #807，`4804703b`）**：已合入 `main`，新增只读执行归因脚本 `scripts/live_execution_attribution.py` 并产出首份实盘执行基线（16 笔有效委托、决策滑点 `+14.49 bps`、5 元最低佣金占总费 84%，`calibration_ready=false`，冻结参数不变）；阶段二（策略谱系持久化 + 同区间回测信号对齐）为当前唯一活跃 P1 主线。
+- **#780 赛马场与分支裁决**：旧 `qsys-limit-up-shadow` 已彻底退役（`#785`）；新 `qsys-limit-up-arena.service` 于 12-07 19:35 首次自然触发自动回填与前瞻评分闭环通过；`#795`（首板）、`#801`（龙虎榜 8 维消融不通过，不上线 Phase B3）、`#803`（三支柱与防御 ETF 叠加 No-Go）均已归档。12-03~12-08 连续 4 日 `NO_TRADE` 经核查系正常数据与现役 Champion 冻结门控（`utility >= +0.20%` 且 `q10 >= -6.0%`）拦截所致，保持静默积累 60 日前瞻样本。
+- **容量与服务（12-09 01:26 只读实测）**：`/` 剩 **22 GiB**（81%，12-04 受管清理释放 16.26 GiB），`/data/qsys` 剩 **12 GiB**（88%，`#757` 14 天保留策略生效后增速平稳）；9 个核心服务/timer 全部 `active`。
+- **Issue 降噪**：已关闭 `#767`，将 `#780` 调为 `monitoring`，`#747`/`#126`/`#304`/`#123` 降为 `P2`；接下来优先推进 **`#804` 阶段二** 与 **`#806`**（Structural V1.2 外层动态回撤控仓离线研究）。
+
 ## 12-01（周二）：#767/#768 三层ETF策略上线 main，回测与模拟盘暂缓（以本节为准）
 
 - **授权与发布**：维护者授权合并 PR #769，并授权 4 次生产发布（main `f4b6fc1`）：Linux 控制面
