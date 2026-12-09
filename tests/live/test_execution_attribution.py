@@ -935,6 +935,7 @@ def test_pr2a_real_cli_and_backtest_engine_e2e_and_h2_missing_open(tmp_path: Pat
     assert payload["calibration_gate"]["calibration_ready"] is False
     align = payload["backtest_alignment"]
     assert align["alignment_available"] is True, align
+    assert align["warehouse_digest_mode"] == "metadata_stat"
     assert align["summary"]["matched_both_count"] == 1
     assert align["matched_both"][0]["branch_tag"] == "LOW_MAIN"
     assert align["by_branch_exact"]["LOW_MAIN"]["matched_orders"] == 1
@@ -1028,6 +1029,24 @@ def test_pr2a_warehouse_mutation_detected_during_backtest(tmp_path: Path, write_
     )
     assert res["alignment_available"] is False
     assert res["unavailable_reason"] == "warehouse_mutated_during_backtest"
+    assert res["warehouse_before"]["digest_mode"] == "metadata_stat"
+
+    # 同时验证显式开启 verify_warehouse_content_sha256=True 走 content_sha256 模式且能捕获字节篡改
+    d_meta = lea._snapshot_warehouse_tree_digest(wh_dir, verify_content_sha256=False)
+    d_sha_1 = lea._snapshot_warehouse_tree_digest(wh_dir, verify_content_sha256=True)
+    assert d_meta["digest_mode"] == "metadata_stat"
+    assert d_sha_1["digest_mode"] == "content_sha256"
+    assert d_meta["file_count"] == d_sha_1["file_count"]
+    (wh_dir / "concurrent_injected.parquet").write_bytes(b"mutated2")
+    d_sha_2 = lea._snapshot_warehouse_tree_digest(wh_dir, verify_content_sha256=True)
+    assert d_sha_2["tree_sha256"] != d_sha_1["tree_sha256"]
+
+    # 验证 CLI --verify-warehouse-content-sha256 透传
+    parsed = lea._build_parser().parse_args([
+        "--state", str(db_path), "--warehouse", str(wh_dir),
+        "--backtest-mode", "reference", "--verify-warehouse-content-sha256",
+    ])
+    assert parsed.verify_warehouse_content_sha256 is True
 
 
 def test_pr2a_unknown_dispatch_blocks_slot_and_non_sequential_binding(tmp_path: Path):

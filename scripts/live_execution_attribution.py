@@ -2005,7 +2005,7 @@ def _structural_code_fingerprint() -> str:
 
 def _sha256_file_nofollow(path: Path) -> tuple[int, str]:
     """经 O_NOFOLLOW 打开普通文件并计算 (字节数, SHA-256)。"""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(str(path), flags)
     try:
         st = os.fstat(fd)
@@ -2024,16 +2024,28 @@ def _sha256_file_nofollow(path: Path) -> tuple[int, str]:
         os.close(fd)
 
 
-def _snapshot_warehouse_tree_digest(warehouse_root: Path) -> dict[str, Any]:
-    """扫描只读 Warehouse 全量文件树，返回规范摘要与文件数（防并发读写撕裂）。"""
+def _snapshot_warehouse_tree_digest(
+    warehouse_root: Path, *, verify_content_sha256: bool = False
+) -> dict[str, Any]:
+    """扫描只读 Warehouse 全量文件树，返回规范摘要与文件数（防并发读写撕裂）。
+
+    默认采用毫秒级全树元数据指纹（相对路径 + st_dev/st_ino/st_size/st_mtime_ns/st_ctime_ns），
+    避免对数十 GiB 离线仓库重复读取百 GiB 字节；显式开启 ``verify_content_sha256=True`` 时
+    经 ``O_NOFOLLOW`` 逐文件计算完整内容 SHA-256。
+    """
     abs_root = Path(os.path.abspath(str(warehouse_root)))
     if _has_symlink_component(abs_root):
         raise ValueError(f"Warehouse 路径包含软链接，拒绝读取：{warehouse_root}")
     if not abs_root.exists() or not abs_root.is_dir():
         raise ValueError(f"Warehouse 目录不存在：{warehouse_root}")
 
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
     records: list[list[Any]] = []
-    for dirpath, dirnames, filenames in os.walk(abs_root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(
+        abs_root, followlinks=False, onerror=_raise_walk_error
+    ):
         dirnames.sort()
         filenames.sort()
         cur_dir = Path(dirpath)
@@ -2048,10 +2060,21 @@ def _snapshot_warehouse_tree_digest(warehouse_root: Path) -> dict[str, Any]:
                 raise ValueError(f"Warehouse 内包含软链接文件：{fp}")
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"Warehouse 内包含非普通文件：{fp}")
-            size_bytes, digest = _sha256_file_nofollow(fp)
             rel = fp.relative_to(abs_root).as_posix()
-            records.append([rel, size_bytes, digest])
+            if verify_content_sha256:
+                size_bytes, digest = _sha256_file_nofollow(fp)
+                records.append([rel, size_bytes, digest])
+            else:
+                records.append([
+                    rel,
+                    int(st.st_dev),
+                    int(st.st_ino),
+                    int(st.st_size),
+                    int(st.st_mtime_ns),
+                    int(st.st_ctime_ns),
+                ])
     return {
+        "digest_mode": "content_sha256" if verify_content_sha256 else "metadata_stat",
         "file_count": len(records),
         "tree_sha256": _canonical_json_sha256(records),
     }
@@ -2906,6 +2929,7 @@ def _run_reference_backtest_alignment(
     params_file: Path | None,
     params_json: str | None,
     max_position_value: float | None,
+    verify_warehouse_content_sha256: bool = False,
     now_sh: datetime | None = None,
 ) -> dict[str, Any]:
     """执行 PR 2a 内置受审 Structural V1.2 离线只读参考回测与事件级信号对齐。"""
@@ -2929,6 +2953,8 @@ def _run_reference_backtest_alignment(
     code_sha = _structural_code_fingerprint()
     params_sha = _canonical_json_sha256(typed_params)
 
+    digest_mode_str = "content_sha256" if verify_warehouse_content_sha256 else "metadata_stat"
+
     def _unavail(reason: str, detail: str, **extra: Any) -> dict[str, Any]:
         return {
             "alignment_available": False,
@@ -2937,6 +2963,7 @@ def _run_reference_backtest_alignment(
             "reference_strategy": strategy_key,
             "reference_entry_fill": entry_fill,
             "reference_initial_cash": float(initial_cash),
+            "warehouse_digest_mode": digest_mode_str,
             "strategy_code_sha256": code_sha,
             "params_sha256": params_sha,
             "as_of_truncation_basis": "business_event_time",
@@ -2945,7 +2972,9 @@ def _run_reference_backtest_alignment(
 
     # 前置全量 Warehouse 目录树指纹（H8）
     try:
-        wh_before = _snapshot_warehouse_tree_digest(warehouse)
+        wh_before = _snapshot_warehouse_tree_digest(
+            warehouse, verify_content_sha256=verify_warehouse_content_sha256
+        )
     except Exception as exc:
         return _unavail("warehouse_scan_failed", f"Warehouse 前置扫描失败：{exc}")
 
@@ -3079,7 +3108,9 @@ def _run_reference_backtest_alignment(
 
     # 后置全量 Warehouse 目录树指纹校验（H8）
     try:
-        wh_after = _snapshot_warehouse_tree_digest(warehouse)
+        wh_after = _snapshot_warehouse_tree_digest(
+            warehouse, verify_content_sha256=verify_warehouse_content_sha256
+        )
     except Exception as exc:
         return _unavail("warehouse_scan_failed", f"Warehouse 后置扫描失败：{exc}")
     if wh_before != wh_after:
@@ -3361,6 +3392,7 @@ def _run_reference_backtest_alignment(
         "strategy_code_sha256": code_sha,
         "params_sha256": params_sha,
         "cost_model": cost_label,
+        "warehouse_digest_mode": wh_before["digest_mode"],
         "warehouse_tree_sha256": wh_before["tree_sha256"],
         "warehouse_file_count": wh_before["file_count"],
         "as_of_truncation_basis": "business_event_time",
@@ -3468,7 +3500,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             assump = align["assumptions"]
             lines.extend([
                 f"- 参考策略：`{align['reference_strategy']}`（`entry_fill={align['reference_entry_fill']}`，空仓起跑资金 `{align['reference_initial_cash']}` 元，映射 `{assump['auction_slot_mapping']}`）",
-                f"- 仓库只读快照指纹：`{align['warehouse_tree_sha256'][:16]}...`（`{align['warehouse_file_count']}` 文件，前后校验一致）",
+                f"- 仓库只读快照指纹：`{align['warehouse_tree_sha256'][:16]}...`（`mode={align.get('warehouse_digest_mode')}`，`{align['warehouse_file_count']}` 文件，前后校验一致）",
                 f"- 信号对齐：双侧配对 `{sm['matched_both_count']}`｜仅回测 `{sm['backtest_only_count']}`（原因 `{sm['backtest_only_causes']}`）｜仅实盘 `{sm['live_only_count']}`｜多笔歧义 `{sm['ambiguous_multi_order_count']}`｜派发未知阻断 `{sm['ambiguous_dispatch_state_count']}`",
                 f"- 配对滑点（实盘 vs 回测）：中位 `{_fmt(sm['matched_median_slippage_bps'], ' bps')}`，P95 `{_fmt(sm['matched_p95_slippage_bps'], ' bps')}`",
                 f"- 分支拆解（聚合）：`{align['by_branch_group']}`",
@@ -3563,6 +3595,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="可选 JSON 参数文本（与 --reference-params-file 互斥）",
+    )
+    parser.add_argument(
+        "--verify-warehouse-content-sha256",
+        action="store_true",
+        help="可选：开启全量 Warehouse 逐文件字节 SHA-256 校验（默认使用毫秒级全树元数据指纹）",
     )
     return parser
 
@@ -3719,6 +3756,7 @@ def main(argv: list[str] | None = None) -> int:
                     params_file=args.reference_params_file,
                     params_json=args.reference_params_json,
                     max_position_value=args.reference_max_position_value,
+                    verify_warehouse_content_sha256=args.verify_warehouse_content_sha256,
                 )
             except (ValueError, OSError) as exc:
                 return _emit_error(
