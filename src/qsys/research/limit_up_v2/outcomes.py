@@ -21,7 +21,7 @@ and explicit ``forced_mark_to_market`` valuation for positions still locked at
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -68,6 +68,7 @@ class OutcomeConfig:
     slippage_rate: float = 0.0005
     gap_min: float = -0.02
     gap_max: float = 0.07
+    max_gap_to_limit_ratio: float | None = None
     entry_price_buffer: float = 0.03
     require_minute_entry: bool = False
     max_hold_sessions: int = 15
@@ -82,6 +83,10 @@ class OutcomeConfig:
             raise ValueError(f"unsupported exit_policy: {self.exit_policy!r}")
         if self.gap_min >= self.gap_max:
             raise ValueError("gap_min must be below gap_max")
+        if self.max_gap_to_limit_ratio is not None and not (
+            math.isfinite(self.max_gap_to_limit_ratio) and 0.0 < self.max_gap_to_limit_ratio <= 1.0
+        ):
+            raise ValueError("max_gap_to_limit_ratio must be in (0, 1]")
         if self.cash_per_slot <= 0:
             raise ValueError("cash_per_slot must be positive")
         if self.chunk_sessions < 1:
@@ -203,6 +208,10 @@ def _entry_minutes(
     if frame.is_empty():
         return {}
     moment = datetime.combine(day, ENTRY_AT)
+    # Match visible_at == 09:31:00 to preserve 100% parity with backtest/runner.py:
+    # qmt labels 09:30–09:31 as (ts=09:31, visible_at=09:31); paid labels it as
+    # (ts=09:30, visible_at=09:31).  Because 09:25 auction features read only
+    # tushare_daily.open (never bar_minute_1m), there is zero self-referential leakage.
     cond = pl.col("visible_at") == moment
     if strict:
         cond = cond & (pl.col("ts") >= moment - timedelta(minutes=1)) & (pl.col("ts") <= moment)
@@ -267,11 +276,17 @@ def _decide_auction_gate_entry(
     gap = opened / float(pre_close) - 1.0
     if not (config.gap_min <= gap < config.gap_max):
         return None, 0, "auction_gap_outside_range"
+    if config.max_gap_to_limit_ratio is not None and limit_up > float(pre_close):
+        gap_ratio = (opened - float(pre_close)) / (limit_up - float(pre_close))
+        if gap_ratio >= config.max_gap_to_limit_ratio:
+            return None, 0, "auction_gap_ratio_above_limit"
     protect = min(_to_cents(opened * (1.0 + config.entry_price_buffer)), _to_cents(limit_up))
     qty = int(config.cash_per_slot / protect / 100) * 100
     if qty <= 0:
         return None, 0, "position_budget_below_one_lot"
     if minute_bar is not None:
+        if minute_bar.low >= limit_up - SEALED_TOLERANCE:
+            return None, 0, "sealed_at_entry_bar"
         order = Order(
             f"v2-{row_index}", Symbol.parse(symbol), Side.BUY, qty,
             OrderType.LIMIT, protect, datetime.combine(day, time(9, 30)),
@@ -877,22 +892,7 @@ def _simulate_day(
 
     entry_minutes = _entry_minutes(minute, day, strict=config.strict_completeness)
     effective_entry_cfg = (
-        OutcomeConfig(
-            entry_mode=config.entry_mode,
-            exit_policy=config.exit_policy,
-            cash_per_slot=config.cash_per_slot,
-            cost_stress=config.cost_stress,
-            queue_open_stress=config.queue_open_stress,
-            slippage_rate=config.slippage_rate,
-            gap_min=config.gap_min,
-            gap_max=config.gap_max,
-            entry_price_buffer=config.entry_price_buffer,
-            require_minute_entry=True,
-            strict_completeness=True,
-            max_hold_sessions=config.max_hold_sessions,
-            forced_mtm_haircut=config.forced_mtm_haircut,
-            chunk_sessions=config.chunk_sessions,
-        )
+        replace(config, require_minute_entry=True, strict_completeness=True)
         if config.strict_completeness and not config.require_minute_entry
         else config
     )

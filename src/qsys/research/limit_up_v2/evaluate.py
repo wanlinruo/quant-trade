@@ -11,6 +11,7 @@ from typing import Any, Literal
 import numpy as np
 import polars as pl
 
+from qsys.research.limit_up_v2.auction_features import AUCTION_0925_FEATURES
 from qsys.research.limit_up_v2.features import (
     BASE_FEATURE_COLUMNS,
     FEATURE_COLUMNS,
@@ -55,6 +56,7 @@ class EvaluationConfig:
     max_drawdown_limit: float = 0.15
     min_month_win_rate: float = 0.60
     max_top5_profit_share: float = 0.50
+    include_auction_0925: bool = False
 
 
 def _month_floor(day: date) -> date:
@@ -135,19 +137,34 @@ def _attach_scores(
 def run_walk_forward_ablation(
     dataset: pl.DataFrame,
     config: EvaluationConfig = EvaluationConfig(),
+    *,
+    entry_mode: str | None = None,
 ) -> tuple[pl.DataFrame, GatePolicy, dict[str, MultiHeadLimitUpExpert], date]:
     """Run purged expanding monthly walk-forward across VALID, TEST, and OBS.
 
     Returns ``(predictions, frozen_policy, last_models, last_prediction_month)``.
     """
+    if config.include_auction_0925:
+        if entry_mode != "auction_limit_gate":
+            raise ValueError(
+                "include_auction_0925=True requires entry_mode='auction_limit_gate' "
+                f"(got {entry_mode!r}); refusing potential look-ahead leakage"
+            )
+        missing_auc = [c for c in AUCTION_0925_FEATURES if c not in dataset.columns]
+        if missing_auc:
+            raise ValueError(f"dataset missing 09:25 auction feature columns: {missing_auc}")
+        v2_features: tuple[str, ...] = FEATURE_COLUMNS + AUCTION_0925_FEATURES
+    else:
+        v2_features = FEATURE_COLUMNS
+
     eval_months = _evaluation_months(dataset, ("VALID", "TEST", "OBS"))
     if not eval_months:
         raise ValueError("dataset contains no VALID/TEST/OBS sessions for walk-forward")
 
     specs = (
         (VARIANT_LEGACY, BASE_FEATURE_COLUMNS, None, "p_close"),
-        (VARIANT_V2_SEAL, FEATURE_COLUMNS, None, "p_close"),
-        (VARIANT_V2_UTILITY, FEATURE_COLUMNS, config.half_life_days, "utility"),
+        (VARIANT_V2_SEAL, v2_features, None, "p_close"),
+        (VARIANT_V2_UTILITY, v2_features, config.half_life_days, "utility"),
     )
 
     frames: list[pl.DataFrame] = []
