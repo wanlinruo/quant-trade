@@ -6,7 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 
 import pyarrow as pa
@@ -513,3 +513,631 @@ def test_symbol_mismatch_conflict_and_missing_fee_fails_conservation(tmp_path: P
     rej = report["rejects_summary"]["items"][0]
     assert rej["raw_side"] == "invalid:weird"
     assert rej["resolved_side"] == "side_conflict"
+
+
+# =====================================================================
+# PR 2a: 内置受审 Structural V1.2 只读参考回测对齐（v2）单测与端到端测试
+# =====================================================================
+
+
+def _build_structural_e2e_warehouse(
+    wh_dir: Path, write_daily_bars, *, drop_candidate_open: bool = False
+):
+    """构造可驱动真实 BacktestEngine 触发 Structural V1.2 LOW_MAIN 买入的离线只读仓库。"""
+    import polars as pl
+    import pyarrow as pa
+    from qsys.data import schema
+    from qsys.data.pipeline.delisting import build_delisting_pool
+    from qsys.data.storage import Warehouse
+
+    wh = Warehouse(wh_dir)
+    start_day = date(2024, 1, 2)
+    days = [start_day + timedelta(days=i) for i in range(120)]
+    yesterday, today = days[-2], days[-1]
+    sym = "600001.SH"
+    n = len(days)
+
+    # 1) 权威 SSE 交易日历（覆盖 start_day ~ today，含周末/连续每日）
+    wh.write(
+        "trading_calendar",
+        pa.table(
+            {
+                "market": ["SSE"] * n,
+                "dt": list(days),
+                "is_open": [True] * n,
+                "pretrade_date": [None] + list(days[:-1]),
+            },
+            schema=schema.TRADING_CALENDAR,
+        ),
+        year=2024,
+    )
+
+    # 2) instruments（主板非 ST：双股 600001.SH + 600002.SH，使 drop_candidate_open=True 仅缺单股开盘价，
+    #    不触发前置整日无日线拦截，从而真实验证 _check_tradable_candidate_open_coverage）
+    sym2 = "600002.SH"
+    wh.write(
+        "instruments",
+        pa.table(
+            {
+                "symbol": [sym, sym2],
+                "name": ["测试主板", "测试主板2"],
+                "market": ["SH", "SH"],
+                "board": ["main", "main"],
+                "list_date": [date(2020, 1, 2), date(2020, 1, 2)],
+                "delist_date": [None, None],
+                "as_of": [today, today],
+            },
+            schema=schema.INSTRUMENTS,
+        ),
+    )
+
+    # 3) 日线（写进 tushare_daily）：sym2 当日日线完整，drop_candidate_open=True 仅剔除 sym 当日行
+    closes = [12.0] * (n - 1) + [10.0]
+    closes[-2] = 10.0
+    opens: list[float | None] = [12.0] * (n - 1) + [None if drop_candidate_open else 9.6]
+    bars_df1 = pl.DataFrame({
+        "symbol": [sym] * n,
+        "dt": list(days),
+        "open": opens,
+        "high": [14.0] * n,
+        "low": [9.5] * n,
+        "close": closes,
+        "volume": [100000.0] * n,
+        "amount": [2e8] * n,
+    })
+    if drop_candidate_open:
+        bars_df1 = bars_df1.filter(pl.col("dt") != today)
+    bars_df2 = pl.DataFrame({
+        "symbol": [sym2] * n,
+        "dt": list(days),
+        "open": [10.0] * n,
+        "high": [10.5] * n,
+        "low": [9.8] * n,
+        "close": [10.2] * n,
+        "volume": [100000.0] * n,
+        "amount": [1e8] * n,
+    })
+    write_daily_bars(wh, pl.concat([bars_df1, bars_df2]))
+
+    # 4) daily_flags
+    wh.write(
+        "daily_flags",
+        pa.table(
+            {
+                "dt": list(days),
+                "symbol": [sym] * n,
+                "prev_close": [10.0] * n,
+                "adj_prev_close": [10.0] * n,
+                "limit_up": [11.0] * n,
+                "limit_down": [9.0] * n,
+                "is_limit_up": [d == yesterday for d in days],
+                "is_limit_down": [False] * n,
+                "touched_limit_up": [d == yesterday for d in days],
+                "is_broken_board": [False] * n,
+                "is_first_board": [d == yesterday for d in days],
+                "limit_pct": [0.10] * n,
+                "is_st": [False] * n,
+                "st_source": ["paid"] * n,
+            },
+            schema=schema.DAILY_FLAGS,
+        ),
+        year=2024,
+    )
+
+    # 5) price_limits_daily
+    wh.write(
+        "price_limits_daily",
+        pa.table(
+            {
+                "dt": list(days),
+                "symbol": [sym] * n,
+                "pre_close": [10.0] * n,
+                "limit_up": [11.0] * n,
+                "limit_down": [9.0] * n,
+            },
+            schema=schema.PRICE_LIMITS_DAILY,
+        ),
+        year=2024,
+    )
+
+    # 6) adj_factors
+    wh.write(
+        "adj_factors",
+        pa.table(
+            {
+                "symbol": [sym] * n,
+                "dt": list(days),
+                "cum_factor": [1.0] * n,
+                "cum_share_factor": [1.0] * n,
+            },
+            schema=schema.ADJ_FACTORS,
+        ),
+    )
+
+    # 7) market_regime
+    wh.write(
+        "market_regime",
+        pa.table(
+            {
+                "dt": list(days),
+                "limit_up_count": [1] * n,
+                "limit_down_count": [1] * n,
+                "limit_up_down_ratio": [1.0] * n,
+                "touched_limit_up_count": [200] * n,
+                "broken_board_count": [0] * n,
+                "broken_board_rate": [0.0] * n,
+                "first_board_count": [1] * n,
+                "market_advance_ratio": [0.9] * n,
+                "market_median_return_1d": [0.5] * n,
+                "market_total_money": [1e10] * n,
+                "prior_limitup_nextday_return_mean": [-0.5] * n,
+                "prior_limitup_nextday_return_median": [-0.5] * n,
+                "valid_stock_count": [100] * n,
+                "index_ma20_slope_5d": [-0.5] * n,
+            },
+            schema=schema.MARKET_REGIME,
+        ),
+        year=2024,
+    )
+
+    # 8) valuation_snapshot
+    wh.write(
+        "valuation_snapshot",
+        pa.table(
+            {
+                "dt": list(days),
+                "symbol": [sym] * n,
+                "close": [10.0] * n,
+                "market_cap": [100.0] * n,
+                "circulating_market_cap": [300.0] * n,
+                "turnover_ratio": [1.0] * n,
+            },
+            schema=schema.VALUATION_SNAPSHOT,
+        ),
+        year=2024,
+    )
+
+    # 9) minute_bars（竞价 09:30 + 盘中检查点 11:25 / 14:25 / 14:50，保证分钟覆盖完整）
+    minute_dts = []
+    for d in (yesterday, today):
+        for hh, mm in ((9, 30), (11, 25), (14, 25), (14, 50)):
+            minute_dts.append(datetime.combine(d, dtime(hh, mm)))
+    m_n = len(minute_dts)
+    wh.write(
+        "minute_bars",
+        pa.table(
+            {
+                "symbol": [sym] * m_n,
+                "dt": minute_dts,
+                "open": [9.6] * m_n,
+                "high": [9.8] * m_n,
+                "low": [9.5] * m_n,
+                "close": [9.7] * m_n,
+                "volume": [100000.0] * m_n,
+                "amount": [9.6e5] * m_n,
+            },
+            schema=schema.MINUTE_BARS,
+        ),
+        year=2024,
+    )
+    build_delisting_pool(wh, start_day, today)
+    return sym, yesterday, today
+
+
+def test_pr2a_param_validation_and_security_guards(tmp_path: Path):
+    # 非法策略白名单
+    with pytest.raises(ValueError, match="不支持的参考策略标识"):
+        lea._load_reference_params(
+            strategy_key="arbitrary_file.py",
+            params_file=None,
+            params_json=None,
+            max_position_value=None,
+        )
+
+    # 字面量 NaN / Infinity / 1e309 / "NaN" / bool 冒充 float 均拒绝
+    for bad in (
+        '{"entry_price_buffer": NaN}',
+        '{"entry_price_buffer": Infinity}',
+        '{"entry_price_buffer": 1e309}',
+        '{"entry_price_buffer": "NaN"}',
+        '{"entry_price_buffer": false}',
+    ):
+        with pytest.raises(ValueError):
+            lea._load_reference_params(
+                strategy_key="structural_v1_2",
+                params_file=None,
+                params_json=bad,
+                max_position_value=None,
+            )
+
+    # 参数文件软链接拒绝
+    real_p = tmp_path / "params.json"
+    real_p.write_text('{"entry_price_buffer": 0.03}', encoding="utf-8")
+    link_p = tmp_path / "params_link.json"
+    link_p.symlink_to(real_p)
+    with pytest.raises(ValueError, match="软链接"):
+        lea._load_reference_params(
+            strategy_key="structural_v1_2",
+            params_file=link_p,
+            params_json=None,
+            max_position_value=None,
+        )
+
+    # 互斥拒绝
+    with pytest.raises(ValueError, match="互斥"):
+        lea._load_reference_params(
+            strategy_key="structural_v1_2",
+            params_file=real_p,
+            params_json="{}",
+            max_position_value=None,
+        )
+
+    # 合法参数 + 独立 max_position_value
+    ok = lea._load_reference_params(
+        strategy_key="structural_v1_2",
+        params_file=real_p,
+        params_json=None,
+        max_position_value=10000.0,
+    )
+    assert ok["entry_price_buffer"] == pytest.approx(0.03)
+    assert ok["max_position_value"] == pytest.approx(10000.0)
+
+
+def test_pr2a_audit_live_orders_as_of_and_dispatch_split(tmp_path: Path):
+    db_path = tmp_path / "split.sqlite3"
+    con = _init_live_db(db_path)
+    # 1) 正常派发并成交
+    con.execute("INSERT INTO live_orders VALUES ('o_pub','2026-12-01:auction:09:25:10','600001.SH','buy',100,0,'limit',9.8,'filled','2026-12-01T09:25:10','2026-12-01T09:30:00')")
+    con.execute("INSERT INTO live_order_transitions(order_id,state,detail,at) VALUES ('o_pub','created','','2026-12-01T09:25:10')")
+    con.execute("INSERT INTO live_runtime_fills(order_id,symbol,side,qty,price,fee,filled_at) VALUES ('o_pub','600001.SH','buy',100,9.62,5.01,'2026-12-01T09:30:00')")
+    # 2) 本地拦截（不应入 published）
+    con.execute("INSERT INTO live_orders VALUES ('o_blk','2026-12-01:checkpoint:11:25:00','600001.SH','sell',100,100,'market',NULL,'rejected','2026-12-01T11:25:00','2026-12-01T11:25:00')")
+    con.execute("INSERT INTO live_order_transitions(order_id,state,detail,at) VALUES ('o_blk','created','','2026-12-01T11:25:00')")
+    con.execute("INSERT INTO live_runtime_rejects(order_id,symbol,side,qty,reason,at) VALUES ('o_blk','600001.SH','sell',100,'kill_switch:active','2026-12-01T11:25:00')")
+    con.commit()
+    con.close()
+
+    snap, err, _ = lea.load_live_snapshot(db_path)
+    assert err is None and snap is not None
+
+    # 盘中 as_of 必须拒绝
+    audited, a_err, _ = lea._audit_live_orders_for_alignment(
+        snap,
+        start=date(2026, 12, 1),
+        end=date(2026, 12, 1),
+        as_of=datetime(2026, 12, 1, 14, 0, 0, tzinfo=lea.SHANGHAI),
+        last_session=date(2026, 12, 1),
+        now_sh=datetime(2026, 12, 2, 10, 0, 0, tzinfo=lea.SHANGHAI),
+    )
+    assert audited is None and a_err == "intraday_or_unsettled_orders_at_as_of"
+
+    # 未来 as_of（即使仅 +2s）必须严格拒绝（H3）
+    audited, a_err, _ = lea._audit_live_orders_for_alignment(
+        snap,
+        start=date(2026, 12, 1),
+        end=date(2026, 12, 1),
+        as_of=datetime(2026, 12, 2, 10, 0, 2, tzinfo=lea.SHANGHAI),
+        last_session=date(2026, 12, 1),
+        now_sh=datetime(2026, 12, 2, 10, 0, 0, tzinfo=lea.SHANGHAI),
+    )
+    assert audited is None and a_err == "future_as_of_rejected"
+
+    # 收盘后 as_of 精确分流
+    audited, a_err, _ = lea._audit_live_orders_for_alignment(
+        snap,
+        start=date(2026, 12, 1),
+        end=date(2026, 12, 1),
+        as_of=datetime(2026, 12, 1, 16, 0, 0, tzinfo=lea.SHANGHAI),
+        last_session=date(2026, 12, 1),
+        now_sh=datetime(2026, 12, 2, 10, 0, 0, tzinfo=lea.SHANGHAI),
+    )
+    assert a_err is None and audited is not None
+    assert [o["order_id"] for o in audited["published"]] == ["o_pub"]
+    assert [o["order_id"] for o in audited["locally_blocked"]] == ["o_blk"]
+    assert audited["unknown_dispatch"] == []
+
+
+def test_pr2a_corporate_action_isolates_symbol_until_flat():
+    from types import SimpleNamespace
+
+    # Day 1 买入 100 股；Day 2 发生送转（ex_date=Day 2）；Day 2 仍持仓；Day 3 清仓；Day 4 新买新卖恢复干净 FIFO
+    d1, d2, d3, d4 = date(2024, 5, 6), date(2024, 5, 7), date(2024, 5, 8), date(2024, 5, 9)
+    fills = [
+        SimpleNamespace(order_id="o1", symbol="600001.SH", side="buy", qty=100, price=10.0, fee=5.0, filled_at=datetime.combine(d1, dtime(9, 30))),
+        SimpleNamespace(order_id="o2", symbol="600001.SH", side="sell", qty=150, price=7.0, fee=5.0, filled_at=datetime.combine(d3, dtime(11, 25))),
+        SimpleNamespace(order_id="o3", symbol="600001.SH", side="buy", qty=100, price=8.0, fee=5.0, filled_at=datetime.combine(d4, dtime(9, 30))),
+        SimpleNamespace(order_id="o4", symbol="600001.SH", side="sell", qty=100, price=9.0, fee=5.0, filled_at=datetime.combine(d4, dtime(14, 25))),
+    ]
+    order_meta = {
+        "o1": {"branch_tag": "HIGH_MAIN"},
+        "o2": {"branch_tag": "HIGH_MAIN"},
+        "o3": {"branch_tag": "LOW_MAIN"},
+        "o4": {"branch_tag": "LOW_MAIN"},
+    }
+    # 使用 runner.corporate_actions 真实返回形状 dict[date, list[CorporateAction]]（B1）
+    ca_dict = {d2: [SimpleNamespace(symbol="600001.SH", ex_date=d2)]}
+    # Day 2 故意不写入 eod_pos（验证 M3：缺收盘快照不误解除隔离），Day 3 明确清仓为 0
+    eod_pos = {d1: {"600001.SH": 100}, d3: {}, d4: {}}
+
+    res = lea._build_backtest_audit_fifo(fills, order_meta, ca_dict, eod_pos)
+    assert res["corporate_action_affected_symbols"] == ["600001.SH"]
+    # 仅 Day 4 清仓后重新建仓的干净闭环计入 round_trips，且标签为 LOW_MAIN
+    assert len(res["round_trips"]) == 1
+    assert res["round_trips"][0]["branch_tag"] == "LOW_MAIN"
+    assert res["round_trips"][0]["gross_pnl"] == pytest.approx(100.0)
+
+
+def test_pr2a_real_cli_and_backtest_engine_e2e_and_h2_missing_open(tmp_path: Path, write_daily_bars):
+    """真实 CLI（外部 cwd）+ 真实 BacktestEngine 端到端对齐，以及 H2 单独缺开盘价 fail-closed 负例。"""
+    wh_dir = tmp_path / "warehouse_ok"
+    sym, _yesterday, today = _build_structural_e2e_warehouse(
+        wh_dir, write_daily_bars, drop_candidate_open=False
+    )
+
+    # 构造实盘 live-state.sqlite3：同日 09:25:10 买入同一标的 600001.SH
+    db_path = tmp_path / "live_e2e.sqlite3"
+    con = _init_live_db(db_path)
+    ev_key = f"{today.isoformat()}:auction:09:25:10"
+    con.execute(
+        "INSERT INTO live_orders VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("o_live_1", ev_key, sym, "buy", 1000, 0, "limit", 9.8, "filled", f"{today.isoformat()}T09:25:10", f"{today.isoformat()}T09:30:00"),
+    )
+    con.execute(
+        "INSERT INTO live_order_transitions(order_id,state,detail,at) VALUES ('o_live_1','created','',?)",
+        (f"{today.isoformat()}T09:25:10",),
+    )
+    con.execute(
+        "INSERT INTO live_runtime_fills(order_id,symbol,side,qty,price,fee,filled_at) VALUES (?,?,?,?,?,?,?)",
+        ("o_live_1", sym, "buy", 1000, 9.65, 5.10, f"{today.isoformat()}T09:30:00"),
+    )
+    con.commit()
+    con.close()
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    as_of_str = f"{today.isoformat()}T16:00:00+08:00"
+
+    # 1) 真实 CLI 外部 cwd 跑 reference 模式（JSON）
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/live_execution_attribution.py"),
+            "--state",
+            str(db_path),
+            "--warehouse",
+            str(wh_dir),
+            "--backtest-mode",
+            "reference",
+            "--start",
+            today.isoformat(),
+            "--end",
+            today.isoformat(),
+            "--as-of",
+            as_of_str,
+            "--reference-strategy",
+            "structural_v1_2",
+            "--reference-entry-fill",
+            "open",
+            "--reference-initial-cash",
+            "100000",
+            "--format",
+            "json",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["schema_version"] == "live_execution_attribution.v2"
+    assert payload["calibration_gate"]["calibration_ready"] is False
+    align = payload["backtest_alignment"]
+    assert align["alignment_available"] is True, align
+    assert align["summary"]["matched_both_count"] == 1
+    assert align["matched_both"][0]["branch_tag"] == "LOW_MAIN"
+    assert align["by_branch_exact"]["LOW_MAIN"]["matched_orders"] == 1
+    assert align["by_branch_group"]["LOW"]["matched_orders"] == 1
+
+    # 2) 验证 v2 Markdown 渲染包含第 5 节
+    md = lea.render_markdown(payload)
+    assert "同区间严格回测参考对齐（PR 2a · v2）" in md
+    assert "双侧配对 `1`" in md
+
+    # 3) R5 H2 编码放行条件负例：分钟数据仍在，但非停牌可交易候选缺当日开盘价 -> 拒绝对齐
+    wh_missing_open = tmp_path / "warehouse_missing_open"
+    _build_structural_e2e_warehouse(wh_missing_open, write_daily_bars, drop_candidate_open=True)
+    snap, err, _ = lea.load_live_snapshot(db_path)
+    assert err is None and snap is not None
+    res_missing = lea._run_reference_backtest_alignment(
+        snap,
+        warehouse=wh_missing_open,
+        start=today,
+        end=today,
+        as_of=datetime.combine(today, dtime(16, 0), tzinfo=lea.SHANGHAI),
+        strategy_key="structural_v1_2",
+        entry_fill="open",
+        initial_cash=100000.0,
+        params_file=None,
+        params_json=None,
+        max_position_value=None,
+        now_sh=datetime.combine(today + timedelta(days=1), dtime(10, 0), tzinfo=lea.SHANGHAI),
+    )
+    assert res_missing["alignment_available"] is False
+    assert res_missing["unavailable_reason"] == "missing_required_market_data"
+    assert "非停牌可交易候选缺当日开盘价" in res_missing["detail"]
+
+    # 4) --backtest-mode reference 与 --snapshot-to 互斥
+    bad_combo = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/live_execution_attribution.py"),
+            "--state",
+            str(db_path),
+            "--warehouse",
+            str(wh_dir),
+            "--backtest-mode",
+            "reference",
+            "--snapshot-to",
+            str(tmp_path / "snap.sqlite3"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_combo.returncode == 2
+    assert json.loads(bad_combo.stdout)["available"] is False
+
+
+def test_pr2a_warehouse_mutation_detected_during_backtest(tmp_path: Path, write_daily_bars, monkeypatch):
+    """H8 负例：回测期间 Warehouse 目录新增/修改文件时 fail-closed 返回 warehouse_mutated_during_backtest。"""
+    wh_dir = tmp_path / "warehouse_mut"
+    sym, _yesterday, today = _build_structural_e2e_warehouse(
+        wh_dir, write_daily_bars, drop_candidate_open=False
+    )
+    db_path = tmp_path / "live_mut.sqlite3"
+    con = _init_live_db(db_path)
+    con.commit()
+    con.close()
+    snap, err, _ = lea.load_live_snapshot(db_path)
+    assert err is None and snap is not None
+
+    orig_on_session_end = lea._ReferenceStrategyProxy.on_session_end
+
+    def _mutate_on_end(self, ctx):
+        orig_on_session_end(self, ctx)
+        (wh_dir / "concurrent_injected.parquet").write_bytes(b"mutated")
+
+    monkeypatch.setattr(lea._ReferenceStrategyProxy, "on_session_end", _mutate_on_end)
+    res = lea._run_reference_backtest_alignment(
+        snap,
+        warehouse=wh_dir,
+        start=today,
+        end=today,
+        as_of=datetime.combine(today, dtime(16, 0), tzinfo=lea.SHANGHAI),
+        strategy_key="structural_v1_2",
+        entry_fill="open",
+        initial_cash=100000.0,
+        params_file=None,
+        params_json=None,
+        max_position_value=None,
+        now_sh=datetime.combine(today + timedelta(days=1), dtime(10, 0), tzinfo=lea.SHANGHAI),
+    )
+    assert res["alignment_available"] is False
+    assert res["unavailable_reason"] == "warehouse_mutated_during_backtest"
+
+
+def test_pr2a_unknown_dispatch_blocks_slot_and_non_sequential_binding(tmp_path: Path):
+    """H5 非顺序 order_id 绑定 + H7 仅 sent/unknown 派发阻断同槽配对。"""
+    from types import SimpleNamespace
+
+    # H5：乱序 orders 精确绑定四类分支标签，同键不同标签记 unknown_branch
+    t0 = datetime(2024, 5, 6, 9, 30)
+    intents = [
+        lea._CapturedIntent(date(2024, 5, 6), "auction", "09:30:00", t0, "600001.SH", "buy", 100, 10.0, "LOW_MAIN"),
+        lea._CapturedIntent(date(2024, 5, 6), "auction", "09:30:00", t0, "300001.SZ", "sell", 200, None, "HIGH_CHINEXT"),
+    ]
+    # 模拟引擎先撮合卖单再撮合买单的顺序重排
+    orders = [
+        SimpleNamespace(order_id="o1", symbol="300001.SZ", side="sell", qty=200, limit_price=None, created_at=t0),
+        SimpleNamespace(order_id="o2", symbol="600001.SH", side="buy", qty=100, limit_price=10.0, created_at=t0),
+    ]
+    bound, amb = lea._bind_backtest_orders_to_intents(orders, intents)
+    assert amb == 0
+    assert bound["o1"]["branch_tag"] == "HIGH_CHINEXT"
+    assert bound["o2"]["branch_tag"] == "LOW_MAIN"
+
+    # H7：仅有 created + sent + rejected(无明确券商/本地前缀) 时不得归为 published_to_transport
+    db_path = tmp_path / "unk_dispatch.sqlite3"
+    con = _init_live_db(db_path)
+    con.execute("INSERT INTO live_orders VALUES ('o_unk','2026-12-01:checkpoint:11:25:00','600001.SH','sell',100,100,'market',NULL,'rejected','2026-12-01T11:25:00','2026-12-01T11:25:01')")
+    con.execute("INSERT INTO live_order_transitions(order_id,state,detail,at) VALUES ('o_unk','created','','2026-12-01T11:25:00')")
+    con.execute("INSERT INTO live_order_transitions(order_id,state,detail,at) VALUES ('o_unk','sent','','2026-12-01T11:25:00')")
+    con.execute("INSERT INTO live_order_transitions(order_id,state,detail,at) VALUES ('o_unk','rejected','','2026-12-01T11:25:01')")
+    con.commit()
+    con.close()
+    snap, err, _ = lea.load_live_snapshot(db_path)
+    assert err is None and snap is not None
+    audited, a_err, _ = lea._audit_live_orders_for_alignment(
+        snap,
+        start=date(2026, 12, 1),
+        end=date(2026, 12, 1),
+        as_of=datetime(2026, 12, 1, 16, 0, tzinfo=lea.SHANGHAI),
+        last_session=date(2026, 12, 1),
+        now_sh=datetime(2026, 12, 2, 10, 0, tzinfo=lea.SHANGHAI),
+    )
+    assert a_err is None and audited is not None
+    assert audited["published"] == []
+    assert [o["order_id"] for o in audited["unknown_dispatch"]] == ["o_unk"]
+
+    # H5 同键多标签污染全桶（首末两笔均须为 unknown_branch）
+    dup_intents = [
+        lea._CapturedIntent(date(2024, 5, 6), "auction", "09:30:00", t0, "600001.SH", "buy", 100, 10.0, "LOW_MAIN"),
+        lea._CapturedIntent(date(2024, 5, 6), "auction", "09:30:00", t0, "600001.SH", "buy", 100, 10.0, "HIGH_MAIN"),
+    ]
+    dup_orders = [
+        SimpleNamespace(order_id="d1", symbol="600001.SH", side="buy", qty=100, limit_price=10.0, created_at=t0),
+        SimpleNamespace(order_id="d2", symbol="600001.SH", side="buy", qty=100, limit_price=10.0, created_at=t0),
+    ]
+    dup_bound, dup_amb = lea._bind_backtest_orders_to_intents(dup_orders, dup_intents)
+    assert dup_bound["d1"]["branch_tag"] == "unknown_branch"
+    assert dup_bound["d2"]["branch_tag"] == "unknown_branch"
+    assert dup_amb == 2
+
+
+def test_pr2a_legacy_live_events_and_cli_negative_guards(tmp_path: Path):
+    """B3 旧版精简 live_events 在 off 模式零回归 + M4 CLI 必填参数/超窗/bytecode 恢复负例。"""
+    db_path = tmp_path / "legacy.sqlite3"
+    con = _init_live_db(db_path)
+    # 模拟不含 scheduled_at 列的旧版精简 live_events 表
+    con.execute("CREATE TABLE live_events (event_key TEXT PRIMARY KEY, status TEXT)")
+    con.execute("INSERT INTO live_events VALUES ('2026-12-01:auction:09:25:10', 'completed')")
+    con.commit()
+    con.close()
+
+    # off 模式必须零回归正常加载
+    snap, err, detail = lea.load_live_snapshot(db_path)
+    assert err is None, detail
+    assert snap is not None and len(snap.live_events) == 1
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    # 缺 --warehouse / 缺 --start / 缺 --reference-initial-cash / 超 180 天均返回 exit 2
+    bad_arg_sets = [
+        ["--backtest-mode", "reference", "--start", "2024-04-30", "--end", "2024-04-30", "--reference-initial-cash", "100000"],
+        ["--backtest-mode", "reference", "--warehouse", str(tmp_path), "--reference-initial-cash", "100000"],
+        ["--backtest-mode", "reference", "--warehouse", str(tmp_path), "--start", "2024-04-30", "--end", "2024-04-30"],
+        ["--backtest-mode", "reference", "--warehouse", str(tmp_path), "--start", "2024-01-01", "--end", "2024-12-31", "--reference-initial-cash", "100000"],
+    ]
+    for extra in bad_arg_sets:
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts/live_execution_attribution.py"), "--state", str(db_path), *extra],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2, f"expected exit 2 for {extra}, got {proc.returncode}: {proc.stdout} {proc.stderr}"
+        assert json.loads(proc.stdout)["available"] is False
+
+    # sys.dont_write_bytecode 在异常后完整恢复
+    orig_dbc = sys.dont_write_bytecode
+    with pytest.raises(ValueError):
+        lea._run_reference_backtest_alignment(
+            snap,
+            warehouse=tmp_path,
+            start=date(2024, 1, 1),
+            end=date(2024, 12, 31),
+            as_of=datetime(2024, 12, 31, 16, 0, tzinfo=lea.SHANGHAI),
+            strategy_key="structural_v1_2",
+            entry_fill="open",
+            initial_cash=100000.0,
+            params_file=None,
+            params_json=None,
+            max_position_value=None,
+        )
+    assert sys.dont_write_bytecode is orig_dbc
