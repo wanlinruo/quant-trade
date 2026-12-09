@@ -9,13 +9,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
+import os
 import sqlite3
+import stat
+import sys
 from dataclasses import dataclass, field
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
-from qsys.live.config import StrategyConfig
+from qsys.live.config import RiskConfig, StrategyConfig
 
 
 class StrategyLineageError(RuntimeError):
@@ -100,3 +106,175 @@ def _from_paper_account(cfg: StrategyConfig, *, workspace: Path | None) -> Strat
         strategy_name=str(account["strategy_name"]),
         entry_fill=str(config.get("entry_fill", "")),
     )
+
+
+_SENSITIVE_KEY_TOKENS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "webhook",
+    "account",
+    "api_key",
+    "apikey",
+    "private_key",
+    "credential",
+)
+
+_RISK_CONFIG_ALLOWLIST = (
+    "enabled_capital",
+    "max_account_asset",
+    "max_position_weight",
+    "max_gross_exposure",
+    "max_order_value",
+    "max_daily_turnover",
+    "max_daily_loss",
+    "max_price_deviation",
+)
+
+_LIVE_CORE_RELEASES_ROOT = Path("/opt/qsys/components/live-core/releases")
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _package_py_fingerprint(pkg_dir: Path) -> str:
+    """对指定包目录下全部 .py 源文件按相对路径排序计算规范 SHA-256。"""
+    entries: list[list[str]] = []
+    for py_file in sorted(pkg_dir.rglob("*.py")):
+        if py_file.is_symlink():
+            raise ValueError(f"包目录存在软链接：{py_file}")
+        rel = py_file.relative_to(pkg_dir).as_posix()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(py_file), flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"包内文件非普通文件：{py_file}")
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+            entries.append([rel, h.hexdigest()])
+        finally:
+            os.close(fd)
+    return hashlib.sha256(_canonical_json(entries).encode("utf-8")).hexdigest()
+
+
+def structural_code_fingerprint() -> str:
+    """唯一共享函数：对 qsys.strategy.structural 核心源码计算规范 SHA-256（PR 2a/2b 同源）。"""
+    import qsys.strategy.structural as pkg
+
+    return _package_py_fingerprint(Path(pkg.__file__).resolve().parent)
+
+
+def live_runtime_code_fingerprint() -> str:
+    """对 qsys.live 运行时核心源码计算规范 SHA-256，用于窗口内运行时防漂移。"""
+    import qsys.live as pkg
+
+    return _package_py_fingerprint(Path(pkg.__file__).resolve().parent)
+
+
+def _has_symlink_in_chain(path: Path) -> bool:
+    cur = Path(os.path.abspath(str(path)))
+    for candidate in (cur, *cur.parents):
+        try:
+            st = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            return True
+    return False
+
+
+def read_live_core_release_manifest(
+    *,
+    sys_prefix: Path | None = None,
+    releases_root: Path = _LIVE_CORE_RELEASES_ROOT,
+) -> tuple[str | None, str | None]:
+    """从当前进程所属精确 release 目录读取 release.json（绝不经 current 软链接）。
+
+    返回 ``(release_wheel_sha256, release_source_sha)``；非组件 release 环境或校验不通过返回 ``(None, None)``。
+    """
+    try:
+        prefix = Path(sys_prefix if sys_prefix is not None else sys.prefix).resolve()
+        candidate = prefix.parent / "release.json"
+        root_abs = Path(os.path.abspath(str(releases_root)))
+        cand_abs = Path(os.path.abspath(str(candidate)))
+        try:
+            cand_abs.relative_to(root_abs)
+        except ValueError:
+            return None, None
+        if cand_abs == root_abs or _has_symlink_in_chain(cand_abs):
+            return None, None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(cand_abs), flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 1_048_576:
+                return None, None
+            chunks: list[bytes] = []
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            raw = b"".join(chunks).decode("utf-8")
+        finally:
+            os.close(fd)
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None, None
+        if data.get("format") != "qsys-component-release" or data.get("component") != "live-core":
+            return None, None
+        wheel_sha = str(data.get("wheel_sha256") or "").strip().lower()
+        if len(wheel_sha) != 64 or any(c not in "0123456789abcdef" for c in wheel_sha):
+            return None, None
+        source_sha = str(data.get("source_sha") or "").strip() or None
+        return wheel_sha, source_sha
+    except (OSError, ValueError, TypeError):
+        return None, None
+
+
+def sanitize_lineage_params(params: Mapping[str, Any]) -> dict[str, Any]:
+    """剔除敏感键并校验有限数值，确保落盘 JSON 脱敏且确定性可序列化。"""
+    def _clean(val: Any) -> Any:
+        if val is None or isinstance(val, (bool, str)):
+            return val
+        if isinstance(val, int):
+            return val
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                raise ValueError(f"谱系参数含非有限浮点数：{val}")
+            return val
+        if isinstance(val, Mapping):
+            out: dict[str, Any] = {}
+            for k, v in val.items():
+                ks = str(k)
+                kl = ks.lower()
+                if any(tok in kl for tok in _SENSITIVE_KEY_TOKENS):
+                    continue
+                out[ks] = _clean(v)
+            return out
+        if isinstance(val, (list, tuple)):
+            return [_clean(x) for x in val]
+        return str(val)
+
+    cleaned = _clean(params)
+    assert isinstance(cleaned, dict)
+    return cleaned
+
+
+def serialize_risk_config(risk: RiskConfig) -> dict[str, float]:
+    """按 RiskConfig 显式 8 字段白名单序列化，绝不混入账号或密钥。"""
+    out: dict[str, float] = {}
+    for field_name in _RISK_CONFIG_ALLOWLIST:
+        raw = getattr(risk, field_name)
+        val = float(raw)
+        if not math.isfinite(val):
+            raise ValueError(f"RiskConfig.{field_name} 非有限数值：{raw}")
+        out[field_name] = val
+    return out
