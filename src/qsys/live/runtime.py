@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -35,7 +36,7 @@ from qsys.paper.quotes import QuoteClient
 from qsys.paper.runtime import DirectLimitCache, RealtimeClock, RealtimeMarketFeed, _bar
 from qsys.strategy.context import Context, PortfolioView
 from qsys.strategy.deps import StrategyDeps, build_universe
-from qsys.strategy.loader import load_strategy
+from qsys.strategy.loader import load_strategy_with_sha256
 from qsys.strategy.orders import OrderApi
 from qsys.strategy.schedule import Schedule
 from qsys.ops.alerts import AlertBus, LogAlertSink
@@ -158,7 +159,8 @@ class LiveRuntime:
             feed=feed, market=self.market, query=query, calendar=calendar,
             params=self.params,
         )
-        self.strategy = load_strategy(strategy_file, deps)
+        self.strategy, self.strategy_sha256 = load_strategy_with_sha256(strategy_file, deps)
+        self.run_instance_id: str | None = None
         self.feed, self.query = feed, query
         self._limits = DirectLimitCache(market_data)
         self.schedule = Schedule()
@@ -462,6 +464,7 @@ class LiveRuntime:
                     error=failure or "策略事件超过执行宽限",
                     notify=not failure,
                 )
+                self._record_event_lineage_safe(key, moment.date(), phase.value, ())
                 continue
             self._run_event(key, moment, phase, skip_strategy=late)
         # 收盘后不再发起新的 QMT 行情请求。收盘前的最后一次 tick（含
@@ -621,7 +624,51 @@ class LiveRuntime:
             )
             raise
         finally:
+            self._record_event_lineage_safe(
+                key,
+                moment.date(),
+                phase.value,
+                [o.order_id for o in self._event_orders],
+            )
             self.heartbeats.end_event()
+
+    def attach_run_instance(self, run_instance_id: str) -> None:
+        """绑定本次启动的谱系运行身份（仅由 core_cli 启动采证成功后调用）。"""
+        self.run_instance_id = run_instance_id
+
+    def _record_event_lineage_safe(
+        self,
+        event_key: str,
+        session: date,
+        phase: str,
+        order_ids: Sequence[str],
+    ) -> None:
+        """异常隔离落盘单次事件谱系；绝不中断正常下单、对账或主循环。"""
+        if not self.run_instance_id:
+            return
+        try:
+            from qsys.live.lineage import sanitize_lineage_params
+
+            max_pos_val = float(self.params.get("max_position_value", self.enabled_capital))
+            self.store.record_event_lineage(
+                event_key=event_key,
+                run_instance_id=self.run_instance_id,
+                recorded_at=datetime.now(),
+                session=session,
+                phase=phase,
+                day_start_value=float(self.day_start_value),
+                enabled_capital=float(self.enabled_capital),
+                max_position_value=max_pos_val,
+                effective_params=sanitize_lineage_params(self.params),
+                order_ids=order_ids,
+            )
+        except Exception as exc:  # noqa: BLE001 — 谱系采证失败绝不中断交易
+            log.warning(
+                "live_lineage.event_record_failed",
+                event_key=event_key,
+                run_instance_id=self.run_instance_id,
+                error=str(exc),
+            )
 
     def _trade_context(self, phase, record) -> TradeContext:
         """消息里要的交易细节。取不到就给空的——通知绝不能影响交易。"""
@@ -803,7 +850,17 @@ class LiveRuntime:
             self.turnover_today += fill.gross
             ctx, api = self._context()
             self.strategy.on_fill(ctx, fill)
-            self._flush(api, f"fill:{fill.order_id}:{fill.filled_at.isoformat()}", fill.filled_at)
+            before_idx = len(self._event_orders)
+            fill_event_key = f"fill:{fill.order_id}:{fill.filled_at.isoformat()}"
+            try:
+                self._flush(api, fill_event_key, fill.filled_at)
+            finally:
+                derived_ids = [o.order_id for o in self._event_orders[before_idx:]]
+                if derived_ids:
+                    del self._event_orders[before_idx:]
+                    self._record_event_lineage_safe(
+                        fill_event_key, fill.filled_at.date(), "fill", derived_ids
+                    )
         remaining = {order.order_id: self.broker.remaining(order.order_id)
                      for order in self.broker.pending()}
         # 组合状态和成交幂等记录必须同一事务；成功后才 ACK Stream。

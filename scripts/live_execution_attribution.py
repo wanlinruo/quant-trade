@@ -164,6 +164,37 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+_LINEAGE_SNAPSHOT_TABLES: tuple[tuple[str, str], ...] = (
+    ("live_strategy_lineage", "run_instance_id"),
+    ("live_event_lineage", "id"),
+)
+
+
+def _optional_table_row_digests(
+    con: sqlite3.Connection, specs: Sequence[tuple[str, str]]
+) -> dict[str, dict[str, Any]]:
+    tables = {
+        r[0]
+        for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    out: dict[str, dict[str, Any]] = {}
+    for tbl, pk in specs:
+        if tbl not in tables:
+            continue
+        cols = [r[1] for r in con.execute(f"PRAGMA table_info({tbl})").fetchall()]
+        order_col = pk if pk in cols else "rowid"
+        rows = [
+            dict(zip(cols, row, strict=True))
+            for row in con.execute(f"SELECT * FROM {tbl} ORDER BY {order_col}").fetchall()
+        ]
+        out[tbl] = {
+            "present": True,
+            "row_count": len(rows),
+            "sha256": _canonical_json_sha256(rows),
+        }
+    return out
+
+
 def _table_row_digests(con: sqlite3.Connection) -> dict[str, dict[str, Any]]:
     """对已封存只读副本的核心表计算确定性逐行 SHA-256（不依赖 id 列）。"""
     existing = {
@@ -289,6 +320,7 @@ def snapshot_sqlite_with_row_digests(
             if integrity != "ok":
                 raise RuntimeError(f"离线副本 integrity_check 失败：{integrity}")
             dst_digests = _table_row_digests(mem_con)
+            lineage_digests = _optional_table_row_digests(mem_con, _LINEAGE_SNAPSHOT_TABLES)
 
         # 经 (stage_fd -> parent_fd) 原子无覆盖硬链接发布并验证发布目标 inode 一致
         os.link(staged_rel, abs_dst.name, src_dir_fd=stage_fd, dst_dir_fd=parent_fd)
@@ -331,6 +363,7 @@ def snapshot_sqlite_with_row_digests(
         "integrity_check": "ok",
         "snapshot_file_sha256": snap_sha256,
         "table_digests": dst_digests,
+        "lineage_table_digests": lineage_digests,
     }
     if cleanup_warning is not None:
         receipt["cleanup_warning"] = cleanup_warning
@@ -405,6 +438,8 @@ class LiveSnapshot:
     missing_tables: list[str]
     live_events: list[dict[str, Any]] = field(default_factory=list)
     degradation_events: list[dict[str, Any]] = field(default_factory=list)
+    strategy_lineage: list[dict[str, Any]] = field(default_factory=list)
+    event_lineage: list[dict[str, Any]] = field(default_factory=list)
     present_tables: frozenset[str] = field(default_factory=frozenset)
 
 
@@ -498,6 +533,10 @@ def load_live_snapshot(
                 strategy_runs = _fetch("live_strategy_runs", "session, started_at, event_key")
                 live_events = _fetch_optional("live_events", "scheduled_at, event_key")
                 degradation_events = _fetch_optional("live_degradation_events", "started_at, id")
+                strategy_lineage = _fetch_optional(
+                    "live_strategy_lineage", "recorded_at_utc, run_instance_id"
+                )
+                event_lineage = _fetch_optional("live_event_lineage", "id")
                 missing_tables = [
                     t for t, _ in _CORE_SNAPSHOT_TABLES if t not in tables
                 ]
@@ -522,6 +561,8 @@ def load_live_snapshot(
             missing_tables=missing_tables,
             live_events=live_events,
             degradation_events=degradation_events,
+            strategy_lineage=strategy_lineage,
+            event_lineage=event_lineage,
             present_tables=present_tables,
         ),
         None,
@@ -1990,17 +2031,257 @@ def _load_reference_params(
 
 
 def _structural_code_fingerprint() -> str:
-    """对内置 qsys.strategy.structural 包核心源码计算规范 SHA-256。"""
-    import qsys.strategy.structural as pkg
+    """复用 qsys.live.lineage.structural_code_fingerprint，保证 PR 2a/2b 100% 同源。"""
+    from qsys.live.lineage import structural_code_fingerprint
 
-    pkg_dir = Path(pkg.__file__).resolve().parent
-    entries: list[list[str]] = []
-    for py_file in sorted(pkg_dir.rglob("*.py")):
-        if py_file.is_symlink():
-            raise ValueError(f"策略包目录存在软链接：{py_file}")
-        rel = py_file.relative_to(pkg_dir).as_posix()
-        entries.append([rel, _sha256_file(py_file)])
-    return _canonical_json_sha256(entries)
+    return structural_code_fingerprint()
+
+
+def _normalize_core_structural_params(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """仅对 _STRUCTURAL_V1_2_PARAM_SPECS_RAW 核心策略键集归一化（动态风控字段不触发漂移）。"""
+    out: dict[str, Any] = {}
+    for k, spec in _STRUCTURAL_V1_2_PARAM_SPECS_RAW.items():
+        val = raw.get(k, spec["default"])
+        if spec["type"] == "bool":
+            out[k] = bool(val)
+        elif spec["type"] == "float":
+            out[k] = round(float(val), 10)
+        else:
+            out[k] = str(val)
+    return out
+
+
+def _evaluate_lineage_verification(
+    snapshot: LiveSnapshot,
+    *,
+    start: date,
+    end: date,
+    as_of: datetime,
+    reference_structural_sha256: str,
+    reference_params: Mapping[str, Any],
+    alignment_available: bool = True,
+) -> dict[str, Any]:
+    """PR 2b 严格谱系连续性核验：防 N->N-1->N 回滚空档、空窗口假阳性与跨周误裁剪。"""
+    as_of_sh = as_of.astimezone(SHANGHAI)
+    reasons: list[str] = []
+    if not alignment_available:
+        reasons.append("reference_alignment_unavailable")
+
+    has_strat_tbl = (
+        "live_strategy_lineage" in snapshot.present_tables or bool(snapshot.strategy_lineage)
+    )
+    has_event_tbl = (
+        "live_event_lineage" in snapshot.present_tables or bool(snapshot.event_lineage)
+    )
+    if not has_strat_tbl:
+        reasons.append("missing_table:live_strategy_lineage")
+    if not has_event_tbl:
+        reasons.append("missing_table:live_event_lineage")
+
+    # 1) 收集窗口内全部应被覆盖的实盘委托、已完成策略运行与已完成事件
+    visible_orders, unverified_creation = _visible_orders_at_as_of(snapshot, as_of_sh)
+    known_order_ids = {str(o["order_id"]) for o in snapshot.orders}
+
+    window_visible_orders: dict[str, dict[str, Any]] = {}
+    for oid, o in visible_orders.items():
+        ev = parse_event_key(o.get("event_key"))
+        ev_day = ev.get("day") or o["_visible_ts"].date()
+        if start <= ev_day <= end:
+            window_visible_orders[oid] = o
+
+    # 窗口内缺 created transition 的委托或孤儿回报阻断 lineage_verified
+    unverified_in_window = 0
+    for oid in unverified_creation:
+        o = next((x for x in snapshot.orders if str(x["order_id"]) == oid), None)
+        if o is None:
+            continue
+        ev = parse_event_key(o.get("event_key"))
+        hdt = parse_shanghai_dt(o.get("created_at"))
+        d = ev.get("day") or (hdt.date() if hdt is not None else None)
+        if d is not None and start <= d <= end:
+            unverified_in_window += 1
+    if unverified_in_window > 0:
+        reasons.append(f"unverified_creation_orders_in_window:{unverified_in_window}")
+
+    orphan_fills = sum(
+        1
+        for f in snapshot.fills
+        if str(f["order_id"]) not in known_order_ids
+        and (dt := parse_shanghai_dt(f.get("filled_at"))) is not None
+        and dt <= as_of_sh
+        and start <= dt.date() <= end
+    )
+    orphan_rejects = sum(
+        1
+        for r in snapshot.rejects
+        if str(r["order_id"]) not in known_order_ids
+        and (dt := parse_shanghai_dt(r.get("at"))) is not None
+        and dt <= as_of_sh
+        and start <= dt.date() <= end
+    )
+    if orphan_fills > 0 or orphan_rejects > 0:
+        reasons.append(f"orphan_reports_in_window:fills={orphan_fills},rejects={orphan_rejects}")
+
+    required_event_keys: set[str] = set()
+    for o in window_visible_orders.values():
+        ek = str(o.get("event_key") or "").strip()
+        if ek:
+            required_event_keys.add(ek)
+    for run in snapshot.strategy_runs:
+        try:
+            sess_d = date.fromisoformat(str(run.get("session") or ""))
+        except ValueError:
+            continue
+        if not (start <= sess_d <= end):
+            continue
+        fin_raw = str(run.get("finished_at") or "").strip()
+        if not fin_raw:
+            continue
+        fin_dt = parse_shanghai_dt(fin_raw)
+        if fin_dt is None:
+            reasons.append(f"malformed_timestamp_in_window:strategy_run:{run.get('event_key')}")
+            continue
+        if fin_dt > as_of_sh:
+            continue
+        ek = str(run.get("event_key") or "").strip()
+        if ek:
+            required_event_keys.add(ek)
+    for ev in snapshot.live_events:
+        parsed_ev = parse_event_key(ev.get("event_key"))
+        ev_d = parsed_ev.get("day")
+        if ev_d is None:
+            sched_dt = parse_shanghai_dt(ev.get("scheduled_at"))
+            ev_d = sched_dt.date() if sched_dt is not None else None
+        if ev_d is None or not (start <= ev_d <= end):
+            continue
+        comp_raw = str(ev.get("completed_at") or "").strip()
+        if not comp_raw:
+            continue
+        comp_dt = parse_shanghai_dt(comp_raw)
+        if comp_dt is None:
+            reasons.append(f"malformed_timestamp_in_window:live_event:{ev.get('event_key')}")
+            continue
+        if comp_dt > as_of_sh:
+            continue
+        ek = str(ev.get("event_key") or "").strip()
+        if ek:
+            required_event_keys.add(ek)
+
+    if not window_visible_orders and not required_event_keys:
+        reasons.append("empty_window_no_live_activity")
+
+    # 2) 按严格 recorded_at_utc <= as_of 聚合 live_event_lineage（按 event_key 聚合 order_ids 并集）
+    ev_lineage_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    ev_orders_union: dict[str, set[str]] = defaultdict(set)
+    for row in snapshot.event_lineage:
+        rec_dt = parse_shanghai_dt(row.get("recorded_at_utc"))
+        if rec_dt is None or rec_dt > as_of_sh:
+            continue
+        ek = str(row.get("event_key") or "").strip()
+        if not ek:
+            continue
+        ev_lineage_by_key[ek].append(row)
+        try:
+            oids = json.loads(str(row.get("order_ids_json") or "[]"))
+            if isinstance(oids, list):
+                ev_orders_union[ek].update(str(x) for x in oids if str(x))
+            else:
+                reasons.append(f"malformed_event_lineage_order_ids:{ek}")
+        except (ValueError, TypeError):
+            reasons.append(f"malformed_event_lineage_order_ids:{ek}")
+
+    missing_event_keys = sorted(ek for ek in required_event_keys if ek not in ev_lineage_by_key)
+    if missing_event_keys:
+        reasons.append(f"uncovered_event_keys:{len(missing_event_keys)}")
+
+    missing_order_ids: list[str] = []
+    for oid, o in window_visible_orders.items():
+        ek = str(o.get("event_key") or "").strip()
+        if oid not in ev_orders_union.get(ek, set()):
+            missing_order_ids.append(oid)
+    if missing_order_ids:
+        reasons.append(f"uncovered_order_ids:{len(missing_order_ids)}")
+
+    # 3) 按 run_instance_id 关联 live_strategy_lineage（不按 session 裁剪，支持跨周常驻进程）
+    strat_by_id: dict[str, dict[str, Any]] = {}
+    for row in snapshot.strategy_lineage:
+        rec_dt = parse_shanghai_dt(row.get("recorded_at_utc"))
+        if rec_dt is None or rec_dt > as_of_sh:
+            continue
+        rid = str(row.get("run_instance_id") or "").strip()
+        if rid:
+            strat_by_id[rid] = row
+
+    referenced_run_ids: set[str] = set()
+    for ek in required_event_keys:
+        for row in ev_lineage_by_key.get(ek, ()):
+            rid = str(row.get("run_instance_id") or "").strip()
+            if not rid:
+                reasons.append(f"empty_run_instance_id:{ek}")
+            else:
+                referenced_run_ids.add(rid)
+
+    missing_run_ids = sorted(rid for rid in referenced_run_ids if rid not in strat_by_id)
+    if missing_run_ids:
+        reasons.append(f"missing_strategy_lineage_run_ids:{len(missing_run_ids)}")
+
+    matched_strat_rows = [strat_by_id[rid] for rid in sorted(referenced_run_ids) if rid in strat_by_id]
+    strategy_shas = sorted({str(r.get("strategy_sha256") or "") for r in matched_strat_rows})
+    structural_shas = sorted({str(r.get("structural_code_sha256") or "") for r in matched_strat_rows})
+    runtime_shas = sorted({str(r.get("runtime_code_sha256") or "") for r in matched_strat_rows})
+    release_wheel_shas = sorted({
+        str(r.get("release_wheel_sha256")) for r in matched_strat_rows if r.get("release_wheel_sha256")
+    })
+
+    if matched_strat_rows:
+        if len(strategy_shas) != 1 or not strategy_shas[0]:
+            reasons.append("strategy_sha256_drift_or_empty")
+        if len(structural_shas) != 1 or not structural_shas[0]:
+            reasons.append("structural_code_sha256_drift_or_empty")
+        elif structural_shas[0] != reference_structural_sha256:
+            reasons.append("structural_code_sha256_mismatch_with_reference")
+        if len(runtime_shas) != 1 or not runtime_shas[0]:
+            reasons.append("runtime_code_sha256_drift_or_empty")
+
+        ref_core_params = _normalize_core_structural_params(reference_params)
+        norm_param_sets: set[str] = set()
+        for r in matched_strat_rows:
+            try:
+                p_obj = json.loads(str(r.get("params_json") or "{}"))
+                if not isinstance(p_obj, dict):
+                    reasons.append("malformed_strategy_lineage_params")
+                    continue
+                norm_p = _normalize_core_structural_params(p_obj)
+                norm_param_sets.add(_canonical_json_sha256(norm_p))
+            except (ValueError, TypeError):
+                reasons.append("malformed_strategy_lineage_params")
+        if len(norm_param_sets) > 1:
+            reasons.append("core_strategy_params_drift")
+        elif len(norm_param_sets) == 1:
+            if next(iter(norm_param_sets)) != _canonical_json_sha256(ref_core_params):
+                reasons.append("core_strategy_params_mismatch_with_reference")
+    elif not missing_event_keys and required_event_keys:
+        reasons.append("no_referenced_strategy_lineage_rows")
+
+    verified = len(reasons) == 0
+    return {
+        "lineage_verified": verified,
+        "lineage_as_of_cutoff": as_of_sh.isoformat(),
+        "tables_present": {
+            "live_strategy_lineage": has_strat_tbl,
+            "live_event_lineage": has_event_tbl,
+        },
+        "required_event_keys_count": len(required_event_keys),
+        "covered_event_keys_count": len(required_event_keys) - len(missing_event_keys),
+        "required_orders_count": len(window_visible_orders),
+        "covered_orders_count": len(window_visible_orders) - len(missing_order_ids),
+        "referenced_run_instance_ids": sorted(referenced_run_ids),
+        "strategy_sha256_values": strategy_shas,
+        "structural_code_sha256_values": structural_shas,
+        "runtime_code_sha256_values": runtime_shas,
+        "release_wheel_sha256_values": release_wheel_shas,
+        "unverified_reasons": sorted(set(reasons)),
+    }
 
 
 def _sha256_file_nofollow(path: Path) -> tuple[int, str]:
@@ -2963,6 +3244,7 @@ def _run_reference_backtest_alignment(
             "reference_strategy": strategy_key,
             "reference_entry_fill": entry_fill,
             "reference_initial_cash": float(initial_cash),
+            "reference_params": typed_params,
             "warehouse_digest_mode": digest_mode_str,
             "strategy_code_sha256": code_sha,
             "params_sha256": params_sha,
@@ -3510,6 +3792,14 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                 lines.append(
                     f"- 窗口内熔断/降级附注（仅列示，不作标的级归因）：`{len(align['window_degradation_notes'])}` 条"
                 )
+        lin = report.get("lineage_summary")
+        if isinstance(lin, Mapping):
+            lines.append(
+                f"- 运行谱系核验（PR 2b）：`lineage_verified={lin.get('lineage_verified')}`"
+                f"（事件覆盖 `{lin.get('covered_event_keys_count')}/{lin.get('required_event_keys_count')}`，"
+                f"委托覆盖 `{lin.get('covered_orders_count')}/{lin.get('required_orders_count')}`，"
+                f"原因 `{lin.get('unverified_reasons')}`）"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -3763,8 +4053,25 @@ def main(argv: list[str] | None = None) -> int:
                     args.format, "invalid_parameter", str(exc), schema_version=SCHEMA_VERSION_V2
                 )
             report["schema_version"] = SCHEMA_VERSION_V2
+            lineage_summary = _evaluate_lineage_verification(
+                snapshot,
+                start=start,
+                end=end,
+                as_of=as_of,
+                reference_structural_sha256=str(alignment.get("strategy_code_sha256") or ""),
+                reference_params=alignment.get("reference_params")
+                if isinstance(alignment.get("reference_params"), Mapping)
+                else {},
+                alignment_available=bool(alignment.get("alignment_available")),
+            )
+            report["lineage_summary"] = lineage_summary
+            report["calibration_gate"]["lineage_verified"] = bool(
+                lineage_summary["lineage_verified"]
+            )
             report["calibration_gate"]["recommendation"] = (
-                "stage2a_reference_alignment_only_keep_params_frozen"
+                "stage2b_lineage_verified_keep_params_frozen_until_stage2c"
+                if lineage_summary["lineage_verified"]
+                else "stage2a_reference_alignment_only_keep_params_frozen"
             )
             report["backtest_alignment"] = alignment
     finally:

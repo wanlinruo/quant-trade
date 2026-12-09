@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+import uuid
 from contextlib import ExitStack, closing
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +19,15 @@ from qsys.live.redis_transport import RedisTransport
 from qsys.live.runtime import LiveRuntime
 from qsys.live.store import LiveStore
 from qsys.agent.locking import single_instance
-from qsys.live.lineage import StrategySource, resolve_strategy
+from qsys.live.lineage import (
+    StrategySource,
+    live_runtime_code_fingerprint,
+    read_live_core_release_manifest,
+    resolve_strategy,
+    sanitize_lineage_params,
+    serialize_risk_config,
+    structural_code_fingerprint,
+)
 from qsys.paper.quotes import DECISION_TIMEOUT, QuoteClient
 from qsys.ops.alerts import AlertBus, ledger, strategy_sinks
 from qsys.paper.calendar import load_trading_calendar
@@ -105,6 +114,9 @@ def main(argv: list[str] | None = None) -> int:
             shadow=False, dispatch_tracking=config.safety.dispatch_tracking,
             graded_fuse=args.graded_fuse,
             risk=config.risk, params=dict(source.params),
+        )
+        _record_startup_lineage(
+            store, runtime, source, config, graded_fuse=bool(args.graded_fuse),
         )
         with runtime.heartbeats:
             log.info("live_core.started", strategy=str(source.path),
@@ -215,6 +227,57 @@ def _alert(runtime, key: str, detail: str, **kw) -> None:
         runtime.alerts.emit(key, detail=detail, **kw)
     except Exception as exc:  # 告警失败不能让熔断后的进程退出
         log.error("live_core.fuse_alert_failed", key=key, error=str(exc))
+
+
+def _record_startup_lineage(
+    store: LiveStore,
+    runtime: LiveRuntime,
+    source: StrategySource,
+    config,
+    *,
+    graded_fuse: bool,
+) -> str | None:
+    """启动谱系采证：LiveRuntime 构造完成后、首个 tick 前写一行；失败隔离告警不阻断启动。"""
+    if not hasattr(runtime, "strategy_sha256") or not callable(
+        getattr(runtime, "attach_run_instance", None)
+    ):
+        return None
+    try:
+        run_instance_id = uuid.uuid4().hex
+        now_sh = _now()
+        wheel_sha, source_sha = read_live_core_release_manifest()
+        store.record_strategy_lineage(
+            run_instance_id=run_instance_id,
+            recorded_at=now_sh,
+            session=now_sh.date(),
+            strategy_sha256=runtime.strategy_sha256,
+            structural_code_sha256=structural_code_fingerprint(),
+            runtime_code_sha256=live_runtime_code_fingerprint(),
+            release_wheel_sha256=wheel_sha,
+            release_source_sha=source_sha,
+            strategy_id=source.strategy_id,
+            strategy_name=source.strategy_name,
+            version_id=source.version_id,
+            paper_account_id=source.paper_account_id,
+            backtest_id=source.backtest_id,
+            inherited_entry_fill=source.entry_fill,
+            params=sanitize_lineage_params(source.params),
+            risk_config=serialize_risk_config(config.risk),
+            graded_fuse=graded_fuse,
+            dispatch_tracking=bool(config.safety.dispatch_tracking),
+        )
+        runtime.attach_run_instance(run_instance_id)
+        return run_instance_id
+    except Exception as exc:  # noqa: BLE001 — 采证失败绝不阻断实盘核心启动
+        log.error("live_core.startup_lineage_failed", error=str(exc))
+        _alert(
+            runtime,
+            "live.lineage.record_failed",
+            f"启动谱系采证失败（不影响交易主循环，下游 lineage_verified 将保持 False）：{exc}",
+            subject="startup_lineage",
+            severity=Severity.WARNING,
+        )
+        return None
 
 
 def _now() -> datetime:

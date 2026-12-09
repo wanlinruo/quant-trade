@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -605,3 +606,222 @@ class LiveStore:
             )
             for row in rows
         )
+
+    @staticmethod
+    def _ensure_strategy_lineage_table(con: sqlite3.Connection) -> None:
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS live_strategy_lineage (
+                run_instance_id TEXT PRIMARY KEY,
+                recorded_at_utc TEXT NOT NULL,
+                session TEXT NOT NULL,
+                strategy_sha256 TEXT NOT NULL,
+                structural_code_sha256 TEXT NOT NULL,
+                runtime_code_sha256 TEXT NOT NULL,
+                release_wheel_sha256 TEXT,
+                release_source_sha TEXT,
+                strategy_id TEXT NOT NULL DEFAULT '',
+                strategy_name TEXT NOT NULL DEFAULT '',
+                version_id TEXT NOT NULL DEFAULT '',
+                paper_account_id TEXT NOT NULL DEFAULT '',
+                backtest_id TEXT NOT NULL DEFAULT '',
+                inherited_entry_fill TEXT NOT NULL DEFAULT '',
+                params_json TEXT NOT NULL DEFAULT '{}',
+                risk_config_json TEXT NOT NULL DEFAULT '{}',
+                graded_fuse INTEGER NOT NULL DEFAULT 0,
+                dispatch_tracking INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS live_strategy_lineage_session "
+            "ON live_strategy_lineage(session, recorded_at_utc)"
+        )
+
+    @staticmethod
+    def _ensure_event_lineage_table(con: sqlite3.Connection) -> None:
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS live_event_lineage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_key TEXT NOT NULL,
+                run_instance_id TEXT NOT NULL,
+                recorded_at_utc TEXT NOT NULL,
+                session TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                day_start_value REAL NOT NULL,
+                enabled_capital REAL NOT NULL,
+                max_position_value REAL NOT NULL,
+                effective_params_json TEXT NOT NULL DEFAULT '{}',
+                order_ids_json TEXT NOT NULL DEFAULT '[]'
+            )
+            """
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS live_event_lineage_event "
+            "ON live_event_lineage(event_key, id)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS live_event_lineage_session "
+            "ON live_event_lineage(session, id)"
+        )
+
+    @staticmethod
+    def _format_utc(dt: datetime) -> str:
+        if dt.tzinfo is None:
+            from zoneinfo import ZoneInfo
+
+            dt = dt.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def record_strategy_lineage(
+        self,
+        *,
+        run_instance_id: str,
+        recorded_at: datetime,
+        session: date,
+        strategy_sha256: str,
+        structural_code_sha256: str,
+        runtime_code_sha256: str,
+        release_wheel_sha256: str | None,
+        release_source_sha: str | None,
+        strategy_id: str = "",
+        strategy_name: str = "",
+        version_id: str = "",
+        paper_account_id: str = "",
+        backtest_id: str = "",
+        inherited_entry_fill: str = "",
+        params: Mapping[str, Any] | None = None,
+        risk_config: Mapping[str, Any] | None = None,
+        graded_fuse: bool = False,
+        dispatch_tracking: bool = False,
+    ) -> None:
+        if self.read_only:
+            raise RuntimeError("read-only LiveStore cannot write strategy lineage")
+        params_json = json.dumps(
+            dict(params or {}), ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), allow_nan=False,
+        )
+        risk_json = json.dumps(
+            dict(risk_config or {}), ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), allow_nan=False,
+        )
+        with closing(self._connect()) as con, con:
+            self._ensure_strategy_lineage_table(con)
+            con.execute(
+                """
+                INSERT INTO live_strategy_lineage(
+                    run_instance_id, recorded_at_utc, session,
+                    strategy_sha256, structural_code_sha256, runtime_code_sha256,
+                    release_wheel_sha256, release_source_sha,
+                    strategy_id, strategy_name, version_id, paper_account_id,
+                    backtest_id, inherited_entry_fill, params_json, risk_config_json,
+                    graded_fuse, dispatch_tracking
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    run_instance_id,
+                    self._format_utc(recorded_at),
+                    session.isoformat(),
+                    strategy_sha256,
+                    structural_code_sha256,
+                    runtime_code_sha256,
+                    release_wheel_sha256,
+                    release_source_sha,
+                    strategy_id,
+                    strategy_name,
+                    version_id,
+                    paper_account_id,
+                    backtest_id,
+                    inherited_entry_fill,
+                    params_json,
+                    risk_json,
+                    1 if graded_fuse else 0,
+                    1 if dispatch_tracking else 0,
+                ),
+            )
+
+    def record_event_lineage(
+        self,
+        *,
+        event_key: str,
+        run_instance_id: str,
+        recorded_at: datetime,
+        session: date,
+        phase: str,
+        day_start_value: float,
+        enabled_capital: float,
+        max_position_value: float,
+        effective_params: Mapping[str, Any] | None = None,
+        order_ids: Sequence[str] = (),
+    ) -> None:
+        if self.read_only:
+            raise RuntimeError("read-only LiveStore cannot write event lineage")
+        for label, val in (
+            ("day_start_value", day_start_value),
+            ("enabled_capital", enabled_capital),
+            ("max_position_value", max_position_value),
+        ):
+            if not math.isfinite(float(val)):
+                raise ValueError(f"live_event_lineage.{label} 非有限数值：{val}")
+        dedup_orders = list(dict.fromkeys(str(oid) for oid in order_ids if str(oid)))
+        params_json = json.dumps(
+            dict(effective_params or {}), ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), allow_nan=False,
+        )
+        order_ids_json = json.dumps(
+            dedup_orders, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+        )
+        with closing(self._connect()) as con, con:
+            self._ensure_event_lineage_table(con)
+            con.execute(
+                """
+                INSERT INTO live_event_lineage(
+                    event_key, run_instance_id, recorded_at_utc, session, phase,
+                    day_start_value, enabled_capital, max_position_value,
+                    effective_params_json, order_ids_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    event_key,
+                    run_instance_id,
+                    self._format_utc(recorded_at),
+                    session.isoformat(),
+                    phase,
+                    float(day_start_value),
+                    float(enabled_capital),
+                    float(max_position_value),
+                    params_json,
+                    order_ids_json,
+                ),
+            )
+
+    def list_strategy_lineage(self) -> list[dict[str, Any]]:
+        with closing(self._connect()) as con:
+            exists = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_strategy_lineage'"
+            ).fetchone()
+            if not exists:
+                return []
+            rows = con.execute(
+                "SELECT * FROM live_strategy_lineage ORDER BY recorded_at_utc, run_instance_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_event_lineage(self, *, event_key: str | None = None) -> list[dict[str, Any]]:
+        with closing(self._connect()) as con:
+            exists = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_event_lineage'"
+            ).fetchone()
+            if not exists:
+                return []
+            if event_key is not None:
+                rows = con.execute(
+                    "SELECT * FROM live_event_lineage WHERE event_key=? ORDER BY id",
+                    (event_key,),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT * FROM live_event_lineage ORDER BY id"
+                ).fetchall()
+        return [dict(row) for row in rows]
