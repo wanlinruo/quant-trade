@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
+import stat
 import sys
 import time as time_mod
 from collections.abc import Callable, Iterator
@@ -44,6 +46,8 @@ COLLECT_FROM, COLLECT_UNTIL = time(9, 15), time(15, 5)
 COMPACT_FROM = time(15, 10)
 RECONCILE_FROM, RECONCILE_UNTIL = time(17, 30), time(23, 30)
 RECONCILE_RETRY = timedelta(minutes=10)
+SESSIONS_RETRY_S = 60.0
+PREPARE_RETRY_S = 30.0
 MEMBER_PAUSE_S = 0.35
 # 行情快照约 1.8 MB，与实盘/模拟共用 Linux↔Windows 的单条隧道（#666）：取数不快于网关
 # 发布间隔；失败或单次传输过慢说明隧道已拥塞，采集器退避让出带宽，不重试抢占。
@@ -55,20 +59,28 @@ FETCH_BACKOFF_S, FETCH_BACKOFF_MAX_S = 30.0, 120.0
 @contextmanager
 def shared_lock(path: Path | None, timeout_s: float = 120.0) -> Iterator[None]:
     """读 warehouse 时短暂持有共享锁，避免读到写入中的分区；不长期占锁阻塞写入方。"""
+    if not math.isfinite(timeout_s) or timeout_s < 0:
+        raise ValueError(f"timeout_s 必须为有限非负数: {timeout_s!r}")
     if path is None:
         yield
         return
     fd = os.open(path, os.O_RDONLY)
     try:
         deadline = time_mod.monotonic() + timeout_s
+        step_s = min(0.05, timeout_s) if timeout_s < 1.0 else 1.0
+        first = True
         while True:
+            if not first and time_mod.monotonic() >= deadline:
+                raise TimeoutError("warehouse 写锁长时间被占用")
+            first = False
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time_mod.monotonic() >= deadline:
+                remaining = deadline - time_mod.monotonic()
+                if remaining <= 0:
                     raise TimeoutError("warehouse 写锁长时间被占用") from None
-                time_mod.sleep(1.0)
+                time_mod.sleep(min(step_s, remaining))
         yield
     finally:
         os.close(fd)
@@ -93,6 +105,51 @@ def fetch_concepts(provider, day: date, now: Callable[[], datetime],
     return build_snapshot(day, index, members, now()), names
 
 
+def _parse_sessions(cal: pl.DataFrame) -> list[date]:
+    raw_days = cal["dt"].to_list()
+    if any(d is None for d in raw_days) or len(raw_days) != len(set(raw_days)):
+        raise ValueError(f"trading_calendar 包含重复或空交易日: {raw_days}")
+    return sorted(raw_days)
+
+
+def _trading_calendar_version(query: object, day: date) -> tuple[tuple[str, int, int, int, int], ...] | None:
+    """显式枚举受管 trading_calendar 分区的文件指纹；任一路径异常/链接/空文件返回 None（fail-closed）。"""
+    del day
+    wh = getattr(query, "_wh", None)
+    root = getattr(wh, "root", None)
+    if root is None:
+        return None
+    try:
+        resolved_root = Path(root).resolve(strict=True)
+        base = resolved_root / "trading_calendar"
+        base_st = os.lstat(base)
+        if stat.S_ISLNK(base_st.st_mode) or not stat.S_ISDIR(base_st.st_mode):
+            return None
+        entries: list[tuple[str, int, int, int, int]] = []
+        with os.scandir(base) as it:
+            year_entries = sorted(
+                (entry for entry in it if entry.name.startswith("year=")),
+                key=lambda entry: entry.name,
+            )
+        for entry in year_entries:
+            dir_st = os.lstat(entry.path)
+            if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+                return None
+            part_path = Path(entry.path) / "part.parquet"
+            part_st = os.lstat(part_path)
+            if (stat.S_ISLNK(part_st.st_mode)
+                    or not stat.S_ISREG(part_st.st_mode)
+                    or part_st.st_size <= 0):
+                return None
+            entries.append((
+                entry.name, part_st.st_dev, part_st.st_ino,
+                part_st.st_mtime_ns, part_st.st_size,
+            ))
+        return tuple(entries) if entries else None
+    except (OSError, RuntimeError):
+        return None
+
+
 @dataclass
 class Collector:
     store: BoardStore
@@ -101,10 +158,14 @@ class Collector:
     transport: object  # 只读 Transport（get_key）
     quote_key: str
     lock: Path | None = None
+    lock_timeout_s: float = 120.0
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(TZ).replace(tzinfo=None))
     pause: Callable[[float], None] = time_mod.sleep
     monotonic: Callable[[], float] = time_mod.monotonic
+    calendar_version: Callable[[date], object] | None = None
     quote_interval: timedelta = QUOTE_INTERVAL
+    sessions_retry_s: float = SESSIONS_RETRY_S
+    prepare_retry_s: float = PREPARE_RETRY_S
     next_fetch: datetime | None = None
     fetch_backoff_s: float | None = None
     board: BoardDay | None = None
@@ -112,13 +173,87 @@ class Collector:
         default_factory=dict)
     st: dict[date, set[str] | None] = field(default_factory=dict)
     next_reconcile: datetime | None = None
+    _cached_sessions_day: date | None = None
+    _cached_sessions: list[date] | None = None
+    _cached_sessions_version: object | None = None
+    _sessions_retry_after: tuple[date, float, object | None] | None = None
+    _prepare_retry_after: tuple[date, float] | None = None
     status: dict = field(default_factory=dict)
+
+    def _read_calendar_version(self, day: date) -> object | None:
+        if self.calendar_version is not None:
+            return self.calendar_version(day)
+        return _trading_calendar_version(self.query, day)
+
+    def _clear_sessions_positive_cache(self) -> None:
+        self._cached_sessions_day = None
+        self._cached_sessions = None
+        self._cached_sessions_version = None
+
+    def _reset_sessions_cache(self, day: date) -> None:
+        if self._cached_sessions_day != day:
+            self._clear_sessions_positive_cache()
+        if self._sessions_retry_after is not None and self._sessions_retry_after[0] != day:
+            self._sessions_retry_after = None
+
+    def _reset_prepare_retry(self, day: date) -> None:
+        if self._prepare_retry_after is not None and self._prepare_retry_after[0] != day:
+            self._prepare_retry_after = None
+
+    def _load_verified_sessions_locked(self, day: date) -> tuple[list[date], object | None]:
+        """在已持共享锁的前提下读取并校验交易日历；读取前后指纹不一致时有界重查。"""
+        for _ in range(2):
+            ver_before = self._read_calendar_version(day)
+            cal = self.query.trading_calendar(day - timedelta(days=60), day, open_only=True)
+            ver_after = self._read_calendar_version(day)
+            if ver_before != ver_after:
+                continue
+            days = _parse_sessions(cal)
+            return days, ver_after
+        raise RuntimeError("trading_calendar 在读取期间持续变更")
+
+    def _update_sessions_state(self, day: date, days: list[date], verified_ver: object | None) -> None:
+        if days and days[-1] == day:
+            if verified_ver is not None:
+                self._cached_sessions_day = day
+                self._cached_sessions = list(days)
+                self._cached_sessions_version = verified_ver
+            else:
+                self._clear_sessions_positive_cache()
+            self._sessions_retry_after = None
+        else:
+            self._clear_sessions_positive_cache()
+            self._sessions_retry_after = (day, self.monotonic() + self.sessions_retry_s, verified_ver)
+
+    def _calendar_still_open(self, day: date) -> bool:
+        """仅当当前非空指纹与正缓存一致时走免锁快速路径，其余情况一律在共享锁内重查。"""
+        ver = self._read_calendar_version(day)
+        if (ver is not None
+                and self._cached_sessions_day == day
+                and self._cached_sessions_version is not None
+                and ver == self._cached_sessions_version):
+            return True
+        refreshed = self.sessions(day)
+        return bool(refreshed and refreshed[-1] == day)
 
     # ---- 日历 ----
     def sessions(self, day: date) -> list[date]:
-        with shared_lock(self.lock):
-            cal = self.query.trading_calendar(day - timedelta(days=60), day, open_only=True)
-        return sorted(cal["dt"].to_list())
+        self._reset_sessions_cache(day)
+        ver = self._read_calendar_version(day)
+        if (ver is not None
+                and self._cached_sessions_day == day
+                and self._cached_sessions is not None
+                and ver == self._cached_sessions_version):
+            return list(self._cached_sessions)
+        if self._sessions_retry_after is not None:
+            _, retry_until, retry_ver = self._sessions_retry_after
+            if (ver is not None and retry_ver is not None
+                    and ver == retry_ver and self.monotonic() < retry_until):
+                return []
+        with shared_lock(self.lock, timeout_s=self.lock_timeout_s):
+            days, verified_ver = self._load_verified_sessions_locked(day)
+        self._update_sessions_state(day, days, verified_ver)
+        return days
 
     # ---- 盘前 ----
     def prepare(self, day: date, sessions: list[date]) -> bool:
@@ -134,18 +269,29 @@ class Collector:
                 self.st[day] = set(frame["ts_code"].to_list()) if not frame.is_empty() else None
             except Exception:
                 self.st[day] = None
-        with shared_lock(self.lock):
+        with shared_lock(self.lock, timeout_s=self.lock_timeout_s):
             limits_frame = self.query.price_limits(None, day, day)
+            locked_ver = self._read_calendar_version(day)
+            if (locked_ver is not None
+                    and self._cached_sessions_day == day
+                    and self._cached_sessions is not None
+                    and locked_ver == self._cached_sessions_version):
+                active_sessions = list(self._cached_sessions)
+            else:
+                active_sessions, verified_ver = self._load_verified_sessions_locked(day)
+                self._update_sessions_state(day, active_sessions, verified_ver)
+                if not active_sessions or active_sessions[-1] != day:
+                    return False
             if limits_frame.is_empty():
                 return False  # 等盘前任务写入当日直取涨跌停价
             limits = {r["symbol"]: (r["limit_up"], r["limit_down"])
                       for r in limits_frame.iter_rows(named=True)}
-            prev_day = sessions[-2] if len(sessions) >= 2 else None
+            prev_day = active_sessions[-2] if len(active_sessions) >= 2 else None
             heights, heights_error = None, None
             if prev_day is None:
                 heights_error = "交易日历缺前一交易日"
             else:
-                start = sessions[0]
+                start = active_sessions[0]
                 flags = self.query.daily_flags(start, prev_day)
                 limit_list = self.query.limit_list(None, start, prev_day)
                 if flags.filter(pl.col("dt") == prev_day).is_empty():
@@ -153,7 +299,7 @@ class Collector:
                 elif limit_list.filter(pl.col("dt") == prev_day).is_empty():
                     heights_error = f"{prev_day} limit_list_d 未入库"
                 else:
-                    heights = previous_heights(prev_day, limit_list, flags, sessions)
+                    heights = previous_heights(prev_day, limit_list, flags, active_sessions)
         snap, names, concept_error = self.concepts[day]
         self.store.save_preparation(
             day, prev_day=prev_day, limits=limits, prev_heights=heights,
@@ -214,6 +360,9 @@ class Collector:
         if published.date() != day or (board.last_published is not None
                                         and published <= board.last_published):
             return False
+        if not self._calendar_still_open(day):
+            self.status["phase"] = "closed"
+            return False
         self.store.append_raw(day, published, snapshot.quotes)
         got = board.ingest(published, snapshot.quotes)
         if got is None:
@@ -225,7 +374,7 @@ class Collector:
 
     # ---- 盘后对账 ----
     def reconcile_day(self, day: date, now: datetime) -> bool:
-        with shared_lock(self.lock):
+        with shared_lock(self.lock, timeout_s=self.lock_timeout_s):
             direct = self.query.limit_list(None, day, day)
         if direct.is_empty():
             return False
@@ -244,22 +393,37 @@ class Collector:
     def step(self) -> None:
         now = self.clock()
         day, clock = now.date(), now.time()
+        self._reset_sessions_cache(day)
+        self._reset_prepare_retry(day)
         self.status = {**self.status, "loop_at": now.isoformat(timespec="seconds"),
                        "day": day.isoformat(), "error": None}
         if clock < CONCEPTS_FROM:
             return
         sessions = self.sessions(day)
         if not sessions or sessions[-1] != day:
+            self._prepare_retry_after = None
             self.status["phase"] = "closed"
             return
         if not self.store.prepared(day):
             self.status["phase"] = "preparing"
-            if not self.prepare(day, sessions):
+            if (self._prepare_retry_after is not None
+                    and self.monotonic() < self._prepare_retry_after[1]):
                 return
+            if not self.prepare(day, sessions):
+                if self._sessions_retry_after is not None and self._sessions_retry_after[0] == day:
+                    self._prepare_retry_after = None
+                    self.status["phase"] = "closed"
+                else:
+                    self._prepare_retry_after = (day, self.monotonic() + self.prepare_retry_s)
+                return
+            self._prepare_retry_after = None
         if self.board is None or self.board.day != day:
             self.board = self.restore(day)
             self.next_reconcile = None
         if COLLECT_FROM <= clock <= COLLECT_UNTIL:
+            if not self._calendar_still_open(day):
+                self.status["phase"] = "closed"
+                return
             self.status["phase"] = "collecting"
             self.collect(day, now)
         elif clock >= COMPACT_FROM and not self.store.compacted(day):
