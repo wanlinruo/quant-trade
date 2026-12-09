@@ -91,6 +91,11 @@ def main(argv: list[str] | None = None) -> int:
     p_pro.add_argument("--proposal-id", required=True)
     p_pro.add_argument("--approved-by", required=True)
 
+    p_ret = sub.add_parser("retire-model", help="Explicitly retire a defective champion or challenger")
+    p_ret.add_argument("--model-id", required=True)
+    p_ret.add_argument("--reason", required=True)
+    p_ret.add_argument("--actor", required=True)
+
     p_br = sub.add_parser("briefing", help="Generate read-only overnight decision briefing")
     p_br.add_argument("--prediction-date", required=True)
     p_br.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -179,6 +184,17 @@ def main(argv: list[str] | None = None) -> int:
             decided_at=datetime.now(SHANGHAI),
         )
         _dump(updated.model_dump(mode="json"))
+        return 0
+
+    if args.command == "retire-model":
+        writer = ArenaWriter(args.state)
+        res = writer.retire_model(
+            args.model_id,
+            reason=args.reason,
+            retired_by=args.actor,
+            retired_at=datetime.now(SHANGHAI),
+        )
+        _dump(res)
         return 0
 
     if args.command == "briefing":

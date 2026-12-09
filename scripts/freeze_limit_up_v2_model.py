@@ -12,7 +12,6 @@ from pathlib import Path
 from qsys.research.limit_up_v2.arena import _policy_from_metadata
 from qsys.research.limit_up_v2.features import VALID_POOLS
 from qsys.research.limit_up_v2.freeze import FreezeConfig, freeze_as_of_model
-from qsys.research.limit_up_v2.models import GatePolicy
 from qsys.research.limit_up_v2.outcomes import VALID_ENTRY_MODES, VALID_EXIT_POLICIES
 
 
@@ -32,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--half-life", type=int, default=120)
     parser.add_argument("--calibration-sessions", type=int, default=60)
     parser.add_argument("--drift-holdout-sessions", type=int, default=30)
+    parser.add_argument("--gate-valid-sessions", type=int, default=120)
     parser.add_argument("--gate-policy-json", default="")
     parser.add_argument("--backend", choices=("lightgbm", "sklearn"), default="lightgbm")
     parser.add_argument("--threads", type=int, default=2)
@@ -42,10 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     gate_policy = (
         _policy_from_metadata({"gate_policy": json.loads(args.gate_policy_json)})
         if args.gate_policy_json
-        else GatePolicy(
-            min_fill_prob=0.20, min_utility=0.002, max_tail_loss=0.06,
-            allow_freezing=True, max_picks_per_day=3,
-        )
+        else None
     )
     cfg = FreezeConfig(
         as_of=date.fromisoformat(args.as_of),
@@ -55,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         half_life_days=max(args.half_life, 1),
         calibration_sessions=max(args.calibration_sessions, 5),
         drift_holdout_sessions=max(args.drift_holdout_sessions, 0),
+        gate_valid_sessions=max(args.gate_valid_sessions, 0),
         backend=args.backend,
         threads=max(args.threads, 1),
         include_intraday_micro=not args.no_intraday_micro,
@@ -70,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         "artifact_path": manifest["artifact_path"],
         "artifact_sha": manifest["artifact_sha"],
         "drift_status": manifest["drift_status"],
+        "gate_policy": manifest["gate_policy"],
         "boundaries": manifest["boundaries"],
     }, ensure_ascii=False, indent=2))
     return 0
