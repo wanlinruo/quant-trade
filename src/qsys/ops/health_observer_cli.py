@@ -434,7 +434,23 @@ class ProcessAlertTracker:
     def __init__(self, alerts: AlertBus) -> None:
         self.alerts = alerts
         self.states: dict[str, str] = {}
+        self.down_active: set[str] = set()
         self.schedule_states: dict[str, str] = {}
+
+    def restore(self, events, *, source: str = "health-observer") -> None:
+        """按每个服务最后一条进程停机告警恢复未关闭边沿，重启后仍能正常发出 resolved。"""
+        latest = {}
+        for event in sorted(events, key=lambda e: e.occurred_at):
+            if (event.source == source and event.key == "observer.process.down"
+                    and event.subject and event.state in ("firing", "resolved")):
+                latest[event.subject] = event
+        for service_id, event in latest.items():
+            if event.state != "firing":
+                continue
+            self.down_active.add(service_id)
+            self.states[service_id] = DOWN
+            log.info("health_observer.process_alert_restored", service_id=service_id,
+                     key=event.key, occurred_at=event.occurred_at.isoformat())
 
     def update(self, item: HealthObservation) -> None:
         previous = self.states.get(item.service_id)
@@ -451,10 +467,12 @@ class ProcessAlertTracker:
         name = SERVICE_BY_ID[item.service_id].name if (
             item.service_id in SERVICE_BY_ID) else item.service_id
         evidence = {"process_state": current, "reason_code": item.reason_code}
-        if current == DOWN and previous not in (None, DOWN):
+        if current == DOWN and previous not in (None, DOWN) and item.service_id not in self.down_active:
+            self.down_active.add(item.service_id)
             self.alerts.emit("observer.process.down", subject=item.service_id, params={"title": f"{name}已停止"},
                              detail=item.reason_code, severity=Severity.CRITICAL, evidence=evidence)
-        elif current == HEALTHY and previous == DOWN:
+        elif current == HEALTHY and item.service_id in self.down_active:
+            self.down_active.discard(item.service_id)
             self.alerts.emit("observer.process.down", subject=item.service_id, params={"title": f"{name}已恢复"},
                              detail=item.reason_code, severity=Severity.INFO, state="resolved", evidence=evidence)
 
@@ -463,6 +481,14 @@ class ProcessAlertTracker:
         previous = self.schedule_states.get(item.service_id)
         self.schedule_states[item.service_id] = current
         self.states[item.service_id] = item.process_state
+        if item.process_state == HEALTHY and item.service_id in self.down_active:
+            self.down_active.discard(item.service_id)
+            self.alerts.emit(
+                "observer.process.down", subject=item.service_id,
+                params={"title": f"{name}已恢复"}, detail=current,
+                severity=Severity.INFO, state="resolved",
+                evidence={"process_state": item.process_state, "reason_code": current},
+            )
         if previous is None or previous == current:
             return
         execution = (item.details or {}).get("systemd_execution", {})
@@ -643,15 +669,17 @@ def main(argv: list[str] | None = None) -> int:
     alert_log = ledger(args.alert_ledger)
     bus = AlertBus(ops_sinks(deploy), alert_log, source="health-observer")
     alert_tracker = BusinessAlertTracker(bus)
+    process_tracker = ProcessAlertTracker(bus)
     try:
         today = _local(datetime.now(timezone.utc)).date()
-        alert_tracker.restore(
+        recent_events = [
             event for offset in range(CHAIN_ALERT_RESTORE_DAYS)
             for event in alert_log.read(today - timedelta(days=offset))
-        )
+        ]
+        alert_tracker.restore(recent_events)
+        process_tracker.restore(recent_events)
     except Exception as exc:  # noqa: BLE001 —— 恢复失败只退回旧行为（可能重报），不能阻止观察
         log.error("health_observer.chain_alert_restore_failed", error=str(exc))
-    process_tracker = ProcessAlertTracker(bus)
     infra_alerts = InfraAlerts(
         bus, storage_base=Path(args.storage_base), config_path=args.config,
         tls_site=args.tls_site, tls_port=args.tls_port,
