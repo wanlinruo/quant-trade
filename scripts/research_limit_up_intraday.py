@@ -40,16 +40,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--position-weight", type=float, default=0.10)
     args = parser.parse_args(argv)
 
-    args.out.mkdir(parents=True, exist_ok=True)
+    if args.candidates_parquet is None and args.board_db is None:
+        parser.error("at least one of --candidates-parquet or --board-db must be provided")
+
     modes = VALID_SIGNAL_MODES if args.mode == "all" else (args.mode,)
     portfolio_cfg = EventPortfolioConfig(
         position_weight=args.position_weight,
         max_entries_per_day=args.max_entries_per_day,
     )
+    args.out.mkdir(parents=True, exist_ok=True)
 
     report: dict[str, object] = {
         "created_at": datetime.now().astimezone().isoformat(),
         "warehouse": str(args.warehouse),
+        "exit_engine_caveat": "Default two_stage_limit_hold reuses legacy outcomes.py same-bar checkpoint exit (tracked in #824).",
+        "portfolio_config": asdict(portfolio_cfg),
         "results": {},
         "board_parity": {},
     }
@@ -67,6 +72,14 @@ def main(argv: list[str] | None = None) -> int:
             summary = summarise_intraday_splits(args.warehouse, trades, portfolio_cfg)
             report["results"][mode] = {  # type: ignore[index]
                 "config": asdict(sig_cfg),
+                "execution_config": {
+                    "mainboard_only": bt_cfg.mainboard_only,
+                    "cash_per_slot": bt_cfg.cash_per_slot,
+                    "slippage_rate": bt_cfg.slippage_rate,
+                    "max_volume_participation": bt_cfg.max_volume_participation,
+                    "exit_policy": bt_cfg.exit_policy,
+                    "max_hold_sessions": bt_cfg.max_hold_sessions,
+                },
                 "splits": summary,
             }
 

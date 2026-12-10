@@ -78,50 +78,91 @@ def list_unpruned_compacted_days(board_db: Path) -> tuple[list[date], list[date]
     return eligible, skipped
 
 
+def _safe_int(val: Any) -> int:
+    f = _safe_float(val)
+    if not math.isfinite(f):
+        return 0
+    return int(f)
+
+
 def aggregate_series_to_synthetic_1m(
     rows: list[dict[str, Any]],
+    *,
+    expected_day: date | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate 15s cumulative ``series`` snapshots for one symbol into synthetic 1m bars.
 
-    Hardened (Audit High-2):
-    - Sorts snapshots by ``(at, published_at)`` so out-of-order rows never invert open/close.
-    - Excludes lunch break ``11:30 < vis <= 13:00``.
-    - Uses ``math.isfinite`` guards so NaN/Inf never poisons cumulative amount/volume.
-    - Updates baseline on pre-09:31 snapshots and zeros single-bar increment across multi-minute
-      gaps (except normal 11:30 -> 13:01 lunch resumption) so gaps never fabricate volume spikes.
+    Hardened (Audit Blocker-1 & Medium-1/2):
+    - Strictly buckets and orders by ``eff_ts = max(at, published_at)`` so late-arriving quotes
+      never backfill past minutes or contaminate historical LOO / trigger timestamps.
+    - Rejects cross-day stale quotes when ``expected_day`` is provided.
+    - Excludes lunch break ``11:30 < vis <= 13:00`` and post-close ``vis > 15:00``.
+    - Uses ``math.isfinite`` guards so NaN/Inf never poisons cumulative amount/volume or orderbook ints.
+    - Emits ``continuous_cum_amount`` (strictly >=09:31 continuous increments) aligned with ``bar_minute_1m``.
     """
     if not rows:
         return []
 
-    parsed: list[tuple[datetime, datetime, dict[str, Any]]] = []
+    parsed: list[tuple[datetime, datetime, datetime, dict[str, Any]]] = []
     for r in rows:
         at = _parse_naive_dt(str(r["at"]))
         pub = _parse_naive_dt(str(r["published_at"])) if r.get("published_at") is not None else at
-        parsed.append((at, pub, r))
-    parsed.sort(key=lambda item: (item[0], item[1]))
+        eff_ts = max(at, pub)
+        if expected_day is not None and (
+            at.date() != expected_day
+            or pub.date() != expected_day
+            or eff_ts.date() != expected_day
+        ):
+            continue
+        parsed.append((eff_ts, at, pub, r))
+    parsed.sort(key=lambda item: (item[0], item[1], item[2]))
 
     prev_cum_amt = 0.0
     prev_cum_vol = 0.0
-    buckets: dict[datetime, list[dict[str, Any]]] = {}
-    for at, _pub, r in parsed:
-        vis = _minute_bucket_visible_at(at)
+    has_preopen_baseline = False
+    buckets: dict[datetime, list[tuple[datetime, datetime, dict[str, Any]]]] = {}
+    for eff_ts, at, pub, r in parsed:
+        vis = _minute_bucket_visible_at(eff_ts)
+        # Audit R4 Blocker-1: guard midnight rollover (e.g. 23:59:59 -> next day 00:00:00)
+        if vis.date() != at.date():
+            continue
         vt = vis.time()
+        # Audit R3 Blocker-1: pre-open auction quotes (at < 09:30) may ONLY update the pre-open
+        # baseline if they were also published before continuous trading started (vt < 09:31).
+        if at.time() < time(9, 30):
+            if vt < MORNING_START_VISIBLE:
+                amt = _safe_float(r.get("amount"))
+                vol = _safe_float(r.get("volume"))
+                if math.isfinite(amt) and amt >= 0 and math.isfinite(vol) and vol >= 0:
+                    prev_cum_amt = max(prev_cum_amt, amt)
+                    prev_cum_vol = max(prev_cum_vol, vol)
+                    has_preopen_baseline = True
+            continue
         if vt < MORNING_START_VISIBLE:
             amt = _safe_float(r.get("amount"))
             vol = _safe_float(r.get("volume"))
-            if math.isfinite(amt) and amt >= 0:
+            if math.isfinite(amt) and amt >= 0 and math.isfinite(vol) and vol >= 0:
                 prev_cum_amt = max(prev_cum_amt, amt)
-            if math.isfinite(vol) and vol >= 0:
                 prev_cum_vol = max(prev_cum_vol, vol)
+                has_preopen_baseline = True
             continue
-        if (time(11, 30) < vt <= time(13, 0)) or vt > time(15, 0):
+        # Audit R3 High-1: drop stale cross-minute late quotes (quote minute already closed before
+        # published visible bucket) so historical lows/prices cannot contaminate later minute OHLC.
+        if _minute_bucket_visible_at(at) < vis:
             continue
-        buckets.setdefault(vis, []).append(r)
+        if (time(11, 30) < vt < time(13, 1)) or vt > time(15, 0):
+            continue
+        buckets.setdefault(vis, []).append((at, pub, r))
 
     bars: list[dict[str, Any]] = []
     prev_vis: datetime | None = None
+    prev_qty_valid = True
+    continuous_cum_amt = 0.0
     for vis in sorted(buckets.keys()):
-        grp = buckets[vis]
+        # Audit High-1: within a visible minute bucket, order by quote time (at, pub) so a late older
+        # quote cannot overwrite a newer quote's close or orderbook snapshot.
+        grp_items = sorted(buckets[vis], key=lambda item: (item[0], item[1]))
+        grp = [item[2] for item in grp_items]
         prices = [
             p
             for x in grp
@@ -130,35 +171,52 @@ def aggregate_series_to_synthetic_1m(
         if not prices:
             continue
         last = grp[-1]
-        raw_amt = _safe_float(last.get("amount"))
-        raw_vol = _safe_float(last.get("volume"))
-        cum_amt = raw_amt if (math.isfinite(raw_amt) and raw_amt >= 0) else prev_cum_amt
-        cum_vol = raw_vol if (math.isfinite(raw_vol) and raw_vol >= 0) else prev_cum_vol
+        valid_amts = [a for x in grp if math.isfinite(a := _safe_float(x.get("amount"))) and a >= 0]
+        valid_vols = [v for x in grp if math.isfinite(v := _safe_float(x.get("volume"))) and v >= 0]
+        # Audit Medium-2: require BOTH amount and volume finite on the bucket's latest quote to compute delta.
+        last_amt = _safe_float(last.get("amount"))
+        last_vol = _safe_float(last.get("volume"))
+        qty_valid = (
+            math.isfinite(last_amt)
+            and last_amt >= 0
+            and math.isfinite(last_vol)
+            and last_vol >= 0
+            and bool(valid_amts)
+            and bool(valid_vols)
+        )
+        cum_amt = max(valid_amts) if qty_valid else prev_cum_amt
+        cum_vol = max(valid_vols) if qty_valid else prev_cum_vol
 
-        # Detect multi-minute gaps (fail-closed: zero single-bar increment across gaps).
+        # Detect multi-minute gaps, missing pre-open baseline on first bar, or prior invalid amount/volume.
         is_lunch_resume = (
             prev_vis is not None
             and prev_vis.time() == time(11, 30)
             and vis.time() == time(13, 1)
         )
         has_gap = (
-            (prev_vis is None and vis.time() > MORNING_START_VISIBLE)
+            not prev_qty_valid
+            or (prev_vis is None and (vis.time() > MORNING_START_VISIBLE or not has_preopen_baseline))
             or (
                 prev_vis is not None
                 and not is_lunch_resume
                 and (vis - prev_vis) > timedelta(minutes=1)
             )
         )
-        if has_gap:
+        if has_gap or not qty_valid:
             bar_amt = 0.0
             bar_vol = 0.0
         else:
             bar_amt = max(0.0, cum_amt - prev_cum_amt)
             bar_vol = max(0.0, cum_vol - prev_cum_vol)
 
-        prev_cum_amt = max(prev_cum_amt, cum_amt)
-        prev_cum_vol = max(prev_cum_vol, cum_vol)
+        if qty_valid:
+            prev_cum_amt = max(prev_cum_amt, cum_amt)
+            prev_cum_vol = max(prev_cum_vol, cum_vol)
+        continuous_cum_amt += bar_amt
+        prev_qty_valid = qty_valid
         prev_vis = vis
+        raw_bid1 = _safe_float(last.get("bid1"))
+        valid_pcs = [pc for x in grp if math.isfinite(pc := _safe_float(x.get("prev_close"))) and pc > 0]
         bars.append({
             "ts": vis,
             "visible_at": vis,
@@ -166,12 +224,14 @@ def aggregate_series_to_synthetic_1m(
             "high": max(prices),
             "low": min(prices),
             "close": prices[-1],
+            "prev_close": valid_pcs[0] if valid_pcs else math.nan,
             "volume": bar_vol,
             "bar_amount": bar_amt,
             "cum_amount": prev_cum_amt,
-            "last_ask1_volume": int(last.get("ask1_volume") or 0),
-            "last_bid1_volume": int(last.get("bid1_volume") or 0),
-            "last_bid1": float(last.get("bid1") or 0.0),
+            "continuous_cum_amount": continuous_cum_amt,
+            "last_ask1_volume": _safe_int(last.get("ask1_volume")),
+            "last_bid1_volume": _safe_int(last.get("bid1_volume")),
+            "last_bid1": raw_bid1 if math.isfinite(raw_bid1) else 0.0,
         })
     return bars
 
@@ -198,10 +258,6 @@ def replay_board_day_triggers(
             "SELECT published_at, sealed, seal_rate FROM snapshots WHERE day = ? ORDER BY published_at",
             (day_iso,),
         ).fetchall()
-        mkt_by_vis: dict[datetime, tuple[int, float | None]] = {}
-        for pub, sealed, srate in snap_rows:
-            vis = _minute_bucket_visible_at(_parse_naive_dt(str(pub)))
-            mkt_by_vis[vis] = (int(sealed or 0), float(srate) if srate is not None else None)
 
         board_rows = con.execute(
             "SELECT symbol, open_times, ever_sealed FROM board WHERE day = ?", (day_iso,)
@@ -214,16 +270,37 @@ def replay_board_day_triggers(
             "FROM series WHERE day = ? ORDER BY symbol, published_at",
             (day_iso,),
         ).fetchall()
-
     cols = (
         "symbol", "published_at", "at", "price", "high", "prev_close",
         "volume", "amount", "bid1", "bid1_volume", "ask1_volume",
     )
     by_sym: dict[str, list[dict[str, Any]]] = {}
+    max_at_by_pub: dict[str, datetime] = {}
     for row in series_rows:
         rec = dict(zip(cols, row, strict=True))
+        at_dt = _parse_naive_dt(str(rec["at"]))
+        pub_str = str(rec["published_at"])
+        pub_dt = _parse_naive_dt(pub_str)
+        if at_dt.date() != day or pub_dt.date() != day:
+            continue
+        prev_max = max_at_by_pub.get(pub_str)
+        if prev_max is None or at_dt > prev_max:
+            max_at_by_pub[pub_str] = at_dt
         sym = str(rec["symbol"])
         by_sym.setdefault(sym, []).append(rec)
+
+    # Audit Blocker-2 & R3 Medium-1: guard snapshots against cross-day published_at and clock skew.
+    mkt_by_vis: dict[datetime, tuple[int, float | None]] = {}
+    for pub, sealed, srate in snap_rows:
+        pub_str = str(pub)
+        pub_dt = _parse_naive_dt(pub_str)
+        if pub_dt.date() != day:
+            continue
+        eff_pub = max(pub_dt, max_at_by_pub.get(pub_str, pub_dt))
+        if eff_pub.date() != day:
+            continue
+        vis = _minute_bucket_visible_at(eff_pub)
+        mkt_by_vis[vis] = (int(sealed or 0), float(srate) if srate is not None else None)
 
     synth_by_sym: dict[str, list[dict[str, Any]]] = {}
     # Count L2 sealed across ALL board-tracked symbols BEFORE symbols_filter (Audit High-1)
@@ -241,7 +318,7 @@ def replay_board_day_triggers(
         up = _safe_float(up_down[0])
         if not math.isfinite(up) or up <= 0:
             continue
-        bars = aggregate_series_to_synthetic_1m(srows)
+        bars = aggregate_series_to_synthetic_1m(srows, expected_day=day)
         if not bars:
             continue
         synth_by_sym[sym] = bars
@@ -267,7 +344,8 @@ def replay_board_day_triggers(
         if up_down is None or up_down[0] is None or up_down[1] is None:
             continue
         up, down = _safe_float(up_down[0]), _safe_float(up_down[1])
-        pre_close = _safe_float(by_sym[sym][0].get("prev_close"))
+        # Audit R4/R5 High-1: strictly take prev_close from bars[0] only (never scan future bars).
+        pre_close = _safe_float(bars[0].get("prev_close"))
         valid_band, limit_pct = _validate_board_limit_band(sym, pre_close, up, down)
         if not valid_band:
             continue
@@ -294,7 +372,7 @@ def replay_board_day_triggers(
                 close=b["close"],
                 volume=b["volume"],
                 bar_amount=b["bar_amount"],
-                cum_amount=b["cum_amount"],
+                cum_amount=b["continuous_cum_amount"],
                 day_open=day_open,
                 pre_close=pre_close,
                 limit_up=up,
@@ -469,7 +547,15 @@ def audit_board_minute_parity(
     union_triggers = board_triggers + minute_triggers - both_triggered
     return {
         "signal_mode": signal_config.mode,
-        "scope_note": "Restricted to unpruned compacted days in board.sqlite3 and board-tracked symbols (>=7% or touched).",
+        "scope_note": "Restricted to unpruned compacted days in board.sqlite3 and board-tracked symbols (>=7%, touched, or prior-day limit-up).",
+        "input_parity_diagnostics": {
+            "cum_amount_basis": "continuous_0931_aligned",
+            "board_ohlc_sampling": "15s_last_price",
+            "board_sector_coverage": "board_tracked_symbols_only",
+            "minute_sector_coverage": "all_market_bar_minute_1m",
+            "board_market_seal_rate_source": "snapshots_orderbook",
+            "minute_market_seal_rate_source": "all_market_1m_close_proxy",
+        },
         "overlap_days_checked": [d.isoformat() for d in overlap_days],
         "pruned_or_incomplete_days_skipped": [d.isoformat() for d in skipped_days],
         "total_board_symbol_days": total_board_syms,

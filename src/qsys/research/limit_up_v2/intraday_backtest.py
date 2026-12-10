@@ -42,12 +42,17 @@ from qsys.research.limit_up_v2.outcomes import (
 
 @dataclass(frozen=True)
 class IntradayBacktestConfig:
-    """Execution and exit settings for offline intraday backtesting."""
+    """Execution and exit settings for offline intraday backtesting.
+
+    Note on exit engine (#824): default ``two_stage_limit_hold`` reuses legacy
+    ``limit_up_v2.outcomes.simulate_exit_from_entry`` (same-bar checkpoint close exit).
+    """
 
     signal: IntradaySignalConfig = IntradaySignalConfig()
     mainboard_only: bool = False
     cash_per_slot: float = 10_000.0
     slippage_rate: float = 0.0005
+    max_volume_participation: float = 0.10
     exit_policy: ExitPolicy = "two_stage_limit_hold"
     max_hold_sessions: int = 15
     strict_completeness: bool = True
@@ -58,6 +63,12 @@ class IntradayBacktestConfig:
             raise ValueError("cash_per_slot must be finite and positive")
         if not math.isfinite(self.slippage_rate) or self.slippage_rate < 0:
             raise ValueError("slippage_rate must be finite and >= 0")
+        if (
+            not math.isfinite(self.max_volume_participation)
+            or self.max_volume_participation <= 0
+            or self.max_volume_participation > 1.0
+        ):
+            raise ValueError("max_volume_participation must be in (0, 1.0]")
         if self.max_hold_sessions < 1:
             raise ValueError("max_hold_sessions must be >= 1")
 
@@ -267,11 +278,18 @@ def _build_day_minute_frames(
             f"non-causal or null visible_at in {part}: {bad.height} offending rows"
         )
 
-    # Cross-source parity (Audit Blocker-1 & High-1):
-    # Include all continuous bars with visible_at >= 09:31:00 (covers both paid ts=09:30/vis=09:31
-    # and qmt ts=09:31/vis=09:31 without dropping the first trading minute).
+    # Cross-source parity (Audit Blocker-1 & High-1 & Medium-1):
+    # Include only valid same-day continuous session bars (09:31..11:30, 13:01..15:00).
+    vis_t = pl.col("visible_at").dt.time()
     bars = (
-        raw.filter(pl.col("visible_at").dt.time() >= MORNING_START_VISIBLE)
+        raw.filter(
+            (pl.col("ts").dt.date() == target_day)
+            & (pl.col("visible_at").dt.date() == target_day)
+            & (
+                ((vis_t >= MORNING_START_VISIBLE) & (vis_t <= time(11, 30)))
+                | ((vis_t >= time(13, 1)) & (vis_t <= time(15, 0)))
+            )
+        )
         .sort(["symbol", "visible_at", "ts"])
         .unique(subset=["symbol", "visible_at"], keep="last")
     )
@@ -279,6 +297,14 @@ def _build_day_minute_frames(
         return {}
 
     # Join all-market limit_up and PIT L2 membership for vectorized market & sector counts
+    cum_high_expr = (
+        pl.when(pl.col("high").is_finite())
+        .then(pl.col("high"))
+        .otherwise(None)
+        .cum_max()
+        .forward_fill()
+        .over("symbol")
+    )
     enriched = (
         bars.join(all_limits.select("symbol", "limit_up"), on="symbol", how="inner")
         .join(l2_map, on="symbol", how="left")
@@ -288,18 +314,11 @@ def _build_day_minute_frames(
                 pl.col("close").is_finite()
                 & pl.col("limit_up").is_finite()
                 & (pl.col("close") >= pl.col("limit_up") - SEALED_TOLERANCE)
-            ).alias("_at_limit_close"),
+            ).fill_null(False).alias("_at_limit_close"),
             (
-                pl.col("high").is_finite()
-                & pl.col("limit_up").is_finite()
-                & (
-                    pl.when(pl.col("high").is_finite())
-                    .then(pl.col("high"))
-                    .otherwise(None)
-                    .cum_max()
-                    .over("symbol")
-                    >= pl.col("limit_up") - SEALED_TOLERANCE
-                )
+                pl.col("limit_up").is_finite()
+                & cum_high_expr.is_not_null()
+                & (cum_high_expr >= pl.col("limit_up") - SEALED_TOLERANCE)
             ).fill_null(False).alias("_ever_touched"),
         )
     )
@@ -360,6 +379,7 @@ def _attempt_causal_fill(
     cash_per_slot: float,
     slippage: FixedRateSlippage,
     fee_model: AShareFeeModel,
+    max_volume_participation: float = 0.10,
 ) -> tuple[bool, float | None, int, str, datetime | None, datetime | None]:
     """Fill strictly on exact next minute bar ``visible_at == decision_at + 1min``."""
     expected_vis = decision.decision_at + timedelta(minutes=1)
@@ -390,6 +410,7 @@ def _attempt_causal_fill(
 
     opened = float(raw_open)
     lowed = float(raw_low)
+    bar_volume = float(raw_vol)
     # Zero winner's-curse: if next minute opens OR stays locked at limit_up, unfillable.
     if opened >= limit_up - SEALED_TOLERANCE or lowed >= limit_up - SEALED_TOLERANCE:
         return False, None, 0, "exec_bar_sealed_at_limit", exec_ts, exec_vis
@@ -398,37 +419,44 @@ def _attempt_causal_fill(
     if fill_px > decision.protect_price + 1e-6 or fill_px > _to_cents(limit_up) + 1e-6:
         return False, None, 0, "exec_open_above_protect", exec_ts, exec_vis
 
-    qty = int(cash_per_slot / fill_px / 100) * 100
-    while qty > 0 and (qty * fill_px + fee_model.fee_for(Side.BUY, qty * fill_px)) > cash_per_slot + 1e-6:
-        qty -= 100
-    if qty <= 0:
+    budget_qty = int(cash_per_slot / fill_px / 100) * 100
+    while (
+        budget_qty > 0
+        and (budget_qty * fill_px + fee_model.fee_for(Side.BUY, budget_qty * fill_px)) > cash_per_slot + 1e-6
+    ):
+        budget_qty -= 100
+    if budget_qty <= 0:
         return False, None, 0, "budget_below_one_lot", exec_ts, exec_vis
 
-    return True, fill_px, qty, "filled_causal_next_minute", exec_ts, exec_vis
+    # BAR_MINUTE_1M.volume is in LOTS (1 lot = 100 shares; see schema.py:236).
+    # Participation cap in shares = floor(bar_volume_lots * max_volume_participation) * 100.
+    max_vol_qty = int(bar_volume * max_volume_participation) * 100
+    if max_vol_qty <= 0:
+        return False, None, 0, "exec_bar_volume_below_one_lot", exec_ts, exec_vis
+
+    qty = min(budget_qty, max_vol_qty)
+    reason = (
+        "filled_causal_next_minute_vol_capped"
+        if qty < budget_qty
+        else "filled_causal_next_minute"
+    )
+    return True, fill_px, qty, reason, exec_ts, exec_vis
 
 
 def _resolve_ref_daily_amount(
     row: dict[str, Any],
     warehouse_ref_amt: float | None = None,
 ) -> float:
-    """Audit Blocker-1 & Medium-3: unified max(prev_day_amount, avg_amount_5d) across warehouse & candidate columns."""
-    vals: list[float] = []
+    """Authoritative warehouse PIT baseline (dt < target_day) takes strict precedence over candidate columns."""
     if warehouse_ref_amt is not None and math.isfinite(warehouse_ref_amt) and warehouse_ref_amt > 0:
-        vals.append(warehouse_ref_amt)
-    for key in ("amount", "prev_day_amount", "avg_amount_5d", "avg_amount_5d_prev", "amount_ma5"):
+        return warehouse_ref_amt
+    vals: list[float] = []
+    for key in ("prev_day_amount", "avg_amount_5d_prev"):
         raw = row.get(key)
         if raw is not None:
             f = _safe_float(raw)
             if math.isfinite(f) and f > 0:
                 vals.append(f)
-    if not vals:
-        raw_log = row.get("log_amount")
-        if raw_log is not None:
-            f_log = _safe_float(raw_log)
-            if math.isfinite(f_log) and -50.0 < f_log < 50.0:
-                exp_val = math.exp(f_log)
-                if math.isfinite(exp_val) and exp_val > 0:
-                    vals.append(exp_val)
     return max(vals) if vals else 0.0
 
 
@@ -453,6 +481,23 @@ def run_intraday_signal_backtest(
     if missing := required - set(candidates.columns):
         raise ValueError(f"candidates miss required columns: {sorted(missing)}")
 
+    # Fail-closed causality & dtype check on candidate table (Audit High-1 & High-3)
+    if candidates.schema["prediction_date"] != pl.Date or candidates.schema["target_session"] != pl.Date:
+        raise ValueError(
+            "non-causal candidates: prediction_date and target_session must be pl.Date "
+            f"(got {candidates.schema['prediction_date']} and {candidates.schema['target_session']})"
+        )
+    if not candidates.is_empty():
+        bad_dates = candidates.filter(
+            pl.col("prediction_date").is_null()
+            | pl.col("target_session").is_null()
+            | (pl.col("prediction_date") >= pl.col("target_session"))
+        )
+        if bad_dates.height > 0:
+            raise ValueError(
+                f"non-causal candidates: {bad_dates.height} rows have prediction_date >= target_session or null"
+            )
+
     if candidates.is_empty():
         return candidates.with_columns(
             pl.lit(config.signal.mode).alias("signal_mode"),
@@ -465,6 +510,7 @@ def run_intraday_signal_backtest(
             pl.lit("").alias("outcome_fill_reason"),
             pl.lit(None, dtype=pl.Float64).alias("outcome_entry_price"),
             pl.lit(0, dtype=pl.Int64).alias("outcome_entry_qty"),
+            pl.lit(None, dtype=pl.Float64).alias("outcome_fill_utilization"),
             pl.lit(None, dtype=pl.Float64).alias("intraday_entry_to_close_ret"),
             pl.lit(None, dtype=pl.Float64).alias("trigger_bar_vol_ratio"),
             pl.lit(None, dtype=pl.Float64).alias("trigger_cum_turnover_ratio"),
@@ -516,6 +562,7 @@ def run_intraday_signal_backtest(
                 "outcome_fill_reason": "no_signal",
                 "outcome_entry_price": None,
                 "outcome_entry_qty": 0,
+                "outcome_fill_utilization": None,
                 "intraday_entry_to_close_ret": None,
                 "trigger_bar_vol_ratio": None,
                 "trigger_cum_turnover_ratio": None,
@@ -613,22 +660,30 @@ def run_intraday_signal_backtest(
                 cash_per_slot=config.cash_per_slot,
                 slippage=slippage,
                 fee_model=fee_model,
+                max_volume_participation=config.max_volume_participation,
             )
             eod_ret = (
                 round(day_close / fill_px - 1.0, 6)
                 if (filled and fill_px is not None and day_close is not None and math.isfinite(day_close))
                 else None
             )
+            if filled and fill_px is not None and qty > 0:
+                committed = qty * fill_px + fee_model.fee_for(Side.BUY, qty * fill_px)
+                fill_util: float | None = min(1.0, committed / config.cash_per_slot)
+            else:
+                fill_util = None
             rec.update({
                 "signal_triggered": True,
                 "decision_at": decision.decision_at,
-                "exec_bar_start": (exec_vis - timedelta(minutes=1)) if exec_vis is not None else None,
+                # Align portfolio slot ordering timestamp with exec_vis (when full-bar fillability is known).
+                "exec_bar_start": exec_vis,
                 "exec_at": exec_vis,
                 "funnel_score": _resolve_slot_priority_score(row, decision),
                 "outcome_filled": filled,
                 "outcome_fill_reason": reason,
                 "outcome_entry_price": fill_px,
                 "outcome_entry_qty": qty,
+                "outcome_fill_utilization": round(fill_util, 6) if fill_util is not None else None,
                 "intraday_entry_to_close_ret": eod_ret,
                 "trigger_bar_vol_ratio": decision.bar_vol_ratio,
                 "trigger_cum_turnover_ratio": decision.cum_turnover_ratio,
@@ -650,6 +705,7 @@ def run_intraday_signal_backtest(
             "outcome_fill_reason": pl.String,
             "outcome_entry_price": pl.Float64,
             "outcome_entry_qty": pl.Int64,
+            "outcome_fill_utilization": pl.Float64,
             "intraday_entry_to_close_ret": pl.Float64,
             "trigger_bar_vol_ratio": pl.Float64,
             "trigger_cum_turnover_ratio": pl.Float64,
@@ -764,7 +820,22 @@ def summarise_intraday_splits(
         sessions = _authoritative_split_sessions(warehouse, sub_trades, sp)
         if not sessions:
             continue
-        res = simulate_event_portfolio(sub_trades, sessions, portfolio_config)
+        # Audit R3 High-2: scale ALL filled slot net returns by actual committed-capital utilization
+        # (including buy fees, matching outcomes.py denominator) so idle slot cash is never over-credited.
+        if "outcome_fill_utilization" in sub_trades.columns and "outcome_net_return" in sub_trades.columns:
+            sim_trades = sub_trades.with_columns(
+                pl.when(
+                    pl.col("outcome_filled").fill_null(False)
+                    & pl.col("outcome_fill_utilization").is_finite()
+                    & pl.col("outcome_net_return").is_finite()
+                )
+                .then(pl.col("outcome_net_return") * pl.col("outcome_fill_utilization"))
+                .otherwise(pl.col("outcome_net_return"))
+                .alias("outcome_net_return")
+            )
+        else:
+            sim_trades = sub_trades
+        res = simulate_event_portfolio(sim_trades, sessions, portfolio_config)
         sub_filled = sub_trades.filter(
             pl.col("outcome_filled") & pl.col("intraday_entry_to_close_ret").is_not_null()
         )

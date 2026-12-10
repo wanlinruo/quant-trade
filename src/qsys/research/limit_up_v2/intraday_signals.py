@@ -194,6 +194,7 @@ class IntradaySignalState:
     seen_divergence: bool = False
     divergence_bar_index: int | None = None
     triggered: bool = False
+    last_visible_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -279,7 +280,18 @@ def step_intraday_signal_state(
     if state.triggered:
         return state, None
     vis_time = event.visible_at.time()
-    if vis_time < MORNING_START_VISIBLE:
+    # Reject pre-open, lunch break (11:30 < t <= 13:00), and post-close bars BEFORE state advancement.
+    if (
+        vis_time < MORNING_START_VISIBLE
+        or (time(11, 30) < vis_time < AFTERNOON_FIRST_DECISION)
+        or vis_time > time(15, 0)
+    ):
+        return state, None
+    # Enforce strict monotonic same-day progression (reject duplicate/out-of-order/cross-day bars).
+    if state.last_visible_at is not None and (
+        event.visible_at <= state.last_visible_at
+        or event.visible_at.date() != state.last_visible_at.date()
+    ):
         return state, None
 
     bar_idx = state.bar_index + 1
@@ -320,6 +332,7 @@ def step_intraday_signal_state(
         seen_divergence=seen_div,
         divergence_bar_index=div_idx,
         triggered=False,
+        last_visible_at=event.visible_at,
     )
 
     if config.mode == "continuation_broken_reseal":

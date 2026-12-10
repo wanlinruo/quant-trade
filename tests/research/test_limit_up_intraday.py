@@ -430,8 +430,9 @@ def test_board_15s_to_1m_aggregation_retention_and_parity_audit(tmp_path: Path):
             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (day.isoformat(), "2026-06-02T09:33:00", 5000, 15, 0, 20, 5, 0.75, 10, 0, 0),
         )
-        # Cumulative amount & volume 15s snapshots matching _write_synthetic_warehouse
+        # Pre-open 09:25 baseline + cumulative amount & volume 15s snapshots matching _write_synthetic_warehouse
         srows = [
+            ("000001.SZ", "2026-06-02T09:25:05", "2026-06-02T09:25:00", 10.50, 10.50, 10.00, 0, 0.0, 10.50, 100, 100),
             ("000001.SZ", "2026-06-02T09:30:15", "2026-06-02T09:30:15", 10.50, 10.50, 10.00, 50_000, 10_000_000.0, 10.50, 100, 100),
             ("000001.SZ", "2026-06-02T09:30:45", "2026-06-02T09:30:45", 11.00, 11.00, 10.00, 100_000, 30_000_000.0, 11.00, 500, 0),
             ("000001.SZ", "2026-06-02T09:31:30", "2026-06-02T09:31:30", 10.85, 11.00, 10.00, 180_000, 55_000_000.0, 10.85, 200, 200),
@@ -699,6 +700,9 @@ def test_board_replay_gap_out_of_order_nan_lunch_and_unfiltered_l2_counts(tmp_pa
         con.execute("INSERT INTO limits VALUES (?,?,?,?)", (day.isoformat(), "000001.SZ", 11.00, 9.00))
         con.execute("INSERT INTO limits VALUES (?,?,?,?)", (day.isoformat(), "000002.SZ", 11.00, 9.00))
         srows = [
+            # Pre-open 09:25 baseline
+            ("000002.SZ", "2026-06-02T09:25:05", "2026-06-02T09:25:00", 11.00, 11.00, 10.00, 0, 0.0, 11.00, 500, 0),
+            ("000001.SZ", "2026-06-02T09:25:05", "2026-06-02T09:25:00", 10.50, 10.50, 10.00, 0, 0.0, 10.50, 500, 0),
             # Peer 000002.SZ sealed at 09:31..09:33
             ("000002.SZ", "2026-06-02T09:30:45", "2026-06-02T09:30:45", 11.00, 11.00, 10.00, 100_000, 30_000_000.0, 11.00, 500, 0),
             ("000002.SZ", "2026-06-02T09:31:45", "2026-06-02T09:31:45", 11.00, 11.00, 10.00, 100_000, 30_000_000.0, 11.00, 500, 0),
@@ -725,3 +729,236 @@ def test_board_replay_gap_out_of_order_nan_lunch_and_unfiltered_l2_counts(tmp_pa
     )
     assert "000001.SZ" in decs
     assert decs["000001.SZ"].sector_sealed_count == 1
+
+
+def test_audit_blocker1_late_published_at_cannot_backfill_past_minute_or_loo(tmp_path: Path):
+    """Audit Blocker-1: a peer quote with at=09:32:45 but published_at=09:33:10 must bucket at 09:34, NOT 09:33."""
+    from qsys.research.limit_up_v2.board_replay import replay_board_day_triggers
+
+    day = date(2026, 6, 2)
+    board_db = tmp_path / "board_late_pub.sqlite3"
+    with closing(sqlite3.connect(board_db)) as con:
+        con.executescript(BOARD_SCHEMA)
+        con.execute("INSERT INTO limits VALUES (?,?,?,?)", (day.isoformat(), "000001.SZ", 11.00, 9.00))
+        con.execute("INSERT INTO limits VALUES (?,?,?,?)", (day.isoformat(), "000002.SZ", 11.00, 9.00))
+        srows = [
+            # Peer 000002.SZ: quote timestamp is 09:32:45, but published late at 09:33:10 -> visible at 09:34:00 only!
+            ("000002.SZ", "2026-06-02T09:33:10", "2026-06-02T09:32:45", 11.00, 11.00, 10.00, 100_000, 30_000_000.0, 11.00, 500, 0),
+            # Target 000001.SZ touches at 09:31, diverges at 09:32, reseal candidate at 09:33 (only bar in reseal range)
+            ("000001.SZ", "2026-06-02T09:30:45", "2026-06-02T09:30:45", 11.00, 11.00, 10.00, 100_000, 30_000_000.0, 11.00, 500, 0),
+            ("000001.SZ", "2026-06-02T09:31:45", "2026-06-02T09:31:45", 10.85, 11.00, 10.00, 180_000, 55_000_000.0, 10.85, 200, 200),
+            ("000001.SZ", "2026-06-02T09:32:45", "2026-06-02T09:32:45", 10.92, 11.00, 10.00, 220_000, 65_000_000.0, 10.92, 100, 100),
+        ]
+        con.executemany(
+            "INSERT INTO series VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(day.isoformat(), *r) for r in srows],
+        )
+        con.commit()
+
+    decs, _ = replay_board_day_triggers(
+        board_db,
+        day,
+        IntradaySignalConfig(mode="continuation_broken_reseal", min_sector_sealed=1),
+        day_open_by_symbol={"000001.SZ": 10.50},
+        ref_daily_amount_by_symbol={"000001.SZ": 100_000_000.0},
+        l2_by_symbol={"000001.SZ": "L2_AI", "000002.SZ": "L2_AI"},
+        symbols_filter={"000001.SZ"},
+    )
+    # Must NOT trigger at 09:33 because peer's sealed snapshot was not published until 09:33:10
+    assert "000001.SZ" not in decs
+
+
+def test_audit_high1_high2_causal_candidates_warehouse_precedence_and_volume_cap(tmp_path: Path):
+    """Audit High-1 & High-2: fail-closed prediction_date < target_session, warehouse PIT precedence, volume cap."""
+    from qsys.research.limit_up_v2.intraday_backtest import _resolve_ref_daily_amount
+
+    # High-1a: warehouse strict PIT baseline takes strict precedence over inflated candidate columns
+    assert _resolve_ref_daily_amount({"amount": 9_999_999_999.0, "prev_day_amount": 5_000_000_000.0}, 100_000_000.0) == pytest.approx(100_000_000.0)
+    # Bare ambiguous "amount" column is ignored even when warehouse baseline is absent
+    assert _resolve_ref_daily_amount({"amount": 9_999_999_999.0}, None) == 0.0
+
+    # High-1b: non-causal candidate prediction_date >= target_session raises ValueError
+    day = date(2026, 6, 2)
+    next_day = date(2026, 6, 3)
+    wh = tmp_path / "wh"
+    _write_synthetic_warehouse(wh, day=day, next_day=next_day, paid_style_ts=False)
+    bad_cands = pl.DataFrame({
+        "prediction_date": [day],
+        "target_session": [day],
+        "symbol": ["000001.SZ"],
+    })
+    with pytest.raises(ValueError, match="non-causal candidates"):
+        run_intraday_signal_backtest(wh, bad_cands)
+
+    # High-2 (Audit Blocker-1 unit fix): BAR_MINUTE_1M.volume is in LOTS (1 lot = 100 shares).
+    # 1 lot at 10% participation -> 0 lots (< 1 lot) rejected; 50 lots at 10% -> 5 lots = 500 shares (< budget qty).
+    from qsys.backtest.fees import AShareFeeModel
+    from qsys.backtest.slippage import FixedRateSlippage
+    from qsys.research.limit_up_v2.intraday_backtest import _attempt_causal_fill, summarise_intraday_splits
+    from qsys.research.limit_up_v2.intraday_signals import IntradayTriggerDecision
+
+    # High-3: pl.Datetime candidates must be rejected even if prediction_date < target_session on same day
+    dt_cands = pl.DataFrame({
+        "prediction_date": [datetime(2026, 6, 2, 8, 0)],
+        "target_session": [datetime(2026, 6, 2, 9, 0)],
+        "symbol": ["000001.SZ"],
+    })
+    with pytest.raises(ValueError, match="must be pl.Date"):
+        run_intraday_signal_backtest(wh, dt_cands)
+
+    dec = IntradayTriggerDecision(
+        symbol="000001.SZ",
+        mode="continuation_broken_reseal",
+        decision_at=datetime(2026, 6, 2, 9, 33),
+        signal_bar_ts=datetime(2026, 6, 2, 9, 33),
+        signal_close=10.92,
+        protect_price=11.00,
+        bar_vol_ratio=4.0,
+        cum_turnover_ratio=0.65,
+        sector_sealed_count=1,
+        market_seal_rate=0.70,
+        reason="ok",
+    )
+    bar_1_lot = {
+        datetime(2026, 6, 2, 9, 34): {
+            "ts": datetime(2026, 6, 2, 9, 34),
+            "visible_at": datetime(2026, 6, 2, 9, 34),
+            "open": 10.90,
+            "low": 10.88,
+            "volume": 1.0,  # 1 lot = 100 shares
+        }
+    }
+    filled, _, qty, reason, _, _ = _attempt_causal_fill(
+        bar_1_lot,
+        dec,
+        limit_up=11.00,
+        cash_per_slot=10_000.0,
+        slippage=FixedRateSlippage(0.0005),
+        fee_model=AShareFeeModel(),
+        max_volume_participation=0.10,
+    )
+    assert not filled and qty == 0 and reason == "exec_bar_volume_below_one_lot"
+
+    bar_50_lots = {
+        datetime(2026, 6, 2, 9, 34): {
+            "ts": datetime(2026, 6, 2, 9, 34),
+            "visible_at": datetime(2026, 6, 2, 9, 34),
+            "open": 10.90,
+            "low": 10.88,
+            "volume": 50.0,  # 50 lots = 5,000 shares -> 10% = 5 lots = 500 shares
+        }
+    }
+    filled2, fill_px2, qty2, reason2, _, _ = _attempt_causal_fill(
+        bar_50_lots,
+        dec,
+        limit_up=11.00,
+        cash_per_slot=10_000.0,
+        slippage=FixedRateSlippage(0.0005),
+        fee_model=AShareFeeModel(),
+        max_volume_participation=0.10,
+    )
+    assert filled2 and qty2 == 500 and reason2 == "filled_causal_next_minute_vol_capped"
+
+    # High-4: volume-capped partial fill scales portfolio slot return by actual utilization
+    partial_df = pl.DataFrame({
+        "prediction_date": [date(2026, 6, 1), day],
+        "target_session": [day, next_day],
+        "symbol": ["000001.SZ", "000002.SZ"],
+        "split": ["OBS", "OBS"],
+        "signal_triggered": [True, False],
+        "exec_bar_start": [datetime(2026, 6, 2, 9, 34), None],
+        "exec_at": [datetime(2026, 6, 2, 9, 34), None],
+        "funnel_score": [100, 0],
+        "outcome_filled": [True, False],
+        "outcome_fill_reason": ["filled_causal_next_minute_vol_capped", ""],
+        "outcome_entry_price": [fill_px2, None],
+        "outcome_entry_qty": [qty2, 0],
+        "outcome_fill_utilization": [0.5, None],
+        "outcome_net_return": [0.10, None],
+        "outcome_exit_date": [next_day, None],
+        "outcome_exit_reason": ["next_open", ""],
+        "intraday_entry_to_close_ret": [0.02, None],
+    })
+    sp = summarise_intraday_splits(wh, partial_df, splits=("OBS",))
+    # 0.10 net_return * 0.5 utilization * 0.10 default position_weight = 0.005 (not 0.01)
+    assert sp["OBS"]["cum_return"] == pytest.approx(0.005, abs=1e-4)
+
+
+def test_audit_medium1_medium2_lunch_duplicate_nan_and_continuous_cum_amount():
+    """Audit Medium-1 & Medium-2: reject lunch/duplicate bars, guard NaN orderbook/amount, align continuous_cum_amount."""
+    cfg = IntradaySignalConfig(mode="continuation_broken_reseal")
+    d = date(2026, 6, 2)
+    st = IntradaySignalState()
+
+    # Touch at 09:31
+    st, dec = step_intraday_signal_state(
+        st, _ev(ts=datetime.combine(d, time(9, 31)), open_px=10.80, high=11.00, low=10.80, close=11.00), cfg
+    )
+    assert dec is None and st.seen_limit_touch and not st.seen_divergence
+
+    # Duplicate timestamp 09:31 and lunch bar 12:00 must NOT advance divergence state
+    st_dup, dec_dup = step_intraday_signal_state(
+        st, _ev(ts=datetime.combine(d, time(9, 31)), open_px=10.80, high=10.80, low=10.70, close=10.80), cfg
+    )
+    assert dec_dup is None and not st_dup.seen_divergence
+    st_lunch, dec_lunch = step_intraday_signal_state(
+        st, _ev(ts=datetime.combine(d, time(12, 0)), open_px=10.80, high=10.80, low=10.70, close=10.80), cfg
+    )
+    assert dec_lunch is None and not st_lunch.seen_divergence
+
+    # Board aggregator: NaN/Inf bid1/ask1_volume, cross-day stale quote, NaN amount minute, 09:25 baseline excluded from continuous_cum_amount
+    rows = [
+        {"at": "2026-06-01T14:59:00", "published_at": "2026-06-02T09:30:10", "price": 10.0, "amount": 5_000_000.0, "volume": 50_000, "bid1_volume": 100, "ask1_volume": 0},
+        {"at": "2026-06-02T09:25:00", "published_at": "2026-06-02T09:25:05", "price": 10.5, "amount": 10_000_000.0, "volume": 100_000, "bid1_volume": 100, "ask1_volume": 0},
+        {"at": "2026-06-02T09:30:30", "published_at": "2026-06-02T09:30:35", "price": 10.6, "amount": 12_000_000.0, "volume": 120_000, "bid1_volume": float("nan"), "ask1_volume": float("inf")},
+        {"at": "2026-06-02T09:31:30", "published_at": "2026-06-02T09:31:35", "price": 10.7, "amount": float("nan"), "volume": float("nan"), "bid1_volume": 100, "ask1_volume": 0},
+        {"at": "2026-06-02T09:32:30", "published_at": "2026-06-02T09:32:35", "price": 10.8, "amount": 20_000_000.0, "volume": 200_000, "bid1_volume": 100, "ask1_volume": 0},
+    ]
+    bars = aggregate_series_to_synthetic_1m(rows, expected_day=d)
+    assert len(bars) == 3
+    # 09:31 bar_amount = 12M - 10M = 2M; continuous_cum_amount excludes the 09:25 10M baseline
+    assert bars[0]["bar_amount"] == pytest.approx(2_000_000.0)
+    assert bars[0]["continuous_cum_amount"] == pytest.approx(2_000_000.0)
+    assert bars[0]["last_bid1_volume"] == 0 and bars[0]["last_ask1_volume"] == 0
+    # 09:32 had NaN amount -> 09:33 must NOT fabricate a 2-minute 8M spike
+    assert bars[1]["bar_amount"] == 0.0
+    assert bars[2]["bar_amount"] == 0.0
+
+    # Round-2 High-1: within same visible bucket, a late older quote must NOT overwrite newer quote close
+    in_bucket_rows = [
+        {"at": "2026-06-02T09:25:00", "published_at": "2026-06-02T09:25:05", "price": 10.0, "amount": 100.0, "volume": 10},
+        {"at": "2026-06-02T09:30:40", "published_at": "2026-06-02T09:30:41", "price": 10.50, "amount": 200.0, "volume": 20},
+        # Older quote (09:30:10) published later (09:30:50) in the same 09:31 visible bucket
+        {"at": "2026-06-02T09:30:10", "published_at": "2026-06-02T09:30:50", "price": 11.00, "amount": 120.0, "volume": 12},
+    ]
+    ib_bars = aggregate_series_to_synthetic_1m(in_bucket_rows, expected_day=d)
+    assert len(ib_bars) == 1
+    assert ib_bars[0]["close"] == pytest.approx(10.50)
+    assert ib_bars[0]["bar_amount"] == pytest.approx(100.0)
+
+    # Round-2 High-2: missing pre-open baseline -> first 09:31 bar_amount must be 0.0 (fail-closed)
+    no_preopen_rows = [
+        {"at": "2026-06-02T09:30:45", "published_at": "2026-06-02T09:30:46", "price": 10.50, "amount": 50_000_000.0, "volume": 50_000},
+    ]
+    np_bars = aggregate_series_to_synthetic_1m(no_preopen_rows, expected_day=d)
+    assert len(np_bars) == 1 and np_bars[0]["bar_amount"] == 0.0 and np_bars[0]["continuous_cum_amount"] == 0.0
+
+    # Round-3 Blocker-1 & R4 Blocker-1: late-published auction baseline (09:35 and 23:59:59 midnight rollover) must NOT seed 09:31
+    late_auction_rows = [
+        {"at": "2026-06-02T09:25:00", "published_at": "2026-06-02T09:35:00", "price": 10.00, "amount": 10.0, "volume": 10},
+        {"at": "2026-06-02T09:25:00", "published_at": "2026-06-02T23:59:59", "price": 10.00, "amount": 15.0, "volume": 15},
+        {"at": "2026-06-02T09:30:45", "published_at": "2026-06-02T09:30:46", "price": 10.50, "amount": 30.0, "volume": 30},
+    ]
+    la_bars = aggregate_series_to_synthetic_1m(late_auction_rows, expected_day=d)
+    assert len(la_bars) == 1 and la_bars[0]["bar_amount"] == 0.0
+
+    # Round-3 High-1: stale cross-minute late quote (at=09:30:15 published at 09:31:40) must be dropped, not injected into 09:32 OHLC
+    stale_cross_rows = [
+        {"at": "2026-06-02T09:25:00", "published_at": "2026-06-02T09:25:05", "price": 10.00, "amount": 10.0, "volume": 10},
+        {"at": "2026-06-02T09:30:45", "published_at": "2026-06-02T09:30:46", "price": 11.00, "amount": 30.0, "volume": 30},
+        {"at": "2026-06-02T09:30:15", "published_at": "2026-06-02T09:31:40", "price": 10.10, "amount": 20.0, "volume": 20},
+        {"at": "2026-06-02T09:31:45", "published_at": "2026-06-02T09:31:46", "price": 11.00, "amount": 40.0, "volume": 40},
+    ]
+    sc_bars = aggregate_series_to_synthetic_1m(stale_cross_rows, expected_day=d)
+    assert len(sc_bars) == 2
+    assert sc_bars[1]["low"] == pytest.approx(11.00)
