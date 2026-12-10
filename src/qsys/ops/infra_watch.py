@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import re
 
@@ -132,18 +132,89 @@ def event_key(finding_key: str) -> tuple[str, str]:
     return _EVENT_KEYS.get(prefix, f"infra.{prefix}.unmapped"), rest
 
 
+# 受管事件键 → Finding.key 反向映射（不含带 subject 的 unit:*）
+_EVENT_TO_FINDING = {
+    event_k: finding_k for finding_k, event_k in _EVENT_KEYS.items() if finding_k != "unit"
+}
+# 允许 WARNING 与 CRITICAL 两级 firing 的 finding_key；其余 5 类仅允许 CRITICAL firing
+_TWO_LEVEL_FINDINGS = frozenset({"disk", "disk:system", "cert"})
+_SAFE_UNIT_SUBJECT_RE = re.compile(r"^[A-Za-z0-9@._:-]+$")
+
+
+def finding_key_from_event(key: str, subject: str = "") -> str | None:
+    """以受管 8 类基础设施事件键与合法 subject 为唯一真值还原 ``Finding.key``（#717）。
+
+    不信任任意 ``evidence["finding"]``，防止非 ``infra.*`` 事件或畸形字段伪造/覆盖身份。
+    """
+    if key == "infra.unit.failed":
+        return f"unit:{subject}" if (subject and _SAFE_UNIT_SUBJECT_RE.fullmatch(subject)) else None
+    if subject:
+        return None
+    return _EVENT_TO_FINDING.get(key)
+
+
+def is_valid_infra_event_severity(finding_key: str, state: str, severity: Severity) -> bool:
+    """校验告警账本中基础设施事件的 (finding_key, state, severity) 合法组合（#717）。"""
+    if not isinstance(severity, Severity):
+        return False
+    if finding_key not in _EVENT_KEYS and not finding_key.startswith("unit:"):
+        return False
+    if state == "resolved":
+        return severity is Severity.INFO
+    if state == "firing":
+        if finding_key in _TWO_LEVEL_FINDINGS:
+            return severity in (Severity.WARNING, Severity.CRITICAL)
+        return severity is Severity.CRITICAL
+    return False
+
+
+def unobserved_keys(reading: Mapping) -> set[str]:
+    """返回本轮读数缺失/不可观测的 finding 键集合（``unit:`` 表示所有 unit:* 均未观测）。"""
+    unobs: set[str] = set()
+    if reading.get("disk_free_bytes") is None:
+        unobs.add("disk")
+    if reading.get("system_disk_free_bytes") is None:
+        unobs.add("disk:system")
+    if reading.get("cert_days") is None:
+        unobs.add("cert")
+    if reading.get("failed_units") is None:
+        unobs.add("unit:")
+    if reading.get("redis_error") or "kill_switch" not in reading:
+        unobs.add("kill")
+    if "kill_switch" not in reading and "redis_error" not in reading:
+        unobs.add("redis")
+    if reading.get("gateway_local_kill") is None:
+        unobs.add("gateway_kill")
+    if reading.get("order_book_low") is None or reading.get("order_book_observed") is False:
+        unobs.add("order_book")
+    return unobs
+
+
+def _is_unobserved(key: str, unobs: set[str]) -> bool:
+    return key in unobs or (key.startswith("unit:") and "unit:" in unobs)
+
+
 class EdgeTracker:
     """只在状态变化时出声。
 
     `update` 吃「此刻仍然存在的问题」，吐「这一轮需要发出去的消息」：
     新出现的报一次，升级为CRITICAL再报一次，消失时报恢复；相同级别不重复。
+    对于本轮明确未观测（``unobserved``）的键，保留既有 ``_open`` 边沿而不误发恢复。
     """
 
     def __init__(self) -> None:
         self._open: dict[str, Finding] = {}
 
-    def update(self, findings: Iterable[Finding]) -> list[Notice]:
+    def restore(self, findings: Iterable[Finding]) -> None:
+        """从告警账本恢复重启前尚未解决的边沿，避免重启重报冲掉人工确认（#717）。"""
+        for finding in findings:
+            self._open[finding.key] = finding
+
+    def update(
+        self, findings: Iterable[Finding], *, unobserved: Iterable[str] = (),
+    ) -> list[Notice]:
         current = {f.key: f for f in findings}
+        unobs = set(unobserved)
         notices = [
             Notice(f.severity, f.title, f.detail, f.key)
             for key, f in current.items()
@@ -152,14 +223,18 @@ class EdgeTracker:
                 and self._open[key].severity is not Severity.CRITICAL
             )
         ]
+        keep_open = {
+            key: f for key, f in self._open.items()
+            if key not in current and _is_unobserved(key, unobs)
+        }
         notices += [
             Notice(Severity.INFO,
                    f"{f.title}：已离开 failed 状态（业务结果待核对）"
                    if f.key.startswith("unit:") else f"{f.title}：已恢复", f.detail, f.key, True)
             for key, f in self._open.items()
-            if key not in current
+            if key not in current and key not in keep_open
         ]
-        self._open = current
+        self._open = {**keep_open, **current}
         return notices
 
     @property

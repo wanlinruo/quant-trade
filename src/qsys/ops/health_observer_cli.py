@@ -30,7 +30,15 @@ from qsys.ops.health import (
     trading_phase,
 )
 from qsys.ops.alerts import AlertBus, LogAlertSink, Severity, WebhookAlertSink, ledger
-from qsys.ops.infra_watch import EdgeTracker, event_key, survey
+from qsys.ops.infra_watch import (
+    EdgeTracker,
+    Finding,
+    event_key,
+    finding_key_from_event,
+    is_valid_infra_event_severity,
+    survey,
+    unobserved_keys,
+)
 from qsys.ops.services import CORE_SERVICE_IDS, SERVICE_BY_ID, active_core_service
 from qsys.ops.trading_chain import ChainAssessment, assess_paper, assess_shadow
 from qsys.ops.service_console import ServiceConsole, windows_task_show
@@ -539,14 +547,48 @@ class InfraAlerts:
     def due(self, monotonic: float) -> bool:
         return monotonic >= self.next_at
 
+    def restore(self, events, *, source: str = "health-observer") -> None:
+        """按每个基础设施 finding_key 最后一条合法事件恢复未解决边沿，避免重启重报冲掉 ack（#717）。
+
+        注：告警账本只记录边沿（不记录 CRITICAL→WARNING 静默降级）；重启后若首拍观测到 WARNING，
+        ``EdgeTracker.update()`` 会原地降级 ``_open[key]``，后续再恶化回 CRITICAL 照常触发升级告警。
+        """
+        latest: dict[str, object] = {}
+        for event in sorted(events, key=lambda e: e.occurred_at):
+            if event.source != source or event.state not in ("firing", "resolved"):
+                continue
+            finding_key = finding_key_from_event(event.key, event.subject)
+            if not finding_key:
+                continue
+            if not is_valid_infra_event_severity(finding_key, event.state, event.severity):
+                continue
+            latest[finding_key] = event
+        restored: list[Finding] = []
+        for finding_key, event in latest.items():
+            if event.state != "firing":
+                continue
+            restored.append(Finding(
+                key=finding_key,
+                severity=event.severity,
+                title=event.title,
+                detail=event.detail,
+            ))
+            log.info("health_observer.infra_alert_restored", finding_key=finding_key,
+                     key=event.key, severity=event.severity.value,
+                     occurred_at=event.occurred_at.isoformat())
+        if restored:
+            self.tracker.restore(restored)
+
     def run(self, monotonic: float, transport=None) -> None:
         self.next_at = monotonic + self.interval
         try:
-            findings = survey(self.read(transport))
+            reading = self.read(transport)
+            findings = survey(reading)
+            unobs = unobserved_keys(reading)
         except Exception as exc:          # 巡检自己出错不能拖垮采样循环
             log.error("infra_watch.survey_failed", error=str(exc))
             return
-        for notice in self.tracker.update(findings):
+        for notice in self.tracker.update(findings, unobserved=unobs):
             key, subject = event_key(notice.key)
             self.alerts.emit(key, subject=subject, params={"title": notice.title}, detail=notice.detail,
                              severity=notice.severity, state="resolved" if notice.resolved else "firing",
@@ -556,7 +598,12 @@ class InfraAlerts:
         from qsys.ops.infra import failed_units
         from qsys.ops.storage import disk_status
 
-        reading: dict = {"failed_units": failed_units()}
+        reading: dict = {}
+        try:
+            reading["failed_units"] = failed_units()
+        except Exception as exc:
+            log.info("infra_watch.failed_units_unavailable", error=str(exc))
+            reading["failed_units"] = None
         try:
             reading["disk_free_bytes"] = disk_status(self.storage_base).free
         except OSError as exc:
@@ -607,7 +654,11 @@ class InfraAlerts:
             except Exception as exc:
                 log.info("infra_watch.order_book_unavailable", error=str(exc))
         low, detail = self.order_book.update(ratio, at, self.clock())
-        return {"order_book_low": low, "order_book_detail": detail}
+        return {
+            "order_book_low": low,
+            "order_book_detail": detail,
+            "order_book_observed": ratio is not None,
+        }
 
 
 def _cert_days(site: str | None, port: int) -> int | None:
@@ -670,21 +721,24 @@ def main(argv: list[str] | None = None) -> int:
     bus = AlertBus(ops_sinks(deploy), alert_log, source="health-observer")
     alert_tracker = BusinessAlertTracker(bus)
     process_tracker = ProcessAlertTracker(bus)
-    try:
-        today = _local(datetime.now(timezone.utc)).date()
-        recent_events = [
-            event for offset in range(CHAIN_ALERT_RESTORE_DAYS)
-            for event in alert_log.read(today - timedelta(days=offset))
-        ]
-        alert_tracker.restore(recent_events)
-        process_tracker.restore(recent_events)
-    except Exception as exc:  # noqa: BLE001 —— 恢复失败只退回旧行为（可能重报），不能阻止观察
-        log.error("health_observer.chain_alert_restore_failed", error=str(exc))
     infra_alerts = InfraAlerts(
         bus, storage_base=Path(args.storage_base), config_path=args.config,
         tls_site=args.tls_site, tls_port=args.tls_port,
         interval=args.infra_interval, heartbeat_prefix=deploy.streams.heartbeat,
     )
+    try:
+        today = _local(datetime.now(timezone.utc)).date()
+        # Read oldest -> newest so identical timestamps preserve chronological order (Audit Low-1).
+        # Fail-closed on day read exception: never resurrect an old firing if a newer day failed (Audit High-4).
+        recent_events = [
+            event for offset in reversed(range(CHAIN_ALERT_RESTORE_DAYS))
+            for event in alert_log.read(today - timedelta(days=offset), strict=True)
+        ]
+        alert_tracker.restore(recent_events)
+        process_tracker.restore(recent_events)
+        infra_alerts.restore(recent_events)
+    except Exception as exc:  # noqa: BLE001 —— 恢复失败只退回旧行为（可能重报），不能阻止观察
+        log.error("health_observer.chain_alert_restore_failed", error=str(exc))
     transport = None
     try:
         transport = readonly_from_config(deploy)

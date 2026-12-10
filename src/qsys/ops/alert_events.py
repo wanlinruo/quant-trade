@@ -94,18 +94,24 @@ class AlertEventLog:
         except OSError as exc:
             log.warning("alert_events.append_failed", error=str(exc))
 
-    def read(self, day: date) -> list[AlertEvent]:
+    def read(self, day: date, *, strict: bool = False) -> list[AlertEvent]:
         name = f"{day:%Y-%m-%d}.events.jsonl"
         paths = [self._root / name] + [self._root / ns / name for ns in sorted(SERVICE_LEDGER_NAMESPACES)]
         out: list[AlertEvent] = []
         for path in paths:
             try:
                 raw = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue
             except OSError:
+                if strict:
+                    raise
                 continue
             for line in raw.splitlines():
                 try:
                     data = json.loads(line)
+                    if not isinstance(data, dict):
+                        raise ValueError(f"expected JSON object, got {type(data).__name__}")
                     if data.get("schema_version") != SCHEMA_VERSION:
                         raise ValueError(f"unknown schema_version {data.get('schema_version')!r}")
                     out.append(AlertEvent.model_validate(data))
