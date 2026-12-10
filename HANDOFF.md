@@ -1,6 +1,17 @@
 # 项目交接入口
 
-## 12-09（周三）：#747 Linux 侧双组件发布、#804 阶段一合入与赛马场静默积累（以本节为准）
+## 12-10（周四）：#804 谱系实盘核验通过、#817 审计闭环待发 PR 与系统盘容量观察（以本节为准）
+
+- **代码与分支**：`main` 对齐于 `5860ad25`（已合入 `#812` / `#813` / `#815` / `#821`）；`test` 含 `#817` 盘中因果信号状态机、1 分钟回测与看板回放对账及独立只读审计全部 Blocker/High 收敛修复（Codex CLI 最终复核 **0 Blocker / 0 High**；历史 `outcomes.py` 退出引擎局限已按规范单开 `#824` 跟踪）。生产 checkout `/home/ubuntu/qsys` 为 `e4a7342`（clean）。
+- **#804 阶段二生产验收通过**：`live-core`（`81a5db23`，12-09 20:54 发布）在 12-10 首个自然交易日 7/7 事件全部完成（0 持仓、0 下单，总资产 `99,964.56`），`live_event_lineage` 完整落盘 7/7 条；生产只读执行 `scripts/live_execution_attribution.py --backtest-mode reference` 验证 **`lineage_verified=true`**（`unverified_reasons=[]`，`calibration_ready=false`，冻结参数不变，checkout 与 `uv.lock` 零污染），状态已切为 `status:monitoring` 进入长期样本积累。
+- **#814 / #816 / #780 赛马场**：`#814`（PR `#815`）已注册 80 维 Challenger，`#816`（PR `#821`）09:25 竞价 7 维 PIT 特征已合入关闭；今晚 12-10 19:35 起自动并行赛马对比（1 Champion + 3 Challengers）。`#780`、`#814` 均已降噪为 `P2 / monitoring`。
+- **数据与服务（12-10 17:17 只读实测）**：18/18 活跃服务/探针 `healthy`，常驻进程 `NRestarts=0`；12-10 `premarket-limits`、`daily-archive`（1,344,780 行，0 阻断 0 差异）、`tushare-sync`（刚完成）全部 `success`，`board.sqlite3` 稳定在 **2.03 GiB**；`live_degradation_events` 自 12-04 至今 0 新增。12-09 20:30 `daily-digest` 自然发送成功（`#747` 持续 `P2 / monitoring`）。
+- **边际风险与噪音**：
+  - 系统盘 `/` 剩 **21 GiB**（83%），今日 17:05 曾短暂触碰 `19.9 GiB` 触发 WARNING（`/opt/qsys/components` 共 34G，各组件均 ≤2 release；`/opt` 总计 55G，另有约 21G 非组件目录待 `#126` 观察）；`/data/qsys` 剩 **12 GiB**（88%）。
+  - 今早 `08:58` `market-gateway` 盘前核对阻塞 2 分 38 秒报 `observer.process.down`（`#823`），`09:01` 恢复但因 `ProcessAlertTracker` 经由 `degraded` 恢复漏发 `resolved`（`#822`），告警面板残留假 `firing`。
+- **下一步**：待 `#817` 在 `test` 的 CI 与 `Deploy test` 绿后发起 `test -> main` 发布 PR 提请审批；同步推进 `#822`（告警恢复漏发修复）与 `#823`。
+
+## 12-09（周三）：#747 Linux 侧双组件发布、#804 阶段一合入与赛马场静默积累（历史，现状见上节）
 
 - **代码与分支**：`main` 与 `test` 对齐于 `4ce550c3`（PR `#808` 已合入，0 个开放 PR）；生产 checkout `/home/ubuntu/qsys` 为 `e4a7342`（clean）。
 - **#747 双组件生产发布（维护者 12-09 授权）**：PR `#808` 修复线上 `live.core.degraded` 告警缺 `subject` 参数的 Bug，并将 `live_degradation_events` 只读接入 `daily-digest`；基于 6 日实测 `transport_lag_s=31~36ms` 暂缓 Windows 通道改造。按独立组件流程在非交易时段完成发布：
