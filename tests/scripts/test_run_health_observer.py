@@ -378,6 +378,80 @@ def test_recovery_is_announced_as_well():
     assert [a.severity for a in sink.events] == [Severity.CRITICAL, Severity.INFO]
 
 
+def test_recovery_via_degraded_still_emits_resolved():
+    """#822: HEALTHY -> DOWN -> DEGRADED -> HEALTHY 必须发出一次 firing + 一次 resolved。"""
+    sink = RecordingAlertSink()
+    tracker = ProcessAlertTracker(AlertBus([sink], source="test"))
+    for state in ("ok", "bad", "warn", "ok"):
+        tracker.update(_process("market-gateway", state))
+
+    assert [(a.state, a.severity) for a in sink.events] == [
+        ("firing", Severity.CRITICAL),
+        ("resolved", Severity.INFO),
+    ]
+    assert "QMT 行情网关已恢复" in sink.events[1].title
+
+
+def test_down_degraded_down_flapping_does_not_reemit_firing():
+    """#822: HEALTHY -> DOWN -> DEGRADED -> DOWN -> HEALTHY 不重复触发 firing，最终发一次 resolved。"""
+    sink = RecordingAlertSink()
+    tracker = ProcessAlertTracker(AlertBus([sink], source="test"))
+    for state in ("ok", "bad", "warn", "bad", "ok"):
+        tracker.update(_process("market-gateway", state))
+
+    assert [(a.state, a.severity) for a in sink.events] == [
+        ("firing", Severity.CRITICAL),
+        ("resolved", Severity.INFO),
+    ]
+
+
+def test_recovery_via_unknown_still_emits_resolved():
+    """#822: HEALTHY -> DOWN -> UNKNOWN -> HEALTHY 保持未恢复状态，恢复后补发 resolved。"""
+    sink = RecordingAlertSink()
+    tracker = ProcessAlertTracker(AlertBus([sink], source="test"))
+    tracker.update(_process("market-gateway", "ok"))
+    assert sink.events == []
+    tracker.update(_process("market-gateway", "bad"))
+    assert len(sink.events) == 1 and sink.events[0].state == "firing"
+    tracker.update(_process("market-gateway", "unobservable"))
+    assert len(sink.events) == 1
+    tracker.update(_process("market-gateway", "ok"))
+    assert [(a.state, a.severity, a.key, a.subject) for a in sink.events] == [
+        ("firing", Severity.CRITICAL, "observer.process.down", "market-gateway"),
+        ("resolved", Severity.INFO, "observer.process.down", "market-gateway"),
+    ]
+
+
+def test_cold_start_consecutive_down_samples_stay_silent():
+    """#822 High-1: 冷启动连续多拍 DOWN 不能在第二拍误发 firing。"""
+    sink = RecordingAlertSink()
+    tracker = ProcessAlertTracker(AlertBus([sink], source="test"))
+    tracker.update(_process("market-gateway", "bad"))
+    tracker.update(_process("market-gateway", "bad"))
+    tracker.update(_process("market-gateway", "bad"))
+    assert sink.events == []
+
+
+def test_process_tracker_restore_from_ledger_emits_resolved_after_restart():
+    """#822 High-2: 观察器重启并从账本 restore 后，恢复到 HEALTHY（即使经由 DEGRADED）仍发出 resolved。"""
+    sink1 = RecordingAlertSink()
+    tracker1 = ProcessAlertTracker(AlertBus([sink1], source="health-observer"))
+    tracker1.update(_process("market-gateway", "ok"))
+    tracker1.update(_process("market-gateway", "bad"))
+    assert len(sink1.events) == 1 and sink1.events[0].state == "firing"
+
+    sink2 = RecordingAlertSink()
+    tracker2 = ProcessAlertTracker(AlertBus([sink2], source="health-observer"))
+    tracker2.restore(sink1.events)
+    tracker2.update(_process("market-gateway", "bad"))
+    tracker2.update(_process("market-gateway", "warn"))
+    assert sink2.events == []
+    tracker2.update(_process("market-gateway", "ok"))
+    assert [(a.state, a.severity, a.key, a.subject) for a in sink2.events] == [
+        ("resolved", Severity.INFO, "observer.process.down", "market-gateway"),
+    ]
+
+
 def test_a_degraded_process_does_not_emit_stopped_or_recovery_alerts():
     sink = RecordingAlertSink()
     tracker = ProcessAlertTracker(AlertBus([sink], source="test"))
