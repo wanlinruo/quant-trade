@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -172,14 +173,28 @@ class MarketGateway:
 
     def check_limits_step(
         self, detail: Callable[[Sequence[str]], Mapping[str, tuple]], day: date,
-        *, batch: int = 500,
+        *, batch: int = 500, time_budget_s: float | None = None, sub_batch: int = 20,
+        clock: Callable[[], float] = time.monotonic,
     ) -> bool:
         """把盘前发布的 Tushare stk_limit 与 QMT 合约详情逐只核对，每次只做一批。
 
         分批是为了不卡住行情请求：`get_instrument_detail` 实测约 0.6 ms/只，
-        全市场一次做完约 3 秒，逼近模拟盘的 5 秒行情超时。QMT 只作核对，
-        不替代直取价（D-19）。返回当日核对是否已完成。
+        全市场一次做完约 3 秒，逼近模拟盘的 5 秒行情超时。若盘前 QMT RPC 变慢，
+        可通过 ``time_budget_s`` 与 ``sub_batch`` 在预算耗尽后提前让出主循环，
+        避免心跳与实时报价请求被饿死（#823）。QMT 只作核对，不替代直取价（D-19）。
+        返回当日核对是否已完成。
         """
+        if not isinstance(batch, int) or isinstance(batch, bool) or batch < 1:
+            raise ValueError("batch must be an int >= 1")
+        if not isinstance(sub_batch, int) or isinstance(sub_batch, bool) or sub_batch < 1:
+            raise ValueError("sub_batch must be an int >= 1")
+        if time_budget_s is not None and (
+            isinstance(time_budget_s, bool)
+            or not isinstance(time_budget_s, (int, float))
+            or not math.isfinite(time_budget_s)
+            or time_budget_s <= 0
+        ):
+            raise ValueError("time_budget_s must be finite and positive")
         if self._limit_checked == day:
             return True
         if self._limit_check is None or self._limit_check[0] != day:
@@ -190,15 +205,32 @@ class MarketGateway:
             self._limit_check = (day, sorted(published), [])
             self._limit_published = published
         _, pending, results = self._limit_check
-        chunk, pending[:] = pending[:batch], pending[batch:]
-        qmt = detail(chunk)
-        for symbol in chunk:
-            up, down = self._limit_published[symbol]
-            got = qmt.get(symbol)
-            results.append({"symbol": symbol, "tushare": [up, down],
-                            "qmt": list(got) if got else None})
+        deadline = (clock() + time_budget_s) if time_budget_s is not None else None
+        remaining_in_step = batch
+        step_size = min(sub_batch, batch) if deadline is not None else batch
+        while pending and remaining_in_step > 0:
+            take = min(step_size, remaining_in_step, len(pending))
+            chunk = pending[:take]
+            qmt = detail(chunk)
+            batch_rows = []
+            for symbol in chunk:
+                up, down = self._limit_published[symbol]
+                got = qmt.get(symbol)
+                batch_rows.append({"symbol": symbol, "tushare": [up, down],
+                                   "qmt": list(got) if got else None})
+            results.extend(batch_rows)
+            del pending[:take]
+            remaining_in_step -= take
+            if deadline is not None and pending and clock() >= deadline:
+                break
         if pending:
             return False
+        if len(results) != len(self._limit_published):
+            expected_count = len(self._limit_published)
+            self._limit_check = None
+            raise RuntimeError(
+                f"limit check incomplete: checked {len(results)} != expected {expected_count}"
+            )
         missing = [r for r in results if r["qmt"] is None or None in r["qmt"]]
         compared = [r for r in results if r not in missing]
         unbounded = [
@@ -218,14 +250,33 @@ class MarketGateway:
         self._limit_checked, self._limit_check = day, None
         return True
 
-    def beat(self, *, expected_interval_s: float | None = None, phase: str | None = None) -> None:
+    def beat(
+        self,
+        *,
+        expected_interval_s: float | None = None,
+        phase: str | None = None,
+        at: datetime | None = None,
+        activity: str | None = None,
+        event_key: str | None = None,
+        event_phase: str | None = None,
+        event_started_at: datetime | None = None,
+        event_timeout_s: float | None = None,
+        event_timed_out: bool = False,
+    ) -> None:
+        ob = self._order_book
         self._t.set_key(
             f"{self._s.heartbeat}:market",
             Heartbeat(
-                source="market", at=datetime.now(),
+                source="market", at=at or datetime.now(),
                 expected_interval_s=expected_interval_s, phase=phase,
-                order_book_ratio=self._order_book[0] if self._order_book else None,
-                order_book_at=self._order_book[1] if self._order_book else None,
+                activity=activity,
+                event_key=event_key,
+                event_phase=event_phase,
+                event_started_at=event_started_at,
+                event_timeout_s=event_timeout_s,
+                event_timed_out=event_timed_out,
+                order_book_ratio=ob[0] if ob else None,
+                order_book_at=ob[1] if ob else None,
             ).model_dump_json(),
         )
 

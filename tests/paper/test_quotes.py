@@ -375,3 +375,213 @@ def test_quote_streams_are_bounded_but_requests_still_round_trip():
         maxlen=QUOTE_STREAM_MAXLEN)
     assert gateway.run_once() == 1
     assert (streams.quote_snapshots, QUOTE_STREAM_MAXLEN) in calls
+
+
+def test_limit_check_step_yields_when_time_budget_exceeded_and_preserves_pending_on_error():
+    """#823: 慢速 QMT 核对必须在 time_budget_s 耗尽后让出，且异常时不丢失待核对标的。"""
+    import json
+    import pytest
+
+    transport, streams = MemoryTransport(), StreamConfig()
+    day = date(2026, 12, 10)
+    published = {f"{i:06d}.SZ": [10.0, 8.0] for i in range(6)}
+    transport.set_key(f"{streams.price_limits}:20261210", json.dumps(published))
+    gateway = MarketGateway(transport, streams, lambda symbols: {})
+
+    now_t = [0.0]
+    calls = []
+
+    def slow_detail(symbols):
+        calls.append(list(symbols))
+        now_t[0] += 0.6  # 单次 sub_batch 即超过 0.5s 预算
+        return {s: (10.0, 8.0) for s in symbols}
+
+    # 第一轮只查 1 个 sub_batch=2 即让出（不会一次卡满 batch=500）
+    assert gateway.check_limits_step(
+        slow_detail, day, batch=500, time_budget_s=0.5, sub_batch=2, clock=lambda: now_t[0],
+    ) is False
+    assert len(calls) == 1 and len(calls[0]) == 2
+
+    # 模拟下一次 RPC 抛异常：剩余 4 只标的必须完整保留在 pending 中
+    def failing_detail(symbols):
+        raise RuntimeError("qmt rpc transient error")
+
+    with pytest.raises(RuntimeError, match="transient"):
+        gateway.check_limits_step(
+            failing_detail, day, batch=500, time_budget_s=0.5, sub_batch=2, clock=lambda: now_t[0],
+        )
+
+    # 恢复后继续完成全部剩余 4 只，最终报告 checked == 6 且无遗漏
+    assert gateway.check_limits_step(
+        slow_detail, day, batch=500, time_budget_s=0.5, sub_batch=2, clock=lambda: now_t[0],
+    ) is False
+    assert gateway.check_limits_step(
+        slow_detail, day, batch=500, time_budget_s=0.5, sub_batch=2, clock=lambda: now_t[0],
+    ) is True
+    report = json.loads(transport.get_key(f"{streams.price_limits}_check:20261210"))
+    assert report["checked"] == 6 and report["mismatched"] == 0 and report["missing_in_qmt"] == 0
+
+
+def test_market_heartbeat_keepalive_beats_during_activity_and_stops_after_timeout():
+    """#823: 活动窗口内保活心跳带 activity=event；超过上限后停止保活且不刷新 at，不掩盖真死锁。"""
+    import importlib.util
+    import sys
+    import pytest
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "run_market_gateway",
+        Path(__file__).resolve().parents[2] / "scripts" / "run_market_gateway.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    beats = []
+    now_m = [100.0]
+    keepalive = mod.MarketHeartbeatKeepalive(
+        lambda **kw: beats.append(kw),
+        max_keepalive_s=10.0,
+        poll_interval_s=0.05,
+        monotonic=lambda: now_m[0],
+        now=lambda: datetime(2026, 12, 10, 8, 58, 0),
+    )
+
+    # 非活动期间不发保活心跳
+    assert keepalive.pulse_if_due() is False
+    assert beats == []
+
+    with keepalive.activity("limit_check", expected_interval_s=3.0, phase="prepare"):
+        # 拒绝嵌套 activity
+        with pytest.raises(RuntimeError, match="nested"):
+            with keepalive.activity("nested", expected_interval_s=3.0, phase="prepare"):
+                pass
+        # 未到间隔不发
+        now_m[0] = 102.0
+        assert keepalive.pulse_if_due() is False
+        # 到间隔发一次正常保活心跳
+        now_m[0] = 103.5
+        assert keepalive.pulse_if_due() is True
+        assert beats[-1]["activity"] == "event"
+        assert beats[-1]["event_key"] == "limit_check"
+        assert beats[-1]["event_timed_out"] is False
+        # 超过 max_keepalive_s=10s：停止保活且不再刷新 at（Audit High-2）
+        now_m[0] = 111.0
+        assert keepalive.pulse_if_due() is False
+        now_m[0] = 120.0
+        assert keepalive.pulse_if_due() is False
+        assert len(beats) == 1
+
+    # 离开活动窗口后单写者队列会先冲刷一条 idle 心跳，随后静默；真实线程 start/stop 可干净启停
+    now_m[0] = 130.0
+    assert keepalive.pulse_if_due() is True
+    assert beats[-1]["activity"] == "idle"
+    assert keepalive.pulse_if_due() is False
+    keepalive.start()
+    keepalive.stop()
+    assert keepalive._thread is None
+
+    # 非法 bool/非正参数 fail-fast（Audit Medium-3）
+    transport, streams = MemoryTransport(), StreamConfig()
+    gw = MarketGateway(transport, streams, lambda symbols: {})
+    with pytest.raises(ValueError):
+        gw.check_limits_step(lambda s: {}, date(2026, 12, 10), batch=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        gw.check_limits_step(lambda s: {}, date(2026, 12, 10), sub_batch=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        gw.check_limits_step(lambda s: {}, date(2026, 12, 10), time_budget_s=float("nan"))
+
+    # 短活动（未发过 event）退出时不额外刷 idle 心跳（Audit R4 M1）
+    with keepalive.activity("limit_check", expected_interval_s=30.0, phase="off_hours"):
+        pass
+    assert keepalive.pulse_if_due() is False
+
+    # Audit R5/R6 High-1: closing idle transient error preserves retry AND retains original exit `at`
+    flaky_calls: list[dict] = []
+    fail_once = [True]
+
+    def flaky_beat(**kw):
+        act = str(kw.get("activity"))
+        if act == "idle" and fail_once[0]:
+            fail_once[0] = False
+            raise OSError("transient redis timeout")
+        flaky_calls.append(dict(kw))
+
+    now_f = [100.0]
+    exit_wall = datetime(2026, 12, 10, 8, 58, 0)
+    wall_f = [exit_wall]
+    ka_f = mod.MarketHeartbeatKeepalive(
+        flaky_beat, max_keepalive_s=30.0, poll_interval_s=0.05,
+        monotonic=lambda: now_f[0], now=lambda: wall_f[0],
+    )
+    with ka_f.activity("limit_check", expected_interval_s=1.0, phase="prepare"):
+        now_f[0] = 102.0
+        assert ka_f.pulse_if_due() is True
+    with pytest.raises(OSError, match="transient"):
+        ka_f.pulse_if_due()
+    # Even if Redis recovers 181s later, retried closing idle MUST keep original exit_wall `at`
+    wall_f[0] = datetime(2026, 12, 10, 9, 1, 1)
+    assert ka_f.pulse_if_due() is True
+    assert [c["activity"] for c in flaky_calls] == ["event", "idle"]
+    assert flaky_calls[-1]["at"] == exit_wall
+    assert ka_f.pulse_if_due() is False
+
+    # Audit R2/R3/R4 High-1: single-writer non-blocking exit + delayed event A followed immediately
+    # by new activity B still flushes closing idle before B's keepalive so old event never sticks.
+    import threading
+    import time as _time
+
+    entered_beat = threading.Event()
+    release_beat = threading.Event()
+    written_activities: list[str] = []
+
+    def slow_beat(**kw):
+        if kw.get("activity") == "event":
+            entered_beat.set()
+            release_beat.wait(timeout=2.0)
+        written_activities.append(str(kw.get("activity")))
+
+    now_slow = [100.0]
+    ka_slow = mod.MarketHeartbeatKeepalive(
+        slow_beat, max_keepalive_s=30.0, poll_interval_s=0.01,
+        monotonic=lambda: now_slow[0], now=lambda: datetime(2026, 12, 10, 8, 58, 0),
+    )
+    ka_slow.start()
+    try:
+        with ka_slow.activity("limit_check", expected_interval_s=1.0, phase="prepare"):
+            now_slow[0] = 102.0
+            assert entered_beat.wait(timeout=1.0)
+            t0 = _time.monotonic()
+        exit_elapsed = _time.monotonic() - t0
+        assert exit_elapsed < 0.2
+        # Immediately enter back-to-back activity B while activity A's slow event is still in flight
+        with ka_slow.activity("limit_check", expected_interval_s=10.0, phase="prepare"):
+            release_beat.set()
+            deadline = _time.monotonic() + 1.0
+            while _time.monotonic() < deadline and (not written_activities or written_activities[-1] != "idle"):
+                _time.sleep(0.01)
+            assert written_activities == ["event", "idle"]
+    finally:
+        release_beat.set()
+        ka_slow.stop()
+
+    # Audit R2 High-2 & R3 Low-1: kill_review._heartbeat rejects event at exact >= event_timeout_s boundary
+    from datetime import timedelta, timezone
+    from qsys.live.kill_review import _heartbeat
+    from qsys.live.messages import Heartbeat
+
+    sh = timezone(timedelta(hours=8))
+    now_dt = datetime(2026, 12, 10, 9, 1, 0, tzinfo=sh)  # exact 180.0s boundary
+    timed_out_beat = Heartbeat(
+        source="market",
+        at=datetime(2026, 12, 10, 9, 0, 59, tzinfo=sh),
+        expected_interval_s=5.0,
+        phase="prepare",
+        activity="event",
+        event_key="limit_check",
+        event_started_at=datetime(2026, 12, 10, 8, 58, 0, tzinfo=sh),
+        event_timeout_s=180.0,
+        event_timed_out=False,
+    )
+    res = _heartbeat("link.market_heartbeat", "行情心跳", timed_out_beat, True, now_dt)
+    assert res.state == "fail" and "超过上限" in res.detail

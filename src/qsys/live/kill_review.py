@@ -95,6 +95,25 @@ def _item(id: str, label: str, state: State, detail: str, **observed) -> ReviewI
 def _heartbeat(id: str, label: str, beat: Heartbeat | None, redis_ok: bool, now: datetime) -> ReviewItem:
     if not redis_ok or beat is None:
         return _item(id, label, "unknown", "读不到心跳（Redis 不可达或键缺失）")
+    if beat.event_timed_out:
+        return _item(
+            id, label, "fail",
+            f"心跳活动已超时（event={beat.event_key or 'unknown'}）",
+            event_key=beat.event_key, event_timed_out=True,
+        )
+    if (
+        beat.activity == "event"
+        and beat.event_started_at is not None
+        and beat.event_timeout_s is not None
+    ):
+        elapsed = (now - _aware(beat.event_started_at)).total_seconds()
+        if elapsed >= beat.event_timeout_s:
+            return _item(
+                id, label, "fail",
+                f"心跳活动持续 {elapsed:.1f}s，超过上限 {beat.event_timeout_s:.1f}s（event={beat.event_key or 'unknown'}）",
+                event_key=beat.event_key, event_elapsed_s=round(elapsed, 1),
+                event_timeout_s=beat.event_timeout_s,
+            )
     fresh, age, threshold = heartbeat_freshness(beat.model_copy(update={"at": _aware(beat.at)}), now)
     return _item(id, label, "pass" if fresh else "fail", f"心跳 {age:.1f}s（阈值 {threshold:.1f}s）",
                  age_s=round(age, 1), threshold_s=threshold)
