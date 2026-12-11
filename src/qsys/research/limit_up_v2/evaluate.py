@@ -24,9 +24,15 @@ from qsys.research.limit_up_v2.theme_features import (
 from qsys.research.limit_up_v2.models import (
     GatePolicy,
     MultiHeadLimitUpExpert,
+    VALID_GATE_SELECTION_MODES,
     apply_regime_gate,
     classify_regime_series,
+    fallback_gate_policy,
     select_gate_policy_on_valid,
+    simulate_slot_constrained_daily_returns,
+    validate_gate_selection_params,
+    validate_robust_runtime_params,
+    validate_robust_valid_frame,
 )
 
 
@@ -62,6 +68,8 @@ class EvaluationConfig:
     max_top5_profit_share: float = 0.50
     include_auction_0925: bool = False
     include_theme_echelon: bool = False
+    gate_selection_mode: Literal["legacy_sharpe", "robust_subperiod"] = "legacy_sharpe"
+    min_utility_floor: float = 0.005
 
 
 def resolve_v2_feature_columns(config: EvaluationConfig) -> tuple[str, ...]:
@@ -120,6 +128,26 @@ def _month_floor(day: date) -> date:
 def _shift_month(day: date, months: int) -> date:
     index = day.year * 12 + day.month - 1 + months
     return date(index // 12, index % 12 + 1, 1)
+
+
+def _build_robust_valid_day_axis(frame: pl.DataFrame, valid_cutoff: date) -> list[date]:
+    """Single shared VALID day-axis builder used by both gate selection and ablation summary."""
+    pred_days = frame["prediction_date"].unique().to_list()
+    if not pred_days:
+        return []
+    min_valid_day = min(pred_days)
+    settled_exit_days: list[date] = []
+    if "outcome_exit_date" in frame.columns and "outcome_filled" in frame.columns:
+        settled_exit_days = [
+            d
+            for d in frame.filter(
+                pl.col("outcome_filled").fill_null(False)
+                & pl.col("outcome_exit_date").is_not_null()
+                & (pl.col("outcome_exit_date") < valid_cutoff)
+            )["outcome_exit_date"].unique().to_list()
+            if min_valid_day <= d < valid_cutoff
+        ]
+    return sorted(set(pred_days) | set(settled_exit_days))
 
 
 def _evaluation_months(frame: pl.DataFrame, splits: tuple[str, ...]) -> list[date]:
@@ -198,6 +226,37 @@ def run_walk_forward_ablation(
 
     Returns ``(predictions, frozen_policy, last_models, last_prediction_month)``.
     """
+    validate_gate_selection_params(config.gate_selection_mode, config.min_utility_floor)
+    if config.gate_selection_mode == "robust_subperiod":
+        validate_robust_runtime_params(
+            max_picks_per_day=config.max_picks_per_day,
+            position_weight=config.position_weight,
+            min_fills=config.min_valid_fills,
+            max_drawdown_cap=config.max_drawdown_limit,
+        )
+        if "outcome_exit_date" not in dataset.columns:
+            raise ValueError(
+                "gate_selection_mode='robust_subperiod' requires 'outcome_exit_date' column "
+                "to enforce strict VALID purge boundary"
+            )
+        if dataset["outcome_exit_date"].dtype != pl.Date:
+            raise ValueError(
+                f"robust_subperiod requires outcome_exit_date dtype Date (got {dataset['outcome_exit_date'].dtype})"
+            )
+        # H1 (#830): validate split chronological separation on raw dataset BEFORE walk-forward
+        # so skipped early TEST/OBS months can never slip past overlap checks.
+        if "split" in dataset.columns:
+            ds_valid = dataset.filter(pl.col("split") == "VALID")
+            ds_later = dataset.filter(pl.col("split").is_in(["TEST", "OBS"]))
+            if not ds_valid.is_empty() and not ds_later.is_empty():
+                ds_max_valid = ds_valid["prediction_date"].max()
+                ds_min_later = ds_later["prediction_date"].min()
+                if isinstance(ds_max_valid, date) and isinstance(ds_min_later, date):
+                    ds_valid_cutoff = _shift_month(_month_floor(ds_max_valid), 1)
+                    if ds_min_later < ds_valid_cutoff:
+                        raise ValueError(
+                            f"robust_subperiod refuses TEST/OBS date {ds_min_later} overlapping VALID cutoff {ds_valid_cutoff}"
+                        )
     if config.include_auction_0925:
         if entry_mode != "auction_limit_gate":
             raise ValueError(
@@ -232,6 +291,12 @@ def run_walk_forward_ablation(
         )
         predict_end = _shift_month(month, 1) - timedelta(days=1)
         target = dataset.filter(pl.col("prediction_date").is_between(month, predict_end))
+        if config.gate_selection_mode == "robust_subperiod" and "split" in dataset.columns:
+            # H1 (#830): any month containing VALID rows must exclude TEST/OBS from train/calibration.
+            target_splits = set(target["split"].drop_nulls().unique().to_list())
+            if "VALID" in target_splits:
+                train = train.filter(~pl.col("split").is_in(["TEST", "OBS"]).fill_null(False))
+                calibration = calibration.filter(~pl.col("split").is_in(["TEST", "OBS"]).fill_null(False))
         if train.is_empty() or target.is_empty():
             continue
         last_month = month
@@ -255,15 +320,38 @@ def run_walk_forward_ablation(
 
     raw = pl.concat(frames, how="vertical_relaxed")
 
-    # Select frozen GatePolicy strictly on VALID OOS, purged before TEST start (P0-3).
+    # Select frozen GatePolicy strictly on VALID OOS, purged before next split (P0-3 / #830).
     valid_utility = raw.filter(
         (pl.col("variant") == VARIANT_V2_UTILITY) & (pl.col("split") == "VALID")
     )
-    test_rows = raw.filter(pl.col("split") == "TEST")
-    if not test_rows.is_empty():
-        test_start = test_rows["prediction_date"].min()
-        if isinstance(test_start, date):
-            valid_utility = purge_before_cutoff(valid_utility, test_start)
+    valid_all_days: list[date] | None = None
+    valid_settlement_cutoff: date | None = None
+    if not valid_utility.is_empty():
+        if config.gate_selection_mode == "robust_subperiod":
+            # H1, H2, H3 (#830):
+            # - Validate full VALID frame BEFORE settlement cutoff so dirty rows are never silently dropped.
+            # - Derive VALID cutoff strictly from VALID months and reject mixed-month TEST/OBS overlap.
+            # - Pass FULL decision-time VALID pool + settlement_cutoff so Top-K ranking matches final annotation.
+            validate_robust_valid_frame(valid_utility, allow_null_unsettled_exit=True)
+            max_valid_day = valid_utility["prediction_date"].max()
+            min_valid_day = valid_utility["prediction_date"].min()
+            assert isinstance(max_valid_day, date) and isinstance(min_valid_day, date)
+            valid_cutoff = _shift_month(_month_floor(max_valid_day), 1)
+            later_splits = raw.filter(pl.col("split").is_in(["TEST", "OBS"]))
+            if not later_splits.is_empty():
+                min_later = later_splits["prediction_date"].min()
+                if isinstance(min_later, date) and min_later < valid_cutoff:
+                    raise ValueError(
+                        f"robust_subperiod refuses TEST/OBS date {min_later} overlapping VALID cutoff {valid_cutoff}"
+                    )
+            valid_settlement_cutoff = valid_cutoff
+            valid_all_days = _build_robust_valid_day_axis(valid_utility, valid_cutoff)
+        else:
+            test_rows = raw.filter(pl.col("split") == "TEST")
+            if not test_rows.is_empty():
+                test_start = test_rows["prediction_date"].min()
+                if isinstance(test_start, date):
+                    valid_utility = purge_before_cutoff(valid_utility, test_start)
     frozen_policy = (
         select_gate_policy_on_valid(
             valid_utility,
@@ -271,9 +359,17 @@ def run_walk_forward_ablation(
             position_weight=config.position_weight,
             min_fills=config.min_valid_fills,
             max_drawdown_cap=config.max_drawdown_limit,
+            gate_selection_mode=config.gate_selection_mode,
+            min_utility_floor=config.min_utility_floor,
+            all_days=valid_all_days,
+            settlement_cutoff=valid_settlement_cutoff,
         )
         if not valid_utility.is_empty()
-        else GatePolicy(max_picks_per_day=config.max_picks_per_day, fallback_used=True)
+        else fallback_gate_policy(
+            max_picks_per_day=config.max_picks_per_day,
+            gate_selection_mode=config.gate_selection_mode,
+            min_utility_floor=config.min_utility_floor,
+        )
     )
 
     annotated: list[pl.DataFrame] = []
@@ -282,7 +378,13 @@ def run_walk_forward_ablation(
         if sub.is_empty():
             continue
         if variant == VARIANT_V2_UTILITY:
-            annotated.append(apply_regime_gate(sub, frozen_policy))
+            annotated.append(
+                apply_regime_gate(
+                    sub,
+                    frozen_policy,
+                    deterministic_tie_break=(config.gate_selection_mode == "robust_subperiod"),
+                )
+            )
         else:
             annotated.append(
                 sub.with_columns(
@@ -362,45 +464,8 @@ def _max_drawdown(daily_returns: list[float]) -> float:
     return max_dd
 
 
-def _simulate_slot_constrained_daily_returns(
-    selected: pl.DataFrame,
-    all_days: list[date],
-    *,
-    position_weight: float,
-) -> tuple[list[float], int]:
-    """Enforce total concurrent exposure <= 100% across multi-day holdings (P1-8)."""
-    max_slots = max(1, int(math.floor(1.0 / position_weight + 1e-12)))
-    active_exits: list[date] = []
-    day_contrib_map: dict[date, float] = {d: 0.0 for d in all_days}
-    accepted_trades = 0
-
-    by_day = {
-        key[0]: group.sort("rank")
-        for key, group in selected.partition_by(
-            "prediction_date", as_dict=True, maintain_order=True
-        ).items()
-    }
-    for day in all_days:
-        # Release positions whose exit date has arrived on or before current day.
-        active_exits = [ex for ex in active_exits if ex > day]
-        day_rows = by_day.get(day)
-        if day_rows is None:
-            continue
-        for row in day_rows.iter_rows(named=True):
-            if len(active_exits) >= max_slots:
-                break
-            if not bool(row.get("outcome_filled")):
-                continue
-            net_ret = row.get("outcome_net_return")
-            if net_ret is None or not math.isfinite(float(net_ret)):
-                continue
-            exit_date = row.get("outcome_exit_date") or row.get("target_session") or day
-            active_exits.append(exit_date)
-            # Attribute realised P&L on exit_date when within window, else prediction_date.
-            book_day = exit_date if exit_date in day_contrib_map else day
-            day_contrib_map[book_day] += float(net_ret) * position_weight
-            accepted_trades += 1
-    return [day_contrib_map[d] for d in all_days], accepted_trades
+# Backwards-compatible alias kept for arena.py and existing callers (Blocker 2, #830).
+_simulate_slot_constrained_daily_returns = simulate_slot_constrained_daily_returns
 
 
 def summarise_ablation(
@@ -427,9 +492,28 @@ def summarise_ablation(
         traded_days = set(selected["prediction_date"].unique().to_list())
         no_trade_ratio = (total_days - len(traded_days)) / total_days if total_days else 0.0
 
-        daily_series, accepted_trades = _simulate_slot_constrained_daily_returns(
-            selected, all_days, position_weight=config.position_weight,
-        )
+        if config.gate_selection_mode == "robust_subperiod" and variant == VARIANT_V2_UTILITY:
+            sim_days = all_days
+            sim_cutoff: date | None = None
+            sim_strict = False
+            if split == "VALID" and all_days and "outcome_exit_date" in group.columns:
+                sim_cutoff = _shift_month(_month_floor(all_days[-1]), 1)
+                sim_days = _build_robust_valid_day_axis(group, sim_cutoff)
+                sim_strict = True
+            daily_series, accepted_trades = _simulate_slot_constrained_daily_returns(
+                selected,
+                sim_days,
+                position_weight=config.position_weight,
+                prefer_gate_rank=True,
+                strict_booking=sim_strict,
+                settlement_cutoff=sim_cutoff,
+            )
+            series_days = sim_days
+        else:
+            daily_series, accepted_trades = _simulate_slot_constrained_daily_returns(
+                selected, all_days, position_weight=config.position_weight,
+            )
+            series_days = all_days
         cum_return = math.prod(1.0 + r for r in daily_series) - 1.0 if daily_series else 0.0
         mean_d, ci_low, ci_high = _block_bootstrap_mean_ci(
             daily_series,
@@ -442,7 +526,7 @@ def summarise_ablation(
         max_dd = _max_drawdown(daily_series)
 
         month_totals: dict[date, float] = {}
-        for d, r in zip(all_days, daily_series, strict=True):
+        for d, r in zip(series_days, daily_series, strict=True):
             m = _month_floor(d)
             month_totals[m] = (1.0 + month_totals.get(m, 0.0)) * (1.0 + r) - 1.0
         pos_months = sum(1 for v in month_totals.values() if v > 0)

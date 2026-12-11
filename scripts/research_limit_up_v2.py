@@ -32,6 +32,10 @@ from qsys.research.limit_up_v2.features import (
     dataset_manifest,
     materialise_dataset,
 )
+from qsys.research.limit_up_v2.models import (
+    VALID_GATE_SELECTION_MODES,
+    validate_gate_selection_params,
+)
 from qsys.research.limit_up_v2.outcomes import (
     OutcomeConfig,
     VALID_ENTRY_MODES,
@@ -81,6 +85,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-intraday-micro", action="store_true")
     parser.add_argument("--include-auction-0925", action="store_true")
     parser.add_argument("--include-theme-echelon", action="store_true")
+    parser.add_argument(
+        "--gate-selection-mode",
+        choices=VALID_GATE_SELECTION_MODES,
+        default="legacy_sharpe",
+    )
+    parser.add_argument("--min-utility-floor", type=float, default=0.005)
     parser.add_argument("--require-minute-entry", action="store_true")
     parser.add_argument("--gap-min", type=float, default=-0.02)
     parser.add_argument("--gap-max", type=float, default=0.07)
@@ -91,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.include_auction_0925 and args.entry_mode != "auction_limit_gate":
         raise ValueError("--include-auction-0925 requires --entry-mode auction_limit_gate")
+    validate_gate_selection_params(args.gate_selection_mode, args.min_utility_floor)
 
     ds_config = V2DatasetConfig(
         pool=args.pool,
@@ -114,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
         bootstrap_samples=max(args.bootstrap_samples, 100),
         include_auction_0925=args.include_auction_0925,
         include_theme_echelon=args.include_theme_echelon,
+        gate_selection_mode=args.gate_selection_mode,
+        min_utility_floor=args.min_utility_floor,
     )
 
     dataset_path = args.out / "dataset.parquet"
