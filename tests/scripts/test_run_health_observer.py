@@ -574,6 +574,7 @@ def test_a_finding_is_pushed_once_and_its_recovery_once(monkeypatch):
     bad = [Finding("disk", Severity.CRITICAL, "磁盘即将写满", "剩余 6.0 GiB")]
     findings = bad
 
+    monkeypatch.setattr(watch, "read", lambda _t: {"disk_free_bytes": 30 * 1024**3})
     monkeypatch.setattr("qsys.ops.health_observer_cli.survey", lambda reading: findings)
     watch.run(0.0)
     watch.run(300.0)
@@ -748,3 +749,144 @@ def test_gateway_local_kill_alerts_once_and_reports_recovery(monkeypatch):
     watch.run(600.0, transport)
     titles = [a.title for a in sink.events]
     assert [t for t in titles if "网关本地闸" in t] == ["Windows 网关本地闸已落", "Windows 网关本地闸已落：已恢复"]
+
+
+def test_infra_restore_suppresses_duplicate_firing_but_allows_escalation_and_recovery(monkeypatch):
+    """#717: 观察器重启后从账本恢复未解决基础设施告警，同级不重报、升级照报、恢复照发 resolved。"""
+    from qsys.ops.storage import GIB
+
+    sink1 = RecordingAlertSink()
+    watch1 = _infra(sink1)
+    monkeypatch.setattr(
+        watch1, "read",
+        lambda _t: {"disk_free_bytes": 12 * GIB, "failed_units": ["qsys-foo.service"]},
+    )
+    watch1.run(0.0)
+    assert [(a.key, a.subject, a.state, a.severity) for a in sink1.events] == [
+        ("infra.disk.data", "", "firing", Severity.WARNING),
+        ("infra.unit.failed", "qsys-foo.service", "firing", Severity.CRITICAL),
+    ]
+
+    # 模拟观察器重启：用 sink1 产出的账本事件恢复边沿
+    sink2 = RecordingAlertSink()
+    watch2 = _infra(sink2)
+    watch2.restore(sink1.events, source="test")
+
+    # 重启后同等状态持续：静默不重报（不冲掉人工 ack）
+    monkeypatch.setattr(
+        watch2, "read",
+        lambda _t: {"disk_free_bytes": 12 * GIB, "failed_units": ["qsys-foo.service"]},
+    )
+    watch2.run(0.0)
+    assert sink2.events == []
+
+    # 磁盘从 WARNING 恶化为 CRITICAL：必须发出升级告警；unit 恢复：必须发出 resolved
+    monkeypatch.setattr(
+        watch2, "read",
+        lambda _t: {"disk_free_bytes": 8 * GIB, "failed_units": []},
+    )
+    watch2.run(300.0)
+    assert [(a.key, a.subject, a.state, a.severity) for a in sink2.events] == [
+        ("infra.disk.data", "", "firing", Severity.CRITICAL),
+        ("infra.unit.failed", "qsys-foo.service", "resolved", Severity.INFO),
+    ]
+
+    # 磁盘也恢复：必须发出 resolved
+    monkeypatch.setattr(
+        watch2, "read",
+        lambda _t: {"disk_free_bytes": 30 * GIB, "failed_units": []},
+    )
+    watch2.run(600.0)
+    assert (sink2.events[-1].key, sink2.events[-1].state, sink2.events[-1].severity) == (
+        "infra.disk.data", "resolved", Severity.INFO,
+    )
+
+
+def test_infra_restore_latest_resolved_wins_over_older_firing(monkeypatch, tmp_path):
+    """#717: 覆盖倒序事件、缺测不误关、非 infra 伪造 evidence 拒绝、AlertEventLog 坏行隔离端到端恢复。"""
+    from datetime import date, timezone
+    from qsys.ops.alert_events import AlertEvent, AlertEventLog
+    from qsys.ops.infra_watch import finding_key_from_event
+    from qsys.ops.storage import GIB
+
+    # Audit High-2: 非 infra.* 键即使携带 evidence["finding"] 也必须拒绝；非法 unit subject 必须拒绝
+    assert finding_key_from_event("observer.process.down", "market-gateway") is None
+    assert finding_key_from_event("infra.unit.failed", "bad\nunit") is None
+    assert finding_key_from_event("infra.disk.data", "unexpected-subject") is None
+    assert finding_key_from_event("infra.disk.system", "") == "disk:system"
+    assert finding_key_from_event("infra.unit.failed", "qsys-foo.service") == "unit:qsys-foo.service"
+
+    t1 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+    older_firing = AlertEvent(
+        event_id="e1", occurred_at=t1, key="infra.disk.system", subject="", source="health-observer",
+        severity=Severity.WARNING, state="firing", title="系统盘余量偏低", detail="19G",
+        evidence={},
+    )
+    newer_resolved = AlertEvent(
+        event_id="e2", occurred_at=t2, key="infra.disk.system", subject="", source="health-observer",
+        severity=Severity.INFO, state="resolved", title="系统盘余量偏低：已恢复", detail="29G",
+        evidence={},
+    )
+    # 伪造非法 severity 组合（unit.failed WARNING）和不同 source 均应被忽略
+    bogus_sev = AlertEvent(
+        event_id="e3", occurred_at=t2, key="infra.unit.failed", subject="qsys-x.service",
+        source="health-observer", severity=Severity.WARNING, state="firing", title="bad", detail="",
+    )
+    other_src = AlertEvent(
+        event_id="e4", occurred_at=t2, key="infra.cert.expiry", subject="",
+        source="other-source", severity=Severity.WARNING, state="firing", title="cert", detail="",
+    )
+    active_disk = AlertEvent(
+        event_id="e5", occurred_at=t2, key="infra.disk.data", subject="",
+        source="health-observer", severity=Severity.WARNING, state="firing", title="磁盘余量偏低", detail="12G",
+    )
+
+    # Audit High-4: 经过真实 AlertEventLog 落盘 + 插入非 dict JSON 坏行 "[]" 不丢弃当日有效行
+    log_store = AlertEventLog(tmp_path)
+    for ev in (older_firing, newer_resolved, bogus_sev, other_src, active_disk):
+        log_store.append(ev)
+    with (tmp_path / "2026-12-10.events.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write("[]\n")
+    loaded = log_store.read(date(2026, 12, 9)) + log_store.read(date(2026, 12, 10))
+
+    sink = RecordingAlertSink()
+    watch = _infra(sink)
+    watch.restore(loaded, source="health-observer")
+    # 明确断言前置 open_keys：仅 active_disk("disk") 恢复，resolved 的 disk:system 与非法项不在其中
+    assert watch.tracker.open_keys == {"disk"}
+
+    # Audit High-1 (R2): 恢复后先观测到故障 -> 下一拍缺测仍保留边沿不误发 resolved
+    monkeypatch.setattr(watch, "read", lambda _t: {"disk_free_bytes": 12 * GIB, "failed_units": []})
+    watch.run(0.0)
+    assert sink.events == []
+    monkeypatch.setattr(watch, "read", lambda _t: {"failed_units": []})
+    watch.run(300.0)
+    assert sink.events == []
+    assert watch.tracker.open_keys == {"disk"}
+
+    # 磁盘观测恢复正常且空间充足时，照常发出 resolved
+    monkeypatch.setattr(watch, "read", lambda _t: {"disk_free_bytes": 30 * GIB, "failed_units": []})
+    watch.run(600.0)
+    assert [(a.key, a.state, a.severity) for a in sink.events] == [
+        ("infra.disk.data", "resolved", Severity.INFO),
+    ]
+
+    # Audit R2 High-2: transport is None（无 kill_switch / redis_error）时保留已恢复的 redis 边沿不误关
+    sink_r = RecordingAlertSink()
+    watch_r = _infra(sink_r)
+    redis_ev = AlertEvent(
+        event_id="e-redis", occurred_at=t2, key="infra.redis.unreachable", subject="",
+        source="health-observer", severity=Severity.CRITICAL, state="firing", title="Redis 不可达", detail="down",
+    )
+    watch_r.restore([redis_ev], source="health-observer")
+    monkeypatch.setattr(watch_r, "read", lambda _t: {"failed_units": []})
+    watch_r.run(0.0, transport=None)
+    assert sink_r.events == [] and watch_r.tracker.open_keys == {"redis"}
+
+    # Audit R2 High-3: AlertEventLog.read(strict=True) 对非 FileNotFoundError 的 OSError 向上抛出（fail-closed）
+    import pytest
+    bad_day_path = tmp_path / "2026-12-11.events.jsonl"
+    bad_day_path.mkdir()  # reading a directory raises IsADirectoryError (subclass of OSError)
+    with pytest.raises(OSError):
+        log_store.read(date(2026, 12, 11), strict=True)
