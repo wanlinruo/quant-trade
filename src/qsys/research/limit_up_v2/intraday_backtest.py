@@ -44,8 +44,10 @@ from qsys.research.limit_up_v2.outcomes import (
 class IntradayBacktestConfig:
     """Execution and exit settings for offline intraday backtesting.
 
-    Note on exit engine (#824): default ``two_stage_limit_hold`` reuses legacy
-    ``limit_up_v2.outcomes.simulate_exit_from_entry`` (same-bar checkpoint close exit).
+    Note on exit engine (#824): default ``two_stage_limit_hold`` preserves legacy
+    ``limit_up_v2.outcomes.simulate_exit_from_entry`` (same-bar checkpoint close exit);
+    pass ``exit_policy="two_stage_limit_hold_next_min"`` for strict causal next-minute
+    open execution (11:25->11:26, 14:25->14:26) without EOD close pre-dependency.
     """
 
     signal: IntradaySignalConfig = IntradaySignalConfig()

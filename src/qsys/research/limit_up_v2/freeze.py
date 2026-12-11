@@ -42,8 +42,9 @@ from qsys.research.limit_up_v2.models import (
     select_gate_policy_on_valid,
 )
 from qsys.research.limit_up_v2.outcomes import (
+    ARENA_EXIT_POLICIES,
+    ArenaExitPolicy,
     EntryMode,
-    ExitPolicy,
     OutcomeConfig,
     label_counterfactual_outcomes,
 )
@@ -57,7 +58,7 @@ class FreezeConfig:
     as_of: date
     pool: PoolKind = "continuation"
     entry_mode: EntryMode = "overnight_limit_queue"
-    exit_policy: ExitPolicy = "two_stage_limit_hold"
+    exit_policy: ArenaExitPolicy = "two_stage_limit_hold"
     half_life_days: int = 120
     feature_start: date = date(2023, 4, 1)
     calibration_sessions: int = 60
@@ -71,6 +72,13 @@ class FreezeConfig:
     backend: Literal["lightgbm", "sklearn"] = "lightgbm"
     include_intraday_micro: bool = True
     gate_policy: GatePolicy | None = None
+
+    def __post_init__(self) -> None:
+        if self.exit_policy not in ARENA_EXIT_POLICIES:
+            raise ValueError(
+                f"unsupported Arena freeze exit_policy: {self.exit_policy!r} "
+                f"(allowed: {ARENA_EXIT_POLICIES})"
+            )
 
 
 def _select_oos_gate_policy(

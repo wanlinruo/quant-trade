@@ -75,6 +75,7 @@ from qsys.research.limit_up_v2.outcomes import (
     OutcomeConfig,
     PreloadedOutcomeInputs,
     evaluate_outcome_inputs,
+    exit_policy_requires_minutes,
     load_outcome_inputs,
 )
 
@@ -736,9 +737,12 @@ def backfill_arena_outcomes_detailed(
                 all_valid_rows.append(row)
 
             if all_valid_rows:
+                batch_exit_policies = tuple(
+                    dict.fromkeys(models_by_id[mid].exit_policy for mid in by_model)
+                )
                 any_needs_minutes = any(
                     models_by_id[mid].entry_mode == "auction_limit_gate"
-                    or models_by_id[mid].exit_policy == "two_stage_limit_hold"
+                    or exit_policy_requires_minutes(models_by_id[mid].exit_policy)
                     for mid in by_model
                 )
                 merged_df = pl.DataFrame({
@@ -751,7 +755,11 @@ def backfill_arena_outcomes_detailed(
                     strict_completeness=True,
                 )
                 preloaded = load_outcome_inputs(
-                    warehouse, merged_df, shared_cfg, need_minutes=any_needs_minutes,
+                    warehouse,
+                    merged_df,
+                    shared_cfg,
+                    need_minutes=any_needs_minutes,
+                    minute_exit_policies=batch_exit_policies,
                 )
                 for model_id, rows in by_model.items():
                     model_rec = models_by_id[model_id]
