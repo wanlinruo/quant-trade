@@ -397,7 +397,12 @@ class MultiHeadLimitUpExpert:
         return explanations
 
 
-def apply_regime_gate(scored: pl.DataFrame, policy: GatePolicy) -> pl.DataFrame:
+def apply_regime_gate(
+    scored: pl.DataFrame,
+    policy: GatePolicy,
+    *,
+    deterministic_tie_break: bool = False,
+) -> pl.DataFrame:
     """Apply frozen decision-time gate; days failing criteria emit NO_TRADE."""
     regime_col = (
         pl.col("sentiment_regime")
@@ -405,13 +410,24 @@ def apply_regime_gate(scored: pl.DataFrame, policy: GatePolicy) -> pl.DataFrame:
         else classify_regime_series(scored)
     )
     frame = scored.with_columns(regime_col) if "sentiment_regime" not in scored.columns else scored
+    if deterministic_tie_break and "symbol" in frame.columns:
+        frame = (
+            frame.with_row_index("_gate_orig_idx")
+            .sort(["prediction_date", "symbol"])
+        )
     allowed_regime = (
         pl.lit(True) if policy.allow_freezing else (pl.col("sentiment_regime") != "freezing")
     )
     passed = (
         allowed_regime
+        & pl.col("p_fill").is_not_null()
+        & pl.col("p_fill").is_finite()
         & (pl.col("p_fill") >= policy.min_fill_prob)
+        & pl.col("utility").is_not_null()
+        & pl.col("utility").is_finite()
         & (pl.col("utility") >= policy.min_utility)
+        & pl.col("q10_return").is_not_null()
+        & pl.col("q10_return").is_finite()
         & (pl.col("q10_return") >= -policy.max_tail_loss)
     )
     ranked = frame.with_columns(
@@ -427,10 +443,281 @@ def apply_regime_gate(scored: pl.DataFrame, policy: GatePolicy) -> pl.DataFrame:
         .cast(pl.Int64)
         .alias("gate_rank"),
     )
-    return ranked.with_columns(
+    out = ranked.with_columns(
         (pl.col("gate_passed") & (pl.col("gate_rank") <= policy.max_picks_per_day))
         .alias("selected_for_trade"),
     )
+    if deterministic_tie_break and "_gate_orig_idx" in out.columns:
+        out = out.sort("_gate_orig_idx").drop("_gate_orig_idx")
+    return out
+
+
+VALID_GATE_SELECTION_MODES: tuple[str, ...] = ("legacy_sharpe", "robust_subperiod")
+ROBUST_MIN_UTILITY_GRID: tuple[float, ...] = (0.0, 0.002, 0.005, 0.010, 0.015)
+
+
+def validate_gate_selection_params(
+    gate_selection_mode: str,
+    min_utility_floor: float,
+) -> None:
+    """Fail-closed validation for gate selection mode and utility floor."""
+    if gate_selection_mode not in VALID_GATE_SELECTION_MODES:
+        raise ValueError(
+            f"unknown gate_selection_mode {gate_selection_mode!r}; "
+            f"expected one of {VALID_GATE_SELECTION_MODES}"
+        )
+    if not isinstance(min_utility_floor, (int, float)) or isinstance(min_utility_floor, bool):
+        raise ValueError(f"min_utility_floor must be numeric (got {min_utility_floor!r})")
+    try:
+        floor_f = float(min_utility_floor)
+    except OverflowError as exc:
+        raise ValueError(f"min_utility_floor overflows float range (got {min_utility_floor!r})") from exc
+    if not math.isfinite(floor_f) or floor_f < 0.0:
+        raise ValueError(f"min_utility_floor must be finite and >= 0.0 (got {min_utility_floor!r})")
+    if gate_selection_mode == "robust_subperiod" and floor_f > max(ROBUST_MIN_UTILITY_GRID):
+        raise ValueError(
+            f"min_utility_floor={floor_f} exceeds robust grid max {max(ROBUST_MIN_UTILITY_GRID)}; "
+            "refusing empty gate grid"
+        )
+
+
+def validate_robust_valid_frame(
+    frame: pl.DataFrame,
+    *,
+    allow_null_unsettled_exit: bool = False,
+) -> None:
+    """Shared fail-closed schema & key contract for ``robust_subperiod`` inputs."""
+    for req_col, req_dtype in (
+        ("prediction_date", pl.Date),
+        ("outcome_exit_date", pl.Date),
+        ("symbol", pl.String),
+        ("outcome_filled", pl.Boolean),
+    ):
+        if req_col not in frame.columns:
+            raise ValueError(
+                f"gate_selection_mode='robust_subperiod' requires {req_col!r} column"
+            )
+        if frame[req_col].dtype != req_dtype:
+            raise ValueError(
+                f"robust_subperiod column {req_col!r} must have dtype {req_dtype} "
+                f"(got {frame[req_col].dtype})"
+            )
+    if frame.is_empty():
+        return
+    if frame["prediction_date"].null_count() > 0 or frame["symbol"].null_count() > 0:
+        raise ValueError("robust_subperiod valid_scored contains null prediction_date or symbol")
+    if frame.filter(pl.col("symbol").str.strip_chars() == "").height > 0:
+        raise ValueError("robust_subperiod valid_scored contains blank symbol")
+    n_unique = frame.select("prediction_date", "symbol").unique().height
+    if n_unique != frame.height:
+        raise ValueError("valid_scored contains duplicate (prediction_date, symbol) keys")
+    bad_pre = frame.filter(
+        pl.col("outcome_filled").fill_null(False)
+        & pl.col("outcome_exit_date").is_not_null()
+        & (pl.col("outcome_exit_date") < pl.col("prediction_date"))
+    ).height
+    if bad_pre > 0:
+        raise ValueError(
+            f"robust_subperiod refuses {bad_pre} filled trade(s) with pre-entry outcome_exit_date"
+        )
+    if "outcome_net_return" in frame.columns:
+        bad_ret = frame.filter(
+            pl.col("outcome_filled").fill_null(False)
+            & pl.col("outcome_exit_date").is_not_null()
+            & (pl.col("outcome_net_return").is_null() | ~pl.col("outcome_net_return").is_finite())
+        ).height
+        if bad_ret > 0:
+            raise ValueError(
+                f"robust_subperiod refuses {bad_ret} settled filled trade(s) with null/non-finite outcome_net_return"
+            )
+    if not allow_null_unsettled_exit:
+        bad_null = frame.filter(
+            pl.col("outcome_filled").fill_null(False) & pl.col("outcome_exit_date").is_null()
+        ).height
+        if bad_null > 0:
+            raise ValueError(
+                f"robust_subperiod refuses {bad_null} filled trade(s) with null outcome_exit_date"
+            )
+
+
+def _safe_finite_float(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric (got {value!r})")
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows float range (got {value!r})") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite (got {value!r})")
+    return out
+
+
+def validate_robust_runtime_params(
+    *,
+    max_picks_per_day: int,
+    position_weight: float,
+    min_fills: int,
+    max_drawdown_cap: float,
+) -> None:
+    """Shared fail-closed runtime parameter validation for ``robust_subperiod`` (M1)."""
+    if isinstance(max_picks_per_day, bool) or not isinstance(max_picks_per_day, int) or max_picks_per_day < 1:
+        raise ValueError(f"max_picks_per_day must be int >= 1 (got {max_picks_per_day!r})")
+    if isinstance(min_fills, bool) or not isinstance(min_fills, int) or min_fills < 1:
+        raise ValueError(f"min_fills must be int >= 1 in robust_subperiod mode (got {min_fills!r})")
+    pw = _safe_finite_float(position_weight, "position_weight")
+    if pw < 1e-6 or pw > 1.0:
+        raise ValueError(f"position_weight must be in [1e-6, 1.0] (got {position_weight!r})")
+    dd = _safe_finite_float(max_drawdown_cap, "max_drawdown_cap")
+    if dd < 0.0 or dd > 1.0:
+        raise ValueError(f"max_drawdown_cap must be in [0.0, 1.0] (got {max_drawdown_cap!r})")
+
+
+def fallback_gate_policy(
+    *,
+    max_picks_per_day: int = 3,
+    gate_selection_mode: str = "legacy_sharpe",
+    min_utility_floor: float = 0.005,
+) -> GatePolicy:
+    """Single shared fallback GatePolicy constructor for empty VALID / infeasible grids."""
+    validate_gate_selection_params(gate_selection_mode, min_utility_floor)
+    if gate_selection_mode == "robust_subperiod":
+        return GatePolicy(
+            min_utility=max(0.005, float(min_utility_floor)),
+            max_picks_per_day=max_picks_per_day,
+            fallback_used=True,
+        )
+    return GatePolicy(max_picks_per_day=max_picks_per_day, fallback_used=True)
+
+
+def simulate_slot_constrained_daily_returns(
+    selected: pl.DataFrame,
+    all_days: list[date],
+    *,
+    position_weight: float,
+    prefer_gate_rank: bool = False,
+    strict_booking: bool = False,
+    settlement_cutoff: date | None = None,
+) -> tuple[list[float], int]:
+    """Enforce total concurrent exposure <= 100% across multi-day holdings (P1-8).
+
+    Shared between ``select_gate_policy_on_valid`` (robust mode), ``summarise_ablation``,
+    and ``arena.py`` so slot limits and P&L booking dates never diverge.
+    """
+    daily, accepted_trades, _entry_dates = _simulate_slot_constrained_with_entries(
+        selected,
+        all_days,
+        position_weight=position_weight,
+        prefer_gate_rank=prefer_gate_rank,
+        strict_booking=strict_booking,
+        settlement_cutoff=settlement_cutoff,
+    )
+    return daily, accepted_trades
+
+
+def _simulate_slot_constrained_with_entries(
+    selected: pl.DataFrame,
+    all_days: list[date],
+    *,
+    position_weight: float,
+    prefer_gate_rank: bool = False,
+    strict_booking: bool = False,
+    settlement_cutoff: date | None = None,
+) -> tuple[list[float], int, list[date]]:
+    max_slots = max(1, int(math.floor(1.0 / position_weight + 1e-12)))
+    active_exits: list[date] = []
+    day_contrib_map: dict[date, float] = {d: 0.0 for d in all_days}
+    accepted_trades = 0
+    accepted_entry_dates: list[date] = []
+
+    if selected.is_empty():
+        return [0.0 for _ in all_days], 0, []
+
+    if prefer_gate_rank and "gate_rank" in selected.columns:
+        order_cols = ["gate_rank", "symbol"] if "symbol" in selected.columns else ["gate_rank"]
+        descending = [False] * len(order_cols)
+    elif "rank" in selected.columns:
+        order_cols = ["rank", "symbol"] if "symbol" in selected.columns else ["rank"]
+        descending = [False] * len(order_cols)
+    elif "gate_rank" in selected.columns:
+        order_cols = ["gate_rank", "symbol"] if "symbol" in selected.columns else ["gate_rank"]
+        descending = [False] * len(order_cols)
+    elif "utility" in selected.columns:
+        order_cols = ["utility", "symbol"] if "symbol" in selected.columns else ["utility"]
+        descending = [True, False] if "symbol" in selected.columns else [True]
+    else:
+        order_cols = ["symbol"] if "symbol" in selected.columns else []
+        descending = [False] * len(order_cols)
+
+    by_day = {
+        key[0]: (group.sort(order_cols, descending=descending) if order_cols else group)
+        for key, group in selected.partition_by(
+            "prediction_date", as_dict=True, maintain_order=True
+        ).items()
+    }
+    for day in all_days:
+        # Release positions whose exit date has arrived on or before current day.
+        active_exits = [ex for ex in active_exits if ex > day]
+        day_rows = by_day.get(day)
+        if day_rows is None:
+            continue
+        for row in day_rows.iter_rows(named=True):
+            if len(active_exits) >= max_slots:
+                break
+            if not bool(row.get("outcome_filled")):
+                continue
+            raw_exit = row.get("outcome_exit_date")
+            # H2 (#830): check settlement_cutoff BEFORE net_ret so unsettled window_end_unclosed
+            # fills (outcome_filled=True, outcome_exit_date=None, outcome_net_return=None) still
+            # occupy their slot while never booking post-cutoff P&L into VALID returns.
+            if settlement_cutoff is not None:
+                if raw_exit is None or raw_exit >= settlement_cutoff:
+                    active_exits.append(settlement_cutoff)
+                    continue
+            net_ret = row.get("outcome_net_return")
+            if net_ret is None or not math.isfinite(float(net_ret)):
+                continue
+            exit_date = raw_exit or row.get("target_session") or day
+            active_exits.append(exit_date)
+            if exit_date in day_contrib_map:
+                book_day = exit_date
+            elif strict_booking:
+                raise ValueError(
+                    f"settled trade exit_date {exit_date} is missing from calibration day axis"
+                )
+            else:
+                book_day = day
+            day_contrib_map[book_day] += float(net_ret) * position_weight
+            accepted_trades += 1
+            accepted_entry_dates.append(day)
+    return [day_contrib_map[d] for d in all_days], accepted_trades, accepted_entry_dates
+
+
+def _annualised_sharpe(daily: list[float]) -> float:
+    if len(daily) <= 1:
+        return 0.0
+    mean_d = float(np.mean(daily))
+    std_d = float(np.std(daily, ddof=1))
+    return (mean_d / std_d * math.sqrt(244)) if std_d > 1e-12 else 0.0
+
+
+def _portfolio_max_drawdown(daily: list[float]) -> float:
+    equity = 1.0
+    peak = 1.0
+    max_dd = 0.0
+    for r in daily:
+        if not math.isfinite(r):
+            return float("nan")
+        equity *= 1.0 + r
+        if not math.isfinite(equity):
+            return float("nan")
+        if equity > peak:
+            peak = equity
+        dd = (peak - equity) / peak if peak > 0 else 0.0
+        if not math.isfinite(dd):
+            return float("nan")
+        if dd > max_dd:
+            max_dd = dd
+    return max_dd
 
 
 def select_gate_policy_on_valid(
@@ -440,15 +727,178 @@ def select_gate_policy_on_valid(
     position_weight: float = 0.10,
     min_fills: int = 15,
     max_drawdown_cap: float = 0.15,
+    gate_selection_mode: Literal["legacy_sharpe", "robust_subperiod"] = "legacy_sharpe",
+    min_utility_floor: float = 0.005,
+    all_days: list[date] | None = None,
+    settlement_cutoff: date | None = None,
 ) -> GatePolicy:
-    """Select one frozen GatePolicy on VALID OOS using daily portfolio Sharpe + DD cap (P1-7)."""
-    all_days = sorted(valid_scored["prediction_date"].unique().to_list())
-    best_policy: GatePolicy | None = None
-    best_sharpe = float("-inf")
+    """Select one frozen GatePolicy on VALID OOS.
+
+    Modes:
+    - ``"legacy_sharpe"`` (default): original P1-7 single-period Sharpe grid search.
+    - ``"robust_subperiod"`` (#830): enforces positive ``min_utility_floor``,
+      uses shared slot-constrained daily returns with deterministic ``gate_rank`` ordering,
+      requires >= 20 calibration days and balanced evidence across both chronological
+      VALID halves, maximizes ``0.5 * sharpe_full + 0.5 * min(sharpe_h1, sharpe_h2)``,
+      and breaks global ties deterministically in favor of more conservative thresholds.
+    """
+    validate_gate_selection_params(gate_selection_mode, min_utility_floor)
+    if gate_selection_mode == "robust_subperiod":
+        validate_robust_runtime_params(
+            max_picks_per_day=max_picks_per_day,
+            position_weight=position_weight,
+            min_fills=min_fills,
+            max_drawdown_cap=max_drawdown_cap,
+        )
+        validate_robust_valid_frame(
+            valid_scored, allow_null_unsettled_exit=(settlement_cutoff is not None)
+        )
+
+    if valid_scored.is_empty():
+        return fallback_gate_policy(
+            max_picks_per_day=max_picks_per_day,
+            gate_selection_mode=gate_selection_mode,
+            min_utility_floor=min_utility_floor,
+        )
+
+    ordered_days = (
+        sorted(set(all_days))
+        if all_days is not None
+        else sorted(valid_scored["prediction_date"].unique().to_list())
+    )
+    if not ordered_days:
+        if gate_selection_mode == "robust_subperiod":
+            raise ValueError("robust_subperiod refuses empty all_days for non-empty valid_scored")
+        return fallback_gate_policy(
+            max_picks_per_day=max_picks_per_day,
+            gate_selection_mode=gate_selection_mode,
+            min_utility_floor=min_utility_floor,
+        )
+
+    if gate_selection_mode == "legacy_sharpe":
+        best_policy: GatePolicy | None = None
+        best_sharpe = float("-inf")
+
+        for min_fill, min_util, max_tail, allow_freeze in product(
+            (0.20, 0.35, 0.50),
+            (0.0, 0.002, 0.005, 0.010),
+            (0.06, 0.08, 0.12),
+            (False, True),
+        ):
+            candidate = GatePolicy(
+                min_fill_prob=min_fill,
+                min_utility=min_util,
+                max_tail_loss=max_tail,
+                allow_freezing=allow_freeze,
+                max_picks_per_day=max_picks_per_day,
+                fallback_used=False,
+            )
+            gated = apply_regime_gate(valid_scored, candidate)
+            trades = gated.filter(
+                pl.col("selected_for_trade")
+                & pl.col("outcome_filled").fill_null(False)
+                & pl.col("outcome_net_return").is_not_null()
+                & pl.col("outcome_net_return").is_finite()
+            )
+            if trades.height < min_fills:
+                continue
+            day_map: dict[date, float] = {d: 0.0 for d in ordered_days}
+            for row in trades.select("prediction_date", "outcome_net_return").iter_rows(named=True):
+                if row["prediction_date"] in day_map:
+                    day_map[row["prediction_date"]] += float(row["outcome_net_return"]) * position_weight
+            daily = [day_map[d] for d in ordered_days]
+            max_dd = _portfolio_max_drawdown(daily)
+            if max_dd > max_drawdown_cap:
+                continue
+            sharpe = _annualised_sharpe(daily)
+            if sharpe > best_sharpe:
+                best_sharpe = sharpe
+                best_policy = candidate
+
+        if best_policy is None:
+            return fallback_gate_policy(
+                max_picks_per_day=max_picks_per_day,
+                gate_selection_mode=gate_selection_mode,
+                min_utility_floor=min_utility_floor,
+            )
+        return best_policy
+
+    # --- robust_subperiod mode (#830) ---
+    filled_settled = valid_scored.filter(pl.col("outcome_filled").fill_null(False))
+    if settlement_cutoff is not None:
+        filled_settled = filled_settled.filter(
+            pl.col("outcome_exit_date").is_not_null()
+            & (pl.col("outcome_exit_date") < settlement_cutoff)
+        )
+
+    if all_days is None:
+        # H3: include within-window exit dates ONLY from filled settled trades.
+        pred_days = valid_scored["prediction_date"].unique().to_list()
+        min_pd, max_pd = min(pred_days), max(pred_days)
+        upper_bound = settlement_cutoff if settlement_cutoff is not None else max_pd
+        exit_days = [
+            d
+            for d in filled_settled["outcome_exit_date"].drop_nulls().unique().to_list()
+            if (min_pd <= d < upper_bound if settlement_cutoff is not None else min_pd <= d <= max_pd)
+        ]
+        ordered_days = sorted(set(pred_days) | set(exit_days))
+
+    # H3/H4: validate prediction_date coverage on ordered_days and strict settlement_cutoff upper bound.
+    ordered_day_set = set(ordered_days)
+    pred_dates_all = valid_scored["prediction_date"].unique().to_list()
+    missing_pred_days = [d for d in pred_dates_all if d not in ordered_day_set]
+    if missing_pred_days:
+        raise ValueError(
+            f"robust_subperiod refuses all_days missing prediction_date(s): {missing_pred_days[:5]}"
+        )
+    if settlement_cutoff is not None:
+        if ordered_days[-1] >= settlement_cutoff:
+            raise ValueError(
+                f"robust_subperiod refuses calibration day {ordered_days[-1]} >= settlement_cutoff {settlement_cutoff}"
+            )
+        if max(pred_dates_all) >= settlement_cutoff:
+            raise ValueError(
+                f"robust_subperiod refuses prediction_date {max(pred_dates_all)} >= settlement_cutoff {settlement_cutoff}"
+            )
+
+    # Reject settled filled trades exiting beyond ordered_days[-1] or missing from ordered_days (H1/H3).
+    if not filled_settled.is_empty():
+        out_of_window = filled_settled.filter(
+            pl.col("outcome_exit_date") > ordered_days[-1]
+        ).height
+        if out_of_window > 0:
+            raise ValueError(
+                f"robust_subperiod refuses {out_of_window} filled trade(s) exiting after calibration end {ordered_days[-1]}"
+            )
+        missing_exit_days = [
+            d
+            for d in filled_settled["outcome_exit_date"].drop_nulls().unique().to_list()
+            if d not in ordered_day_set
+        ]
+        if missing_exit_days:
+            raise ValueError(
+                f"robust_subperiod refuses settled exit dates missing from calibration day axis: {missing_exit_days[:5]}"
+            )
+
+    # H4: fail-closed when calibration window is shorter than 20 days (cannot form two valid halves).
+    if len(ordered_days) < 20:
+        return fallback_gate_policy(
+            max_picks_per_day=max_picks_per_day,
+            gate_selection_mode=gate_selection_mode,
+            min_utility_floor=min_utility_floor,
+        )
+
+    util_grid = tuple(u for u in ROBUST_MIN_UTILITY_GRID if u >= float(min_utility_floor))
+    mid = len(ordered_days) // 2
+    split_day = ordered_days[mid]
+    min_half_fills = max(3, min_fills // 4)
+
+    preferred: list[tuple[float, GatePolicy]] = []
+    feasible: list[tuple[float, GatePolicy]] = []
 
     for min_fill, min_util, max_tail, allow_freeze in product(
         (0.20, 0.35, 0.50),
-        (0.0, 0.002, 0.005, 0.010),
+        util_grid,
         (0.06, 0.08, 0.12),
         (False, True),
     ):
@@ -460,35 +910,62 @@ def select_gate_policy_on_valid(
             max_picks_per_day=max_picks_per_day,
             fallback_used=False,
         )
-        gated = apply_regime_gate(valid_scored, candidate)
-        trades = gated.filter(
-            pl.col("selected_for_trade")
-            & pl.col("outcome_filled").fill_null(False)
-            & pl.col("outcome_net_return").is_not_null()
-            & pl.col("outcome_net_return").is_finite()
+        gated = apply_regime_gate(valid_scored, candidate, deterministic_tie_break=True)
+        selected = gated.filter(pl.col("selected_for_trade"))
+        daily, accepted_trades, entry_dates = _simulate_slot_constrained_with_entries(
+            selected,
+            ordered_days,
+            position_weight=float(position_weight),
+            prefer_gate_rank=True,
+            strict_booking=True,
+            settlement_cutoff=settlement_cutoff,
         )
-        if trades.height < min_fills:
+        if accepted_trades < min_fills:
             continue
-        day_map: dict[date, float] = {d: 0.0 for d in all_days}
-        for row in trades.select("prediction_date", "outcome_net_return").iter_rows(named=True):
-            day_map[row["prediction_date"]] += float(row["outcome_net_return"]) * position_weight
-        daily = [day_map[d] for d in all_days]
-        equity = 1.0
-        peak = 1.0
-        max_dd = 0.0
-        for r in daily:
-            equity *= 1.0 + r
-            peak = max(peak, equity)
-            max_dd = max(max_dd, (peak - equity) / peak if peak > 0 else 0.0)
-        if max_dd > max_drawdown_cap:
+        max_dd = _portfolio_max_drawdown(daily)
+        if not math.isfinite(max_dd) or max_dd > float(max_drawdown_cap):
             continue
-        mean_d = float(np.mean(daily))
-        std_d = float(np.std(daily, ddof=1)) if len(daily) > 1 else 0.0
-        sharpe = (mean_d / std_d * math.sqrt(244)) if std_d > 1e-12 else 0.0
-        if sharpe > best_sharpe:
-            best_sharpe = sharpe
-            best_policy = candidate
 
-    if best_policy is None:
-        return GatePolicy(max_picks_per_day=max_picks_per_day, fallback_used=True)
-    return best_policy
+        sharpe_full = _annualised_sharpe(daily)
+        if not math.isfinite(sharpe_full) or sharpe_full <= 0.0:
+            continue
+
+        h1 = daily[:mid]
+        h2 = daily[mid:]
+        entries_h1 = sum(1 for d in entry_dates if d < split_day)
+        entries_h2 = sum(1 for d in entry_dates if d >= split_day)
+        active_days_h1 = sum(1 for r in h1 if math.isfinite(r) and abs(r) > 1e-12)
+        active_days_h2 = sum(1 for r in h2 if math.isfinite(r) and abs(r) > 1e-12)
+        if (
+            entries_h1 < min_half_fills
+            or entries_h2 < min_half_fills
+            or active_days_h1 < min_half_fills
+            or active_days_h2 < min_half_fills
+        ):
+            continue
+        sharpe_h1 = _annualised_sharpe(h1)
+        sharpe_h2 = _annualised_sharpe(h2)
+        if not (math.isfinite(sharpe_h1) and math.isfinite(sharpe_h2)):
+            continue
+        score = 0.5 * sharpe_full + 0.5 * min(sharpe_h1, sharpe_h2)
+        if not math.isfinite(score):
+            continue
+        feasible.append((score, candidate))
+        if sharpe_h1 > 0.0 and sharpe_h2 > 0.0:
+            preferred.append((score, candidate))
+
+    pool = preferred if preferred else feasible
+    if not pool:
+        return fallback_gate_policy(
+            max_picks_per_day=max_picks_per_day,
+            gate_selection_mode=gate_selection_mode,
+            min_utility_floor=min_utility_floor,
+        )
+
+    global_max = max(sc for sc, _ in pool)
+    cutoff = global_max - 1e-9
+    tied = [pol for sc, pol in pool if sc >= cutoff]
+    tied.sort(
+        key=lambda p: (-p.min_utility, -p.min_fill_prob, p.max_tail_loss, int(p.allow_freezing))
+    )
+    return tied[0]
