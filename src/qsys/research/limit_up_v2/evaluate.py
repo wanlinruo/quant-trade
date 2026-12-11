@@ -17,6 +17,10 @@ from qsys.research.limit_up_v2.features import (
     FEATURE_COLUMNS,
     TIER_COLUMN,
 )
+from qsys.research.limit_up_v2.theme_features import (
+    THEME_ECHELON_FEATURES,
+    THEME_ECHELON_PIT_SEMANTICS,
+)
 from qsys.research.limit_up_v2.models import (
     GatePolicy,
     MultiHeadLimitUpExpert,
@@ -57,6 +61,56 @@ class EvaluationConfig:
     min_month_win_rate: float = 0.60
     max_top5_profit_share: float = 0.50
     include_auction_0925: bool = False
+    include_theme_echelon: bool = False
+
+
+def resolve_v2_feature_columns(config: EvaluationConfig) -> tuple[str, ...]:
+    """Return the canonical ordered v2 feature tuple for ``config``."""
+    cols: list[str] = list(FEATURE_COLUMNS)
+    if config.include_auction_0925:
+        cols.extend(AUCTION_0925_FEATURES)
+    if config.include_theme_echelon:
+        cols.extend(THEME_ECHELON_FEATURES)
+    return tuple(cols)
+
+
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def _validate_extension_features(
+    dataset: pl.DataFrame,
+    columns: tuple[str, ...],
+    group_label: str,
+) -> None:
+    missing = [c for c in columns if c not in dataset.columns]
+    if missing:
+        raise ValueError(f"dataset missing {group_label} feature columns: {missing}")
+    if dataset.is_empty():
+        return
+    all_missing_cols: list[str] = []
+    for c in columns:
+        series = dataset[c]
+        if not series.dtype.is_numeric():
+            raise ValueError(
+                f"{group_label} feature column {c!r} must be numeric (got {series.dtype})"
+            )
+        if series.dtype.is_float():
+            if series.is_infinite().any():
+                raise ValueError(f"{group_label} feature column {c!r} contains infinite values")
+            finite_non_null = series.drop_nulls().drop_nans()
+            if not finite_non_null.is_empty() and float(finite_non_null.abs().max()) > _FLOAT32_MAX:
+                raise ValueError(
+                    f"{group_label} feature column {c!r} overflows float32 finite range"
+                )
+            missing_cnt = int(series.null_count()) + int(series.is_nan().sum())
+        else:
+            missing_cnt = int(series.null_count())
+        if missing_cnt == dataset.height:
+            all_missing_cols.append(c)
+    if len(all_missing_cols) == len(columns):
+        raise ValueError(
+            f"all {group_label} feature columns are 100% null/NaN; refusing silent no-op ablation"
+        )
 
 
 def _month_floor(day: date) -> date:
@@ -150,12 +204,10 @@ def run_walk_forward_ablation(
                 "include_auction_0925=True requires entry_mode='auction_limit_gate' "
                 f"(got {entry_mode!r}); refusing potential look-ahead leakage"
             )
-        missing_auc = [c for c in AUCTION_0925_FEATURES if c not in dataset.columns]
-        if missing_auc:
-            raise ValueError(f"dataset missing 09:25 auction feature columns: {missing_auc}")
-        v2_features: tuple[str, ...] = FEATURE_COLUMNS + AUCTION_0925_FEATURES
-    else:
-        v2_features = FEATURE_COLUMNS
+        _validate_extension_features(dataset, AUCTION_0925_FEATURES, "09:25 auction")
+    if config.include_theme_echelon:
+        _validate_extension_features(dataset, THEME_ECHELON_FEATURES, "theme echelon")
+    v2_features = resolve_v2_feature_columns(config)
 
     eval_months = _evaluation_months(dataset, ("VALID", "TEST", "OBS"))
     if not eval_months:
@@ -493,13 +545,22 @@ def build_verdict(
     cand_test = by_key.get((VARIANT_V2_UTILITY, "TEST"))
     base_test = by_key.get((VARIANT_LEGACY, "TEST"))
 
+    offline_research_only = bool(config.include_theme_echelon)
+    pit_semantics = THEME_ECHELON_PIT_SEMANTICS if offline_research_only else "standard_v2"
+
     if cand is None or base is None:
-        return {
+        early: dict[str, Any] = {
             "ready_for_phase3_arena": False,
+            "research_metrics_passed": False,
+            "offline_research_only": offline_research_only,
+            "pit_semantics": pit_semantics,
             "reason": f"missing {evaluation_split} metrics for candidate or legacy baseline",
             "frozen_policy": frozen_policy.as_dict(),
             "checks": {},
         }
+        if offline_research_only:
+            early["arena_block_reason"] = "offline_research_only_theme_echelon"
+        return early
     has_test = cand_test is not None and base_test is not None
     checks: dict[str, bool] = {
         "gate_policy_not_fallback": not frozen_policy.fallback_used,
@@ -521,8 +582,17 @@ def build_verdict(
         ),
     }
 
-    return {
-        "ready_for_phase3_arena": all(checks.values()),
+    research_metrics_passed = all(checks.values())
+    offline_research_only = bool(config.include_theme_echelon)
+    ready_for_arena = research_metrics_passed and not offline_research_only
+
+    verdict: dict[str, Any] = {
+        "ready_for_phase3_arena": ready_for_arena,
+        "research_metrics_passed": research_metrics_passed,
+        "offline_research_only": offline_research_only,
+        "pit_semantics": (
+            THEME_ECHELON_PIT_SEMANTICS if offline_research_only else "standard_v2"
+        ),
         "evaluation_split": evaluation_split,
         "candidate_variant": VARIANT_V2_UTILITY,
         "baseline_variant": VARIANT_LEGACY,
@@ -533,6 +603,9 @@ def build_verdict(
         "candidate_test_metrics": cand_test,
         "baseline_test_metrics": base_test,
     }
+    if offline_research_only:
+        verdict["arena_block_reason"] = "offline_research_only_theme_echelon"
+    return verdict
 
 
 def config_dict(config: EvaluationConfig) -> dict[str, Any]:

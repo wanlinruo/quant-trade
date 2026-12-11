@@ -12,7 +12,6 @@ from pathlib import Path
 import polars as pl
 
 from qsys.research.limit_up_v2.auction_features import (
-    AUCTION_0925_FEATURES,
     attach_auction_0925_features,
 )
 from qsys.research.limit_up_v2.common import file_sha256, write_json
@@ -22,12 +21,12 @@ from qsys.research.limit_up_v2.evaluate import (
     VARIANT_V2_UTILITY,
     build_verdict,
     config_dict,
+    resolve_v2_feature_columns,
     run_walk_forward_ablation,
     summarise_ablation,
     tier_breakdown,
 )
 from qsys.research.limit_up_v2.features import (
-    FEATURE_COLUMNS,
     VALID_POOLS,
     V2DatasetConfig,
     dataset_manifest,
@@ -38,6 +37,11 @@ from qsys.research.limit_up_v2.outcomes import (
     VALID_ENTRY_MODES,
     VALID_EXIT_POLICIES,
     label_counterfactual_outcomes,
+)
+from qsys.research.limit_up_v2.theme_features import (
+    THEME_ECHELON_FEATURES,
+    THEME_ECHELON_PIT_SEMANTICS,
+    attach_theme_echelon_features,
 )
 
 
@@ -76,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bootstrap-samples", type=int, default=2_000)
     parser.add_argument("--no-intraday-micro", action="store_true")
     parser.add_argument("--include-auction-0925", action="store_true")
+    parser.add_argument("--include-theme-echelon", action="store_true")
     parser.add_argument("--require-minute-entry", action="store_true")
     parser.add_argument("--gap-min", type=float, default=-0.02)
     parser.add_argument("--gap-max", type=float, default=0.07)
@@ -108,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
         threads=max(args.threads, 1),
         bootstrap_samples=max(args.bootstrap_samples, 100),
         include_auction_0925=args.include_auction_0925,
+        include_theme_echelon=args.include_theme_echelon,
     )
 
     dataset_path = args.out / "dataset.parquet"
@@ -122,13 +128,19 @@ def main(argv: list[str] | None = None) -> int:
         dataset_record = materialise_dataset(args.warehouse, dataset_path, ds_config)
         dataset = pl.read_parquet(dataset_path)
 
-    work_dataset = (
-        attach_auction_0925_features(args.warehouse, dataset, threads=max(args.threads, 1))
-        if eval_config.include_auction_0925
-        else dataset
-    )
+    work_dataset = dataset
+    if eval_config.include_auction_0925:
+        work_dataset = attach_auction_0925_features(
+            args.warehouse, work_dataset, threads=max(args.threads, 1)
+        )
+    if eval_config.include_theme_echelon:
+        work_dataset = attach_theme_echelon_features(
+            args.warehouse, work_dataset, threads=max(args.threads, 1)
+        )
     labelled = label_counterfactual_outcomes(args.warehouse, work_dataset, outcome_config)
-    labelled.write_parquet(args.out / "labelled_dataset.parquet", compression="zstd")
+    labelled_path = args.out / "labelled_dataset.parquet"
+    labelled.write_parquet(labelled_path, compression="zstd")
+    labelled_sha256 = file_sha256(labelled_path)
 
     predictions, frozen_policy, models, last_month = run_walk_forward_ablation(
         labelled, eval_config, entry_mode=outcome_config.entry_mode,
@@ -156,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
     active_v2_features: tuple[str, ...] = (
         tuple(models[VARIANT_V2_UTILITY].feature_columns)
         if VARIANT_V2_UTILITY in models
-        else (FEATURE_COLUMNS + AUCTION_0925_FEATURES if eval_config.include_auction_0925 else FEATURE_COLUMNS)
+        else resolve_v2_feature_columns(eval_config)
     )
     shap_examples: list[dict[str, object]] = []
     if not recent_selected.is_empty() and VARIANT_V2_UTILITY in models:
@@ -199,6 +211,28 @@ def main(argv: list[str] | None = None) -> int:
     verdict = build_verdict(summary, frozen_policy, eval_config)
     write_json(args.out / "verdict.json", verdict)
 
+    feature_groups = ["base_80"]
+    pit_semantics_by_group: dict[str, str] = {"base_80": "t_close_standard_v2"}
+    if eval_config.include_auction_0925:
+        feature_groups.append("auction_0925_7")
+        pit_semantics_by_group["auction_0925_7"] = "t1_0925_opening_auction"
+    if eval_config.include_theme_echelon:
+        feature_groups.append("theme_echelon_8")
+        pit_semantics_by_group["theme_echelon_8"] = THEME_ECHELON_PIT_SEMANTICS
+    theme_null_rates: dict[str, dict[str, float]] = {}
+    if eval_config.include_theme_echelon and "split" in labelled.columns:
+        for sp in ("TRAIN", "VALID", "TEST", "OBS"):
+            sub = labelled.filter(pl.col("split") == sp)
+            if sub.height > 0:
+                theme_null_rates[sp] = {
+                    c: round(
+                        (int(sub[c].null_count()) + (int(sub[c].is_nan().sum()) if sub[c].dtype.is_float() else 0))
+                        / float(sub.height),
+                        4,
+                    )
+                    for c in THEME_ECHELON_FEATURES
+                }
+
     execution_sha = _git_sha()
     manifest = {
         "schema_version": SCHEMA_VERSION,
@@ -208,7 +242,13 @@ def main(argv: list[str] | None = None) -> int:
         "pool": ds_config.pool,
         "entry_mode": outcome_config.entry_mode,
         "exit_policy": outcome_config.exit_policy,
+        "feature_groups": feature_groups,
         "feature_columns": list(active_v2_features),
+        "offline_research_only": bool(verdict.get("offline_research_only", False)),
+        "pit_semantics": verdict.get("pit_semantics", "standard_v2"),
+        "pit_semantics_by_group": pit_semantics_by_group,
+        "labelled_dataset_sha256": labelled_sha256,
+        "theme_echelon_null_rates": theme_null_rates,
         "outcome_config": {
             "gap_min": outcome_config.gap_min,
             "gap_max": outcome_config.gap_max,
