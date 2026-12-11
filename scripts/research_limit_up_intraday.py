@@ -22,6 +22,7 @@ from qsys.research.limit_up_v2.intraday_signals import (
     IntradaySignalConfig,
     VALID_SIGNAL_MODES,
 )
+from qsys.research.limit_up_v2.outcomes import VALID_EXIT_POLICIES
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -36,6 +37,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--candidates-parquet", type=Path, default=None)
     parser.add_argument("--board-db", type=Path, default=None)
     parser.add_argument("--mainboard-only", action="store_true")
+    parser.add_argument(
+        "--exit-policy",
+        choices=VALID_EXIT_POLICIES,
+        default="two_stage_limit_hold",
+    )
     parser.add_argument("--max-entries-per-day", type=int, default=3)
     parser.add_argument("--position-weight", type=float, default=0.10)
     args = parser.parse_args(argv)
@@ -50,10 +56,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     args.out.mkdir(parents=True, exist_ok=True)
 
+    exit_caveat = (
+        "Strict causal next-minute exit (11:25->11:26, 14:25->14:26; fill uses next-bar open with whole-minute volume>0 confirmation at visible_at; intraday exit state machine does not require EOD close, while strict session watermarks still follow daily table publication; #824)."
+        if args.exit_policy == "two_stage_limit_hold_next_min"
+        else (
+            "Next-open exit policy."
+            if args.exit_policy == "next_open"
+            else "Legacy two_stage_limit_hold same-bar checkpoint exit (use --exit-policy two_stage_limit_hold_next_min for strict next-minute execution; #824)."
+        )
+    )
+
     report: dict[str, object] = {
         "created_at": datetime.now().astimezone().isoformat(),
         "warehouse": str(args.warehouse),
-        "exit_engine_caveat": "Default two_stage_limit_hold reuses legacy outcomes.py same-bar checkpoint exit (tracked in #824).",
+        "exit_policy": args.exit_policy,
+        "exit_engine_caveat": exit_caveat,
         "portfolio_config": asdict(portfolio_cfg),
         "results": {},
         "board_parity": {},
@@ -66,10 +83,31 @@ def main(argv: list[str] | None = None) -> int:
             bt_cfg = IntradayBacktestConfig(
                 signal=sig_cfg,
                 mainboard_only=args.mainboard_only or (mode == "first_board_resonance_ignition"),
+                exit_policy=args.exit_policy,
             )
             trades = run_intraday_signal_backtest(args.warehouse, candidates, bt_cfg)
-            trades.write_parquet(args.out / f"trades_{mode}.parquet", compression="zstd")
+            trades_name = (
+                f"trades_{mode}.parquet"
+                if args.exit_policy == "two_stage_limit_hold"
+                else f"trades_{mode}_{args.exit_policy}.parquet"
+            )
+            trades.write_parquet(args.out / trades_name, compression="zstd")
             summary = summarise_intraday_splits(args.warehouse, trades, portfolio_cfg)
+            exit_reason_counts: dict[str, int] = {}
+            filled_count = (
+                int(trades.filter(pl.col("outcome_filled") == True).height)  # noqa: E712
+                if (not trades.is_empty() and "outcome_filled" in trades.columns)
+                else int(trades.height)
+            )
+            if not trades.is_empty() and "outcome_exit_reason" in trades.columns:
+                for rec in (
+                    trades.group_by("outcome_exit_reason")
+                    .len()
+                    .sort("outcome_exit_reason")
+                    .iter_rows(named=True)
+                ):
+                    key = str(rec["outcome_exit_reason"] or "")
+                    exit_reason_counts[key] = exit_reason_counts.get(key, 0) + int(rec["len"])
             report["results"][mode] = {  # type: ignore[index]
                 "config": asdict(sig_cfg),
                 "execution_config": {
@@ -80,6 +118,10 @@ def main(argv: list[str] | None = None) -> int:
                     "exit_policy": bt_cfg.exit_policy,
                     "max_hold_sessions": bt_cfg.max_hold_sessions,
                 },
+                "trades_file": trades_name,
+                "total_rows": int(trades.height),
+                "filled_count": filled_count,
+                "exit_reason_counts": exit_reason_counts,
                 "splits": summary,
             }
 
@@ -93,7 +135,12 @@ def main(argv: list[str] | None = None) -> int:
                 mainboard_only=args.mainboard_only or (mode == "first_board_resonance_ignition"),
             )
 
-    (args.out / "report.json").write_text(
+    report_name = (
+        "report.json"
+        if args.exit_policy == "two_stage_limit_hold"
+        else f"report_{args.exit_policy}.json"
+    )
+    (args.out / report_name).write_text(
         json.dumps(report, ensure_ascii=False, indent=2, default=str),
         encoding="utf-8",
     )

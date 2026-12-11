@@ -12,7 +12,7 @@ from pathlib import Path
 from qsys.research.limit_up_v2.arena import _policy_from_metadata
 from qsys.research.limit_up_v2.features import VALID_POOLS
 from qsys.research.limit_up_v2.freeze import FreezeConfig, freeze_as_of_model
-from qsys.research.limit_up_v2.outcomes import VALID_ENTRY_MODES, VALID_EXIT_POLICIES
+from qsys.research.limit_up_v2.outcomes import ARENA_EXIT_POLICIES, VALID_ENTRY_MODES
 
 
 def _git_sha() -> str:
@@ -27,7 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--pool", choices=VALID_POOLS, default="continuation")
     parser.add_argument("--entry-mode", choices=VALID_ENTRY_MODES, default="overnight_limit_queue")
-    parser.add_argument("--exit-policy", choices=VALID_EXIT_POLICIES, default="two_stage_limit_hold")
+    parser.add_argument("--exit-policy", choices=ARENA_EXIT_POLICIES, default="two_stage_limit_hold")
     parser.add_argument("--half-life", type=int, default=120)
     parser.add_argument("--calibration-sessions", type=int, default=60)
     parser.add_argument("--drift-holdout-sessions", type=int, default=30)

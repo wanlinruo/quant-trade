@@ -29,7 +29,7 @@ from qsys.research.limit_up_v2.briefing import (
 )
 from qsys.research.limit_up_v2.daily_score import replay_arena_day, score_daily
 from qsys.research.limit_up_v2.features import VALID_POOLS
-from qsys.research.limit_up_v2.outcomes import VALID_ENTRY_MODES, VALID_EXIT_POLICIES
+from qsys.research.limit_up_v2.outcomes import ARENA_EXIT_POLICIES, VALID_ENTRY_MODES
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("--role", choices=("champion", "challenger"), required=True)
     p_reg.add_argument("--pool", choices=VALID_POOLS, required=True)
     p_reg.add_argument("--entry-mode", choices=VALID_ENTRY_MODES, required=True)
-    p_reg.add_argument("--exit-policy", choices=VALID_EXIT_POLICIES, required=True)
+    p_reg.add_argument("--exit-policy", choices=ARENA_EXIT_POLICIES, required=True)
     p_reg.add_argument("--artifact", type=Path, required=True)
     p_reg.add_argument("--gate-policy-json", default="")
     p_reg.add_argument("--drift-reference-json", default="")

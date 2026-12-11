@@ -30,6 +30,8 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from qsys.research.limit_up_v2.outcomes import ARENA_EXIT_POLICIES, ArenaExitPolicy
+
 
 ModelRole = Literal["champion", "challenger", "retired"]
 ActionKind = Literal["TRADE", "NO_TRADE"]
@@ -55,7 +57,7 @@ class ArenaModelRecord(BaseModel):
     role: ModelRole
     pool: Literal["continuation", "first_board"]
     entry_mode: Literal["overnight_limit_queue", "auction_limit_gate"]
-    exit_policy: Literal["next_open", "two_stage_limit_hold"]
+    exit_policy: ArenaExitPolicy
     artifact_path: str = Field(min_length=1)
     artifact_sha: str = Field(min_length=7)
     registered_at: datetime
@@ -578,6 +580,11 @@ class ArenaWriter:
             con.close()
 
     def register_model(self, record: ArenaModelRecord) -> None:
+        if record.exit_policy not in ARENA_EXIT_POLICIES:
+            raise ValueError(
+                f"exit_policy {record.exit_policy!r} is not allowed in Arena "
+                f"(allowed: {ARENA_EXIT_POLICIES})"
+            )
         meta_json = json.dumps(record.metadata, ensure_ascii=False, sort_keys=True)
         with _immediate_tx(self.path) as con:
             existing = con.execute(
