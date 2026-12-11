@@ -793,6 +793,7 @@ def _resolve_sessions(
     config: OutcomeConfig,
     *,
     target_dates: set[date] | None = None,
+    max_session: date | None = None,
 ) -> list[date]:
     if config.strict_completeness:
         cal_paths = list((Path(warehouse) / "trading_calendar").glob("year=*/part.parquet"))
@@ -811,6 +812,8 @@ def _resolve_sessions(
                 return []
             table_maxes.append(val)
         max_pub = min(table_maxes)
+        if max_session is not None:
+            max_pub = min(max_pub, max_session)
         if max_pub < first_target:
             return []
 
@@ -885,21 +888,34 @@ def _load_chunk_tables(
     chunk_symbols: list[str],
     flags_paths: list[Path],
     status_paths: list[Path],
+    *,
+    strict_unique_keys: bool = False,
 ) -> tuple[
     dict[tuple[date, str], dict[str, object]],
     dict[tuple[date, str], dict[str, object]],
     dict[tuple[date, str], bool | None],
     dict[tuple[date, str], dict[str, object]],
 ]:
+    def _index_rows(rows_df: pl.DataFrame, table_name: str) -> dict[tuple[date, str], dict[str, object]]:
+        out: dict[tuple[date, str], dict[str, object]] = {}
+        for r in rows_df.iter_rows(named=True):
+            k = (r["dt"], r["symbol"])
+            if strict_unique_keys and k in out and out[k] != r:
+                raise ValueError(
+                    f"conflicting {table_name} rows for {k[1]} on {k[0].isoformat()}"
+                )
+            out[k] = r
+        return out
+
     c_first, c_last = chunk_days[0], chunk_days[-1]
     daily = query.bar_daily(  # type: ignore[attr-defined]
         chunk_symbols, c_first, c_last,
         columns=("symbol", "dt", "open", "high", "low", "close", "pre_close"),
     )
-    daily_by_key = {(r["dt"], r["symbol"]): r for r in daily.iter_rows(named=True)}
+    daily_by_key = _index_rows(daily, "bar_daily")
 
     limits = query.price_limit_daily(chunk_symbols, c_first, c_last)  # type: ignore[attr-defined]
-    limits_by_key = {(r["dt"], r["symbol"]): r for r in limits.iter_rows(named=True)}
+    limits_by_key = _index_rows(limits, "price_limit_daily")
 
     st_flags_by_key: dict[tuple[date, str], bool | None] = {}
     if flags_paths:
@@ -927,7 +943,7 @@ def _load_chunk_tables(
             )
             .collect()
         )
-        status_by_key = {(r["dt"], r["symbol"]): r for r in st_df.iter_rows(named=True)}
+        status_by_key = _index_rows(st_df, "security_status_daily")
 
     return daily_by_key, limits_by_key, st_flags_by_key, status_by_key
 
@@ -939,6 +955,9 @@ def load_outcome_inputs(
     *,
     need_minutes: bool | None = None,
     minute_exit_policies: tuple[ExitPolicy, ...] | None = None,
+    min_session: date | None = None,
+    max_session: date | None = None,
+    strict_unique_keys: bool = False,
 ) -> PreloadedOutcomeInputs:
     """Read bounded warehouse tables into memory so simulation can run outside warehouse lock."""
     required = {"prediction_date", "target_session", "symbol"}
@@ -967,7 +986,8 @@ def load_outcome_inputs(
     assert isinstance(first_target, date) and isinstance(last_target, date)
 
     sessions = _resolve_sessions(
-        wh_root, first_target, last_target, config, target_dates=target_dates,
+        wh_root, first_target, last_target, config,
+        target_dates=target_dates, max_session=max_session,
     )
     if not sessions:
         return PreloadedOutcomeInputs(
@@ -989,7 +1009,12 @@ def load_outcome_inputs(
             start_i = pos[t]
             end_i = min(len(sessions), start_i + config.max_hold_sessions + 1)
             needed_set.update(sessions[start_i:end_i])
-    needed_days = sorted(needed_set)
+    needed_days = sorted(
+        d
+        for d in needed_set
+        if (min_session is None or d >= min_session)
+        and (max_session is None or d <= max_session)
+    )
     if not needed_days:
         return PreloadedOutcomeInputs(
             sessions=[], daily_by_key={}, limits_by_key={}, st_flags_by_key={},
@@ -1008,6 +1033,7 @@ def load_outcome_inputs(
         if sub_run and pos[d] - pos[sub_run[-1]] > 1:
             d_k, l_k, f_k, s_k = _load_chunk_tables(
                 wh_root, query, sub_run, symbols, flags_paths, status_paths,
+                strict_unique_keys=strict_unique_keys,
             )
             daily_by_key.update(d_k)
             limits_by_key.update(l_k)
@@ -1019,6 +1045,7 @@ def load_outcome_inputs(
     if sub_run:
         d_k, l_k, f_k, s_k = _load_chunk_tables(
             wh_root, query, sub_run, symbols, flags_paths, status_paths,
+            strict_unique_keys=strict_unique_keys,
         )
         daily_by_key.update(d_k)
         limits_by_key.update(l_k)
@@ -1026,7 +1053,19 @@ def load_outcome_inputs(
         status_by_key.update(s_k)
 
     actions = query.corporate_actions(symbols) if has_ca_table else pl.DataFrame()
-    actions_by_key = {(r["ex_date"], r["symbol"]): r for r in actions.iter_rows(named=True)}
+    if not actions.is_empty() and "ex_date" in actions.columns:
+        if min_session is not None:
+            actions = actions.filter(pl.col("ex_date") >= min_session)
+        if max_session is not None:
+            actions = actions.filter(pl.col("ex_date") <= max_session)
+    actions_by_key: dict[tuple[date, str], dict[str, object]] = {}
+    for r in actions.iter_rows(named=True):
+        k = (r["ex_date"], r["symbol"])
+        if strict_unique_keys and k in actions_by_key and actions_by_key[k] != r:
+            raise ValueError(
+                f"conflicting corporate_actions rows for {k[1]} on {k[0].isoformat()}"
+            )
+        actions_by_key[k] = r
 
     has_minutes = bool(minute_bar_files(wh_root))
     minute_by_day: dict[date, pl.DataFrame] = {}

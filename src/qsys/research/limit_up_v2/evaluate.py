@@ -190,7 +190,7 @@ def _attach_scores(
         "prediction_date", "target_session", "symbol", "board", "market_state",
         "split", TIER_COLUMN, "actual_touch", "actual_close",
         "opened_at_limit", "one_price_limit",
-        "outcome_filled", "outcome_fill_reason", "outcome_net_return",
+        "outcome_filled", "outcome_fill_reason", "outcome_entry_price", "outcome_net_return",
         "outcome_exit_date", "outcome_exit_reason",
         "outcome_sell_blocked", "outcome_holding_days", "outcome_mae",
         "market_advance_ratio", "broken_board_rate", "prior_limitup_nextday_return_mean",

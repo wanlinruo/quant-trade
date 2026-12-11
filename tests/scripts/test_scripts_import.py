@@ -40,7 +40,7 @@ SCRIPTS = [
     "catalog_verify", "tushare_daily_sync", "tushare_premarket_limits", "verify_metrics",
     "verify_warehouse_backup", "auction_timing_study", "gate_study", "run_structural_backtest",
     "fetch_etf_study_data", "run_etf_overlay_study", "backfill_etf_data", "research_limit_up_v2",
-    "research_first_board_v2", "research_limit_up_intraday",
+    "research_first_board_v2", "research_limit_up_intraday", "research_limit_up_stage4",
     "limit_up_arena_cli", "freeze_limit_up_v2_model",
     "publish_joinquant_minute_overrides", "publish_paid_minute_overrides",
     "repair_minute_bars_padding", "repair_paid_minute_overrides", "storage_report",
