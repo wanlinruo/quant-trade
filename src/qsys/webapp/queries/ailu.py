@@ -121,11 +121,20 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
 
         with reader.read_session() as con:
             models = reader.list_models(con=con)
+            models_by_id = {m.model_id: m for m in models}
             champ_snaps = reader.list_snapshots(model_role="champion", con=con)
             if not champ_snaps:
-                return _empty_arena_board("empty", "影子赛马场尚无历史 Champion 预测快照", historical=day is not None)
+                # #835 H-4: Graceful fallback if all legacy champions were retired before new slot
+                # publishes its first champion snapshot.
+                active_challengers = [m for m in models if m.role == "challenger"]
+                if not active_challengers:
+                    return _empty_arena_board("empty", "影子赛马场尚无历史 Champion 预测快照", historical=day is not None)
+                return _empty_arena_board(
+                    "empty",
+                    f"当前无活跃 Champion 快照（活跃 Challenger：{len(active_challengers)} 个）",
+                    historical=day is not None,
+                )
 
-            models_by_id = {m.model_id: m for m in models}
             by_day: dict[str, list[dict[str, Any]]] = {}
             for s in champ_snaps:
                 by_day.setdefault(str(s["prediction_date"]), []).append(s)
@@ -141,7 +150,15 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
             selected_counts = reader.count_selected_by_day(model_role="champion", con=con)
             history_rows: list[ArenaHistoryDay] = []
             for d_str in all_days_desc[:60]:
-                day_snaps = by_day[d_str]
+                # #835 H-4: Prefer active non-retired champion snapshots first so multi-slot
+                # coexistence never picks a retired slot arbitrarily for day metadata.
+                day_snaps = sorted(
+                    by_day[d_str],
+                    key=lambda x: (
+                        0 if (m := models_by_id.get(str(x["model_id"]))) is not None and m.role == "champion" else 1,
+                        str(x["model_id"]),
+                    ),
+                )
                 any_trade = any(
                     str(x["action"]) == "TRADE" and str(x["sentiment_regime"]) != "freezing"
                     for x in day_snaps

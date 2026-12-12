@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -17,6 +19,10 @@ from zoneinfo import ZoneInfo
 import joblib
 import polars as pl
 
+from qsys.research.limit_up_v2.auction_features import (
+    AUCTION_0925_FEATURES,
+    attach_auction_0925_features,
+)
 from qsys.research.limit_up_v2.common import (
     DRIFT_BINS,
     _probability_histogram,
@@ -40,14 +46,37 @@ from qsys.research.limit_up_v2.models import (
     MultiHeadLimitUpExpert,
     classify_regime_series,
     select_gate_policy_on_valid,
+    validate_gate_selection_params,
 )
 from qsys.research.limit_up_v2.outcomes import (
+    ARENA_ENTRY_MODES,
     ARENA_EXIT_POLICIES,
+    ArenaEntryMode,
     ArenaExitPolicy,
     EntryMode,
     OutcomeConfig,
     label_counterfactual_outcomes,
 )
+from qsys.research.limit_up_v2.theme_features import (
+    THEME_ECHELON_FEATURES,
+    attach_theme_echelon_features,
+)
+
+
+def feature_columns_fingerprint(columns: tuple[str, ...] | list[str]) -> str:
+    """Canonical SHA-256 fingerprint for an ordered feature column list (#835 H-2)."""
+    payload = json.dumps(list(columns), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def resolve_freeze_feature_columns(config: "FreezeConfig") -> tuple[str, ...]:
+    """Return ordered feature columns matching FreezeConfig switches (#835 H-2)."""
+    cols: list[str] = list(FEATURE_COLUMNS)
+    if config.include_auction_0925:
+        cols.extend(AUCTION_0925_FEATURES)
+    if config.include_theme_echelon:
+        cols.extend(THEME_ECHELON_FEATURES)
+    return tuple(cols)
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -57,7 +86,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 class FreezeConfig:
     as_of: date
     pool: PoolKind = "continuation"
-    entry_mode: EntryMode = "overnight_limit_queue"
+    entry_mode: ArenaEntryMode = "overnight_limit_queue"
     exit_policy: ArenaExitPolicy = "two_stage_limit_hold"
     half_life_days: int = 120
     feature_start: date = date(2023, 4, 1)
@@ -71,13 +100,58 @@ class FreezeConfig:
     min_child_samples: int = 40
     backend: Literal["lightgbm", "sklearn"] = "lightgbm"
     include_intraday_micro: bool = True
+    include_auction_0925: bool = False
+    include_theme_echelon: bool = False
+    top_k_selection: int | None = None
+    ranking_label_mode: Literal["same_as_entry", "auction_limit_gate_proxy"] = "same_as_entry"
+    gate_selection_mode: Literal["legacy_sharpe", "robust_subperiod"] = "legacy_sharpe"
+    min_utility_floor: float = 0.005
+    require_minute_entry: bool = False
+    gap_min: float = -0.02
+    gap_max: float = 0.195
+    max_gap_to_limit_ratio: float | None = 0.95
     gate_policy: GatePolicy | None = None
 
     def __post_init__(self) -> None:
+        if self.entry_mode not in ARENA_ENTRY_MODES:
+            raise ValueError(
+                f"unsupported Arena freeze entry_mode: {self.entry_mode!r} "
+                f"(allowed: {ARENA_ENTRY_MODES})"
+            )
         if self.exit_policy not in ARENA_EXIT_POLICIES:
             raise ValueError(
                 f"unsupported Arena freeze exit_policy: {self.exit_policy!r} "
                 f"(allowed: {ARENA_EXIT_POLICIES})"
+            )
+        validate_gate_selection_params(self.gate_selection_mode, self.min_utility_floor)
+        if self.include_auction_0925 and self.entry_mode not in ("auction_limit_gate", "intraday_broken_reseal_0925"):
+            raise ValueError(
+                "include_auction_0925 requires entry_mode in ('auction_limit_gate', 'intraday_broken_reseal_0925')"
+            )
+        if self.top_k_selection is not None:
+            if isinstance(self.top_k_selection, bool) or not isinstance(self.top_k_selection, int) or self.top_k_selection < 1:
+                raise ValueError(f"top_k_selection must be a positive integer (got {self.top_k_selection!r})")
+        if self.entry_mode == "intraday_broken_reseal_0925":
+            if not (self.include_auction_0925 and self.include_theme_echelon):
+                raise ValueError(
+                    "intraday_broken_reseal_0925 requires both include_auction_0925=True and include_theme_echelon=True (#835)"
+                )
+            if self.exit_policy != "two_stage_limit_hold_next_min":
+                raise ValueError(
+                    "intraday_broken_reseal_0925 requires exit_policy='two_stage_limit_hold_next_min' (#835)"
+                )
+            if self.top_k_selection is None:
+                raise ValueError("intraday_broken_reseal_0925 requires explicit top_k_selection (e.g. 3 or 5)")
+            if self.ranking_label_mode != "auction_limit_gate_proxy":
+                raise ValueError(
+                    "intraday_broken_reseal_0925 decouples 09:25 ranking labels from intraday "
+                    "broken-reseal execution and requires explicit "
+                    "ranking_label_mode='auction_limit_gate_proxy' (#835)"
+                )
+        elif self.ranking_label_mode != "same_as_entry":
+            raise ValueError(
+                f"ranking_label_mode={self.ranking_label_mode!r} is only valid for "
+                f"entry_mode='intraday_broken_reseal_0925' (got {self.entry_mode!r})"
             )
 
 
@@ -127,7 +201,7 @@ def _select_oos_gate_policy(
         if fold_train.is_empty() or fold_cal.is_empty():
             continue
         fold_expert = MultiHeadLimitUpExpert(
-            feature_columns=FEATURE_COLUMNS,
+            feature_columns=resolve_freeze_feature_columns(config),
             half_life_days=config.half_life_days,
             seed=config.random_seed,
             threads=config.threads,
@@ -157,7 +231,11 @@ def _select_oos_gate_policy(
         }
 
     oos_scored = pl.concat(oos_parts, how="vertical_relaxed")
-    resolved = select_gate_policy_on_valid(oos_scored)
+    resolved = select_gate_policy_on_valid(
+        oos_scored,
+        selection_mode=config.gate_selection_mode,
+        min_utility_floor=config.min_utility_floor,
+    )
     actual_start = oos_scored["prediction_date"].min()
     actual_end = oos_scored["prediction_date"].max()
     return resolved, {
@@ -206,6 +284,18 @@ def freeze_as_of_model(
         raise ValueError(f"freeze output directory must be empty: {out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    feature_columns = resolve_freeze_feature_columns(config)
+    feature_fp = feature_columns_fingerprint(feature_columns)
+    # Route B (#835) intentionally decouples 09:25 cross-sectional ranking labels
+    # (auction_limit_gate proxy validated in #820 Phase 0) from intraday execution
+    # (continuation_broken_reseal + two_stage_limit_hold_next_min); FreezeConfig enforces
+    # explicit opt-in via ranking_label_mode="auction_limit_gate_proxy".
+    label_entry_mode: EntryMode = (
+        "auction_limit_gate"
+        if config.ranking_label_mode == "auction_limit_gate_proxy"
+        else config.entry_mode
+    )
+
     if dataset_override is None:
         ds_cfg = V2DatasetConfig(
             pool=config.pool,
@@ -217,13 +307,25 @@ def freeze_as_of_model(
         ds_path = out_dir / "dataset.parquet"
         ds_manifest = materialise_dataset(warehouse, ds_path, ds_cfg)
         raw_df = pl.read_parquet(ds_path)
+        if config.include_auction_0925:
+            raw_df = attach_auction_0925_features(
+                warehouse, raw_df, threads=max(config.threads, 1),
+            )
+        if config.include_theme_echelon:
+            raw_df = attach_theme_echelon_features(
+                warehouse, raw_df, threads=max(config.threads, 1),
+            )
         labelled = label_counterfactual_outcomes(
             warehouse,
             raw_df,
             OutcomeConfig(
-                entry_mode=config.entry_mode,
+                entry_mode=label_entry_mode,
                 exit_policy=config.exit_policy,
                 cost_stress=config.cost_stress,
+                gap_min=config.gap_min,
+                gap_max=config.gap_max,
+                max_gap_to_limit_ratio=config.max_gap_to_limit_ratio,
+                require_minute_entry=config.require_minute_entry or (config.entry_mode == "intraday_broken_reseal_0925"),
             ),
         )
         labelled_path = out_dir / "labelled_dataset.parquet"
@@ -231,6 +333,11 @@ def freeze_as_of_model(
         dataset_sha = file_sha256(labelled_path)
     else:
         labelled = dataset_override.filter(pl.col("prediction_date") <= config.as_of)
+        missing_feat = [c for c in feature_columns if c not in labelled.columns]
+        if missing_feat:
+            raise ValueError(
+                f"dataset_override missing required freeze features: {missing_feat[:5]}"
+            )
         ds_manifest = {"rows": labelled.height, "pool": config.pool}
         dataset_sha = "override"
 
@@ -270,7 +377,7 @@ def freeze_as_of_model(
         }
 
     expert = MultiHeadLimitUpExpert(
-        feature_columns=FEATURE_COLUMNS,
+        feature_columns=feature_columns,
         half_life_days=config.half_life_days,
         seed=config.random_seed,
         threads=config.threads,
@@ -308,10 +415,21 @@ def freeze_as_of_model(
         "as_of": config.as_of.isoformat(),
         "pool": config.pool,
         "entry_mode": config.entry_mode,
+        "ranking_label_mode": config.ranking_label_mode,
+        "training_label_entry_mode": label_entry_mode,
+        "execution_signal_mode": (
+            "continuation_broken_reseal"
+            if config.entry_mode == "intraday_broken_reseal_0925"
+            else config.entry_mode
+        ),
         "exit_policy": config.exit_policy,
         "half_life_days": config.half_life_days,
         "backend": config.backend,
-        "feature_columns": list(FEATURE_COLUMNS),
+        "include_auction_0925": config.include_auction_0925,
+        "include_theme_echelon": config.include_theme_echelon,
+        "top_k_selection": config.top_k_selection,
+        "feature_columns": list(feature_columns),
+        "feature_columns_sha256": feature_fp,
         "boundaries": {
             "train_cutoff_exclusive": cal_start.isoformat(),
             "calibration_start": cal_start.isoformat(),

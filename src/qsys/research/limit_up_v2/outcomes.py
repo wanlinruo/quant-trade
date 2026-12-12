@@ -52,10 +52,20 @@ from qsys.research.limit_up_v2.features import minute_bar_files
 
 
 EntryMode = Literal["overnight_limit_queue", "auction_limit_gate"]
-ArenaExitPolicy = Literal["next_open", "two_stage_limit_hold"]
+ArenaEntryMode = Literal["overnight_limit_queue", "auction_limit_gate", "intraday_broken_reseal_0925"]
+ArenaExitPolicy = Literal["next_open", "two_stage_limit_hold", "two_stage_limit_hold_next_min"]
 ExitPolicy = Literal["next_open", "two_stage_limit_hold", "two_stage_limit_hold_next_min"]
 VALID_ENTRY_MODES: tuple[EntryMode, ...] = ("overnight_limit_queue", "auction_limit_gate")
-ARENA_EXIT_POLICIES: tuple[ArenaExitPolicy, ...] = ("next_open", "two_stage_limit_hold")
+ARENA_ENTRY_MODES: tuple[ArenaEntryMode, ...] = (
+    "overnight_limit_queue",
+    "auction_limit_gate",
+    "intraday_broken_reseal_0925",
+)
+ARENA_EXIT_POLICIES: tuple[ArenaExitPolicy, ...] = (
+    "next_open",
+    "two_stage_limit_hold",
+    "two_stage_limit_hold_next_min",
+)
 VALID_EXIT_POLICIES: tuple[ExitPolicy, ...] = (
     "next_open",
     "two_stage_limit_hold",

@@ -576,18 +576,18 @@ def test_h6_cli_isolation_refuses_next_min_for_arena_and_freeze() -> None:
             "--state", "/tmp/a.sqlite3", "register",
             "--model-id", "m1", "--role", "challenger",
             "--pool", "continuation", "--entry-mode", "overnight_limit_queue",
-            "--exit-policy", "two_stage_limit_hold_next_min",
+            "--exit-policy", "vwap_trail_stop_next_min",
             "--artifact", "/tmp/a.joblib",
         ])
     with pytest.raises(SystemExit):
         freeze_cli.main([
             "--warehouse", "/tmp/wh", "--as-of", "2025-03-04", "--out", "/tmp/out",
-            "--exit-policy", "two_stage_limit_hold_next_min",
+            "--exit-policy", "vwap_trail_stop_next_min",
         ])
 
     # Programmatic FreezeConfig & ArenaWriter.register_model bypasses must also be blocked
     with pytest.raises(ValueError, match="unsupported Arena freeze exit_policy"):
-        FreezeConfig(as_of=date(2025, 3, 4), exit_policy="two_stage_limit_hold_next_min")  # type: ignore[arg-type]
+        FreezeConfig(as_of=date(2025, 3, 4), exit_policy="vwap_trail_stop_next_min")  # type: ignore[arg-type]
 
 
 def test_r2_audit_hardening_regressions(tmp_path: Path) -> None:
@@ -607,7 +607,7 @@ def test_r2_audit_hardening_regressions(tmp_path: Path) -> None:
         artifact_sha="abcdef1234567",
         registered_at=datetime(2025, 3, 4, 12, 0, tzinfo=timezone.utc),
     )
-    bypassed = valid_rec.model_copy(update={"exit_policy": "two_stage_limit_hold_next_min"})
+    bypassed = valid_rec.model_copy(update={"exit_policy": "vwap_trail_stop_next_min"})
     with pytest.raises(ValueError, match="not allowed in Arena"):
         writer.register_model(bypassed)
 
@@ -1371,7 +1371,9 @@ def test_r4_audit_hardening_regressions(tmp_path: Path) -> None:
 
 def test_h6_h7_shared_minute_spec_parity_and_arena_whitelist_isolation(tmp_path: Path) -> None:
     assert "two_stage_limit_hold_next_min" in VALID_EXIT_POLICIES
-    assert "two_stage_limit_hold_next_min" not in ARENA_EXIT_POLICIES
+    # #835 promoted two_stage_limit_hold_next_min into ARENA_EXIT_POLICIES; Stage 4 offline policies remain excluded.
+    assert "two_stage_limit_hold_next_min" in ARENA_EXIT_POLICIES
+    assert "vwap_trail_stop_next_min" not in ARENA_EXIT_POLICIES
     assert exit_policy_requires_minutes("two_stage_limit_hold_next_min") is True
     assert exit_policy_requires_minutes("next_open") is False
 
@@ -1385,14 +1387,14 @@ def test_h6_h7_shared_minute_spec_parity_and_arena_whitelist_isolation(tmp_path:
     assert end_mix == time(14, 26)
     assert {"high", "volume"}.issubset(cols_mix)
 
-    # ArenaModelRecord strictly refuses non-Arena exit policies (prevents Web contract failure)
+    # ArenaModelRecord strictly refuses offline Stage 4 exit policies (prevents Web contract failure)
     with pytest.raises(ValidationError):
         ArenaModelRecord(
             model_id="m1",
             role="challenger",
             pool="continuation",
             entry_mode="overnight_limit_queue",
-            exit_policy="two_stage_limit_hold_next_min",  # type: ignore[arg-type]
+            exit_policy="vwap_trail_stop_next_min",  # type: ignore[arg-type]
             artifact_path="/tmp/a.joblib",
             artifact_sha="abcdef1234567",
             registered_at=datetime(2025, 3, 4, 12, 0, tzinfo=timezone.utc),

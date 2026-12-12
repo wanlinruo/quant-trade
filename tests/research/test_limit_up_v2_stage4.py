@@ -417,8 +417,11 @@ def test_case4_h4_nuclear_open_trigger_vs_0931_exec_separation_and_limit_down_bl
 
 
 def test_dynamic_sizing_paired_bootstrap_and_arena_isolation(tmp_path: Path) -> None:
-    # Arena isolation: new Stage 4 exit policies never enter ARENA_EXIT_POLICIES
+    # Arena isolation: Stage 4 offline-only exit policies never enter ARENA_EXIT_POLICIES
+    # (two_stage_limit_hold_next_min was promoted under #835).
     for p in VALID_STAGE4_EXIT_POLICIES:
+        if p == "two_stage_limit_hold_next_min":
+            continue
         assert p not in ARENA_EXIT_POLICIES
 
     cfg = DynamicSizingConfig(sizing_policy="regime_confidence_dd_sizing")

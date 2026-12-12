@@ -377,7 +377,10 @@ def score_arena_day(
     now = (generated_at or now_fn()).astimezone(SHANGHAI)
     with shared_warehouse_lock(warehouse_lock, timeout_s=lock_timeout_s):
         _verify_prospective_timing(warehouse, prediction_date, target_session, now)
-    active_models = [m for m in reader.list_models() if m.role in {"champion", "challenger"}]
+    active_models = [
+        m for m in reader.list_models()
+        if m.role in {"champion", "challenger"} and m.entry_mode != "intraday_broken_reseal_0925"
+    ]
     if not active_models:
         return {}
     batch = _build_arena_snapshots(
@@ -727,28 +730,32 @@ def backfill_arena_outcomes_detailed(
             }
 
             by_model: dict[str, list[dict[str, Any]]] = {}
-            all_valid_rows: list[dict[str, Any]] = []
+            standard_rows: list[dict[str, Any]] = []
+            standard_by_model: dict[str, list[dict[str, Any]]] = {}
+            route_b_candidates: dict[str, tuple[ArenaModelRecord, pl.DataFrame]] = {}
             for row in batch_rows:
                 model_id = str(row["model_id"])
                 if model_id not in models_by_id:
                     pending_incomplete += 1
                     continue
                 by_model.setdefault(model_id, []).append(row)
-                all_valid_rows.append(row)
+                if models_by_id[model_id].entry_mode != "intraday_broken_reseal_0925":
+                    standard_by_model.setdefault(model_id, []).append(row)
+                    standard_rows.append(row)
 
-            if all_valid_rows:
+            if standard_rows:
                 batch_exit_policies = tuple(
-                    dict.fromkeys(models_by_id[mid].exit_policy for mid in by_model)
+                    dict.fromkeys(models_by_id[mid].exit_policy for mid in standard_by_model)
                 )
                 any_needs_minutes = any(
                     models_by_id[mid].entry_mode == "auction_limit_gate"
                     or exit_policy_requires_minutes(models_by_id[mid].exit_policy)
-                    for mid in by_model
+                    for mid in standard_by_model
                 )
                 merged_df = pl.DataFrame({
-                    "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in all_valid_rows],
-                    "target_session": [date.fromisoformat(r["target_session"]) for r in all_valid_rows],
-                    "symbol": [str(r["symbol"]) for r in all_valid_rows],
+                    "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in standard_rows],
+                    "target_session": [date.fromisoformat(r["target_session"]) for r in standard_rows],
+                    "symbol": [str(r["symbol"]) for r in standard_rows],
                 }).unique()
                 shared_cfg = OutcomeConfig(
                     require_minute_entry=True,
@@ -761,7 +768,7 @@ def backfill_arena_outcomes_detailed(
                     need_minutes=any_needs_minutes,
                     minute_exit_policies=batch_exit_policies,
                 )
-                for model_id, rows in by_model.items():
+                for model_id, rows in standard_by_model.items():
                     model_rec = models_by_id[model_id]
                     cand_df = pl.DataFrame({
                         "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in rows],
@@ -770,9 +777,29 @@ def backfill_arena_outcomes_detailed(
                     })
                     model_candidates[model_id] = (model_rec, cand_df)
 
+            for model_id, rows in by_model.items():
+                model_rec = models_by_id[model_id]
+                if model_rec.entry_mode == "intraday_broken_reseal_0925":
+                    cand_df = pl.DataFrame({
+                        "prediction_date": [date.fromisoformat(r["prediction_date"]) for r in rows],
+                        "target_session": [date.fromisoformat(r["target_session"]) for r in rows],
+                        "symbol": [str(r["symbol"]) for r in rows],
+                    })
+                    route_b_candidates[model_id] = (model_rec, cand_df)
+
         # Lock-free phase: run deterministic simulation in memory and commit batch in one tx.
         batch_outcomes: list[ArenaOutcomeRecord] = []
         obs_day = now.date()
+        if route_b_candidates:
+            from qsys.research.limit_up_v2.arena_route_b import evaluate_route_b_backfill_chunk
+
+            for model_id, (model_rec, cand_df) in route_b_candidates.items():
+                rb_chunk = evaluate_route_b_backfill_chunk(
+                    warehouse, model_rec, cand_df, flag_map, observed_at=now,
+                )
+                batch_outcomes.extend(rb_chunk.outcomes)
+                pending_unclosed += rb_chunk.pending_unclosed
+                pending_incomplete += rb_chunk.pending_incomplete
         if preloaded is not None:
             for model_id, (model_rec, cand_df) in model_candidates.items():
                 cfg = OutcomeConfig(

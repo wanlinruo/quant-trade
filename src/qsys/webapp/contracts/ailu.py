@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal
 
+from qsys.research.limit_up_v2.outcomes import ArenaEntryMode, ArenaExitPolicy
 from qsys.webapp.contracts.base import Contract, Timestamp
 
 ArenaState = Literal["unavailable", "empty", "ready", "failed"]
@@ -77,8 +78,8 @@ class ArenaPoolBriefing(Contract):
     slot_key: str
     model_id: str
     pool: Literal["continuation", "first_board"]
-    entry_mode: Literal["overnight_limit_queue", "auction_limit_gate"]
-    exit_policy: Literal["next_open", "two_stage_limit_hold"]
+    entry_mode: ArenaEntryMode
+    exit_policy: ArenaExitPolicy
     target_session: date
     sentiment_regime: str
     action: Literal["TRADE", "NO_TRADE"]
@@ -98,8 +99,8 @@ class ArenaModelStanding(Contract):
     model_id: str
     role: Literal["champion", "challenger", "retired"]
     pool: Literal["continuation", "first_board"]
-    entry_mode: Literal["overnight_limit_queue", "auction_limit_gate"]
-    exit_policy: Literal["next_open", "two_stage_limit_hold"]
+    entry_mode: ArenaEntryMode
+    exit_policy: ArenaExitPolicy
     settled_sessions: int
     min_sessions_required: int
     settled_fills: int

@@ -30,7 +30,12 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from qsys.research.limit_up_v2.outcomes import ARENA_EXIT_POLICIES, ArenaExitPolicy
+from qsys.research.limit_up_v2.outcomes import (
+    ARENA_ENTRY_MODES,
+    ARENA_EXIT_POLICIES,
+    ArenaEntryMode,
+    ArenaExitPolicy,
+)
 
 
 ModelRole = Literal["champion", "challenger", "retired"]
@@ -56,7 +61,7 @@ class ArenaModelRecord(BaseModel):
     model_id: str = Field(min_length=1)
     role: ModelRole
     pool: Literal["continuation", "first_board"]
-    entry_mode: Literal["overnight_limit_queue", "auction_limit_gate"]
+    entry_mode: ArenaEntryMode
     exit_policy: ArenaExitPolicy
     artifact_path: str = Field(min_length=1)
     artifact_sha: str = Field(min_length=7)
@@ -585,6 +590,26 @@ class ArenaWriter:
                 f"exit_policy {record.exit_policy!r} is not allowed in Arena "
                 f"(allowed: {ARENA_EXIT_POLICIES})"
             )
+        if record.entry_mode == "intraday_broken_reseal_0925":
+            from qsys.research.limit_up_v2.arena_route_b import validate_feature_columns_sha256
+
+            if record.exit_policy != "two_stage_limit_hold_next_min":
+                raise ValueError(
+                    "intraday_broken_reseal_0925 registration requires "
+                    "exit_policy='two_stage_limit_hold_next_min'"
+                )
+            raw_top_k = record.metadata.get("top_k_selection")
+            if isinstance(raw_top_k, bool) or not isinstance(raw_top_k, int) or raw_top_k < 1:
+                raise ValueError(
+                    "intraday_broken_reseal_0925 registration requires positive integer "
+                    "metadata['top_k_selection']"
+                )
+            if "feature_columns_sha256" not in record.metadata:
+                raise ValueError(
+                    "intraday_broken_reseal_0925 registration requires "
+                    "metadata['feature_columns_sha256']"
+                )
+            validate_feature_columns_sha256(record.metadata["feature_columns_sha256"])
         meta_json = json.dumps(record.metadata, ensure_ascii=False, sort_keys=True)
         with _immediate_tx(self.path) as con:
             existing = con.execute(
