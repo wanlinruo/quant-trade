@@ -146,7 +146,7 @@ def score_daily(
                 if existing_overnight:
                     if {str(s["model_id"]) for s in existing_overnight} != overnight_ids:
                         raise ValueError("当日评分已存在，但活动隔夜模型与原批次不一致")
-                    step.detail = "当日隔夜评分已完整发布"
+                    step.detail = "当日评分已完整发布"
                     step.rows = len(existing_overnight)
                 else:
                     published = score_arena_day(
