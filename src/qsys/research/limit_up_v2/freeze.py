@@ -233,7 +233,7 @@ def _select_oos_gate_policy(
     oos_scored = pl.concat(oos_parts, how="vertical_relaxed")
     resolved = select_gate_policy_on_valid(
         oos_scored,
-        selection_mode=config.gate_selection_mode,
+        gate_selection_mode=config.gate_selection_mode,
         min_utility_floor=config.min_utility_floor,
     )
     actual_start = oos_scored["prediction_date"].min()
