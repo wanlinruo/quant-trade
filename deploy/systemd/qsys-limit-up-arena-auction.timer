@@ -1,0 +1,10 @@
+[Unit]
+Description=Score the limit-up Arena Route B 09:25 auction at 09:25:15 Asia/Shanghai (#835)
+
+[Timer]
+OnCalendar=Mon..Fri 09:25:15 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

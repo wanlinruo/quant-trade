@@ -214,6 +214,7 @@ MARKET_DATA_CONSUMERS = (
 )
 SYSTEMD_ENABLE_ON_INSTALL = frozenset({
     "qsys-limit-up-shadow.timer",
+    "qsys-limit-up-arena-auction.timer",
     "qsys-storage-report.timer",
 })
 MONITOR_SHADOW_ARGUMENT = (

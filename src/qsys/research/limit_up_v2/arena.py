@@ -141,6 +141,33 @@ def arena_target_session(warehouse: Path, prediction_date: date) -> date | None:
     return following["dt"][0]
 
 
+def arena_prev_prediction_date(warehouse: Path, target_session: date) -> date | None:
+    """Resolve the prior open prediction_date for ``target_session``, or None for a confirmed holiday.
+
+    Fails closed (raises) if ``trading_calendar`` is missing or ambiguous for ``target_session``
+    so missing calendar data is never silently misclassified as a holiday (#835 M-4).
+    """
+    paths = list((warehouse / "trading_calendar").glob("year=*/part.parquet"))
+    if not paths:
+        raise FileNotFoundError("authoritative trading_calendar is required to verify target_session")
+    calendar = pl.scan_parquet(paths)
+    today = calendar.filter(pl.col("dt") == target_session).select("is_open").unique().collect()
+    if today.height != 1 or today["is_open"][0] is None:
+        raise ValueError(f"trading_calendar has no unambiguous status for {target_session}")
+    if not today["is_open"][0]:
+        return None
+    prior = (
+        calendar.filter((pl.col("dt") < target_session) & pl.col("is_open"))
+        .select("dt")
+        .sort("dt", descending=True)
+        .head(1)
+        .collect()
+    )
+    if prior.is_empty():
+        raise ValueError(f"trading_calendar has no open session before {target_session}")
+    return prior["dt"][0]
+
+
 class ArenaInputsNotReady(ValueError):
     """The published warehouse does not yet contain the required session."""
 

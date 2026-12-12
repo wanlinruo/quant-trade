@@ -203,6 +203,15 @@ ARENA_SCORING_SERVICE = ServiceSpec(
     due="20:00", max_runtime=timedelta(minutes=25),
 )
 
+ARENA_AUCTION_SERVICE = ServiceSpec(
+    "limit-up-arena-auction", "涨停赛马场 09:25 竞价评分", "timer", "Linux",
+    "qsys-limit-up-arena-auction", "交易日 09:25:15（等待 09:25 全市场竞价快照）",
+    ("仓库、board raw SQLite 与登记模型只读",),
+    ("limit-up-arena.sqlite3", "var/service-runs"),
+    "在 09:25 集合竞价后按已登记路线 B 模型生成当日盘中分歧回封候选",
+    due="09:30", max_runtime=timedelta(minutes=5),
+)
+
 RETIRED_SERVICES: tuple[ServiceSpec, ...] = (
     ServiceSpec(
         "limit-up-shadow", "AI 涨停概率影子榜单（已退役）", "timer", "Linux",
@@ -215,7 +224,8 @@ RETIRED_SERVICES: tuple[ServiceSpec, ...] = (
 )
 
 SERVICE_BY_ID = {
-    spec.id: spec for spec in (*SERVICES, ARENA_SCORING_SERVICE, *RETIRED_SERVICES)
+    spec.id: spec
+    for spec in (*SERVICES, ARENA_SCORING_SERVICE, ARENA_AUCTION_SERVICE, *RETIRED_SERVICES)
 }
 CORE_SERVICE_IDS = ("shadow-core", "live-core")
 

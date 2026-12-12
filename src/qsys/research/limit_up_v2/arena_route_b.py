@@ -19,18 +19,24 @@ Strictly isolated from live/paper trading and legacy overnight Arena slots:
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, time
 import json
 import math
 import os
-import re
 from pathlib import Path
+import re
+import sqlite3
 from typing import Any, Callable, Sequence
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import polars as pl
+
+from qsys.data.query import WarehouseQuery
+from qsys.data.storage import Warehouse
+from qsys.data.suspensions import full_day_suspensions
 
 from qsys.research.limit_up_v2.arena_store import (
     ArenaModelRecord,
@@ -134,37 +140,53 @@ def _atomic_write_parquet(df: pl.DataFrame, dest: Path) -> None:
         raise
 
 
-def premarket_cache_paths(cache_dir: Path, target_session: date) -> tuple[Path, Path, Path]:
-    """Return ``(candidates_88d_path, market_context_path, meta_json_path)`` for target_session."""
+def premarket_cache_paths(
+    cache_dir: Path,
+    target_session: date,
+    *,
+    pool: PoolKind = "continuation",
+) -> tuple[Path, Path, Path]:
+    """Return ``(candidates_88d_path, market_context_path, meta_json_path)`` isolated by pool."""
     tag = target_session.isoformat()
     return (
-        cache_dir / f"premarket_88d_{tag}.parquet",
-        cache_dir / f"premarket_market_ctx_{tag}.parquet",
-        cache_dir / f"premarket_88d_{tag}.meta.json",
+        cache_dir / f"premarket_88d_{pool}_{tag}.parquet",
+        cache_dir / f"premarket_market_ctx_{pool}_{tag}.parquet",
+        cache_dir / f"premarket_88d_{pool}_{tag}.meta.json",
     )
 
 
-def auction_archive_path(cache_dir: Path, target_session: date) -> Path:
+def auction_archive_path(
+    cache_dir: Path,
+    target_session: date,
+    *,
+    pool: PoolKind = "continuation",
+) -> Path:
     """Archived 09:25 input frame for deterministic replay & post-close parity audits."""
-    return cache_dir / f"auction_0925_archive_{target_session.isoformat()}.parquet"
+    return cache_dir / f"auction_0925_archive_{pool}_{target_session.isoformat()}.parquet"
 
 
 def load_verified_premarket_88d_cache(
     cache_dir: Path,
     prediction_date: date,
     target_session: date,
+    *,
+    pool: PoolKind = "continuation",
 ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, Any]]:
-    """Load premarket 88d cache only after verifying meta dates, SHA-256, rows, and internal dates."""
-    cand_path, ctx_path, meta_path = premarket_cache_paths(cache_dir, target_session)
+    """Load premarket 88d cache only after verifying pool, dates, SHA-256, rows, and internal dates."""
+    cand_path, ctx_path, meta_path = premarket_cache_paths(cache_dir, target_session, pool=pool)
     if not meta_path.exists():
         raise FileNotFoundError(
-            f"premarket 88d cache meta missing for {target_session.isoformat()}: {meta_path}"
+            f"premarket 88d cache meta missing for {pool}/{target_session.isoformat()}: {meta_path}"
         )
     if not cand_path.exists() or not ctx_path.exists():
         raise FileNotFoundError(
-            f"premarket 88d cache parquet missing for {target_session.isoformat()} under {cache_dir}"
+            f"premarket 88d cache parquet missing for {pool}/{target_session.isoformat()} under {cache_dir}"
         )
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if meta.get("pool") != pool:
+        raise ValueError(
+            f"premarket cache pool mismatch: meta={meta.get('pool')!r}, expected={pool!r}"
+        )
     if meta.get("prediction_date") != prediction_date.isoformat():
         raise ValueError(
             f"premarket cache prediction_date mismatch: meta={meta.get('prediction_date')!r}, "
@@ -317,6 +339,186 @@ def verify_quotes_provenance(
     return meta
 
 
+def load_warehouse_premarket_limits(
+    warehouse: Path,
+    target_session: date,
+) -> pl.DataFrame:
+    """Load T-day authoritative price limits and full-day suspensions from warehouse (#835 PR 1B).
+
+    Reuses ``qsys.data.suspensions.full_day_suspensions()`` so intraday temporary halts
+    (``suspend_timing IS NOT NULL``) and same-day resumptions (``R``) are never misclassified
+    as full-day suspensions. Raises ``ArenaInputsNotReady`` if ``price_limits_daily`` for
+    ``target_session`` has not been published yet.
+    """
+    from qsys.research.limit_up_v2.arena import ArenaInputsNotReady
+
+    q = WarehouseQuery(Warehouse(warehouse))
+    limits_df = q.price_limits(None, target_session, target_session)
+    if limits_df.is_empty():
+        raise ArenaInputsNotReady(
+            f"price_limits_daily not ready for {target_session.isoformat()}"
+        )
+    if limits_df.height != limits_df["symbol"].n_unique():
+        raise ValueError(
+            f"price_limits_daily contains duplicate symbols on {target_session.isoformat()}"
+        )
+    invalid_price = limits_df.filter(
+        pl.col("pre_close").is_null()
+        | ~pl.col("pre_close").is_finite()
+        | (pl.col("pre_close") <= 0.0)
+        | pl.col("limit_up").is_null()
+        | ~pl.col("limit_up").is_finite()
+        | pl.col("limit_down").is_null()
+        | ~pl.col("limit_down").is_finite()
+        | (pl.col("limit_down") <= 0.0)
+        | (pl.col("limit_down") >= pl.col("limit_up"))
+    )
+    if not invalid_price.is_empty():
+        raise ValueError(
+            f"price_limits_daily has {invalid_price.height} invalid price rows on "
+            f"{target_session.isoformat()} (e.g. {invalid_price['symbol'].to_list()[:5]})"
+        )
+
+    susp_part = Path(warehouse) / "suspend_daily" / f"year={target_session.year}" / "part.parquet"
+    if not susp_part.exists():
+        raise ArenaInputsNotReady(
+            f"suspend_daily partition missing for year={target_session.year}: {susp_part}"
+        )
+    susp_events = q.suspensions(None, target_session, target_session)
+    full_susp = full_day_suspensions(susp_events)
+    susp_syms = set(full_susp["symbol"].cast(pl.String).to_list()) if not full_susp.is_empty() else set()
+    return limits_df.select(
+        pl.col("symbol").cast(pl.String),
+        pl.col("pre_close").cast(pl.Float64),
+        pl.col("limit_up").cast(pl.Float64),
+        pl.col("limit_down").cast(pl.Float64),
+    ).with_columns(
+        pl.col("symbol").is_in(sorted(susp_syms)).cast(pl.Boolean).alias("is_suspended"),
+    )
+
+
+def _parse_board_published_at(raw_ts: str) -> datetime:
+    """Parse ``limit-up-board`` ``published_at`` TEXT (naive timestamps are Asia/Shanghai)."""
+    dt = datetime.fromisoformat(raw_ts)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=SHANGHAI)
+    return dt.astimezone(SHANGHAI)
+
+
+def extract_board_raw_0925_quotes(
+    board_state_root: Path,
+    target_session: date,
+    *,
+    min_frame_symbols: int = 1,
+    window_end: time = time(9, 29, 15),
+) -> tuple[pl.DataFrame, datetime] | None:
+    """Extract the earliest complete 09:25 full-market frame from ``raw/YYYYMMDD.sqlite3`` (RO).
+
+    Opens SQLite strictly with ``mode=ro`` + ``PRAGMA query_only=ON`` (never creates WAL/SHM).
+    Parses all candidate ``published_at`` values into Asia/Shanghai before sorting so mixed
+    naive/offset ISO strings never mis-order. Returns ``None`` while no frame in
+    ``[09:25:05, window_end)`` has at least ``min_frame_symbols`` distinct symbols.
+    """
+    if min_frame_symbols < 1:
+        raise ValueError(f"min_frame_symbols must be >= 1 (got {min_frame_symbols})")
+    raw_path = Path(board_state_root) / "raw" / f"{target_session:%Y%m%d}.sqlite3"
+    if raw_path.is_symlink():
+        raise ValueError(f"refusing symlinked board raw sqlite: {raw_path}")
+    if not raw_path.exists():
+        return None
+
+    win_start = datetime.combine(target_session, AUCTION_QUOTE_START_TIME, tzinfo=SHANGHAI)
+    win_end_dt = datetime.combine(target_session, window_end, tzinfo=SHANGHAI)
+
+    with closing(sqlite3.connect(f"file:{raw_path}?mode=ro", uri=True, timeout=2.0)) as con:
+        con.execute("PRAGMA query_only=ON")
+        frame_rows = con.execute(
+            "SELECT published_at, COUNT(DISTINCT symbol) FROM raw GROUP BY published_at"
+        ).fetchall()
+        candidates: list[tuple[datetime, str]] = []
+        for raw_ts, sym_cnt in frame_rows:
+            if raw_ts is None or int(sym_cnt) < min_frame_symbols:
+                continue
+            parsed = _parse_board_published_at(str(raw_ts))
+            if win_start <= parsed < win_end_dt:
+                candidates.append((parsed, str(raw_ts)))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        chosen_dt, chosen_raw_ts = candidates[0]
+        same_ts = [raw_s for dt_val, raw_s in candidates if dt_val == chosen_dt]
+        if len(same_ts) > 1:
+            raise ValueError(
+                f"ambiguous duplicate published_at frames for {chosen_dt.isoformat()}: {same_ts}"
+            )
+        rows = con.execute(
+            "SELECT symbol, open, suspended FROM raw WHERE published_at = ? ORDER BY symbol",
+            (chosen_raw_ts,),
+        ).fetchall()
+
+    if len(rows) < min_frame_symbols:
+        return None
+    df = pl.DataFrame(
+        {
+            "symbol": [str(r[0]) for r in rows],
+            "open": [float(r[1]) if r[1] is not None else float("nan") for r in rows],
+            "board_suspended": [bool(r[2]) for r in rows],
+            "published_at": [chosen_dt.isoformat() for _ in rows],
+            "target_session": [target_session for _ in rows],
+        },
+        schema={
+            "symbol": pl.String,
+            "open": pl.Float64,
+            "board_suspended": pl.Boolean,
+            "published_at": pl.String,
+            "target_session": pl.Date,
+        },
+    )
+    return df, chosen_dt
+
+
+def write_verified_quotes_snapshot(
+    cache_dir: Path,
+    target_session: date,
+    quotes_df: pl.DataFrame,
+    quote_published_at: datetime,
+    *,
+    source: str,
+    run_id: str,
+) -> tuple[Path, Path]:
+    """Atomically write quotes parquet + verified provenance sidecar ``.meta.json`` (#835 M-3)."""
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("source must be a non-empty string")
+    if quote_published_at.tzinfo is None:
+        raise ValueError("quote_published_at must include timezone")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tag = target_session.isoformat()
+    parquet_path = cache_dir / f"quotes_0925_{tag}.parquet"
+    meta_path = parquet_path.with_suffix(".meta.json")
+    tmp_parquet = cache_dir / f".quotes_0925_{tag}.{run_id}.tmp.parquet"
+    tmp_meta = cache_dir / f".quotes_0925_{tag}.{run_id}.tmp.meta.json"
+    try:
+        quotes_df.write_parquet(tmp_parquet, compression="zstd")
+        q_sha = file_sha256(tmp_parquet)
+        meta = {
+            "source": source.strip(),
+            "run_id": run_id,
+            "target_session": tag,
+            "quote_published_at": quote_published_at.astimezone(SHANGHAI).isoformat(),
+            "quotes_sha256": q_sha,
+            "rows": quotes_df.height,
+        }
+        tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_parquet, parquet_path)
+        os.replace(tmp_meta, meta_path)
+    except Exception:
+        tmp_parquet.unlink(missing_ok=True)
+        tmp_meta.unlink(missing_ok=True)
+        raise
+    verify_quotes_provenance(parquet_path, quotes_df, target_session, quote_published_at)
+    return parquet_path, meta_path
+
+
 def prepare_premarket_88d_cache(
     warehouse: Path,
     prediction_date: date,
@@ -422,7 +624,7 @@ def prepare_premarket_88d_cache(
             .join(ind_t1, on="symbol", how="left")
         )
 
-    cand_path, ctx_path, meta_path = premarket_cache_paths(cache_dir, target_session)
+    cand_path, ctx_path, meta_path = premarket_cache_paths(cache_dir, target_session, pool=pool)
     _atomic_write_parquet(cand_88, cand_path)
     _atomic_write_parquet(mkt_ctx, ctx_path)
     meta = {
@@ -606,9 +808,8 @@ def _verify_model_feature_fingerprint(
         )
 
 
-def score_arena_auction_day(
+def build_route_b_snapshot_batch(
     reader: ArenaReader,
-    writer: ArenaWriter,
     prediction_date: date,
     target_session: date,
     *,
@@ -617,37 +818,36 @@ def score_arena_auction_day(
     market_quotes_df: pl.DataFrame,
     premarket_limits_df: pl.DataFrame,
     quote_published_at: datetime,
-    generated_at: datetime | None = None,
-    clock: Callable[[], datetime] | None = None,
+    generated_at: datetime,
     archive_dir: Path | None = None,
+    pool: PoolKind | None = None,
     min_market_coverage: float = DEFAULT_MIN_MARKET_COVERAGE,
     is_replay: bool = False,
-) -> dict[str, bool]:
-    """Score active ``intraday_broken_reseal_0925`` models at 09:25 and publish atomically."""
+) -> list[ArenaSnapshotRecord]:
+    """Build verified Route B snapshots for one pool without committing (shared single-tx builder)."""
     from qsys.research.limit_up_v2.arena import (
         _drift_reference_from_metadata,
         _load_artifact,
         _policy_from_metadata,
     )
 
-    if is_replay and reader.path.resolve() == writer.path.resolve():
-        raise ValueError(
-            "replay scoring must write to an isolated replay ledger, not the source state ledger"
-        )
-    now_fn = clock if clock is not None else (lambda: datetime.now(SHANGHAI))
-    raw_now = generated_at if generated_at is not None else now_fn()
-    verify_auction_0925_timing(
-        target_session, quote_published_at, raw_now, is_replay=is_replay,
-    )
-    now = raw_now.astimezone(SHANGHAI)
+    now = generated_at.astimezone(SHANGHAI)
     _verify_quotes_frame_binding(market_quotes_df, target_session, quote_published_at)
 
     active_models = [
         m for m in reader.list_models()
-        if m.role in {"champion", "challenger"} and m.entry_mode == ROUTE_B_ENTRY_MODE
+        if m.role in {"champion", "challenger"}
+        and m.entry_mode == ROUTE_B_ENTRY_MODE
+        and (pool is None or m.pool == pool)
     ]
     if not active_models:
-        return {}
+        return []
+    active_pools = {m.pool for m in active_models}
+    if len(active_pools) > 1:
+        raise ValueError(
+            f"multiple Route B pools active ({sorted(active_pools)}); specify pool explicitly"
+        )
+    resolved_pool: PoolKind = next(iter(active_pools))
 
     frame_95, cov_meta = build_live_auction_95d_frame(
         premarket_88d_df,
@@ -656,12 +856,17 @@ def score_arena_auction_day(
         premarket_limits_df,
         min_market_coverage=min_market_coverage,
     )
-    if archive_dir is not None and not is_replay:
-        arch_path = auction_archive_path(archive_dir, target_session)
+    arch_path = (
+        auction_archive_path(archive_dir, target_session, pool=resolved_pool)
+        if archive_dir is not None
+        else None
+    )
+    if arch_path is not None and not is_replay:
         _atomic_write_parquet(frame_95, arch_path)
         write_json(
             arch_path.with_suffix(".meta.json"),
             {
+                "pool": resolved_pool,
                 "prediction_date": prediction_date.isoformat(),
                 "target_session": target_session.isoformat(),
                 "quote_published_at": quote_published_at.astimezone(SHANGHAI).isoformat(),
@@ -671,9 +876,7 @@ def score_arena_auction_day(
             },
         )
 
-    data_sha = file_sha256(auction_archive_path(archive_dir, target_session)) if (
-        archive_dir is not None and auction_archive_path(archive_dir, target_session).exists()
-    ) else feature_columns_fingerprint(
+    data_sha = file_sha256(arch_path) if (arch_path is not None and arch_path.exists()) else feature_columns_fingerprint(
         [f"{r['symbol']}:{r.get('auction_gap')}" for r in frame_95.sort("symbol").iter_rows(named=True)]
     )[:16]
 
@@ -764,16 +967,27 @@ def score_arena_auction_day(
                 picks=tuple(picks_list),
             )
         )
+    return batch
 
+
+def publish_route_b_snapshots_with_deadline(
+    writer: ArenaWriter,
+    batch: Sequence[ArenaSnapshotRecord],
+    target_session: date,
+    *,
+    clock: Callable[[], datetime],
+    is_replay: bool = False,
+) -> dict[str, bool]:
+    """Atomically publish all Route B snapshots in one SQLite transaction with 09:29:50/09:30 guards."""
+    if not batch:
+        return {}
     commit_deadline = datetime.combine(target_session, AUCTION_COMMIT_DEADLINE, tzinfo=SHANGHAI)
     hard_cutoff = datetime.combine(target_session, AUCTION_CUTOFF_TIME, tzinfo=SHANGHAI)
 
     def _check_commit_deadline() -> None:
         if is_replay:
             return
-        # Always consult live clock (never static generated_at) so slow scoring/COMMIT
-        # cannot mask crossing the 09:29:50 deadline (#835 R2 H-1).
-        raw_commit = now_fn()
+        raw_commit = clock()
         if raw_commit.tzinfo is None:
             raise ValueError("clock must include timezone")
         commit_time = raw_commit.astimezone(SHANGHAI)
@@ -786,7 +1000,7 @@ def score_arena_auction_day(
     _check_commit_deadline()
     published = writer.publish_snapshots_batch(batch, before_insert=_check_commit_deadline)
     if not is_replay and any(published.values()):
-        raw_post = now_fn()
+        raw_post = clock()
         if raw_post.tzinfo is None:
             raise ValueError("clock must include timezone")
         post_time = raw_post.astimezone(SHANGHAI)
@@ -796,6 +1010,58 @@ def score_arena_auction_day(
                 f"{post_time.isoformat()} >= {hard_cutoff.isoformat()}"
             )
     return published
+
+
+def score_arena_auction_day(
+    reader: ArenaReader,
+    writer: ArenaWriter,
+    prediction_date: date,
+    target_session: date,
+    *,
+    premarket_88d_df: pl.DataFrame,
+    market_ctx_df: pl.DataFrame,
+    market_quotes_df: pl.DataFrame,
+    premarket_limits_df: pl.DataFrame,
+    quote_published_at: datetime,
+    generated_at: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
+    archive_dir: Path | None = None,
+    pool: PoolKind | None = None,
+    min_market_coverage: float = DEFAULT_MIN_MARKET_COVERAGE,
+    is_replay: bool = False,
+) -> dict[str, bool]:
+    """Score active ``intraday_broken_reseal_0925`` models at 09:25 and publish atomically."""
+    if is_replay and reader.path.resolve() == writer.path.resolve():
+        raise ValueError(
+            "replay scoring must write to an isolated replay ledger, not the source state ledger"
+        )
+    now_fn = clock if clock is not None else (lambda: datetime.now(SHANGHAI))
+    raw_now = generated_at if generated_at is not None else now_fn()
+    verify_auction_0925_timing(
+        target_session, quote_published_at, raw_now, is_replay=is_replay,
+    )
+    batch = build_route_b_snapshot_batch(
+        reader,
+        prediction_date,
+        target_session,
+        premarket_88d_df=premarket_88d_df,
+        market_ctx_df=market_ctx_df,
+        market_quotes_df=market_quotes_df,
+        premarket_limits_df=premarket_limits_df,
+        quote_published_at=quote_published_at,
+        generated_at=raw_now,
+        archive_dir=archive_dir,
+        pool=pool,
+        min_market_coverage=min_market_coverage,
+        is_replay=is_replay,
+    )
+    return publish_route_b_snapshots_with_deadline(
+        writer,
+        batch,
+        target_session,
+        clock=now_fn,
+        is_replay=is_replay,
+    )
 
 
 @dataclass(frozen=True)
