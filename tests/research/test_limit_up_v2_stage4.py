@@ -1187,3 +1187,87 @@ def test_r5_audit_regressions(tmp_path: Path) -> None:
             "--out", str(out_dir),
             "--initial-capital", "nan",
         ])
+
+
+def test_paid_source_double_shifted_visible_at_and_intraday_flat_zero_vol_and_vwap_oddlot_tol(
+    tmp_path: Path,
+) -> None:
+    """Regressions from prod read-only Step-0 diagnosis (#820):
+    1. Historical 'paid' partitions with right-edge ts (11:30/13:01/15:00) and visible_at=ts+1m
+       must normalize visible_at back to ts without corrupting 14:25 exits.
+    2. Mid-session flat zero-volume limit-locked bars (vol=0, amt=0, o=h=l=c) must not corrupt 14:25.
+    3. Realistic A-share odd-lot rounding (~0.01 CNY implied VWAP above high) must be accepted,
+       while 100x unit mismatch still fails closed.
+    """
+    d0, d1, d2 = date(2025, 7, 4), date(2025, 7, 7), date(2025, 7, 8)
+    sym = "603676.SH"
+    _build_wh(
+        tmp_path,
+        sessions=[d1, d2],
+        daily_rows=[
+            {"dt": d1, "symbol": sym, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "pre_close": 9.09},
+            {"dt": d2, "symbol": sym, "open": 10.5, "high": 11.0, "low": 10.2, "close": 10.6, "pre_close": 10.0},
+        ],
+        limit_rows=[
+            {"dt": d1, "symbol": sym, "limit_up": 10.0, "limit_down": 8.18},
+            {"dt": d2, "symbol": sym, "limit_up": 11.0, "limit_down": 9.0},
+        ],
+    )
+    _write_minutes(tmp_path, d1, [_bar(sym, d1, time(9, 31), o=10.0, h=10.0, l=10.0, c=10.0)])
+
+    # Write a 'paid'-style doubly-shifted partition on d2 (ts includes 11:30, 13:01, 15:00; visible_at = ts + 1m)
+    # including a mid-session flat zero-volume limit-locked bar at 13:58!
+    rows_d2 = [
+        {"symbol": sym, "ts": datetime.combine(d2, time(11, 25)), "visible_at": datetime.combine(d2, time(11, 26)), "open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0, "volume": 10.0, "amount": 11000.0},
+        {"symbol": sym, "ts": datetime.combine(d2, time(11, 30)), "visible_at": datetime.combine(d2, time(11, 31)), "open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0, "volume": 10.0, "amount": 11000.0},
+        {"symbol": sym, "ts": datetime.combine(d2, time(13, 1)), "visible_at": datetime.combine(d2, time(13, 2)), "open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0, "volume": 10.0, "amount": 11000.0},
+        {"symbol": sym, "ts": datetime.combine(d2, time(13, 58)), "visible_at": datetime.combine(d2, time(13, 59)), "open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0, "volume": 0.0, "amount": 0.0},
+        {"symbol": sym, "ts": datetime.combine(d2, time(14, 25)), "visible_at": datetime.combine(d2, time(14, 26)), "open": 10.6, "high": 10.7, "low": 10.5, "close": 10.6, "volume": 10.0, "amount": 10600.0},
+        {"symbol": sym, "ts": datetime.combine(d2, time(14, 26)), "visible_at": datetime.combine(d2, time(14, 27)), "open": 10.55, "high": 10.6, "low": 10.5, "close": 10.55, "volume": 10.0, "amount": 10550.0},
+        {"symbol": sym, "ts": datetime.combine(d2, time(15, 0)), "visible_at": datetime.combine(d2, time(15, 1)), "open": 10.6, "high": 10.6, "low": 10.6, "close": 10.6, "volume": 10.0, "amount": 10600.0},
+    ]
+    p_d2 = tmp_path / "bar_minute_1m" / "year=2025" / "date=20250708" / "part.parquet"
+    p_d2.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(rows_d2).write_parquet(p_d2)
+
+    cands = pl.DataFrame({"prediction_date": [d0], "target_session": [d1], "symbol": [sym]})
+    inp = preload_stage4_inputs(tmp_path, cands)
+    res = simulate_stage4_lot_exit(
+        inp, symbol=sym, entry_date=d1, entry_price=10.0, initial_qty=100, committed=1005.0,
+        config=Stage4ExitConfig(exit_policy="two_stage_limit_hold_next_min", slippage_rate=0.0),
+    )
+    assert res.status == "closed"
+    assert res.exit_reason == "two_stage_1425_next_min_exit"
+    assert res.fills[0].fill_price == pytest.approx(10.55)
+
+    # VWAP odd-lot tolerance: implied_px = 10.8104 vs high=10.80 (+0.0104 CNY) passes; 100x fails
+    from qsys.research.limit_up_v2.stage4_exit import _validate_single_vwap_minute_bar
+
+    df_odd = pl.DataFrame([{
+        "symbol": sym, "ts": datetime.combine(d2, time(9, 31)), "visible_at": datetime.combine(d2, time(9, 31)),
+        "open": 10.78, "high": 10.80, "low": 10.75, "close": 10.79,
+        "volume": 500.0, "amount": 540_520.0, "_ts_subsec_nonzero": False,
+    }])
+    bar_ok, _, _, cor_ok = _validate_single_vwap_minute_bar(df_odd, d2, sym, time(9, 31), 9.0, 11.0)
+    assert cor_ok is False and bar_ok is not None
+
+    df_100x = df_odd.with_columns((pl.col("amount") * 100.0).alias("amount"))
+    _, _, _, cor_bad = _validate_single_vwap_minute_bar(df_100x, d2, sym, time(9, 31), 9.0, 11.0)
+    assert cor_bad is True
+
+    # Left-label partition containing ts=13:00 (even with a 15:00 auction row) MUST NOT shift visible_at back
+    from qsys.research.limit_up_v2.outcomes import _load_day_minute_bars
+
+    p_left = tmp_path / "bar_minute_1m" / "year=2025" / "date=20250709" / "part.parquet"
+    p_left.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame([
+        {"symbol": sym, "ts": datetime(2025, 7, 9, 13, 0), "visible_at": datetime(2025, 7, 9, 13, 1), "open": 10.5, "high": 10.6, "low": 10.4, "close": 10.5, "volume": 10.0, "amount": 10500.0, "source": "paid"},
+        {"symbol": sym, "ts": datetime(2025, 7, 9, 15, 0), "visible_at": datetime(2025, 7, 9, 15, 1), "open": 10.6, "high": 10.6, "low": 10.6, "close": 10.6, "volume": 10.0, "amount": 10600.0, "source": "paid"},
+    ]).write_parquet(p_left)
+    df_left, cor_left = _load_day_minute_bars(
+        tmp_path, None, date(2025, 7, 9), [sym], time(15, 0),
+        ("symbol", "ts", "open", "high", "low", "close", "volume", "amount", "visible_at"),
+        read_by_visible_at=True,
+    )
+    assert cor_left is False
+    assert df_left["visible_at"].to_list() == [datetime(2025, 7, 9, 13, 1), datetime(2025, 7, 9, 15, 1)]

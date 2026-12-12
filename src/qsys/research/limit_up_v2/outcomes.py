@@ -495,11 +495,54 @@ def _load_day_minute_bars(
             )
         )
         select_exprs.append((ts_subsec | vis_subsec).alias("_ts_subsec_nonzero"))
+        # Partition-level check (independent of symbols subset) for historical 'paid' bar-end
+        # partitions where ts already uses right-edge labels (11:30 / 15:00, NEVER 13:00) yet
+        # visible_at was doubly shifted by +1m (11:31 / 15:01).
+        part_stats_exprs: list[pl.Expr] = [
+            (
+                pl.col("ts").is_not_null()
+                & pl.col("visible_at").is_not_null()
+                & (
+                    ((pl.col("ts").dt.hour() == 11) & (pl.col("ts").dt.minute() == 30))
+                    | ((pl.col("ts").dt.hour() == 15) & (pl.col("ts").dt.minute() == 0))
+                )
+            ).any().alias("_has_right_edge"),
+            (
+                pl.col("ts").is_not_null()
+                & (pl.col("ts").dt.hour() == 13)
+                & (pl.col("ts").dt.minute() == 0)
+            ).any().alias("_has_left_1300"),
+            (
+                pl.col("ts").is_not_null()
+                & pl.col("visible_at").is_not_null()
+                & (pl.col("visible_at") != (pl.col("ts") + pl.duration(minutes=1)))
+            ).any().alias("_has_non_plus_1m"),
+        ]
+        if "source" in available:
+            part_stats_exprs.append(
+                (pl.col("source").is_null() | (pl.col("source").cast(pl.String) != "paid"))
+                .any()
+                .alias("_has_non_paid")
+            )
+        pstat = scan.select(part_stats_exprs).collect().row(0, named=True)
+        normalize_paid_shift = bool(
+            pstat["_has_right_edge"]
+            and not pstat["_has_left_1300"]
+            and not pstat["_has_non_plus_1m"]
+            and not pstat.get("_has_non_paid", False)
+        )
         frame = (
             scan.filter(pl.col("symbol").cast(pl.String).is_in(symbols))
             .select(select_exprs)
             .collect()
         )
+        if normalize_paid_shift and not frame.is_empty():
+            frame = frame.with_columns(
+                pl.when(pl.col("ts").is_not_null() & pl.col("visible_at").is_not_null())
+                .then(pl.col("ts"))
+                .otherwise(pl.col("visible_at"))
+                .alias("visible_at")
+            )
         return frame, False
     except (pl.exceptions.PolarsError, OSError):
         return pl.DataFrame(), True
@@ -510,6 +553,8 @@ def _intraday_min_low_before_exec(
     day: date,
     checkpoint_at: time,
     limits_by_key: dict[tuple[date, str], dict[str, object]],
+    *,
+    allow_flat_intraday_zero_vol: bool = False,
 ) -> tuple[dict[str, float], set[str]]:
     """Return ``(min_low_by_symbol, corrupt_symbols)`` for completed 1m bars <= ``checkpoint_at``.
 
@@ -624,7 +669,9 @@ def _intraday_min_low_before_exec(
         if vol_f == 0.0:
             # Leading zero-volume flat placeholder bar (strictly before first positive-volume
             # bar including 09:30 auction; requires physical amount == 0.0).
-            if sym in seen_positive_vol:
+            # When allow_flat_intraday_zero_vol=True (e.g. Stage 4 limit-locked minutes),
+            # mid-session flat zero-volume/zero-amount bars are also accepted without corrupting.
+            if sym in seen_positive_vol and not allow_flat_intraday_zero_vol:
                 corrupt.add(sym)
                 continue
             raw_amt = row.get("amount") if has_amount else None

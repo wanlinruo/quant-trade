@@ -343,7 +343,10 @@ def _validate_single_vwap_minute_bar(
     if a_f <= 0.0:
         return None, 0.0, 0.0, True
     implied_px = a_f / (v_f * SHARES_PER_LOT)
-    if not (l - 1e-4 <= implied_px <= h + 1e-4):
+    # Allow realistic A-share odd-lot rounding / 3s-snapshot tolerance (max(0.02 CNY, 0.5%))
+    # while still catching 100x lot/share unit errors or corrupted prices.
+    implied_tol = max(0.02, 0.005 * h)
+    if not (l - implied_tol <= implied_px <= h + implied_tol):
         return None, 0.0, 0.0, True
     bar = _CausalMinuteBar(open=o, high=o, low=o, close=o) if is_exec_bar else _CausalMinuteBar(open=o, high=h, low=l, close=c)
     return bar, v_f, a_f, False
@@ -806,10 +809,10 @@ def simulate_stage4_lot_exit(
             return (down - 1e-9) <= px <= (up + 1e-9)
 
         low_to_1125, corrupt_to_1125 = _intraday_min_low_before_exec(
-            minute, day, CHECK_1125, inputs.limits_by_key,
+            minute, day, CHECK_1125, inputs.limits_by_key, allow_flat_intraday_zero_vol=True,
         )
         low_to_1425, corrupt_to_1425 = _intraday_min_low_before_exec(
-            minute, day, CHECK_1425, inputs.limits_by_key,
+            minute, day, CHECK_1425, inputs.limits_by_key, allow_flat_intraday_zero_vol=True,
         )
         causal_1125 = _exact_causal_minute_bars(minute, day, CHECK_1125, require_full_ohlc=True)
         causal_1126 = _exact_causal_minute_bars(minute, day, EXEC_1126, require_full_ohlc=False)
