@@ -779,7 +779,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
 
       {/* Row 3: 赛马场排行榜 + 情绪仓位 & PSI 双轴监控 */}
       <div className="qs-grid-32" style={{ marginBottom: 10 }}>
-        <Panel title="影子赛马场排行榜（按槽位分组 · Champion vs Challengers）" flush info="按（专家池 · 入场 · 退出）槽位分组展示全部活跃参赛模型；晋级硬门槛（前瞻闭环 ≥ 60 日且限槽成交 ≥ 30 笔且累计净收益显著优于主模型）仅在同槽位内生效（纯只读）。">
+        <Panel title="影子赛马场排行榜（Champion vs Challengers）" flush info="按（专家池 · 入场 · 退出）槽位分组展示全部活跃参赛模型；晋级硬门槛（前瞻闭环 ≥ 60 日且限槽成交 ≥ 30 笔且累计净收益显著优于主模型）仅在同槽位内生效（纯只读）。">
           <Table size="small" rowKey="model_id" pagination={false} scroll={{ x: 'max-content' }} columns={standingCols} dataSource={allStandings} />
         </Panel>
         <Panel title="情绪仓位系数 & p_close 分布 PSI 监控" info="独立于已结算净值序列，当日及未结算快照也会实时展示；警戒虚线 0.20。">
