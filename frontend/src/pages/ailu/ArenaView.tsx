@@ -46,11 +46,28 @@ const POOL_LABEL: Record<string, string> = {
 const ENTRY_LABEL: Record<string, string> = {
   overnight_limit_queue: '隔夜排板',
   auction_limit_gate: '竞价达标',
+  intraday_broken_reseal_0925: '09:25 竞价·分歧回封',
 }
 
 const EXIT_LABEL: Record<string, string> = {
   two_stage_limit_hold: '两阶段留强去弱',
+  two_stage_limit_hold_next_min: '两阶段留强去弱（次分钟退出）',
   next_open: '次日开盘离场',
+}
+
+function entryLabel(mode: string): string {
+  return ENTRY_LABEL[mode] ?? mode
+}
+
+function exitLabel(policy: string): string {
+  return EXIT_LABEL[policy] ?? policy
+}
+
+function fillRateLabel(mode: string): string {
+  if (mode === 'auction_limit_gate') return '09:25 竞价达标率 p_fill'
+  if (mode === 'intraday_broken_reseal_0925') return '09:25 竞价/回封成交率 p_fill'
+  if (mode === 'overnight_limit_queue') return '隔夜排板成交率 p_fill'
+  return '成交率 p_fill'
 }
 
 const ATTR_METHOD_LABEL: Record<string, string> = {
@@ -198,7 +215,7 @@ const QuadrantChart = memo(function QuadrantChart({
     }
     const minFillPct = Number((pool.gate_thresholds.min_fill_prob * 100).toFixed(1))
     const minUtilPct = Number((pool.gate_thresholds.min_utility * 100).toFixed(2))
-    const xLabel = pool.entry_mode === 'auction_limit_gate' ? '09:25 竞价达标率 p_fill (%)' : '隔夜排板成交率 p_fill (%)'
+    const xLabel = `${fillRateLabel(pool.entry_mode)} (%)`
     return {
       tooltip: {
         trigger: 'item',
@@ -502,6 +519,17 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
   }
 
   const slotStandings = v.standings.filter((s) => s.slot_key === activePool.slot_key)
+  const briefingSlotKeys = new Set(v.champion_pools.map((c) => c.slot_key))
+  const allStandings = [...v.standings].sort((a, b) => {
+    const aActive = a.slot_key === activePool.slot_key ? 0 : 1
+    const bActive = b.slot_key === activePool.slot_key ? 0 : 1
+    if (aActive !== bActive) return aActive - bActive
+    if (a.slot_key !== b.slot_key) return a.slot_key.localeCompare(b.slot_key)
+    const aRole = a.role === 'champion' ? 0 : 1
+    const bRole = b.role === 'champion' ? 0 : 1
+    if (aRole !== bRole) return aRole - bRole
+    return a.model_id.localeCompare(b.model_id)
+  })
   const slotEquity = v.equity_series.filter((e) => e.slot_key === activePool.slot_key)
   const slotMonitor = v.monitor_series.filter((m) => m.slot_key === activePool.slot_key)
   const champEquity = slotEquity.filter((e) => e.model_id === activePool.model_id)
@@ -512,7 +540,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
   const psiSpark = psiVals.filter((x) => x !== null).length >= 2 ? psiVals : undefined
 
   const isTrade = activePool.action === 'TRADE'
-  const fillColTitle = activePool.entry_mode === 'auction_limit_gate' ? '09:25 竞价达标率 p_fill' : '隔夜排板成交率 p_fill'
+  const fillColTitle = fillRateLabel(activePool.entry_mode)
 
   const pickCols: ColumnsType<ArenaPickCard> = [
     { title: '排名', dataIndex: 'rank', width: 56, render: (r: number) => `#${r}` },
@@ -550,12 +578,20 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
     {
       title: '参赛模型',
       key: 'id',
-      render: (_, r) => (
-        <div>
-          <div style={{ fontWeight: 600, color: p.head }}>{r.model_id}</div>
-          <div style={{ fontSize: 11, color: p.muted }}>{POOL_LABEL[r.pool] ?? r.pool} · {ENTRY_LABEL[r.entry_mode] ?? r.entry_mode}</div>
-        </div>
-      ),
+      render: (_, r) => {
+        const showNoBriefingTag = !v.historical && !briefingSlotKeys.has(r.slot_key)
+        return (
+          <div>
+            <div style={{ fontWeight: 600, color: p.head }}>
+              {r.model_id}
+              {showNoBriefingTag && <Tag color="cyan" style={{ marginLeft: 6 }}>当前日暂无简报</Tag>}
+            </div>
+            <div style={{ fontSize: 11, color: p.muted }}>
+              {POOL_LABEL[r.pool] ?? r.pool} · {entryLabel(r.entry_mode)} · {exitLabel(r.exit_policy)}
+            </div>
+          </div>
+        )
+      },
     },
     {
       title: '角色',
@@ -743,8 +779,8 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
 
       {/* Row 3: 赛马场排行榜 + 情绪仓位 & PSI 双轴监控 */}
       <div className="qs-grid-32" style={{ marginBottom: 10 }}>
-        <Panel title="影子赛马场排行榜（Champion vs Challengers）" flush info="晋级硬门槛：前瞻闭环 ≥ 60 日且限槽成交 ≥ 30 笔且累计净收益显著优于主模型（纯只读）。">
-          <Table size="small" rowKey="model_id" pagination={false} scroll={{ x: 'max-content' }} columns={standingCols} dataSource={slotStandings} />
+        <Panel title="影子赛马场排行榜（按槽位分组 · Champion vs Challengers）" flush info="按（专家池 · 入场 · 退出）槽位分组展示全部活跃参赛模型；晋级硬门槛（前瞻闭环 ≥ 60 日且限槽成交 ≥ 30 笔且累计净收益显著优于主模型）仅在同槽位内生效（纯只读）。">
+          <Table size="small" rowKey="model_id" pagination={false} scroll={{ x: 'max-content' }} columns={standingCols} dataSource={allStandings} />
         </Panel>
         <Panel title="情绪仓位系数 & p_close 分布 PSI 监控" info="独立于已结算净值序列，当日及未结算快照也会实时展示；警戒虚线 0.20。">
           <MonitorChart points={slotMonitor} />

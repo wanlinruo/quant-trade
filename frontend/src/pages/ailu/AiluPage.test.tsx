@@ -127,3 +127,59 @@ test.each([
   expect(screen.getByText(NOTICE)).toBeInTheDocument()
   expect(await screen.findByText(new RegExp(label))).toBeInTheDocument()
 })
+
+test('multi-slot standings show Route B models with Chinese labels and no false tag on historical day', async () => {
+  const multiStandings = [
+    {
+      slot_key: 'continuation:overnight_limit_queue:two_stage_limit_hold',
+      model_id: 'cont_overnight_no_vsc', role: 'challenger' as const, pool: 'continuation' as const,
+      entry_mode: 'overnight_limit_queue' as const, exit_policy: 'two_stage_limit_hold' as const,
+      settled_sessions: 0, min_sessions_required: 60, settled_fills: 0, min_fills_required: 30,
+      cum_return: null, max_drawdown: null, sharpe: null, brier_fill: null, brier_close: null,
+      latest_drift_psi: null, proposal_status: null,
+    },
+    {
+      slot_key: 'continuation:intraday_broken_reseal_0925:two_stage_limit_hold_next_min',
+      model_id: 'cont_route_b_m95_top5', role: 'challenger' as const, pool: 'continuation' as const,
+      entry_mode: 'intraday_broken_reseal_0925' as const, exit_policy: 'two_stage_limit_hold_next_min' as const,
+      settled_sessions: 0, min_sessions_required: 60, settled_fills: 0, min_fills_required: 30,
+      cum_return: null, max_drawdown: null, sharpe: null, brier_fill: null, brier_close: null,
+      latest_drift_psi: null, proposal_status: null,
+    },
+    {
+      slot_key: 'continuation:intraday_broken_reseal_0925:two_stage_limit_hold_next_min',
+      model_id: 'cont_route_b_m95_top3', role: 'champion' as const, pool: 'continuation' as const,
+      entry_mode: 'intraday_broken_reseal_0925' as const, exit_policy: 'two_stage_limit_hold_next_min' as const,
+      settled_sessions: 0, min_sessions_required: 60, settled_fills: 0, min_fills_required: 30,
+      cum_return: null, max_drawdown: null, sharpe: null, brier_fill: null, brier_close: null,
+      latest_drift_psi: null, proposal_status: null,
+    },
+  ]
+
+  // Latest view (!historical): Route B models visible with Chinese labels and 当前日暂无简报 tag
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(arenaFixture({
+      historical: false,
+      champion_pools: [arenaFixture().champion_pools[0]],
+      standings: multiStandings,
+    })), { status: 200 }),
+  ))
+  const { unmount } = render(<AiluPage />)
+  expect(await screen.findByText('cont_route_b_m95_top3')).toBeInTheDocument()
+  expect(screen.getByText('cont_route_b_m95_top5')).toBeInTheDocument()
+  expect(screen.getAllByText(/09:25 竞价·分歧回封 · 两阶段留强去弱（次分钟退出）/).length).toBe(2)
+  expect(screen.getAllByText('当前日暂无简报').length).toBe(2)
+  unmount()
+
+  // Historical view (historical: true): must NOT show 当前日暂无简报 tag
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(arenaFixture({
+      historical: true,
+      champion_pools: [arenaFixture().champion_pools[0]],
+      standings: multiStandings,
+    })), { status: 200 }),
+  ))
+  render(<AiluPage />)
+  expect(await screen.findByText('cont_route_b_m95_top3')).toBeInTheDocument()
+  expect(screen.queryByText('当前日暂无简报')).not.toBeInTheDocument()
+})
