@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -12,19 +13,26 @@ import numpy as np
 import polars as pl
 import pytest
 
+from qsys.data.board.store import RAW_SCHEMA
+from qsys.data.storage import Warehouse
+from qsys.ops.services import ARENA_AUCTION_SERVICE, SERVICE_BY_ID
+from qsys.research.limit_up_v2.arena import ArenaInputsNotReady, arena_prev_prediction_date
 from qsys.research.limit_up_v2.arena_route_b import (
     ROUTE_B_ENTRY_MODE,
     auction_archive_path,
     build_live_auction_95d_frame,
     evaluate_route_b_backfill_chunk,
+    extract_board_raw_0925_quotes,
     load_verified_premarket_88d_cache,
+    load_warehouse_premarket_limits,
     premarket_cache_paths,
     score_arena_auction_day,
     validate_feature_columns_sha256,
     verify_auction_0925_timing,
     verify_quotes_provenance,
+    write_verified_quotes_snapshot,
 )
-from qsys.research.limit_up_v2.daily_score import arena_replay_path
+from qsys.research.limit_up_v2.daily_score import arena_replay_path, score_auction_daily, score_daily
 from qsys.research.limit_up_v2.arena_store import (
     ArenaModelRecord,
     ArenaPickRecord,
@@ -662,3 +670,384 @@ def test_route_b_hardening_fingerprint_naive_clock_deadline_cache_and_replay_iso
     assert replay_path.exists()
     replay_snap = ArenaReader(replay_path).get_snapshot(p_day, "rb_m95_top2")
     assert replay_snap is not None and replay_snap.action == "TRADE"
+
+
+def _write_wh_year_parquet(wh_dir: Path, table: str, year: int, df: pl.DataFrame) -> None:
+    part = wh_dir / table / f"year={year}" / "part.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    df.write_parquet(part)
+
+
+def test_pr1b_pool_cache_isolation_warehouse_limits_and_board_raw_extractor(tmp_path: Path) -> None:
+    """Covers PR 1B B1/B2/H4/L1/L2 invariants."""
+    p_day, t_day = date(2026, 12, 10), date(2026, 12, 11)
+    syms = [f"6000{i:02d}.SH" for i in range(1, 51)]
+    pre_88, ctx, quotes, _ = _sample_market_inputs(p_day, t_day, syms)
+
+    # B1 / M2: Pool-isolated cache paths do not overwrite each other & loader rejects pool mismatch
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for pool_name in ("continuation", "first_board"):
+        c_p, m_p, j_p = premarket_cache_paths(cache_dir, t_day, pool=pool_name)
+        pre_88.write_parquet(c_p)
+        ctx.write_parquet(m_p)
+        j_p.write_text(
+            json.dumps({
+                "prediction_date": p_day.isoformat(),
+                "target_session": t_day.isoformat(),
+                "pool": pool_name,
+                "candidate_rows": pre_88.height,
+                "market_ctx_rows": ctx.height,
+                "candidates_sha256": file_sha256(c_p),
+                "market_ctx_sha256": file_sha256(m_p),
+            }),
+            encoding="utf-8",
+        )
+    c1, _, meta1 = load_verified_premarket_88d_cache(cache_dir, p_day, t_day, pool="continuation")
+    c2, _, meta2 = load_verified_premarket_88d_cache(cache_dir, p_day, t_day, pool="first_board")
+    assert meta1["pool"] == "continuation" and meta2["pool"] == "first_board"
+    assert c1.height == c2.height == pre_88.height
+    _, _, fb_meta = premarket_cache_paths(cache_dir, t_day, pool="first_board")
+    tampered = json.loads(fb_meta.read_text(encoding="utf-8"))
+    tampered["pool"] = "continuation"
+    fb_meta.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="pool mismatch"):
+        load_verified_premarket_88d_cache(cache_dir, p_day, t_day, pool="first_board")
+
+    # B2 / H4: load_warehouse_premarket_limits reuses full_day_suspensions semantics
+    wh_dir = tmp_path / "warehouse"
+    with pytest.raises(ArenaInputsNotReady, match="price_limits_daily not ready"):
+        load_warehouse_premarket_limits(wh_dir, t_day)
+
+    _write_wh_year_parquet(
+        wh_dir,
+        "price_limits_daily",
+        2026,
+        pl.DataFrame({
+            "symbol": syms,
+            "dt": [t_day for _ in syms],
+            "pre_close": [10.0 for _ in syms],
+            "limit_up": [11.0 for _ in syms],
+            "limit_down": [9.0 for _ in syms],
+        }),
+    )
+    # Missing suspend_daily partition must fail closed (never silently assume zero suspensions)
+    with pytest.raises(ArenaInputsNotReady, match="suspend_daily partition missing"):
+        load_warehouse_premarket_limits(wh_dir, t_day)
+
+    _write_wh_year_parquet(
+        wh_dir,
+        "suspend_daily",
+        2026,
+        pl.DataFrame(
+            {
+                "symbol": [syms[10], syms[11], syms[12], syms[12]],
+                "dt": [t_day, t_day, t_day, t_day],
+                "suspend_type": ["S", "S", "S", "R"],
+                "suspend_timing": [None, "09:30-10:30", None, None],
+            },
+            schema={
+                "symbol": pl.String,
+                "dt": pl.Date,
+                "suspend_type": pl.String,
+                "suspend_timing": pl.String,
+            },
+        ),
+    )
+    lim_df = load_warehouse_premarket_limits(wh_dir, t_day)
+    susp_map = dict(zip(lim_df["symbol"].to_list(), lim_df["is_suspended"].to_list(), strict=True))
+    assert susp_map[syms[10]] is True   # full-day S with null timing
+    assert susp_map[syms[11]] is False  # intraday temporary halt must NOT be full-day suspended
+    assert susp_map[syms[12]] is False  # same-day R overrides S
+    assert susp_map[syms[0]] is False
+
+    # L1 / L2: extract_board_raw_0925_quotes orders mixed naive/aware ISO by real Shanghai time
+    board_root = tmp_path / "board"
+    raw_dir = board_root / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_db = raw_dir / f"{t_day:%Y%m%d}.sqlite3"
+    con = sqlite3.connect(raw_db)
+    con.execute("PRAGMA journal_mode=DELETE")
+    con.executescript(RAW_SCHEMA)
+    # 09:24:59 pre-match (must skip), 09:25:19 UTC (+00:00 -> 17:25 SH, must skip),
+    # 09:25:30 aware +08:00, and 09:25:15 naive SH (earliest valid -> must pick!)
+    for ts_str, open_px in (
+        ("2026-12-11T09:24:59", 9.9),
+        ("2026-12-11T09:25:30+08:00", 10.4),
+        ("2026-12-11T09:25:15", 10.2),
+        ("2026-12-11T09:29:20", 10.5),
+    ):
+        con.executemany(
+            "INSERT INTO raw VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (ts_str, s, ts_str, open_px, open_px, open_px, open_px, 10.0, 100, 1000.0, open_px, open_px, 10, 10, 0)
+                for s in syms
+            ],
+        )
+    con.commit()
+    con.close()
+
+    extracted = extract_board_raw_0925_quotes(board_root, t_day, min_frame_symbols=49)
+    assert extracted is not None
+    q_df, q_dt = extracted
+    assert q_dt == datetime(2026, 12, 11, 9, 25, 15, tzinfo=SHANGHAI)
+    assert q_df.height == 50
+    assert float(q_df["open"][0]) == pytest.approx(10.2)
+    # Read-only open must not create WAL/SHM side files
+    assert not raw_db.with_name(raw_db.name + "-wal").exists()
+    assert not raw_db.with_name(raw_db.name + "-shm").exists()
+
+    # Insufficient symbols returns None
+    assert extract_board_raw_0925_quotes(board_root, t_day, min_frame_symbols=60) is None
+
+    # Symlink raw sqlite rejected
+    sym_root = tmp_path / "board_sym"
+    (sym_root / "raw").mkdir(parents=True, exist_ok=True)
+    (sym_root / "raw" / f"{t_day:%Y%m%d}.sqlite3").symlink_to(raw_db)
+    with pytest.raises(ValueError, match="symlinked"):
+        extract_board_raw_0925_quotes(sym_root, t_day, min_frame_symbols=1)
+
+    # Ambiguous duplicate timestamp representation for the same instant rejected
+    dup_root = tmp_path / "board_dup"
+    (dup_root / "raw").mkdir(parents=True, exist_ok=True)
+    dup_db = dup_root / "raw" / f"{t_day:%Y%m%d}.sqlite3"
+    con_dup = sqlite3.connect(dup_db)
+    con_dup.execute("PRAGMA journal_mode=DELETE")
+    con_dup.executescript(RAW_SCHEMA)
+    for ts_str in ("2026-12-11T09:25:15", "2026-12-11T09:25:15+08:00"):
+        con_dup.executemany(
+            "INSERT INTO raw VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (ts_str, s, ts_str, 10.2, 10.2, 10.2, 10.2, 10.0, 100, 1000.0, 10.2, 10.2, 10, 10, 0)
+                for s in syms
+            ],
+        )
+    con_dup.commit()
+    con_dup.close()
+    with pytest.raises(ValueError, match="ambiguous duplicate published_at"):
+        extract_board_raw_0925_quotes(dup_root, t_day, min_frame_symbols=49)
+
+
+def test_pr1b_score_auction_daily_end_to_end_idempotent_holiday_and_deadline(tmp_path: Path) -> None:
+    """Covers PR 1B H1/H2/H5/M3/M4/B3 end-to-end daily orchestration."""
+    p_day, t_day = date(2026, 12, 10), date(2026, 12, 11)
+    holiday = date(2026, 12, 12)
+    syms = [f"6000{i:02d}.SH" for i in range(1, 51)]
+    pre_88, ctx, _, _ = _sample_market_inputs(p_day, t_day, syms)
+
+    # Service registry check (H5)
+    assert "limit-up-arena-auction" in SERVICE_BY_ID
+    assert SERVICE_BY_ID["limit-up-arena-auction"] == ARENA_AUCTION_SERVICE
+
+    wh_dir = tmp_path / "warehouse"
+    _write_wh_year_parquet(
+        wh_dir,
+        "trading_calendar",
+        2026,
+        pl.DataFrame({
+            "exchange": ["SSE", "SSE", "SSE"],
+            "dt": [p_day, t_day, holiday],
+            "is_open": [True, True, False],
+        }),
+    )
+    _write_wh_year_parquet(
+        wh_dir,
+        "price_limits_daily",
+        2026,
+        pl.DataFrame({
+            "symbol": syms,
+            "dt": [t_day for _ in syms],
+            "pre_close": [10.0 for _ in syms],
+            "limit_up": [11.0 for _ in syms],
+            "limit_down": [9.0 for _ in syms],
+        }),
+    )
+    _write_wh_year_parquet(
+        wh_dir,
+        "suspend_daily",
+        2026,
+        pl.DataFrame(
+            schema={
+                "symbol": pl.String,
+                "dt": pl.Date,
+                "suspend_type": pl.String,
+                "suspend_timing": pl.String,
+            },
+        ),
+    )
+    assert arena_prev_prediction_date(wh_dir, t_day) == p_day
+    assert arena_prev_prediction_date(wh_dir, holiday) is None
+    with pytest.raises(ValueError, match="unambiguous"):
+        arena_prev_prediction_date(wh_dir, date(2026, 12, 15))
+
+    # Build Route B model & state DB
+    cfg95 = FreezeConfig(
+        as_of=p_day,
+        entry_mode=ROUTE_B_ENTRY_MODE,
+        exit_policy="two_stage_limit_hold_next_min",
+        include_auction_0925=True,
+        include_theme_echelon=True,
+        top_k_selection=2,
+        ranking_label_mode="auction_limit_gate_proxy",
+    )
+    cols95 = resolve_freeze_feature_columns(cfg95)
+    fp95 = feature_columns_fingerprint(cols95)
+    art_path = tmp_path / "rb_daily.joblib"
+    joblib.dump(_Dummy95Expert(cols95), art_path)
+
+    state_path = tmp_path / "arena.sqlite3"
+    writer = ArenaWriter(state_path)
+    writer.register_model(ArenaModelRecord(
+        model_id="rb_daily_top2",
+        role="champion",
+        pool="continuation",
+        entry_mode=ROUTE_B_ENTRY_MODE,
+        exit_policy="two_stage_limit_hold_next_min",
+        artifact_path=str(art_path),
+        artifact_sha=file_sha256(art_path),
+        registered_at=datetime(2026, 12, 10, 20, 0, tzinfo=SHANGHAI),
+        metadata={"top_k_selection": 2, "feature_columns_sha256": fp95},
+    ))
+
+    # Write verified pool-isolated premarket cache
+    cache_dir = tmp_path / "cache"
+    c_p, m_p, j_p = premarket_cache_paths(cache_dir, t_day, pool="continuation")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    pre_88.write_parquet(c_p)
+    ctx.write_parquet(m_p)
+    j_p.write_text(
+        json.dumps({
+            "prediction_date": p_day.isoformat(),
+            "target_session": t_day.isoformat(),
+            "pool": "continuation",
+            "candidate_rows": pre_88.height,
+            "market_ctx_rows": ctx.height,
+            "candidates_sha256": file_sha256(c_p),
+            "market_ctx_sha256": file_sha256(m_p),
+        }),
+        encoding="utf-8",
+    )
+
+    # Write board raw 09:25 sqlite
+    board_root = tmp_path / "board"
+    (board_root / "raw").mkdir(parents=True, exist_ok=True)
+    raw_db = board_root / "raw" / f"{t_day:%Y%m%d}.sqlite3"
+    con = sqlite3.connect(raw_db)
+    con.execute("PRAGMA journal_mode=DELETE")
+    con.executescript(RAW_SCHEMA)
+    ts_str = "2026-12-11T09:25:19"
+    con.executemany(
+        "INSERT INTO raw VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (ts_str, s, ts_str, 10.3, 10.3, 10.3, 10.3, 10.0, 100, 1000.0, 10.3, 10.3, 10, 10, 0)
+            for s in syms
+        ],
+    )
+    con.commit()
+    con.close()
+
+    svc_runs = tmp_path / "service-runs"
+    lock_file = tmp_path / "wh.lock"
+
+    # Holiday skips cleanly
+    assert score_auction_daily(
+        wh_dir, state_path, svc_runs, lock_file, board_root,
+        cache_dir=cache_dir,
+        clock=lambda: datetime(2026, 12, 12, 9, 25, 20, tzinfo=SHANGHAI),
+    ) == {}
+
+    # Wait deadline exceeded fails closed with zero writes
+    with pytest.raises(TimeoutError, match="等待截止"):
+        score_auction_daily(
+            wh_dir, state_path, svc_runs, lock_file, board_root,
+            cache_dir=cache_dir,
+            clock=lambda: datetime(2026, 12, 11, 9, 29, 20, tzinfo=SHANGHAI),
+        )
+    assert ArenaReader(state_path).get_snapshot(p_day, "rb_daily_top2") is None
+
+    # Normal 09:25:25 run publishes atomically + writes verified quotes sidecar & archive
+    pub = score_auction_daily(
+        wh_dir, state_path, svc_runs, lock_file, board_root,
+        cache_dir=cache_dir,
+        clock=lambda: datetime(2026, 12, 11, 9, 25, 25, tzinfo=SHANGHAI),
+    )
+    assert pub == {"rb_daily_top2": True}
+    snap = ArenaReader(state_path).get_snapshot(p_day, "rb_daily_top2")
+    assert snap is not None and snap.action == "TRADE"
+    assert (cache_dir / f"quotes_0925_{t_day.isoformat()}.meta.json").exists()
+    assert auction_archive_path(cache_dir, t_day, pool="continuation").exists()
+
+    # Second run is strictly idempotent
+    pub2 = score_auction_daily(
+        wh_dir, state_path, svc_runs, lock_file, board_root,
+        cache_dir=cache_dir,
+        clock=lambda: datetime(2026, 12, 11, 9, 25, 40, tzinfo=SHANGHAI),
+    )
+    assert pub2 == {"rb_daily_top2": False}
+
+    # M1: 19:35 score_daily with Route B-only active models skips overnight scoring cleanly and reuses verified cache
+    _write_wh_year_parquet(
+        wh_dir,
+        "limit_list_daily",
+        2026,
+        pl.DataFrame({
+            "symbol": [syms[0]],
+            "dt": [p_day],
+            "limit_type": ["U"],
+        }),
+    )
+    score_daily(
+        wh_dir, state_path, svc_runs, lock_file,
+        threads=1,
+        cache_dir=cache_dir,
+        now=datetime(2026, 12, 10, 19, 35, 0, tzinfo=SHANGHAI),
+    )
+
+    # Multi-pool atomic rollback: if second pool fails during build, first pool leaves zero partial snapshots
+    db_mp = tmp_path / "arena_mp.sqlite3"
+    w_mp = ArenaWriter(db_mp)
+    w_mp.register_model(ArenaModelRecord(
+        model_id="rb_cont_ok",
+        role="champion",
+        pool="continuation",
+        entry_mode=ROUTE_B_ENTRY_MODE,
+        exit_policy="two_stage_limit_hold_next_min",
+        artifact_path=str(art_path),
+        artifact_sha=file_sha256(art_path),
+        registered_at=datetime(2026, 12, 10, 20, 0, tzinfo=SHANGHAI),
+        metadata={"top_k_selection": 2, "feature_columns_sha256": fp95},
+    ))
+    w_mp.register_model(ArenaModelRecord(
+        model_id="rb_fb_bad_fp",
+        role="champion",
+        pool="first_board",
+        entry_mode=ROUTE_B_ENTRY_MODE,
+        exit_policy="two_stage_limit_hold_next_min",
+        artifact_path=str(art_path),
+        artifact_sha=file_sha256(art_path),
+        registered_at=datetime(2026, 12, 10, 20, 0, tzinfo=SHANGHAI),
+        metadata={"top_k_selection": 2, "feature_columns_sha256": "0" * 64},
+    ))
+    fb_c, fb_m, fb_j = premarket_cache_paths(cache_dir, t_day, pool="first_board")
+    pre_88.write_parquet(fb_c)
+    ctx.write_parquet(fb_m)
+    fb_j.write_text(
+        json.dumps({
+            "prediction_date": p_day.isoformat(),
+            "target_session": t_day.isoformat(),
+            "pool": "first_board",
+            "candidate_rows": pre_88.height,
+            "market_ctx_rows": ctx.height,
+            "candidates_sha256": file_sha256(fb_c),
+            "market_ctx_sha256": file_sha256(fb_m),
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="feature fingerprint mismatch"):
+        score_auction_daily(
+            wh_dir, db_mp, svc_runs, lock_file, board_root,
+            cache_dir=cache_dir,
+            clock=lambda: datetime(2026, 12, 11, 9, 25, 25, tzinfo=SHANGHAI),
+        )
+    assert ArenaReader(db_mp).get_snapshot(p_day, "rb_cont_ok") is None
+    assert ArenaReader(db_mp).get_snapshot(p_day, "rb_fb_bad_fp") is None

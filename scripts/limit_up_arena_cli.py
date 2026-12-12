@@ -27,7 +27,12 @@ from qsys.research.limit_up_v2.briefing import (
     build_weekly_error_ledger,
     render_briefing_markdown,
 )
-from qsys.research.limit_up_v2.daily_score import arena_replay_path, replay_arena_day, score_daily
+from qsys.research.limit_up_v2.daily_score import (
+    arena_replay_path,
+    replay_arena_day,
+    score_auction_daily,
+    score_daily,
+)
 from qsys.research.limit_up_v2.arena_route_b import (
     ROUTE_B_ENTRY_MODE,
     load_verified_premarket_88d_cache,
@@ -83,7 +88,19 @@ def main(argv: list[str] | None = None) -> int:
         task.add_argument("--warehouse-lock", type=Path, required=True)
         task.add_argument("--threads", type=int, default=1)
     p_daily.add_argument("--service-runs", type=Path, required=True)
+    p_daily.add_argument("--cache-dir", type=Path, default=None)
     p_replay.add_argument("--prediction-date", type=date.fromisoformat, required=True)
+
+    p_auc_daily = sub.add_parser(
+        "score-auction-daily",
+        help="Scheduled 09:25 Route B auction scoring from board raw sqlite & warehouse",
+    )
+    p_auc_daily.add_argument("--warehouse", type=Path, required=True)
+    p_auc_daily.add_argument("--warehouse-lock", type=Path, required=True)
+    p_auc_daily.add_argument("--service-runs", type=Path, required=True)
+    p_auc_daily.add_argument("--board-state-root", type=Path, required=True)
+    p_auc_daily.add_argument("--cache-dir", type=Path, default=None)
+    p_auc_daily.add_argument("--min-market-coverage", type=float, default=0.98)
 
     p_prep = sub.add_parser("prepare-premarket", help="Pre-compute T-1 static 88-dim cache for 09:25 auction models")
     p_prep.add_argument("--warehouse", type=Path, required=True)
@@ -102,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     p_auc.add_argument("--quotes-parquet", type=Path, required=True)
     p_auc.add_argument("--limits-parquet", type=Path, required=True)
     p_auc.add_argument("--quote-published-at", required=True, help="ISO-8601 timestamp with timezone")
+    p_auc.add_argument("--pool", choices=VALID_POOLS, default="continuation")
     p_auc.add_argument("--min-market-coverage", type=float, default=0.98)
     p_auc.add_argument("--replay", action="store_true")
 
@@ -195,7 +213,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "score-daily":
-        score_daily(args.warehouse, args.state, args.service_runs, args.warehouse_lock, threads=args.threads)
+        score_daily(
+            args.warehouse,
+            args.state,
+            args.service_runs,
+            args.warehouse_lock,
+            threads=args.threads,
+            cache_dir=args.cache_dir,
+        )
+        return 0
+
+    if args.command == "score-auction-daily":
+        published = score_auction_daily(
+            args.warehouse,
+            args.state,
+            args.service_runs,
+            args.warehouse_lock,
+            args.board_state_root,
+            cache_dir=args.cache_dir,
+            min_market_coverage=args.min_market_coverage,
+        )
+        _dump({"published": published})
         return 0
 
     if args.command == "replay-score":
@@ -225,7 +263,9 @@ def main(argv: list[str] | None = None) -> int:
         p_day = date.fromisoformat(args.prediction_date)
         t_day = date.fromisoformat(args.target_session)
         quote_ts = datetime.fromisoformat(args.quote_published_at)
-        cand_df, ctx_df, _ = load_verified_premarket_88d_cache(args.cache_dir, p_day, t_day)
+        cand_df, ctx_df, _ = load_verified_premarket_88d_cache(
+            args.cache_dir, p_day, t_day, pool=args.pool,
+        )
         quotes_df = pl.read_parquet(args.quotes_parquet)
         verify_quotes_provenance(args.quotes_parquet, quotes_df, t_day, quote_ts)
         limits_df = pl.read_parquet(args.limits_parquet)
@@ -235,7 +275,11 @@ def main(argv: list[str] | None = None) -> int:
             ledger_path = arena_replay_path(args.state, p_day)
             writer = ArenaWriter(ledger_path)
             for model in reader.list_models():
-                if model.role in {"champion", "challenger"} and model.entry_mode == ROUTE_B_ENTRY_MODE:
+                if (
+                    model.role in {"champion", "challenger"}
+                    and model.entry_mode == ROUTE_B_ENTRY_MODE
+                    and model.pool == args.pool
+                ):
                     writer.register_model(model)
         else:
             ledger_path = args.state
@@ -252,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
             premarket_limits_df=limits_df,
             quote_published_at=quote_ts,
             archive_dir=args.cache_dir,
+            pool=args.pool,
             min_market_coverage=args.min_market_coverage,
             is_replay=bool(args.replay),
         )
