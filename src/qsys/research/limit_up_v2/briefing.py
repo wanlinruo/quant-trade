@@ -81,11 +81,25 @@ def build_overnight_briefing(
     con: Any | None = None,
     history_reader: ArenaReader | None = None,
     history_con: Any | None = None,
+    entry_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble a point-in-time read-only overnight briefing using historical champion snapshots."""
+    """Assemble a point-in-time read-only briefing using champion snapshots (multi-slot safe; #835 H-4)."""
     models_by_id = {m.model_id: m for m in reader.list_models(con=con)}
     day_champ_snaps = reader.list_snapshots(
         model_role="champion", start_date=prediction_date, end_date=prediction_date, con=con,
+    )
+    if entry_mode is not None:
+        day_champ_snaps = [
+            s for s in day_champ_snaps
+            if (m := models_by_id.get(str(s["model_id"]))) is not None and m.entry_mode == entry_mode
+        ]
+    # Prefer currently active (non-retired) champions first when multiple slots coexist (#835 H-4).
+    day_champ_snaps = sorted(
+        day_champ_snaps,
+        key=lambda s: (
+            0 if (m := models_by_id.get(str(s["model_id"]))) is not None and m.role == "champion" else 1,
+            str(s["model_id"]),
+        ),
     )
     pools: list[dict[str, Any]] = []
     overall_action: str | None = None

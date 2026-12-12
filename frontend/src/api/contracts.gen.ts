@@ -177,8 +177,8 @@ export interface ArenaModelStanding {
   model_id: string
   role: "champion" | "challenger" | "retired"
   pool: "continuation" | "first_board"
-  entry_mode: "overnight_limit_queue" | "auction_limit_gate"
-  exit_policy: "next_open" | "two_stage_limit_hold"
+  entry_mode: "overnight_limit_queue" | "auction_limit_gate" | "intraday_broken_reseal_0925"
+  exit_policy: "next_open" | "two_stage_limit_hold" | "two_stage_limit_hold_next_min"
   settled_sessions: number
   min_sessions_required: number
   settled_fills: number
@@ -234,8 +234,8 @@ export interface ArenaPoolBriefing {
   slot_key: string
   model_id: string
   pool: "continuation" | "first_board"
-  entry_mode: "overnight_limit_queue" | "auction_limit_gate"
-  exit_policy: "next_open" | "two_stage_limit_hold"
+  entry_mode: "overnight_limit_queue" | "auction_limit_gate" | "intraday_broken_reseal_0925"
+  exit_policy: "next_open" | "two_stage_limit_hold" | "two_stage_limit_hold_next_min"
   target_session: string
   sentiment_regime: string
   action: "TRADE" | "NO_TRADE"
