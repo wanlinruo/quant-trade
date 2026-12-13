@@ -206,3 +206,38 @@ def test_board_schedule_uses_market_query_cache(warehouse, tmp_path):
         assert c.get("/api/app/board").json()["schedule"]["is_open"] is True
         c.get("/api/app/market")
     assert t.calls == 3
+
+
+@pytest.mark.parametrize(
+    ("label", "limit_up", "touched", "broken", "unknown", "raw_rate", "exp_seal", "exp_broken"),
+    [
+        # 1) 未曾封住：全部触板未封
+        ("never_sealed", 0, 2, 2, 0, 1.0, 0.0, 1.0),
+        # 2) 封后打开 + 未知混合：封板率 = 6/10 = 0.6，绝非 1 - 0.3 = 0.7
+        ("opened_with_unknown", 6, 10, 3, 1, 0.3, 0.6, 0.3),
+        # 3) 状态未知（含旧生产者 unknown=None）：未知不计入封板分子
+        ("unknown_only_and_none", 2, 4, 0, None, 0.0, 0.5, 0.0),
+        # 4) 零触板：旧快照 broken_board_rate=0.0，Web 必须归 None（不可算）
+        ("zero_touched", 0, 0, 0, 0, 0.0, None, None),
+        # 5) 异常计数负例：负数、分子大于分母、封+未封超触板 → fail-closed None
+        ("negative_count", -1, 5, 1, 0, 0.2, None, None),
+        ("sealed_gt_touched", 6, 5, 0, 0, 0.0, None, None),
+        ("sum_gt_touched", 4, 5, 2, 0, 0.4, None, None),
+    ],
+)
+def test_limit_up_rates_four_groups_and_invalid_counts(
+    label, limit_up, touched, broken, unknown, raw_rate, exp_seal, exp_broken,
+):
+    """#850：覆盖未曾封住、封后打开、状态未知、零触板及异常计数负例。"""
+    t = FakeTransport()
+    t.keys["state:market_overview"] = _snapshot(
+        limit_up_count=limit_up,
+        touched_limit_up_count=touched,
+        broken_board_count=broken,
+        broken_board_rate=raw_rate,
+        limit_up_unknown_count=unknown,
+    ).model_dump_json()
+    snap = make(transport=t).overview().live.snapshot
+    assert snap.limit_up_unknown_count is unknown
+    assert snap.seal_rate == pytest.approx(exp_seal) if exp_seal is not None else snap.seal_rate is None
+    assert snap.broken_board_rate == pytest.approx(exp_broken) if exp_broken is not None else snap.broken_board_rate is None

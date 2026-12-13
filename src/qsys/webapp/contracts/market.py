@@ -90,7 +90,10 @@ class MarketSnapshot(Contract):
     limit_down_count: int
     touched_limit_up_count: int
     broken_board_count: int
-    broken_board_rate: float
+    # #850：触板未封率 = broken_board_count / touched_limit_up_count；零触板或计数异常时为 None（不可算）。
+    broken_board_rate: float | None
+    # #850：封板率 = limit_up_count / touched_limit_up_count；零触板或计数异常时为 None（不以 1 - 炸板率反推）。
+    seal_rate: float | None = None
     market_advance_ratio: float
     market_median_return_1d: float
     market_total_money: float

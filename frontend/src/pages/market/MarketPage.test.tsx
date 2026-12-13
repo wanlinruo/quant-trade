@@ -168,3 +168,67 @@ test('intraday folds the scheduled lunch out of the time axis but keeps abnormal
   expect(xAxis.axisLabel.formatter('13:00:00')).toBe('13:00')
   expect(series[0].data.some(([at, value]) => at === '13:02:00' && value == null)).toBe(true)
 })
+
+test('market touched-unsealed KPI shows numerator, denominator, unknown count and uncomputable on zero touched (#850)', async () => {
+  mockFetch(payload({
+    live: {
+      available: true, stale: false,
+      snapshot: snapshot({
+        limit_up_count: 6, touched_limit_up_count: 10, broken_board_count: 3,
+        broken_board_rate: 0.3, seal_rate: 0.6, limit_up_unknown_count: 1,
+      }),
+    },
+  }))
+  const { unmount } = render(<MarketPage />)
+  const kpi = (await screen.findByText('触板未封率')).closest('[data-testid="hero-kpi"]') as HTMLElement
+  expect(kpi.textContent).toContain('30.0%')
+  expect(kpi.textContent).toContain('触板未封 3 / 触板 10')
+  expect(kpi.textContent).toContain('封板未知 1')
+  expect(kpi.textContent).toContain('封板率 60.0%')
+  unmount()
+
+  // 零触板：显示不可算，绝不显示 0.0% 或 100.0%；旧生产者 unknown=null 保留“未知”
+  mockFetch(payload({
+    live: {
+      available: true, stale: false,
+      snapshot: snapshot({
+        limit_up_count: 0, touched_limit_up_count: 0, broken_board_count: 0,
+        broken_board_rate: null, seal_rate: null, limit_up_unknown_count: null,
+      }),
+    },
+  }))
+  render(<MarketPage />)
+  const zeroKpi = (await screen.findByText('触板未封率')).closest('[data-testid="hero-kpi"]') as HTMLElement
+  expect(zeroKpi.textContent).toContain('不可算')
+  expect(zeroKpi.textContent).toContain('封板未知 未知')
+  expect(zeroKpi.textContent).not.toContain('100.0%')
+  expect(zeroKpi.textContent).not.toContain('0.0%')
+})
+
+test('market page fails closed on inconsistent counts and falls back to limit_up/touched when N-1 omits seal_rate (#850)', async () => {
+  // 异常计数：broken > touched，即使后端传来数字也必须 fail-closed 显示不可算并保留“封板率 不可算”
+  mockFetch(payload({
+    live: {
+      available: true, stale: false,
+      snapshot: snapshot({
+        limit_up_count: 4, touched_limit_up_count: 5, broken_board_count: 3,
+        broken_board_rate: 0.6, seal_rate: 0.8, limit_up_unknown_count: 0,
+      }),
+    },
+  }))
+  const { unmount } = render(<MarketPage />)
+  const badKpi = (await screen.findByText('触板未封率')).closest('[data-testid="hero-kpi"]') as HTMLElement
+  expect(badKpi.textContent).toContain('不可算')
+  expect(badKpi.textContent).toContain('封板率 不可算')
+  expect(badKpi.textContent).not.toContain('60.0%')
+  unmount()
+
+  // N-1 旧后端缺少 seal_rate 字段（undefined）：合法计数时回退计算 limit_up / touched
+  const legacySnap = { ...snapshot({ limit_up_count: 6, touched_limit_up_count: 10, broken_board_count: 3, broken_board_rate: 0.3, limit_up_unknown_count: 1 }) }
+  delete (legacySnap as { seal_rate?: number | null }).seal_rate
+  mockFetch(payload({ live: { available: true, stale: false, snapshot: legacySnap } }))
+  render(<MarketPage />)
+  const legacyKpi = (await screen.findByText('触板未封率')).closest('[data-testid="hero-kpi"]') as HTMLElement
+  expect(legacyKpi.textContent).toContain('30.0%')
+  expect(legacyKpi.textContent).toContain('封板率 60.0%')
+})

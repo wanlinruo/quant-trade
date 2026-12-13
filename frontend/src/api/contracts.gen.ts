@@ -341,6 +341,8 @@ export interface Board {
   days: string[]
   mode: "live" | "final" | "history"
   provisional: boolean
+  is_replay: boolean
+  reconciled: boolean
   at: string | null
   times: string[]
   meta: BoardMeta
@@ -354,6 +356,7 @@ export interface Board {
   timeline: BoardEvent[]
   curves: ConceptCurve[]
   mismatch_count: number
+  mismatches: BoardMismatch[]
   effect: MoneyEffect | null
   layers: LayerRow[]
   schedule: MarketSchedule | null
@@ -405,6 +408,15 @@ export interface BoardMeta {
   reconciled_at: string | null
   reconcile_error: string | null
   has_raw: boolean
+}
+
+export interface BoardMismatch {
+  symbol: string
+  name: string
+  field: string
+  observed: string | number | null
+  direct: string | number | null
+  in_cards: boolean
 }
 
 export interface BoardRelay {
@@ -967,7 +979,8 @@ export interface MarketSnapshot {
   limit_down_count: number
   touched_limit_up_count: number
   broken_board_count: number
-  broken_board_rate: number
+  broken_board_rate: number | null
+  seal_rate: number | null
   market_advance_ratio: number
   market_median_return_1d: number
   market_total_money: number
@@ -1715,7 +1728,11 @@ export interface TodayKpis {
   index_change_ratio: number | null
   limit_up: number | null
   limit_down: number | null
+  touched_limit_up: number | null
+  broken_board: number | null
+  limit_up_unknown: number | null
   seal_ratio: number | null
+  broken_board_ratio: number | null
   link_max_age_seconds: number | null
   link_fresh: number | null
   link_total: number | null

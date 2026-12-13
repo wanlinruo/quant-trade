@@ -41,6 +41,27 @@ READ_FAILED = "读取失败"
 NO_DISTRIBUTION = "行情快照没有涨跌幅分布（行情网关未升级，#675）；不由涨跌家数反推"
 
 
+def compute_limit_up_rates(snap: MarketOverviewSnapshot | MarketSnapshot) -> tuple[float | None, float | None]:
+    """统一计算（封板率, 触板未封率），供市场总览与今日运行共用（#850）。
+
+    不变量（fail-closed）：
+    - 触板数、封板涨停数、触板未封数均须为非负整数；
+    - 零触板（touched == 0）时分母为 0，两者均返回 None（不可算），绝不返回 1.0 或 0.0；
+    - 封板率 = limit_up_count / touched_limit_up_count，绝不以 1 - broken_board_rate 反推，
+      避免把盘口缺失（limit_up_unknown_count）计入封板分子；
+    - 若计数违反 0 <= limit_up <= touched、0 <= broken <= touched 或 limit_up + broken > touched，
+      视为异常快照，两者均返回 None，不钳制为假百分比。
+    """
+    touched = snap.touched_limit_up_count
+    limit_up = snap.limit_up_count
+    broken = snap.broken_board_count
+    if touched <= 0 or limit_up < 0 or broken < 0:
+        return None, None
+    if limit_up > touched or broken > touched or limit_up + broken > touched:
+        return None, None
+    return limit_up / touched, broken / touched
+
+
 class Transport(Protocol):
     def get_key(self, key: str) -> str | None: ...
 
@@ -163,11 +184,18 @@ class MarketQuery:
             live = None
         else:
             stale = True if snap is None else (self._now() - snap.published_at).total_seconds() > self._stale
-            live = LiveMarket(available=parts["available"], stale=stale,
-                              snapshot=None if snap is None else MarketSnapshot.model_validate(
-                                  snap.model_dump(exclude={"coverage"}) | {
-                                      "coverage": None if snap.coverage is None else
-                                      snap.coverage.model_dump(exclude={"universe_sha256"})}))
+            if snap is None:
+                snap_out = None
+            else:
+                seal_rate, broken_rate = compute_limit_up_rates(snap)
+                snap_out = MarketSnapshot.model_validate(
+                    snap.model_dump(exclude={"coverage"}) | {
+                        "broken_board_rate": broken_rate,
+                        "seal_rate": seal_rate,
+                        "coverage": None if snap.coverage is None else
+                        snap.coverage.model_dump(exclude={"universe_sha256"}),
+                    })
+            live = LiveMarket(available=parts["available"], stale=stale, snapshot=snap_out)
         try:
             regime = self._regime.get()
         except Exception:

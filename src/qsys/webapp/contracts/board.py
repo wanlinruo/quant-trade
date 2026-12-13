@@ -52,6 +52,17 @@ class BoardCard(Contract):
     diffs: dict[str, str | int | None]  # 字段 → 直取值原样（盘后对账差异；高度/开板为整数，上游缺失为 null）
 
 
+class BoardMismatch(Contract):
+    """盘后收盘观测与直取 limit_list_d 的结构化字段对照（#850）；仅在非回放定版帧返回。"""
+
+    symbol: str
+    name: str
+    field: str
+    observed: str | int | None
+    direct: str | int | None
+    in_cards: bool
+
+
 class BoardColumn(Contract):
     code: str
     name: str
@@ -163,6 +174,8 @@ class Board(Contract):
     days: list[date]
     mode: Literal["live", "final", "history"]
     provisional: bool  # 盘中观测（mode == "live"），数值为暂计
+    is_replay: bool = False  # 当前帧早于当日最后一帧（回放中间时刻）
+    reconciled: bool = False  # 当日已完成盘后 limit_list_d 对账
     at: Timestamp | None
     times: list[Timestamp]
     meta: BoardMeta
@@ -176,6 +189,7 @@ class Board(Contract):
     timeline: list[BoardEvent]
     curves: list[ConceptCurve]
     mismatch_count: int
+    mismatches: list[BoardMismatch] = []
     effect: MoneyEffect | None
     layers: list[LayerRow]
     schedule: MarketSchedule | None

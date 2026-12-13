@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Drawer } from 'antd'
-import { fetchBoardSeries, type BoardCard, type BoardSeries } from '../../api/board'
+import { Drawer, Table } from 'antd'
+import { fetchBoardSeries, type BoardCard, type BoardMismatch, type BoardSeries } from '../../api/board'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { DrawerNav } from '../../page/DrawerNav'
 import { axisHm, hms, parseLocal } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { Missing } from '../../ui/Missing'
+import { formatDiffField, formatDiffValue } from './mismatch'
 
 const KIND: Record<string, string> = { seal: '首封', open: '开板', reseal: '回封' }
 
@@ -16,8 +17,8 @@ function heightText(card?: BoardCard): string {
 }
 
 /** 个股分时（按涨跌幅 = 价 ÷ 昨收 − 1），标涨停价线与首封、开板、回封；缺的不补。 */
-export function StockDrawer({ day, symbol, symbols = [], card, onPick = () => {}, onClose }: {
-  day: string; symbol: string | null; symbols?: string[]; card?: BoardCard; onPick?(symbol: string): void; onClose(): void
+export function StockDrawer({ day, symbol, symbols = [], card, mismatches = [], onPick = () => {}, onClose }: {
+  day: string; symbol: string | null; symbols?: string[]; card?: BoardCard; mismatches?: BoardMismatch[]; onPick?(symbol: string): void; onClose(): void
 }) {
   const p = usePalette()
   const [s, setS] = useState<{ data: BoardSeries | null; error: string | null }>({ data: null, error: null })
@@ -72,6 +73,16 @@ export function StockDrawer({ day, symbol, symbols = [], card, onPick = () => {}
             const at = parseLocal(e.at)
             return <span key={i} style={{ color: e.kind === 'open' ? p.warn : p.up }}>{KIND[e.kind] ?? e.kind} {at ? hms(at) : '未知'}{e.detail && ` · ${e.detail}`}</span>
           })}
+        </div>
+      )}
+      {mismatches.length > 0 && (
+        <div data-testid="drawer-mismatches" style={{ marginTop: 12 }}>
+          <div style={{ fontSize: 12, fontWeight: 600, color: p.head, marginBottom: 6 }}>盘后直取字段对照（limit_list_d）</div>
+          <Table size="small" pagination={false} rowKey={(r) => `${r.symbol}:${r.field}`} dataSource={mismatches} columns={[
+            { title: '字段', dataIndex: 'field', render: (f: string) => formatDiffField(f) },
+            { title: '快照观测值', dataIndex: 'observed', render: (v, r) => formatDiffValue(r.field, v) },
+            { title: '直取 limit_list_d', dataIndex: 'direct', render: (v, r) => <span style={{ color: p.bad }}>{formatDiffValue(r.field, v)}</span> },
+          ]} />
         </div>
       )}
       {d?.available && <div style={{ fontSize: 11, color: p.muted, marginTop: 8 }}>15 秒快照留存；没有逐笔数据，快照之间的封板与开板时刻未知。成交量为相邻快照累计量之差，首点为空。</div>}

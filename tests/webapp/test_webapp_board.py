@@ -202,9 +202,69 @@ def test_reconciled_diffs_keep_direct_types(make_client, tmp_path):
     r = make_client(CountingReader(tmp_path)).get("/api/app/board")
     assert r.status_code == 200
     body = r.json()
-    assert body["mode"] == "final" and body["mismatch_count"] == 3
+    assert body["mode"] == "final" and body["reconciled"] is True and body["is_replay"] is False
+    assert body["mismatch_count"] == 3
     assert body["cards"]["A.SH"]["diffs"] == {"height": 3, "open_times": None}
     assert body["cards"]["B.SZ"]["diffs"] == {"first_seal": "2026-11-13 09:31:00"}
+    assert body["mismatches"] == [
+        {"symbol": "A.SH", "name": "甲科技", "field": "height", "observed": 2, "direct": 3, "in_cards": True},
+        {"symbol": "A.SH", "name": "甲科技", "field": "open_times", "observed": 1, "direct": None, "in_cards": True},
+        {"symbol": "B.SZ", "name": "乙智能", "field": "first_seal", "observed": None, "direct": "2026-11-13 09:31:00", "in_cards": True},
+    ]
+
+
+def test_replay_frame_does_not_overlay_close_reconcile_mismatches(make_client, tmp_path):
+    """#850：已对账日的盘中回放帧标记 is_replay=True，不叠加收盘对账差异。"""
+    from qsys.data.board.reconcile import Mismatch
+    store = build(tmp_path)
+    store.save_reconcile(DAY, [Mismatch("A.SH", "height", 2, 3), Mismatch("MISSING.SZ", "open_times", 0, 2)],
+                         datetime(2026, 11, 13, 19, 48))
+    c = make_client(CountingReader(tmp_path))
+    latest = c.get("/api/app/board").json()
+    assert latest["is_replay"] is False and latest["reconciled"] is True and latest["mismatch_count"] == 2
+    assert any(m["symbol"] == "MISSING.SZ" and m["in_cards"] is False for m in latest["mismatches"])
+
+    replay = c.get("/api/app/board", params={"day": DAY.isoformat(), "at": "2026-11-13T09:31:15"}).json()
+    assert replay["is_replay"] is True and replay["reconciled"] is True
+    assert replay["mismatch_count"] == 0 and replay["mismatches"] == []
+    assert all(card["diffs"] == {} for card in replay["cards"].values())
+    assert "回放" in replay["message"]
+
+    # at 早于首帧：定位到首帧，仍为回放；at 晚于或等于末帧：非回放，保留定版差异
+    early = c.get("/api/app/board", params={"day": DAY.isoformat(), "at": "2026-11-13T09:00:00"}).json()
+    assert early["is_replay"] is True and early["mismatch_count"] == 0 and early["mismatches"] == []
+    late = c.get("/api/app/board", params={"day": DAY.isoformat(), "at": "2026-11-13T15:05:00"}).json()
+    assert late["is_replay"] is False and late["mismatch_count"] == 2
+    exact_last = c.get("/api/app/board", params={"day": DAY.isoformat(), "at": "2026-11-13T09:31:30"}).json()
+    assert exact_last["is_replay"] is False and exact_last["mismatch_count"] == 2
+
+
+def test_malformed_mismatch_json_falls_back_safely(make_client, tmp_path):
+    """#850：mismatches 表中含非法 JSON 时安全回退为原始字符串，不抛出 500。"""
+    import sqlite3
+    store = build(tmp_path)
+    store.save_reconcile(DAY, [], datetime(2026, 11, 13, 19, 48))
+    with sqlite3.connect(tmp_path / "board.sqlite3") as con:
+        con.execute("INSERT INTO mismatches VALUES (?, ?, ?, ?, ?)",
+                    (DAY.isoformat(), "A.SH", "height", "{broken-json", "raw-value"))
+        con.commit()
+    body = make_client(CountingReader(tmp_path)).get("/api/app/board").json()
+    assert body["mismatch_count"] == 1
+    assert body["mismatches"][0]["observed"] == "{broken-json"
+    assert body["mismatches"][0]["direct"] == "raw-value"
+
+
+def test_missing_quote_for_previously_sealed_card_stays_unknown(make_client, tmp_path):
+    """#850：曾封板标的若所选帧无报价，状态判为 unknown，不误标为 broken。"""
+    store = build(tmp_path)
+    # 删掉 A.SH 在最终帧对应的原始报价，模拟缺报价
+    raw_path = tmp_path / "raw" / f"{DAY:%Y%m%d}.sqlite3"
+    import sqlite3
+    with sqlite3.connect(raw_path) as con:
+        con.execute("DELETE FROM raw WHERE symbol='A.SH'")
+        con.commit()
+    body = make_client(CountingReader(tmp_path)).get("/api/app/board").json()
+    assert body["cards"]["A.SH"]["status"] == "unknown"
 
 
 def test_board_sentiment_reuses_latest_view(make_client, tmp_path):

@@ -39,3 +39,21 @@ test('drawer marks missing prev close as 缺失', async () => {
   render(<StockDrawer day="2026-11-13" symbol="A.SH" card={board().cards!['A.SH']} onClose={() => {}} />)
   expect(await screen.findByText('缺失')).toBeInTheDocument()
 })
+
+test('drawer renders structured reconcile mismatch comparison table (#850)', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(series()), { status: 200 })))
+  render(
+    <StockDrawer
+      day="2026-11-13"
+      symbol="A.SH"
+      card={board().cards!['A.SH']}
+      mismatches={[{ symbol: 'A.SH', name: '甲科技', field: 'open_times', observed: 1, direct: 3, in_cards: true }]}
+      onClose={() => {}}
+    />,
+  )
+  const box = await screen.findByTestId('drawer-mismatches')
+  expect(box.textContent).toContain('盘后直取字段对照')
+  expect(box.textContent).toContain('开板次数')
+  expect(box.textContent).toContain('1')
+  expect(box.textContent).toContain('3')
+})
