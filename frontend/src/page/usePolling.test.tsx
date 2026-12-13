@@ -57,13 +57,40 @@ test('usePolling pauses and resumes', async () => {
   expect(fn).toHaveBeenCalledTimes(2)
 })
 
-test('usePolling skips fetch while tab is hidden', async () => {
+test('usePolling skips fetch while tab is hidden and resumes on visibilitychange', async () => {
   const fn = vi.fn(async () => 1)
   renderHook(() => usePolling(fn, { intervalMs: 10_000 }))
   await flush()
-  const spy = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+  let hidden = true
+  const spy = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+  act(() => { document.dispatchEvent(new Event('visibilitychange')) })
   await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
   expect(fn).toHaveBeenCalledTimes(1)
+
+  hidden = false
+  act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+  await flush()
+  expect(fn).toHaveBeenCalledTimes(2)
+  spy.mockRestore()
+})
+
+test('usePolling preserves failure backoff across visibilitychange', async () => {
+  const fn = vi.fn(async () => { throw new Error('down') })
+  renderHook(() => usePolling(fn, { intervalMs: 10_000 }))
+  await flush()
+  expect(fn).toHaveBeenCalledTimes(1)
+
+  let hidden = true
+  const spy = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+  act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
+  hidden = false
+  act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+  await flush()
+  // 首次失败后退避至 20s，仅过去 12s 切回标签页不得绕过退避立即重发
+  expect(fn).toHaveBeenCalledTimes(1)
+  await act(async () => { await vi.advanceTimersByTimeAsync(8_500) })
+  expect(fn).toHaveBeenCalledTimes(2)
   spy.mockRestore()
 })
 

@@ -25,11 +25,12 @@ export const HELP: [string, string][] = [
   ['Esc', '关闭弹窗或抽屉'],
 ]
 
-const EDITABLE = 'input, textarea, select, [contenteditable="true"], .ant-select, .ant-modal, .ant-drawer'
+const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"]), .ant-select, .ant-modal, .ant-drawer'
 
 export function createShortcutHandler(a: ShortcutActions, now: () => number = Date.now) {
   let gAt = -Infinity
   return (e: KeyboardEvent) => {
+    if (e.isComposing || e.keyCode === 229) return
     const k = e.key
     if ((e.metaKey || e.ctrlKey) && k.toLowerCase() === 'k') { e.preventDefault(); a.openSearch(); return }
     if (e.metaKey || e.ctrlKey || e.altKey) return

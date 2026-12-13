@@ -39,17 +39,19 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, opts
   const enabledRef = useRef(enabled)
   enabledRef.current = enabled
   const lastAt = useRef(0)
+  const lastAttemptAt = useRef(0)
   const runRef = useRef<() => Promise<void>>(async () => {})
 
   const schedule = useCallback((ms: number) => {
     clearTimeout(timer.current)
+    if (typeof document !== 'undefined' && document.hidden) return
     if (!pausedRef.current && enabledRef.current) timer.current = setTimeout(() => { void runRef.current() }, ms)
   }, [])
 
   const run = useCallback(async () => {
     clearTimeout(timer.current)
     if (pausedRef.current) return
-    if (typeof document !== 'undefined' && document.hidden) { schedule(delay.current); return }
+    if (typeof document !== 'undefined' && document.hidden) return
     ctl.current?.abort()
     const c = new AbortController()
     ctl.current = c
@@ -59,10 +61,12 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, opts
       if (ctl.current !== c) return
       setData(d); setError(null); setFetchedAt(new Date())
       lastAt.current = Date.now()
+      lastAttemptAt.current = lastAt.current
       delay.current = baseRef.current
     } catch (e) {
       if (ctl.current !== c || c.signal.aborted) return
       setError((e as Error)?.message || '刷新失败')
+      lastAttemptAt.current = Date.now()
       delay.current = Math.min(delay.current * 2, MAX_BACKOFF_MS)
     } finally {
       if (ctl.current === c) { setLoading(false); schedule(delay.current) }
@@ -86,10 +90,17 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, opts
   }, [base, enabled, schedule])
 
   useEffect(() => {
-    const onVis = () => { if (!document.hidden && !pausedRef.current && enabledRef.current && Date.now() - lastAt.current >= baseRef.current) void run() }
+    const onVis = () => {
+      if (document.hidden) { clearTimeout(timer.current); return }
+      if (pausedRef.current || !enabledRef.current) return
+      const wait = delay.current
+      const elapsed = Date.now() - lastAttemptAt.current
+      if (lastAttemptAt.current === 0 || elapsed >= wait) void run()
+      else schedule(Math.max(0, wait - elapsed))
+    }
     document.addEventListener('visibilitychange', onVis)
     return () => document.removeEventListener('visibilitychange', onVis)
-  }, [run])
+  }, [run, schedule])
 
   const refresh = useCallback(() => { if (!pausedRef.current) void run() }, [run])
   useEffect(() => registerPageRefresh(refresh), [refresh])

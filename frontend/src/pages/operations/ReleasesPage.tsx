@@ -2,8 +2,10 @@ import { Descriptions, Drawer, Result, Steps, Table, Tag, Typography } from 'ant
 import { useMemo, useState, type ReactNode } from 'react'
 import { fetchReleases, type ReleaseEvent, type ReleasesView } from '../../api/operations'
 import type { ReleaseStep } from '../../api/contracts.gen'
+import { clickableRowProps } from '../../page/a11y'
 import { DrawerNav } from '../../page/DrawerNav'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { Hero, type Kpi } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
@@ -130,12 +132,26 @@ export function ReleasesPage() {
     <Panel title="最近 30 天每个组件发布了什么？"
       info={`每个点一次组件成功或失败的发布记录（截止快照当天 ${mdOf(Date.parse(data.captured_at))}，不画未来）；● 成功，▲ 失败（原失败记录保留），描边＝当前在用的那次。点击看发布记录。`}
       extra={<span style={{ fontSize: 11, color: p.muted }}>● 成功　▲ 失败　◯ 描边＝当前</span>}>
-      {model.in30.length ? <div style={{ minWidth: 640 }}><EChart height={Math.max(220, model.rows.length * 22 + 50)} option={scatter} onClick={onChartClick} /></div>
+      {model.in30.length ? <>
+        <div style={{ minWidth: 640 }}><EChart height={Math.max(220, model.rows.length * 22 + 50)} option={scatter} onClick={onChartClick} label="最近 30 天组件发布记录散点图" /></div>
+        <details style={{ marginTop: 8, fontSize: 12 }}>
+          <summary style={{ cursor: 'pointer', color: p.muted }}>以列表查看近 30 天发布事件（{model.in30.length} 条，支持键盘操作）</summary>
+          <ul style={{ margin: '6px 0 0', paddingLeft: 18, display: 'grid', gap: 4 }}>
+            {model.in30.map((e) => (
+              <li key={e.id}>
+                <button type="button" onClick={() => setSel({ kind: 'event', id: e.id })} style={{ background: 'transparent', border: 'none', color: p.accent, cursor: 'pointer', padding: 0, font: 'inherit', textAlign: 'left' }}>
+                  {e.component_id} · {dateTime(e.at).slice(5, 16)} · {e.sha ? shortSha(e.sha) : '版本未知'} · {stateLabel(e.state)}{e.current ? '（当前）' : ''}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      </>
         : <MissingBlock height={200} why={data.missing.events ?? '近 30 日快照没有发布记录'} />}
     </Panel>
     <Panel flush title="组件当前版本" info="当前＝current 指针对应的 release.json 记录；回退目标供失败补偿使用（独立组件只前进不回退）。点行看发布证据。">
       <Table size="small" pagination={false} rowKey="id" dataSource={data.components} className="qs-click" scroll={{ x: 'max-content' }}
-        onRow={(r) => ({ onClick: () => setSel({ kind: 'component', id: r.id }) })} rowClassName={(r) => (comp?.id === r.id ? 'qs-row-sel' : '')}
+        onRow={(r) => clickableRowProps(() => setSel({ kind: 'component', id: r.id }))} rowClassName={(r) => (comp?.id === r.id ? 'qs-row-sel' : '')}
         locale={{ emptyText: <Missing why={data.missing.components ?? '快照没有组件记录'} /> }} columns={[
           { title: '组件', dataIndex: 'label', render: (v, r) => <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}><Num color={p.head}>{v}</Num>{r.state !== 'ok' && stateTag(r.state)}</span> },
           { title: '当前', dataIndex: 'current_sha', render: (v: string | null) => v ? <Tag title={v} style={{ fontFamily: 'monospace' }} color={v === data.main_sha ? 'orange' : undefined}>{shortSha(v)}</Tag> : <Missing why="current 指针没有可信版本记录" /> },
@@ -146,7 +162,7 @@ export function ReleasesPage() {
           { title: '保留', dataIndex: 'retained_releases', align: 'right', render: (v: number | null | undefined) => v == null ? <Missing why="快照没有保留数" /> : <Num>{v} 个</Num> },
         ]} />
     </Panel>
-    {sel && drawer && <Drawer open onClose={() => setSel(null)} width={560}
+    {sel && drawer && <Drawer open onClose={() => setSel(null)} width="min(560px, 100vw)"
       title={`${comp?.label ?? labelOf(ev!.component_id)} · ${selSha ? shortSha(selSha) : '版本未知'}`}
       extra={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
         <DrawerNav<Sel> rows={navRows} current={sel} identify={(x) => `${x.kind}:${x.id}`} onPick={(x) => setSel(x)} copyText={comp?.record_id ?? ev?.run_id ?? sel.id} />
@@ -184,8 +200,8 @@ function scatterOption(p: Palette, data: ReleasesView, m: ReturnType<typeof buil
       const e = (raw as { data: { ev: ReleaseEvent } }).data.ev
       const c = byComp.get(e.component_id)
       const prText = e.detail ?? (e.current && c?.pr_number != null ? `PR #${c.pr_number}` : '无 PR 记录')
-      return `<b>${c?.label ?? e.component_id}</b>　${dateTime(e.at)}<br/>${e.sha ? shortSha(e.sha) : '版本未知'}　${e.state === 'failed' ? '▲ ' : '● '}${stateLabel(e.state)}`
-        + `<br/>${prText}${e.current ? '<br/><span style="opacity:.7">当前在用</span>' : ''}`
+      return `<b>${escapeHtml(c?.label ?? e.component_id)}</b>　${escapeHtml(dateTime(e.at))}<br/>${escapeHtml(e.sha ? shortSha(e.sha) : '版本未知')}　${e.state === 'failed' ? '▲ ' : '● '}${escapeHtml(stateLabel(e.state))}`
+        + `<br/>${escapeHtml(prText)}${e.current ? '<br/><span style="opacity:.7">当前在用</span>' : ''}`
     } },
     xAxis: { type: 'time', min: m.start, max: m.end, minInterval: DAY_MS, axisLabel: { formatter: mdOf, hideOverlap: true }, splitLine: { show: false } },
     yAxis: { type: 'category', inverse: true, data: m.rows.map((r) => r.label), axisLabel: { color: p.text, fontSize: 11, fontFamily: 'Menlo, monospace', width: 118, overflow: 'truncate' },

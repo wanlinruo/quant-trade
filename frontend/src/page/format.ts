@@ -21,3 +21,16 @@ export function yi(v: number | null | undefined): string | null {
 export function int(v: number | null | undefined): string | null {
   return ok(v) ? Math.round(v).toLocaleString('en-US') : null
 }
+
+const HTML_ESCAPE: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+}
+
+/** 转义 HTML 特殊字符，供 ECharts HTML tooltip 等字符串插值场景防止注入。 */
+export function escapeHtml(raw: unknown): string {
+  return String(raw ?? '').replace(/[&<>"']/g, (ch) => HTML_ESCAPE[ch])
+}

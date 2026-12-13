@@ -1,3 +1,8 @@
+:root {
+  color-scheme: light dark;
+  scrollbar-color: var(--qs-scroll-thumb, #5a626b) var(--qs-scroll-track, transparent);
+  scrollbar-width: thin;
+}
 html, body, #root { margin: 0; min-height: 100%; }
 body { -webkit-font-smoothing: antialiased; }
 .ant-menu-light .ant-menu-item-selected, .ant-menu-dark .ant-menu-item-selected { box-shadow: inset 2px 0 0 var(--qs-accent, #ff9830); }
@@ -8,8 +13,10 @@ body { -webkit-font-smoothing: antialiased; }
 .qs-pill:hover, .qs-stat:hover { background: rgba(127,127,127,.14); }
 a:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--qs-accent); outline-offset: 1px; }
 .qs-kbd { display: inline-block; min-width: 20px; padding: 0 6px; border: 1px solid var(--qs-border); border-bottom-width: 2px; border-radius: 3px; font: 11px/18px Menlo, monospace; text-align: center; }
-html[data-mode="dark"] ::-webkit-scrollbar { width: 10px; height: 10px; }
-html[data-mode="dark"] ::-webkit-scrollbar-thumb { background: #2c3235; border-radius: 5px; border: 2px solid #111217; }
+@supports not (scrollbar-color: auto) {
+  html[data-mode="dark"] ::-webkit-scrollbar { width: 10px; height: 10px; }
+  html[data-mode="dark"] ::-webkit-scrollbar-thumb { background: #5a626b; border-radius: 5px; border: 2px solid #111217; }
+}
 
 /* 顶栏不换行；变窄时依次收起次要内容，绝不撑出整页横向滚动（设计文档 §5.1） */
 .ant-layout-header { overflow: hidden; }
@@ -31,7 +38,7 @@ html[data-mode="dark"] ::-webkit-scrollbar-thumb { background: #2c3235; border-r
 @media (max-width: 1100px) { .qs-master-detail { grid-template-columns: minmax(0, 1fr); } }
 /* 宽屏下右侧详情为独立滚动的粘性窗格，列表滚动时详情常驻 */
 @media (min-width: 1101px) {
-  .qs-master-detail > .qs-detail-pane { position: sticky; top: 8px; max-height: calc(100vh - 120px); overflow-y: auto; }
+  .qs-master-detail > .qs-detail-pane { position: sticky; top: 8px; max-height: calc(100vh - 120px); max-height: calc(100dvh - 120px); overflow-y: auto; }
 }
 /* 页头：页面提供了自己的刷新控件时，隐藏全局状态时间 */
 .qs-page-head-slot:not(:empty) + .qs-page-head-fallback { display: none; }
@@ -39,12 +46,17 @@ html[data-mode="dark"] ::-webkit-scrollbar-thumb { background: #2c3235; border-r
 /* —— 以下与原型 index.css 一致 —— */
 .ant-table-wrapper .ant-table-tbody > tr > td { font-variant-numeric: tabular-nums; }
 .ant-menu-item .ant-menu-title-content { flex: 1; }
-.qs-page { animation: qs-fade .18s ease-out; }
-@keyframes qs-fade { from { opacity: 0 } to { opacity: 1 } }
+@media (prefers-reduced-motion: reduce) {
+  .qs-page, .qs-pill, .qs-stat, .qs-kpi-link { animation: none !important; transition: none !important; }
+}
 /* 可点击的表格行；抽屉打开时当前行保持高亮 */
 .qs-click .ant-table-tbody > tr.ant-table-row { cursor: pointer; }
 .ant-table-wrapper .ant-table-tbody > tr.qs-row-sel > td { background: var(--qs-sel) !important; }
 .ant-table-wrapper .ant-table-tbody > tr.qs-row-sel > td:first-child { box-shadow: inset 2px 0 0 var(--qs-accent); }
+/* 空表格 / Empty 描述文字满足 WCAG AA 对比度 */
+.ant-table-wrapper .ant-table-tbody > tr.ant-table-placeholder,
+.ant-table-wrapper .ant-table-tbody > tr.ant-table-placeholder > td,
+.ant-empty-description { color: var(--qs-muted) !important; }
 /* 可复制的编号 */
 .qs-copy { cursor: copy; border-bottom: 1px dotted transparent; }
 .qs-copy:hover { border-bottom-color: currentColor; }
@@ -55,15 +67,18 @@ html[data-mode="dark"] ::-webkit-scrollbar-thumb { background: #2c3235; border-r
 .qs-grid-32 { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 10px; align-items: start; }
 @media (max-width: 1100px) { .qs-grid-32 { grid-template-columns: minmax(0, 1fr); } }
 .qs-recon-grid { align-items: stretch; }
-/* 结论条在宽屏保持单行；KPI 内容不得把停机闸等状态撑高。 */
-.qs-recon-hero { display: grid !important; grid-template-columns: minmax(320px, 1.55fr) repeat(6, minmax(112px, 1fr)); flex-wrap: nowrap !important; }
-.qs-recon-hero > .qs-kpi-value { min-width: 0; }
+/* 结论条在宽屏保持单行；中等视口平滑换行避免与侧栏叠加溢出或截断停机闸状态。 */
+.qs-recon-hero { display: grid !important; grid-template-columns: minmax(280px, 1.45fr) repeat(6, minmax(96px, 1fr)); flex-wrap: nowrap !important; }
+.qs-recon-hero > div { min-width: 0; }
 .qs-recon-hero .qs-kpi-value { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-@media (max-width: 1250px) {
-  .qs-recon-hero { grid-template-columns: minmax(280px, 1.3fr) repeat(6, minmax(96px, 1fr)); }
+@media (max-width: 1360px) {
+  .qs-recon-hero { grid-template-columns: minmax(240px, 1.25fr) repeat(6, minmax(84px, 1fr)); }
   .qs-recon-hero > div { padding-left: 9px !important; padding-right: 9px !important; }
 }
-@media (max-width: 900px) { .qs-recon-hero { display: flex !important; flex-wrap: wrap !important; } .qs-recon-hero > div:first-child { flex-basis: 100% !important; max-width: none !important; } .qs-recon-hero .qs-kpi-value { white-space: normal; } }
+@media (max-width: 1180px) { .qs-recon-hero { display: flex !important; flex-wrap: wrap !important; } .qs-recon-hero > div:first-child { flex-basis: 100% !important; max-width: none !important; } .qs-recon-hero .qs-kpi-value { white-space: normal; } }
+/* 视口高度渐进增强（100vh 回退 + 100dvh 动态视口） */
+.qs-shell { min-height: 100vh; min-height: 100dvh; }
+.qs-sider { height: calc(100vh - var(--qs-top-h, 44px)); height: calc(100dvh - var(--qs-top-h, 44px)); }
 /* 原型回测：月度 1 : 交易明细 1.4 */
 .qs-grid-1-14 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 10px; align-items: start; }
 @media (max-width: 1100px) { .qs-grid-1-14 { grid-template-columns: minmax(0, 1fr); } }

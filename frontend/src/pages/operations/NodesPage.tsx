@@ -1,7 +1,8 @@
 import { Descriptions, Drawer, Result, Table, Timeline } from 'antd'
-import { useMemo, useState, type ReactNode } from 'react'
+import { memo, useMemo, useState, type ReactNode } from 'react'
 import { fetchNodes, type LinkInfo, type NodeInfo, type NodesView, type ProcessInfo } from '../../api/operations'
 import type { DiskInfo, MetricPoint } from '../../api/contracts.gen'
+import { clickableRowProps } from '../../page/a11y'
 import { DrawerNav } from '../../page/DrawerNav'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { pct } from '../../page/format'
@@ -100,11 +101,14 @@ function DiskBar({ d, p }: { d: DiskInfo; p: Palette }) {
   </div>
 }
 
-function NodePanel({ n, data, p }: { n: NodeInfo; data: NodesView; p: Palette }) {
+const NodePanel = memo(function NodePanel({ n, data, p }: { n: NodeInfo; data: NodesView; p: Palette }) {
   const why = data.missing[`${n.id}_metrics`] ?? data.missing[`${n.platform}_metrics`] ?? '快照没有该节点的资源序列'
   const hasSeries = n.cpu.length + n.memory.length + n.io.length > 0
-  const chart = (title: string, pts: MetricPoint[], warnAt: number, color: string) => <div style={{ flex: '1 1 200px', minWidth: 0 }}>{pts.length
-    ? <EChart height={130} option={smallChart(p, title, pts, warnAt, color, data.captured_at)} />
+  const cpuOpt = useMemo(() => (n.cpu.length ? smallChart(p, 'CPU %', n.cpu, 85, p.line, data.captured_at) : null), [p, n.cpu, data.captured_at])
+  const memOpt = useMemo(() => (n.memory.length ? smallChart(p, '内存 %', n.memory, 85, p.line2, data.captured_at) : null), [p, n.memory, data.captured_at])
+  const ioOpt = useMemo(() => (n.io.length ? smallChart(p, '磁盘 IO 忙 %', n.io, 70, p.info, data.captured_at) : null), [p, n.io, data.captured_at])
+  const chart = (title: string, opt: EChartsOption | null) => <div style={{ flex: '1 1 200px', minWidth: 0 }}>{opt
+    ? <EChart height={130} option={opt} />
     : <MissingBlock height={130} why={`${title}：${why}`} />}</div>
   const disks = n.disks.length
     ? <div><div style={{ color: p.muted, fontSize: 11, marginBottom: 6 }}>磁盘余量（红线＝失败线）</div>{n.disks.map((d) => <DiskBar key={d.id} d={d} p={p} />)}</div>
@@ -113,12 +117,12 @@ function NodePanel({ n, data, p }: { n: NodeInfo; data: NodesView; p: Palette })
     info="USE 方法：使用率（曲线，采样为 0–1 比例 ×100）、饱和度（虚线＝提醒线 CPU 85% / 内存 85% / 磁盘 IO 70%）。灰底＝交易时段（按钟点，不含节假日判断）；相邻采样超过 3 分钟断开，不插值。">
     {!hasSeries && !disks ? <MissingBlock height={130} why={why} />
       : <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-        {hasSeries ? <>{chart('CPU %', n.cpu, 85, p.line)}{chart('内存 %', n.memory, 85, p.line2)}{chart('磁盘 IO 忙 %', n.io, 70, p.info)}</>
+        {hasSeries ? <>{chart('CPU %', cpuOpt)}{chart('内存 %', memOpt)}{chart('磁盘 IO 忙 %', ioOpt)}</>
           : <div style={{ flex: '3 1 420px', minWidth: 0 }}><MissingBlock height={130} why={why} /></div>}
         <div style={{ flex: '1.1 1 220px', minWidth: 0 }}>{disks ?? <MissingBlock height={130} why={`磁盘：${data.missing.disks ?? why}`} />}</div>
       </div>}
   </Panel>
-}
+})
 
 type Issue = { level: 'failed' | 'warning'; text: string }
 
@@ -152,6 +156,8 @@ export function NodesPage() {
   const { data, error } = useFetch(fetchNodes, [])
   const [sel, setSel] = useState<Sel | null>(null)
   const issues = useMemo(() => data?.enabled ? collectIssues(data) : [], [data])
+  const links = data?.enabled ? data.links : []
+  const linkSparks = useMemo(() => new Map(links.map((r) => [r.id, withGaps(r.latency_ms, linkGap(r.latency_ms)).map((x) => x[1])])), [links])
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="节点与链路快照未配置" subTitle="Web 不回退现场探测。" />
 
@@ -188,20 +194,20 @@ export function NodesPage() {
   const proc = sel?.kind === 'proc' ? data.processes.find((x) => x.id === sel.id) : undefined
 
   const linkTable = data.links.length ? <Table size="small" pagination={false} rowKey="id" dataSource={data.links} className="qs-click" scroll={{ x: 'max-content' }}
-    onRow={(r) => ({ onClick: () => setSel({ kind: 'link', id: r.id }) })} rowClassName={(r) => (link?.id === r.id ? 'qs-row-sel' : '')} columns={[
+    onRow={(r) => clickableRowProps(() => setSel({ kind: 'link', id: r.id }))} rowClassName={(r) => (link?.id === r.id ? 'qs-row-sel' : '')} columns={[
       { title: '链路', dataIndex: 'label', render: (v, r) => <div><span style={{ color: p.head }}>{v}</span>
         {(r.direction || r.note) && <div style={{ color: p.muted, fontSize: 11 }}>{[r.direction, r.note].filter(Boolean).join(' · ')}</div>}</div> },
       { title: '状态', dataIndex: 'state', width: 90, render: stateTag },
       { title: valueHead, key: 'value', align: 'right', width: 100, render: (_, r) => { const v = lastValue(r.latency_ms)
         return v ? <Num>{Math.round(v.value!)} ms</Num> : <Missing why={r.series_label ? '序列没有有效值' : '快照没有该链路的时序（旧快照或未采集）'} /> } },
-      { title: '近 24h', key: 'spark', width: 130, render: (_, r) => { const pts = withGaps(r.latency_ms, linkGap(r.latency_ms)).map((x) => x[1])
+      { title: '近 24h', key: 'spark', width: 130, render: (_, r) => { const pts = linkSparks.get(r.id) ?? []
         return pts.filter((x) => x != null).length >= 2 ? <Spark data={pts} color={r.state === 'ok' ? p.line : r.state === 'failed' ? p.bad : p.warn} label={`${r.label} 近 24 小时`} /> : <Missing why="少于两个有效采样" /> } },
       { title: '最近检查', key: 'check', width: 110, render: (_, r) => { const at = r.last_check_at ?? r.last_ok_at
         return at ? <span title={r.last_check_at ? '最近检查' : '最近正常（快照未给出最近检查时刻）'}><Num size={12} color={p.muted}>{md(at)}</Num></span> : <Missing why="快照没有检查时刻" /> } },
     ]} /> : <MissingBlock height={120} why={data.missing.links ?? '快照没有链路记录'} />
 
   const procTable = data.processes.length ? <Table size="small" pagination={false} rowKey="id" dataSource={data.processes} className="qs-click" scroll={{ x: 'max-content' }}
-    onRow={(r) => ({ onClick: () => setSel({ kind: 'proc', id: r.id }) })} rowClassName={(r) => (proc?.id === r.id ? 'qs-row-sel' : '')} columns={[
+    onRow={(r) => clickableRowProps(() => setSel({ kind: 'proc', id: r.id }))} rowClassName={(r) => (proc?.id === r.id ? 'qs-row-sel' : '')} columns={[
       { title: '进程', dataIndex: 'label', render: (v, r) => <span title={r.id} style={{ color: p.head }}>{v}</span> },
       { title: '节点', dataIndex: 'node_id', width: 80, render: (v: string) => nodeLabel.get(v)?.replace(/\s*(主|交易)?节点$/, '') ?? v },
       { title: '状态', dataIndex: 'state', width: 86, render: stateTag },
@@ -227,7 +233,7 @@ export function NodesPage() {
       <Panel flush title="常驻进程" info="运行时长＝快照采集时刻 − 本次启动时刻（纯派生）。页面只读：重启、停用不在网页提供。">{procTable}</Panel>
     </div>
     <Panel title="安全核验结论是什么？" info="只展示结论、项名和计数，不展示 key、指纹、地址或配置原文。">{security}</Panel>
-    {sel && (link || proc) && <Drawer open onClose={() => setSel(null)} width={560} title={link?.label ?? proc?.label}
+    {sel && (link || proc) && <Drawer open onClose={() => setSel(null)} width="min(560px, 100vw)" title={link?.label ?? proc?.label}
       extra={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
         <DrawerNav<Sel> rows={navRows} current={sel} identify={(x) => `${x.kind}:${x.id}`} onPick={(x) => setSel(x)} copyText={sel.id} />{stateTag((link ?? proc)!.state)}</span>}>
       {link && <LinkDetail l={link} p={p} />}
@@ -244,15 +250,18 @@ function uptime(r: ProcessInfo, capturedAt: string): ReactNode {
 const orMissing = (v: ReactNode | null | undefined, why: string) => v == null || v === '' ? <Missing why={why} /> : v
 
 function LinkDetail({ l, p }: { l: LinkInfo; p: Palette }) {
-  const series = withGaps(l.latency_ms, linkGap(l.latency_ms))
+  const { series, option } = useMemo(() => {
+    const s = withGaps(l.latency_ms, linkGap(l.latency_ms))
+    const opt: EChartsOption = {
+      animation: false, grid: { left: 44, right: 10, top: 10, bottom: 22 },
+      tooltip: { trigger: 'axis', valueFormatter: (v) => typeof v === 'number' ? `${Math.round(v)} ms` : '缺失' },
+      xAxis: { type: 'time', axisLabel: { formatter: axisHm, hideOverlap: true }, splitLine: { show: false } },
+      yAxis: { type: 'value', axisLabel: { formatter: (v: number) => `${v}` } },
+      series: [{ type: 'line', data: s, showSymbol: false, connectNulls: false, lineStyle: { width: 1.4 }, areaStyle: { opacity: 0.1 } }],
+    }
+    return { series: s, option: opt }
+  }, [l.latency_ms])
   const label = l.series_label ?? '近 24 小时序列'
-  const option: EChartsOption = {
-    animation: false, grid: { left: 44, right: 10, top: 10, bottom: 22 },
-    tooltip: { trigger: 'axis', valueFormatter: (v) => typeof v === 'number' ? `${Math.round(v)} ms` : '缺失' },
-    xAxis: { type: 'time', axisLabel: { formatter: axisHm, hideOverlap: true }, splitLine: { show: false } },
-    yAxis: { type: 'value', axisLabel: { formatter: (v: number) => `${v}` } },
-    series: [{ type: 'line', data: series, showSymbol: false, connectNulls: false, lineStyle: { width: 1.4 }, areaStyle: { opacity: 0.1 } }],
-  }
   const events = l.events as LinkInfo['events'] | undefined
   return <>
     <Descriptions size="small" column={1} bordered items={[

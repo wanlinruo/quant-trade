@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import type { Board } from '../../api/contracts.gen'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { hms, parseLocal } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { Missing } from '../../ui/Missing'
@@ -19,7 +20,7 @@ export function SealScatter({ data, highlight, onPick }: { data: Board; highligh
       grid: { left: 64, right: 12, top: 10, bottom: 24 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const c = (raw as { data: { card: typeof cards[number] } }).data.card
-        return `<b>${c.name || c.symbol}</b> ${c.symbol}<br/>首封 ${data.mode === 'live' ? '≈' : ''}${hms(parseLocal(c.first_seal)!)} · 开板 ${c.open_times} 次${c.status === 'broken' ? ' · 已炸板' : ''}`
+        return `<b>${escapeHtml(c.name || c.symbol)}</b> ${escapeHtml(c.symbol)}<br/>首封 ${data.mode === 'live' ? '≈' : ''}${escapeHtml(hms(parseLocal(c.first_seal)!))} · 开板 ${escapeHtml(c.open_times)} 次${c.status === 'broken' ? ' · 已炸板' : ''}`
       } },
       xAxis: { type: 'time', axisLabel: { formatter: (v: number) => hms(new Date(v)).slice(0, 5) } },
       yAxis: { type: 'category', data: heights.map(label) },

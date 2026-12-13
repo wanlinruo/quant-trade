@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from 'react'
 import { fetchBoardRelay, type BoardRelay } from '../../api/board'
 import { EChart, type EChartsOption } from '../../page/EChart'
-import { pct } from '../../page/format'
+import { escapeHtml, pct } from '../../page/format'
 import { useFetch } from '../../page/useFetch'
 import { usePalette } from '../../theme/context'
 import { MissingBlock } from '../../ui/Missing'
@@ -22,11 +22,11 @@ export function RelayChartView({ relay }: { relay: BoardRelay }) {
       tooltip: { trigger: 'axis', formatter: (raw: unknown) => {
         const items = raw as { dataIndex: number; seriesName: string; marker: string }[]
         const d = relay.days[items[0].dataIndex]
-        return [`${d.day}（前一交易日 ${d.prev_day}）`, ...items.map((it) => {
+        return [`${escapeHtml(d.day)}（前一交易日 ${escapeHtml(d.prev_day)}）`, ...items.map((it) => {
           const r = d.rates.find((x) => x.level === (it.seriesName === '1→2' ? 1 : 2))!
-          return r.base == null ? `${it.marker}${it.seriesName} 未知（缺 limit_list_d）`
-            : `${it.marker}${it.seriesName} ${pct(r.rate) ?? '—'}（${r.promoted} / ${r.base}）`
-        }), d.max_height == null ? '' : `最高 ${d.max_height} 板`].filter(Boolean).join('<br/>')
+          return r.base == null ? `${it.marker}${escapeHtml(it.seriesName)} 未知（缺 limit_list_d）`
+            : `${it.marker}${escapeHtml(it.seriesName)} ${escapeHtml(pct(r.rate) ?? '—')}（${escapeHtml(r.promoted)} / ${escapeHtml(r.base)}）`
+        }), d.max_height == null ? '' : `最高 ${escapeHtml(d.max_height)} 板`].filter(Boolean).join('<br/>')
       } },
       xAxis: { type: 'category', data: days },
       yAxis: { type: 'value', min: 0, max: 1, axisLabel: { formatter: (v: number) => `${Math.round(v * 100)}%` } },

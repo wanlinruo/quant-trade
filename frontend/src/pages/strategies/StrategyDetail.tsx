@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Button, Input, Space, Table, Tabs, Tag } from 'antd'
 import { CodeOutlined } from '@ant-design/icons'
 import { createStrategy, fetchStrategy, saveStrategy, type StrategyDetail as Detail } from '../../api/research'
+import { clickableRowProps, shouldHandleSpaClick } from '../../page/a11y'
 import { useConfirmAction } from '../../page/ConfirmAction'
 import { Panel } from '../../page/Panel'
 import { goTo, setSearch } from '../../shell/router'
@@ -89,9 +90,9 @@ export function StrategyDetail({ id, onChanged }: { id: string; onChanged(): voi
               ]} />) },
             { key: 'backtests', label: '回测记录', children: d.backtests.length === 0 ? <div style={{ color: p.muted }}>还没有回测</div> : (
               <Table size="small" pagination={{ pageSize: 8, hideOnSinglePage: true }} rowKey="id" dataSource={d.backtests} scroll={{ x: 'max-content' }}
-                onRow={(r) => ({ onClick: () => goTo('backtest', { id: r.id }), style: { cursor: 'pointer' } })}
+                onRow={(r) => clickableRowProps(() => goTo('backtest', { id: r.id }))}
                 columns={[
-                  { title: '回测', dataIndex: 'id', render: (v: string) => <a style={{ fontFamily: MONO }}>{v.slice(0, 8)}</a> },
+                  { title: '回测', dataIndex: 'id', render: (v: string) => <a href={`/app/backtest?id=${encodeURIComponent(v)}`} onClick={(e) => { e.stopPropagation(); if (!shouldHandleSpaClick(e)) return; e.preventDefault(); goTo('backtest', { id: v }) }} style={{ fontFamily: MONO }}>{v.slice(0, 8)}</a> },
                   { title: '区间', key: 'r', render: (_, r) => <span style={{ fontSize: 12 }}>{r.start} ~ {r.end}</span> },
                   { title: '状态', dataIndex: 'status', render: (v: string) => BT_STATUS[v] ?? v },
                   { title: '收益', dataIndex: 'total_return', align: 'right', render: (v) => v == null ? '—' : <span style={{ fontFamily: MONO, color: v >= 0 ? p.up : p.down }}>{signedPct(v)}</span> },

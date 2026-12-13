@@ -2,10 +2,11 @@ import { Drawer, Result, Table, Tag } from 'antd'
 import { useMemo, useState } from 'react'
 import { fetchReconciliation } from '../../api/trading'
 import type { ReconCell } from '../../api/contracts.gen'
+import { clickableRowProps, scrollBehavior } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
-import { pct } from '../../page/format'
+import { escapeHtml, pct } from '../../page/format'
 import { useFetch } from '../../page/useFetch'
 import { setSearch } from '../../shell/router'
 import { dateTime } from '../../shell/time'
@@ -37,8 +38,9 @@ export function ReconciliationPage() {
   /** 30 日 × 3 层热力格：每列一个有记录的交易日、每行一个对账层；点格子切换到当天。 */
   const matrix = useMemo<EChartsOption | null>(() => {
     if (!data?.enabled || !days.length) return null
+    const cellMap = new Map(data.heatmap.map((h) => [`${h.day}|${h.layer}`, h]))
     const cells = LAYERS.flatMap((layer, y) => days.map((dt, x) => {
-      const c = data.heatmap.find((h) => h.day === dt && h.layer === layer)
+      const c = cellMap.get(`${dt}|${layer}`)
       const state: CellState = c?.state ?? 'unknown'
       const n = c && state === 'inconsistent' ? countOf(c) : null
       return {
@@ -52,7 +54,7 @@ export function ReconciliationPage() {
       grid: { left: 90, right: 10, top: 4, bottom: 24 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const c = (raw as { data: typeof cells[number] }).data
-        return `<b>${LAYER_NAME[c.layer]}</b>　${c.day}<br/>${CELL_LABEL[c.state]}${c.detail ? `<br/><span style="opacity:.75">${c.detail}</span>` : ''}${c.at ? `<br/><span style="opacity:.6">${dateTime(c.at)}</span>` : ''}<br/><span style="opacity:.6">点击查看当天原始对账记录</span>`
+        return `<b>${escapeHtml(LAYER_NAME[c.layer])}</b>　${escapeHtml(c.day)}<br/>${escapeHtml(CELL_LABEL[c.state])}${c.detail ? `<br/><span style="opacity:.75">${escapeHtml(c.detail)}</span>` : ''}${c.at ? `<br/><span style="opacity:.6">${escapeHtml(dateTime(c.at))}</span>` : ''}<br/><span style="opacity:.6">点击查看当天原始对账记录</span>`
       } },
       xAxis: { type: 'category', data: days.map((x) => x.slice(5)), axisLabel: { color: p.muted, interval: 2 }, axisTick: { show: false }, axisLine: { lineStyle: { color: p.border } } },
       yAxis: { type: 'category', inverse: true, data: LAYERS.map((l) => LAYER_NAME[l]), axisLabel: { color: p.text, fontSize: 12 }, axisTick: { show: false }, axisLine: { show: false } },
@@ -89,8 +91,12 @@ export function ReconciliationPage() {
         }),
         { k: '近 30 日不一致', v: `${badDays} 天`, color: badDays ? p.warn : p.ok, sub: `共 ${days.length} 个有记录交易日` },
         { k: '下一次对账', v: '15:30', sub: '每个交易日收盘后自动运行', color: p.muted },
-        { k: '停机闸', v: d.kill.state === 'stopped' ? '已触发' : d.kill.state === 'clear' ? '已解除' : '未知', sub: d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => document.getElementById('kill-log')?.scrollIntoView({ behavior: 'smooth' }) },
+        { k: '停机闸', v: d.kill.state === 'stopped' ? '已触发' : d.kill.state === 'clear' ? '已解除' : '未知', sub: d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => document.getElementById('kill-log')?.scrollIntoView({ behavior: scrollBehavior() }) },
       ]} />
+    {(d.kill.state === 'stopped' || failed > 0) && <div role={d.kill.state === 'stopped' || !day ? 'alert' : 'note'} style={{ border: `1px solid ${p.bad}`, background: `${p.bad}14`, color: p.bad, padding: '8px 12px', borderRadius: 4, marginBottom: 10, fontSize: 12 }}>
+      <b>风控告警：</b>
+      {[d.kill.state === 'stopped' ? `停机闸已触发（${d.kill.label}），解除必须走受管入口` : null, failed > 0 ? `${day ? `${d.day.selected ?? day} ` : '当日'}存在 ${failed} 次对账不一致` : null].filter(Boolean).join('；')}。
+    </div>}
     {showReview && <Panel title="解除停机闸前还差什么？" info="读取 kill.py review live --record 的机器可读输出；记录过期也不能当通过。" extra={<Tag color="error">只读 · 解除走受管入口</Tag>}>
       {!d.review ? <Missing why={d.missing.kill_review ?? '核对记录缺失'} /> : <>
         <div style={{ marginBottom: 8 }}><StatusTag s={reviewState} text={`${d.review.overall}${d.review.stale ? ' · 已过期' : ''}`} /> <span style={{ color: p.muted }}>核对于 {dateTime(d.review.reviewed_at)}</span></div>
@@ -154,7 +160,7 @@ export function ReconciliationPage() {
     </div>
     <Panel title="不一致记录" flush info="近 30 个有记录交易日内的全部不一致格；点击查看当天的原始对账记录。">
       {<Table size="small" pagination={false} rowKey={(r) => `${r.day}-${r.layer}`} dataSource={inconsistent} locale={{ emptyText: '近 30 日没有不一致' }}
-        onRow={(r) => ({ onClick: () => pick(r.day), style: { cursor: 'pointer' } })} columns={[
+        onRow={(r) => clickableRowProps(() => pick(r.day))} columns={[
           { title: '交易日', dataIndex: 'day', width: 110, render: (v) => <Num>{v}</Num> },
           { title: '层级', dataIndex: 'layer', width: 110, render: (v: ReconCell['layer']) => LAYER_NAME[v] },
           { title: '差异条数', key: 'n', width: 90, align: 'right', render: (_, r) => { const n = countOf(r); return n == null ? <Missing why="对账明细没有写明条数" /> : <Num color={p.bad}>{n}</Num> } },

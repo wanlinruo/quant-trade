@@ -14,7 +14,9 @@ import {
   type ArenaPoolBriefing,
   type ArenaState,
 } from '../../api/ailu'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { Freshness } from '../../page/Freshness'
 import { Hero } from '../../page/Hero'
 import { PageHead } from '../../page/PageHead'
@@ -76,8 +78,7 @@ const ATTR_METHOD_LABEL: Record<string, string> = {
   unknown: '未记录归因方法',
 }
 
-const esc = (raw: string) =>
-  raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+const esc = escapeHtml
 
 const fmtPct = (v: number | null | undefined, digits = 2, signed = false): string => {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
@@ -224,9 +225,9 @@ const QuadrantChart = memo(function QuadrantChart({
           const d = item.data
           if (!d || !d.value) return ''
           if (item.seriesName === '今日精选') {
-            return `${esc(d.name ?? '')} (${esc(d.symbol ?? '')})<br/>p_fill: ${d.value[0]}% · 综合效用: ${d.value[1]}%<br/>预期净收益: ${fmtPct(d.expRet, 2, true)} · Q10: ${fmtPct(d.q10, 2, true)}`
+            return `${esc(d.name ?? '')} (${esc(d.symbol ?? '')})<br/>p_fill: ${esc(d.value[0])}% · 综合效用: ${esc(d.value[1])}%<br/>预期净收益: ${fmtPct(d.expRet, 2, true)} · Q10: ${fmtPct(d.q10, 2, true)}`
           }
-          return `${esc(d.name ?? '')}<br/>p_fill: ${d.value[0]}% · 综合效用: ${d.value[1]}%<br/>拦截原因: ${esc(d.reason ?? '')}`
+          return `${esc(d.name ?? '')}<br/>p_fill: ${esc(d.value[0])}% · 综合效用: ${esc(d.value[1])}%<br/>拦截原因: ${esc(d.reason ?? '')}`
         },
       },
       grid: { left: 48, right: 18, top: 20, bottom: 34 },
@@ -339,7 +340,7 @@ const ShapChart = memo(function ShapChart({ pick }: { pick: ArenaPickCard }) {
 const MonitorChart = memo(function MonitorChart({ points }: { points: ArenaMonitorPoint[] }) {
   const p = usePalette()
   const option = useMemo<EChartsOption>(() => {
-    const sorted = [...points].sort((a, b) => a.prediction_date.localeCompare(b.prediction_date))
+    const sorted = points.toSorted((a, b) => a.prediction_date.localeCompare(b.prediction_date))
     return {
       tooltip: { trigger: 'axis' },
       legend: { top: 0, left: 0, textStyle: { color: p.muted, fontSize: 11 }, data: ['建议仓位系数', 'p_close 分布 PSI'] },
@@ -455,7 +456,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       .catch(() => { if (!ctrl.signal.aborted) setLedger(null) })
       .finally(() => { if (!ctrl.signal.aborted) setLedgerLoading(false) })
     return () => ctrl.abort()
-  }, [ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key, poll.fetchedAt])
+  }, [ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key])
 
   const fresh = (
     <Freshness
@@ -474,6 +475,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
           {v && v.history.length > 0 && (
             <Select
               size="small"
+              aria-label="历史简报日期"
               style={{ width: 220, maxWidth: '100%' }}
               value={v.prediction_date ?? undefined}
               onChange={(val) => onPickDay(val === v.history[0]?.prediction_date ? null : val)}
@@ -520,7 +522,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
 
   const slotStandings = v.standings.filter((s) => s.slot_key === activePool.slot_key)
   const briefingSlotKeys = new Set(v.champion_pools.map((c) => c.slot_key))
-  const allStandings = [...v.standings].sort((a, b) => {
+  const allStandings = v.standings.toSorted((a, b) => {
     const aActive = a.slot_key === activePool.slot_key ? 0 : 1
     const bActive = b.slot_key === activePool.slot_key ? 0 : 1
     if (aActive !== bActive) return aActive - bActive
@@ -652,6 +654,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
               key={pool.slot_key}
               role="button"
               tabIndex={0}
+              aria-pressed={active}
               onClick={() => { setSelectedSlot(pool.slot_key); setSelectedSym(null) }}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedSlot(pool.slot_key); setSelectedSym(null) } }}
               style={{
@@ -698,14 +701,14 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       {/* Row 1: 净值与水下回撤 + 风险收益门控象限 */}
       <div className="qs-grid-32" style={{ marginBottom: 10 }}>
         <Panel title="Champion vs Challengers 累计净值与水下回撤" info="与晋级门禁共享同一套限槽并发仿真口径；点击曲线日期可切换对应历史 PIT 简报。">
-          <EquityChart series={slotEquity} standings={slotStandings} onPickDay={(d) => onPickDay(d)} />
+          <EquityChart series={slotEquity} standings={slotStandings} onPickDay={onPickDay} />
         </Panel>
         <Panel
           title="今日候选池 · 风险收益门控象限"
           extra={<span style={{ fontSize: 11, color: p.muted }}>全池 {activePool.eligible_count} 只 · 展示前沿 {activePool.frontier_count} 只</span>}
           info="横轴为成交概率 p_fill，纵轴为综合效用；虚线取自该模型真实 gate_policy 门槛，点击高亮气泡联动下方详情。"
         >
-          <QuadrantChart pool={activePool} selectedSymbol={activePick?.symbol ?? null} onSelectSymbol={(s) => setSelectedSym(s)} />
+          <QuadrantChart pool={activePool} selectedSymbol={activePick?.symbol ?? null} onSelectSymbol={setSelectedSym} />
         </Panel>
       </div>
 
@@ -730,7 +733,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
               columns={pickCols}
               dataSource={activePool.selected_cards}
               rowClassName={(r) => (r.symbol === activePick?.symbol ? 'qs-row-sel' : '')}
-              onRow={(r) => ({ onClick: () => setSelectedSym(r.symbol) })}
+              onRow={(r) => clickableRowProps(() => setSelectedSym(r.symbol))}
             />
           )}
         </Panel>

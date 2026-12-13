@@ -2,9 +2,10 @@ import { Descriptions, Drawer, Result, Segmented, Table, Tag, Typography } from 
 import type { CustomSeriesRenderItem } from 'echarts'
 import { useMemo, useState } from 'react'
 import { fetchServices, type ServiceRow, type ServiceRunItem } from '../../api/operations'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { DrawerNav } from '../../page/DrawerNav'
-import { pct } from '../../page/format'
+import { escapeHtml, pct } from '../../page/format'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
@@ -68,7 +69,7 @@ function DurationSpark({ row }: { row: ServiceRow }) {
 function RunDrawer({ run, runs, onPick, onClose }: {
   run: ServiceRunItem; runs: ServiceRunItem[]; onPick: (run: ServiceRunItem) => void; onClose: () => void
 }) {
-  return <Drawer open onClose={onClose} title={`${run.service_id} · ${run.session ?? run.started_at.slice(0, 10)}`} width={620}
+  return <Drawer open onClose={onClose} title={`${run.service_id} · ${run.session ?? run.started_at.slice(0, 10)}`} width="min(620px, 100vw)"
     extra={<DrawerNav rows={runs} current={run} identify={(x) => x.run_id} onPick={onPick} copyText={run.run_id} />}>
     <Descriptions size="small" bordered column={1} items={[
       { key: 'state', label: '结果', children: stateTag(runState(run.state)) },
@@ -160,9 +161,9 @@ export function ServicesPage() {
       grid: { left: 150, right: 10, top: 4, bottom: 24 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const item = (raw as { data: typeof cells[number] }).data
-        const extra = item.detail ? `<br/><span style="opacity:.75">${clip(item.detail, 80)}</span>` : ''
+        const extra = item.detail ? `<br/><span style="opacity:.75">${escapeHtml(clip(item.detail, 80))}</span>` : ''
         const hint = item.runId ? '<br/><span style="opacity:.7">点击打开这次运行</span>' : ''
-        return `<b>${item.service}</b>　${item.day}<br/>${STATE_LABEL[item.state]}${extra}${hint}`
+        return `<b>${escapeHtml(item.service)}</b>　${escapeHtml(item.day)}<br/>${escapeHtml(STATE_LABEL[item.state])}${extra}${hint}`
       } },
       xAxis: { type: 'category', data: data.days.map(md), axisLabel: { color: p.muted, interval: 2 }, axisTick: { show: false }, axisLine: { lineStyle: { color: p.border } }, splitArea: { show: false } },
       yAxis: { type: 'category', inverse: true, data: model.matrixRows.map((x) => x.name), axisLabel: { color: p.text, fontSize: 12, width: 138, overflow: 'truncate' }, axisTick: { show: false }, axisLine: { show: false } },
@@ -193,7 +194,7 @@ export function ServicesPage() {
       grid: { left: 150, right: 18, top: 8, bottom: 36 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const item = (raw as { data: { run: ServiceRunItem } }).data.run
-        return `<b>${item.service_id}</b><br/>${dateTime(item.started_at)} – ${dateTime(item.finished_at!)}`
+        return `<b>${escapeHtml(item.service_id)}</b><br/>${escapeHtml(dateTime(item.started_at))} – ${escapeHtml(dateTime(item.finished_at!))}`
       } },
       xAxis: { type: 'time', min: minStart - padding, max: maxEnd + padding, axisLabel: { color: p.muted, formatter: axisHm }, axisLine: { lineStyle: { color: p.border } }, splitLine: { lineStyle: { color: p.grid } } },
       yAxis: { type: 'category', inverse: true, data: complete.map((x) => `${x.service_id} ${x.started_at.slice(11, 16)}`), axisLabel: { color: p.text, width: 138, overflow: 'truncate' }, axisLine: { lineStyle: { color: p.border } } },
@@ -258,13 +259,13 @@ export function ServicesPage() {
   const kindNote = (r: ServiceRow) => KIND_LABEL[r.kind] ?? CADENCE_LABEL[r.cadence]
   const table = <Table size="small" rowKey="id" pagination={false} dataSource={rows} scroll={{ x: 1080 }}
     expandable={{ expandedRowRender: (row) => row.recent_runs.length ? <Table size="small" pagination={false} rowKey="run_id" dataSource={row.recent_runs}
-      onRow={(item) => ({ onClick: () => setRun(item), style: { cursor: 'pointer' } })} columns={[
+      onRow={(item) => clickableRowProps(() => setRun(item))} columns={[
         { title: '运行日', dataIndex: 'session', width: 110, render: (v, item) => <Num>{v ?? item.started_at.slice(0, 10)}</Num> },
         { title: '结果', dataIndex: 'state', width: 110, render: (v) => stateTag(runState(v)) },
         { title: '开始', dataIndex: 'started_at', width: 170, render: (v) => <Num color={p.muted}>{dateTime(v)}</Num> },
         { title: '耗时', key: 'duration', width: 100, align: 'right', render: (_, item) => <Num>{item.finished_at ? duration((Date.parse(item.finished_at) - Date.parse(item.started_at)) / 1000) : '运行中'}</Num> },
         { title: '说明', key: 'detail', render: (_, item) => item.error || item.note || '—' },
-        { title: '', key: 'open', width: 110, render: () => <a>打开这次运行</a> },
+        { title: '', key: 'open', width: 110, render: (_, item) => <button type="button" onClick={(e) => { e.stopPropagation(); setRun(item) }} style={{ background: 'transparent', border: 'none', color: p.accent, cursor: 'pointer', padding: 0, font: 'inherit' }}>打开这次运行</button> },
       ]} /> : <Missing why="近 30 日没有运行记录" /> }}
     columns={[
       { title: '服务', dataIndex: 'name', fixed: 'left', width: 220, sorter: (a, b) => a.name.localeCompare(b.name, 'zh'),

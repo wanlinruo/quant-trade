@@ -112,7 +112,7 @@ export function BacktestReport({ d }: { d: Report }) {
         <span>买 / 卖 {known(s.buys)} / {known(s.sells)} · 被拒 {known(s.rejects)}</span>
         <span>基准 {signedPct(d.metrics.benchmark_return) ?? '—'} · 超额（期末）{signedPct(last?.excess ?? null) ?? '—'}</span>
         {d.files.length > 0 && <Dropdown menu={{ items: d.files.map((f) => ({ key: f.name, label: <a href={backtestFileUrl(d.name, f.name)}>{f.name}</a> })) }}>
-          <a>报告文件（{d.files.length}）▾</a></Dropdown>}
+          <button type="button" style={{ background: 'transparent', border: 'none', color: p.accent, cursor: 'pointer', padding: 0, font: 'inherit' }}>报告文件（{d.files.length}）▾</button></Dropdown>}
       </div>
       <Panel title="策略跑赢基准了吗？" info="上：累计收益相对首日（基准缺某日时该日断开，不连线）；下：回撤 = 净值 ÷ 此前最高 − 1，阴影为最深 5 段。两图共用横轴，可拖动下方滑条或滚轮缩放。"
         extra={<div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>

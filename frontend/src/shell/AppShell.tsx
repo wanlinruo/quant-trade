@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Badge, Layout, Menu, Modal, Tooltip } from 'antd'
+import { Component, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Badge, Button, Layout, Menu, Modal, Tooltip } from 'antd'
 import { useShellStatus } from '../api/shell'
 import { usePreviewInfo } from '../api/preview'
 import { usePalette } from '../theme/context'
 import { KillBanner } from './KillBanner'
 import { NAV, pageByKey, DEFAULT_PAGE } from './nav'
+import { Hero } from '../page/Hero'
 import { PAGE_HEAD_SLOT } from '../page/PageHead'
 import { PAGE_COMPONENTS } from '../pages/registry'
 import { Placeholder } from './Placeholder'
@@ -39,6 +40,30 @@ function readRecent(): string[] {
     const v = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]')
     return Array.isArray(v) ? v.filter((k) => typeof k === 'string' && pageByKey(k)) : []
   } catch { return [] }
+}
+
+class PageErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div role="alert">
+          <Hero
+            s="bad"
+            title="页面模块加载失败"
+            subtitle="可能是系统已发布新版本导致旧分包失效，或网络波动；刷新页面即可恢复，也可通过左侧导航切换到其他页面。"
+          />
+          <Button type="primary" onClick={() => window.location.reload()}>刷新页面</Button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
 }
 
 export function AppShell() {
@@ -112,7 +137,7 @@ export function AppShell() {
   })), [status.data])
 
   return (
-    <Layout style={{ minHeight: '100vh' }}>
+    <Layout className="qs-shell">
       <div ref={topRef} className="qs-top" style={{ position: 'sticky', top: 0, zIndex: 100 }}>
         <Layout.Header style={{ borderBottom: `1px solid ${p.border}`, lineHeight: 'normal' }}>
           <TopBar status={status.data} error={status.error} collapsed={collapsed} onOpenSearch={() => setSearch(true)} onOpenHelp={() => setHelp(true)} />
@@ -124,13 +149,13 @@ export function AppShell() {
         </div>}
         {day && <div role="status" className="qs-history-banner" style={{ background: `${p.warn}20`, borderBottom: `1px solid ${p.warn}66`, color: p.warn, padding: '6px 16px', fontSize: 12 }}>
         <b>正在回看 {day} · 只读</b><span style={{ color: p.muted, marginLeft: 8 }}>页面不改变任何实时或交易状态。</span>
-          <button onClick={() => setQuery({ day: null })} style={{ marginLeft: 12, color: p.warn, background: 'transparent', border: `1px solid ${p.warn}66`, cursor: 'pointer' }}>回到今天</button>
+          <button type="button" onClick={() => setQuery({ day: null })} style={{ marginLeft: 12, color: p.warn, background: 'transparent', border: `1px solid ${p.warn}66`, cursor: 'pointer' }}>回到今天</button>
         </div>}
       </div>
       <Layout>
-        <Layout.Sider width={196} collapsible collapsed={collapsed} onCollapse={(c, type) => { if (type !== 'responsive') setCollapsed(c) }} collapsedWidth={56}
+        <Layout.Sider className="qs-sider" width={196} collapsible collapsed={collapsed} onCollapse={(c, type) => { if (type !== 'responsive') setCollapsed(c) }} collapsedWidth={56}
           breakpoint="lg" onBreakpoint={(broken) => { setNarrow(broken); setNarrowOpen(false) }}
-          style={{ borderRight: `1px solid ${p.border}`, position: 'sticky', top: topH, height: `calc(100vh - ${topH}px)`, overflow: 'auto' }}>
+          style={{ borderRight: `1px solid ${p.border}`, position: 'sticky', top: topH, ['--qs-top-h' as string]: `${topH}px`, overflow: 'auto' }}>
           <Menu mode="inline" selectedKeys={[page.key]} items={items} onClick={(e) => navigate(e.key)} style={{ borderInlineEnd: 'none', paddingTop: 4, paddingBottom: 56 }} />{/* 底部留出折叠按钮的高度，滚到底时最后一项（发布与版本）不被挡住 */}
         </Layout.Sider>
         {/* isolation：页面内的 sticky / 固定列 z-index 只在内容区内比较，不能画到顶栏上（11-23 服务看板固定列盖住停机闸标签） */}
@@ -143,7 +168,11 @@ export function AppShell() {
             <span id={PAGE_HEAD_SLOT} className="qs-page-head-slot" style={{ display: 'inline-flex', alignItems: 'center' }} />
             <span className="qs-page-head-fallback" style={{ color: p.muted, fontSize: 12 }}>{status.data?.checked_at ? `状态截至 ${hms(new Date(status.data.checked_at))} · R 刷新` : '状态时间未知'}</span>
           </div>
-          <div key={page.key} className="qs-page">{PageComponent ? <PageComponent /> : <Placeholder page={page} />}</div>
+          <div key={page.key} className="qs-page">
+            {PageComponent
+              ? <PageErrorBoundary><Suspense fallback={<Hero s="running" title="加载页面中" />}><PageComponent /></Suspense></PageErrorBoundary>
+              : <Placeholder page={page} />}
+          </div>
         </Layout.Content>
       </Layout>
       <SearchPalette open={search} recent={recent} onClose={() => setSearch(false)} onPick={(key, params) => params && Object.keys(params).length ? goTo(key, params) : navigate(key)} />

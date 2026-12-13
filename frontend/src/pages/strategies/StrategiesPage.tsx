@@ -1,6 +1,7 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { Button, Input, Modal, Result, Select, Table, Tag } from 'antd'
 import { createStrategy, fetchStrategies, importTemplate, type StrategyList } from '../../api/research'
+import { clickableRowProps } from '../../page/a11y'
 import { useConfirmAction } from '../../page/ConfirmAction'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -25,7 +26,10 @@ export function StrategiesPage() {
   const poll = usePolling(fetcher, { intervalMs: 60_000, enabled: false })
   const { confirm, holder } = useConfirmAction()
   const [creating, setCreating] = useState(false)
+  const [createBusy, setCreateBusy] = useState(false)
+  const creatingRef = useRef(false)
   const [newName, setNewName] = useState('')
+  const [createErr, setCreateErr] = useState<string | null>(null)
   const [tpl, setTpl] = useState<string | undefined>()
   const [err, setErr] = useState<string | null>(null)
   const d = poll.data as StrategyList | null
@@ -38,9 +42,21 @@ export function StrategiesPage() {
   // 原型：默认展开在实盘的策略（没有则第一个），URL 里指定 id 时以 URL 为准
   const shown = id && d.strategies.some((x) => x.id === id) ? id : (live[0] ?? d.strategies[0])?.id ?? null
   const create = async () => {
-    if (!newName.trim()) { setErr('名称不能为空'); return }
-    if (!(await confirm('新建策略', `新建空白策略「${newName.trim()}」。`))) return
-    try { const r = await createStrategy(newName.trim(), BLANK); setCreating(false); setNewName(''); poll.refresh(); setSearch({ id: r.id }) } catch (e) { setErr((e as Error).message) }
+    if (creatingRef.current) return
+    if (!newName.trim()) { setCreateErr('名称不能为空'); return }
+    creatingRef.current = true
+    setCreateErr(null)
+    try {
+      if (!(await confirm('新建策略', `新建空白策略「${newName.trim()}」。`))) return
+      setCreateBusy(true)
+      const r = await createStrategy(newName.trim(), BLANK)
+      setCreating(false); setNewName(''); setCreateErr(null); poll.refresh(); setSearch({ id: r.id })
+    } catch (e) {
+      setCreateErr((e as Error).message)
+    } finally {
+      setCreateBusy(false)
+      creatingRef.current = false
+    }
   }
   const doImport = async () => {
     if (!tpl) return
@@ -60,14 +76,14 @@ export function StrategiesPage() {
         ]} />
       <Panel title="策略走到哪一步了？" flush info="最近回测指标与回测页同一行数据（§9.5）。实盘或模拟正在使用的版本只读。"
         extra={<div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxWidth: '100%', minWidth: 0 }}>
-          <Button size="small" onClick={() => { setCreating(true); setErr(null) }}>新建策略</Button>
+          <Button size="small" onClick={() => { setCreating(true); setCreateErr(null); setErr(null) }}>新建策略</Button>
           <Select size="small" style={{ flex: '1 1 120px', width: 180, maxWidth: '100%', minWidth: 0 }} placeholder="从模板导入" value={tpl} onChange={setTpl} options={d.templates.map((t) => ({ value: t, label: t }))} />
           <Button size="small" disabled={!tpl} onClick={doImport}>导入</Button>
         </div>}>
         {err && <div role="alert" style={{ color: p.bad, marginBottom: 8 }}>{err}</div>}
         <Table size="small" rowKey="id" dataSource={d.strategies} pagination={{ pageSize: 20, hideOnSinglePage: true }} scroll={{ x: 'max-content' }}
           rowClassName={(r) => (r.id === shown ? 'ant-table-row-selected' : '')}
-          onRow={(r) => ({ onClick: () => setSearch({ id: r.id }), style: { cursor: 'pointer' } })}
+          onRow={(r) => clickableRowProps(() => setSearch({ id: r.id }))}
           columns={[
             { title: '策略', dataIndex: 'name', render: (v: string, r) => <div><span style={{ fontFamily: MONO, color: p.head }}>{v}</span>
               <div style={{ color: p.muted, fontSize: 12 }}>{r.in_use ? `${r.used_by.join('、')}使用中` : r.stage_detail}</div></div> },
@@ -90,8 +106,19 @@ export function StrategiesPage() {
           ]} />
       </Panel>
       {shown && <StrategyDetail key={shown} id={shown} onChanged={poll.refresh} />}
-      <Modal open={creating} title="新建策略" okText="创建" onOk={create} onCancel={() => setCreating(false)} destroyOnHidden>
-        <Input aria-label="策略名称" placeholder="策略名称" value={newName} onChange={(e) => setNewName(e.target.value)} />
+      <Modal open={creating} title="新建策略" okText="创建" confirmLoading={createBusy} onOk={create} onCancel={() => { setCreating(false); setNewName(''); setCreateErr(null) }} destroyOnHidden>
+        <form onSubmit={(e) => { e.preventDefault(); void create() }} noValidate style={{ display: 'grid', gap: 8 }}>
+          <label htmlFor="new-strategy-name" style={{ color: p.head, fontSize: 12 }}>策略名称</label>
+          <Input
+            id="new-strategy-name"
+            placeholder="策略名称"
+            value={newName}
+            aria-invalid={!!createErr}
+            aria-describedby={createErr ? 'new-strategy-err' : undefined}
+            onChange={(e) => { setNewName(e.target.value); if (createErr) setCreateErr(null) }}
+          />
+          {createErr && <div id="new-strategy-err" role="alert" style={{ color: p.bad, fontSize: 12 }}>{createErr}</div>}
+        </form>
       </Modal>
       {holder}
     </>

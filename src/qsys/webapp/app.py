@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from qsys.webapp.errors import install_error_handlers
 from qsys.webapp.config import WebConfig
 from qsys.webapp.legacy import mount_legacy_redirects
-from qsys.webapp.spa import SPA_DIST, mount_spa
+from qsys.webapp.spa import SPA_DIST, install_http_hardening, mount_spa
 
 NO_STORE = {"Cache-Control": "no-store"}
 
@@ -57,6 +57,7 @@ def create_app(deps: WebappDeps, config: WebConfig | None = None) -> FastAPI:
     """构造唯一的新 Web 应用，不装载旧模板或旧视图服务。"""
     settings = config or WebConfig()
     app = FastAPI(title=settings.title, docs_url=None, redoc_url=None)
+    install_http_hardening(app)
     app.state.live_kill = deps.live_kill
     app.state.research_jobs_enabled = deps.research_jobs is not None
 

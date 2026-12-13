@@ -3,15 +3,16 @@ import type { CustomSeriesRenderItem } from 'echarts'
 import { useCallback, useMemo } from 'react'
 import { fetchToday } from '../../api/today'
 import type { TodayEvent, TodayPhase } from '../../api/contracts.gen'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { PageHead } from '../../page/PageHead'
 import { Freshness } from '../../page/Freshness'
-import { pct } from '../../page/format'
+import { escapeHtml, pct } from '../../page/format'
 import { usePolling } from '../../page/usePolling'
 import { axisHm, dateTime } from '../../shell/time'
-import { navigate } from '../../shell/router'
+import { Link, navigate } from '../../shell/router'
 import { usePalette } from '../../theme/context'
 import type { Palette } from '../../theme/palette'
 import { Missing, MissingBlock } from '../../ui/Missing'
@@ -59,7 +60,7 @@ function PhaseStrip({ phases }: { phases: TodayPhase[] }) {
 function EventList({ events }: { events: TodayEvent[] }) {
   const p = usePalette()
   return <Table size="small" pagination={false} rowKey="event_key" showHeader={false} dataSource={events} locale={{ emptyText: '当日没有策略事件记录' }}
-    onRow={() => ({ onClick: () => navigate('runs'), style: { cursor: 'pointer' } })} columns={[
+    onRow={() => clickableRowProps(() => navigate('runs'))} columns={[
       { dataIndex: 'scheduled_at', width: 56, render: (v, x) => <Num color={p.muted}>{hhmm(v ?? x.started_at)}</Num> },
       { dataIndex: 'phase', render: (v, x) => <div><div style={{ color: p.head }}>{label(v)}</div>
         {(x.detail || x.summary) && <div style={{ color: p.muted, fontSize: 11 }}>{x.detail || x.summary}</div>}</div> },
@@ -93,7 +94,7 @@ export function TodayPage() {
       grid: { left: 150, right: 12, top: 6, bottom: 24 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const x = (raw as { data: typeof points[number] }).data
-        return `<b>${LINK_LABEL[x.link] ?? x.link}</b><br/>${dateTime(x.pt.sampled_at)} · ${x.pt.fresh == null ? '未知' : x.pt.fresh ? '新鲜' : '异常'}${x.pt.age_seconds == null ? '' : `<br/>年龄 ${x.pt.age_seconds.toFixed(1)}s / 阈值 ${x.pt.threshold_seconds?.toFixed(1) ?? '—'}s`}`
+        return `<b>${escapeHtml(LINK_LABEL[x.link] ?? x.link)}</b><br/>${escapeHtml(dateTime(x.pt.sampled_at))} · ${x.pt.fresh == null ? '未知' : x.pt.fresh ? '新鲜' : '异常'}${x.pt.age_seconds == null ? '' : `<br/>年龄 ${x.pt.age_seconds.toFixed(1)}s / 阈值 ${x.pt.threshold_seconds?.toFixed(1) ?? '—'}s`}`
       } },
       xAxis: { type: 'time', axisLabel: { color: p.muted, formatter: axisHm }, axisLine: { lineStyle: { color: p.border } }, splitLine: { show: false } },
       yAxis: { type: 'category', inverse: true, data: links.map((l) => {
@@ -116,8 +117,8 @@ export function TodayPage() {
   const lastIndex = d.index_intraday?.points.at(-1) ?? null
   const ageSeries = d.links.flatMap((l) => l.points).sort((a, b) => a.sampled_at.localeCompare(b.sampled_at)).map((x) => x.age_seconds)
   const concerns = d.concerns.length ? <span data-testid="hero-concerns" style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '2px 14px', marginTop: 2 }}>
-    {d.concerns.map((x) => <a key={x.id} onClick={() => navigate(x.page)} style={{ color: x.severity === 'critical' ? p.bad : x.severity === 'warning' ? p.warn : p.muted, cursor: 'pointer' }}>
-      {x.severity === 'critical' ? '✕' : x.severity === 'warning' ? '▲' : '○'} {x.label}{x.detail ? ` · ${x.detail}` : ''}</a>)}
+    {d.concerns.map((x) => <Link key={x.id} to={x.page} style={{ color: x.severity === 'critical' ? p.bad : x.severity === 'warning' ? p.warn : p.muted }}>
+      {x.severity === 'critical' ? '✕' : x.severity === 'warning' ? '▲' : '○'} {x.label}{x.detail ? ` · ${x.detail}` : ''}</Link>)}
   </span> : null
   const sentimentRows = [
     { k: '涨停家数', v: last?.limit_up, prev: prev?.limit_up, series: s.map((x) => x.limit_up), color: p.up, fmt: (v: number) => String(v) },

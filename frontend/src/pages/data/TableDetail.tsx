@@ -8,6 +8,7 @@ import { MONO } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
 import { CoverageText } from './coverage'
 import { DIMENSION_LABEL, domainLabel, sourceText } from './labels'
+import { shouldHandleSpaClick } from '../../page/a11y'
 import { dateTime } from '../../shell/time'
 import { HEALTH_LABEL, HEALTH_STATUS } from './healthStatus'
 import { TableSample } from './TableSample'
@@ -61,14 +62,17 @@ export function TableDetail({ id, tab }: { id: string; tab: string | null }) {
           columns={['check_id', 'dimension', 'status', 'evidence_at', 'violations', 'checked_rows'].map((k) => ({ title: k, dataIndex: k, render: (v: unknown) => (k === 'evidence_at' ? dateTime(v as string | null) : String(v ?? '')) }))} />
       )}
       <div style={{ marginTop: 8, fontSize: 12 }}>适用规则：{d.rules.length === 0 ? '—' : d.rules.map((r) => (
-        <a key={r} style={{ marginRight: 10 }} onClick={() => goTo('quality', { rule: r })}>{r}</a>
+        <a key={r} href={`/app/quality?rule=${encodeURIComponent(r)}`} style={{ marginRight: 10 }} onClick={(e) => { if (!shouldHandleSpaClick(e)) return; e.preventDefault(); goTo('quality', { rule: r }) }}>{r}</a>
       ))}</div>
     </>
   )
   const deps = (rows: Dependency[], dir: '上游' | '下游') => rows.length === 0 ? <div style={{ color: p.muted }}>没有{dir}依赖</div> : (
     <Table size="small" pagination={false} rowKey={(r) => `${r.upstream}->${r.downstream}`} dataSource={rows} scroll={{ x: 'max-content' }}
       columns={[
-        { title: dir, render: (_, r) => <a onClick={() => setSearch({ id: dir === '上游' ? r.upstream : r.downstream, tab: 'lineage' })}>{dir === '上游' ? r.upstream : r.downstream}</a> },
+        { title: dir, render: (_, r) => {
+          const target = dir === '上游' ? r.upstream : r.downstream
+          return <a href={`/app/tables?id=${encodeURIComponent(target)}&tab=lineage`} onClick={(e) => { if (!shouldHandleSpaClick(e)) return; e.preventDefault(); setSearch({ id: target, tab: 'lineage' }) }}>{target}</a>
+        } },
         { title: '关系', dataIndex: 'kind' }, { title: '连接键', render: (_, r) => r.join_keys.map(([a, b]) => `${a}=${b}`).join(', ') || '—' },
         { title: '基数', dataIndex: 'cardinality' }, { title: '要求', dataIndex: 'requirement' }, { title: '允许滞后', dataIndex: 'allowed_lag' },
       ]} />

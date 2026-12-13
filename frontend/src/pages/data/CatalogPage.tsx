@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import { Collapse, Descriptions, Result, Select, Table } from 'antd'
 import { fetchCatalog, fetchMetric, type CatalogList, type MetricRow } from '../../api/data'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -18,7 +19,7 @@ function MetricDetail({ id }: { id: string }) {
   const { data: d, error } = useFetch((s) => fetchMetric(id, s), [id])
   const option = useMemo<EChartsOption | null>(() => {
     if (!d || !d.enabled || d.history.length === 0) return null
-    const rows = [...d.history].sort((a, b) => String(a.checked_at).localeCompare(String(b.checked_at)))
+    const rows = d.history.toSorted((a, b) => String(a.checked_at).localeCompare(String(b.checked_at)))
     return {
       grid: { left: 40, right: 12, top: 12, bottom: 24 },
       xAxis: { type: 'category', data: rows.map((r) => dateTime(r.checked_at).slice(0, 16)) },
@@ -85,13 +86,13 @@ export function CatalogPage() {
       <div className="qs-master-detail">
       <Panel title="指标" flush extra={
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxWidth: '100%', minWidth: 0 }}>
-          <Select size="small" allowClear showSearch placeholder="按表" style={{ width: 180, maxWidth: '100%' }} value={f.dataset ?? undefined} onChange={(v) => setSearch({ dataset: v ?? null })} options={d.datasets.map((x) => ({ value: x, label: x }))} />
-          <Select size="small" allowClear placeholder="按来源" style={{ width: 120, maxWidth: '100%' }} value={f.kind ?? undefined} onChange={(v) => setSearch({ kind: v ?? null })} options={d.kinds.map((x) => ({ value: x, label: KIND[x] ?? x }))} />
-          <Select size="small" allowClear placeholder="按状态" style={{ width: 120, maxWidth: '100%' }} value={f.status ?? undefined} onChange={(v) => setSearch({ status: v ?? null })} options={METRIC_STATUS_ORDER.map((v) => ({ value: v, label: METRIC_STATUS[v].label }))} />
+          <Select size="small" allowClear showSearch aria-label="按表筛选" placeholder="按表" style={{ width: 180, maxWidth: '100%' }} value={f.dataset ?? undefined} onChange={(v) => setSearch({ dataset: v ?? null })} options={d.datasets.map((x) => ({ value: x, label: x }))} />
+          <Select size="small" allowClear aria-label="按来源筛选" placeholder="按来源" style={{ width: 120, maxWidth: '100%' }} value={f.kind ?? undefined} onChange={(v) => setSearch({ kind: v ?? null })} options={d.kinds.map((x) => ({ value: x, label: KIND[x] ?? x }))} />
+          <Select size="small" allowClear aria-label="按状态筛选" placeholder="按状态" style={{ width: 120, maxWidth: '100%' }} value={f.status ?? undefined} onChange={(v) => setSearch({ status: v ?? null })} options={METRIC_STATUS_ORDER.map((v) => ({ value: v, label: METRIC_STATUS[v].label }))} />
         </div>}>
         <Table size="small" rowKey="id" dataSource={d.rows} scroll={{ x: 'max-content' }} pagination={{ pageSize: 30, hideOnSinglePage: true, showSizeChanger: false }}
           rowClassName={(r) => (r.id === shown ? 'ant-table-row-selected' : '')}
-          onRow={(r) => ({ onClick: () => setSearch({ id: r.id }), style: { cursor: 'pointer' } })}
+          onRow={(r) => clickableRowProps(() => setSearch({ id: r.id }))}
           columns={[
             // 主从布局：列表只留指标、类型、状态；含义与问题在右侧详情
             { title: '指标', dataIndex: 'id', render: (v: string, r) => <div style={{ minWidth: 0 }}>

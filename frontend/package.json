@@ -14,11 +14,11 @@
     "antd": "6.7.0",
     "dayjs": "1.11.23",
     "echarts": "6.1.0",
-    "lightweight-charts": "5.3.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
     "@playwright/test": "1.65.1",
     "@testing-library/jest-dom": "7.0.1",
     "@testing-library/react": "16.3.3",

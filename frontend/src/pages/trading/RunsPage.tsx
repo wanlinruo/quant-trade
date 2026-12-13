@@ -1,6 +1,7 @@
 import { Button, Collapse, Descriptions, Drawer, Input, Result, Segmented, Space, Table } from 'antd'
 import { CopyOutlined, DownloadOutlined } from '@ant-design/icons'
 import type { StrategyRunInfo } from '../../api/contracts.gen'
+import { clickableRowProps } from '../../page/a11y'
 import { DrawerNav } from '../../page/DrawerNav'
 import { useEffect, useMemo, useState } from 'react'
 import { fetchRuns, reportUrl } from '../../api/trading'
@@ -15,6 +16,7 @@ import { Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
 import { dayNote, label, riskReasonLabel, useTradingDay } from './common'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 
 interface RunDetailItem {
   idx: number
@@ -116,7 +118,7 @@ export function RunsPage() {
         const r = data.runs[x.data[1]]
         if (!r) return ''
         const lag = r.scheduled_at && r.started_at ? (Date.parse(r.started_at) - Date.parse(r.scheduled_at)) / 1000 : null
-        return `<b>${label(r.phase)}</b> <span style="opacity:.6">${r.event_key}</span><br/>计划 ${r.scheduled_at ? dateTime(r.scheduled_at).slice(11) : '未记录'}<br/>实际 ${r.started_at ? dateTime(r.started_at).slice(11) : '未记录'}${lag == null ? '' : `（${lag >= 0 ? '+' : ''}${lag.toFixed(1)}s）`}<br/>耗时 ${(r.duration_ms / 1000).toFixed(1)}s · ${r.status === 'failed' ? '失败' : '完成'}`
+        return `<b>${escapeHtml(label(r.phase))}</b> <span style="opacity:.6">${escapeHtml(r.event_key)}</span><br/>计划 ${r.scheduled_at ? escapeHtml(dateTime(r.scheduled_at).slice(11)) : '未记录'}<br/>实际 ${r.started_at ? escapeHtml(dateTime(r.started_at).slice(11)) : '未记录'}${lag == null ? '' : `（${lag >= 0 ? '+' : ''}${lag.toFixed(1)}s）`}<br/>耗时 ${(r.duration_ms / 1000).toFixed(1)}s · ${r.status === 'failed' ? '失败' : '完成'}`
       } },
       xAxis: { type: 'time', min: lo, max: hi, axisLabel: { color: p.muted, formatter: (v: number) => axisHm(v) }, axisLine: { lineStyle: { color: p.border } }, splitLine: { lineStyle: { color: p.grid } } },
       yAxis: { type: 'category', inverse: true, data: data.runs.map((x) => `${dateTime(x.scheduled_at ?? x.started_at).slice(11, 16)} ${label(x.phase)}`),
@@ -134,35 +136,43 @@ export function RunsPage() {
     }
   }, [data, p])
 
-  const detailState = useMemo(() => {
+  const baseDetail = useMemo(() => {
     const raw = (sel?.details ?? []) as Record<string, unknown>[]
-    const items = raw.map((item, idx) => normalizeDetail(item, idx)).sort((a, b) => {
-      const diff = BUCKET_RANK[bucketOf(a)] - BUCKET_RANK[bucketOf(b)]
-      return diff !== 0 ? diff : a.idx - b.idx
+    const tagged = raw.map((item, idx) => {
+      const norm = normalizeDetail(item, idx)
+      return { item: norm, bucket: bucketOf(norm) }
     })
-    const counts = { all: items.length, outcome: 0, allowed: 0, gate: 0, route: 0, excluded: 0 }
-    for (const item of items) {
-      const b = bucketOf(item)
+    tagged.sort((a, b) => {
+      const diff = BUCKET_RANK[a.bucket] - BUCKET_RANK[b.bucket]
+      return diff !== 0 ? diff : a.item.idx - b.item.idx
+    })
+    const counts = { all: tagged.length, outcome: 0, allowed: 0, gate: 0, route: 0, excluded: 0 }
+    for (const { bucket: b } of tagged) {
       if (b === 'ordered' || b === 'rejected') counts.outcome += 1
       if (b === 'ordered' || b === 'rejected' || b === 'allowed') counts.allowed += 1
       if (b === 'gate') counts.gate += 1
       if (b === 'route') counts.route += 1
       if (b === 'excluded') counts.excluded += 1
     }
+    return { tagged, items: tagged.map((x) => x.item), counts }
+  }, [sel])
+
+  const detailState = useMemo(() => {
     const q = detailQuery.trim().toLowerCase()
-    const filtered = items.filter((item) => {
-      const b = bucketOf(item)
-      if (detailFilter === 'outcome' && b !== 'ordered' && b !== 'rejected') return false
-      if (detailFilter === 'allowed' && b !== 'ordered' && b !== 'rejected' && b !== 'allowed') return false
-      if (detailFilter === 'gate' && b !== 'gate') return false
-      if (detailFilter === 'route' && b !== 'route') return false
-      if (detailFilter === 'excluded' && b !== 'excluded') return false
-      if (!q) return true
-      return [item.symbol, item.name ?? '', item.reason, item.reject_reason ?? '', item.order_id ?? '']
-        .some((v) => v.toLowerCase().includes(q))
-    })
-    return { items, counts, filtered }
-  }, [sel, detailFilter, detailQuery])
+    const filtered = baseDetail.tagged
+      .filter(({ item, bucket: b }) => {
+        if (detailFilter === 'outcome' && b !== 'ordered' && b !== 'rejected') return false
+        if (detailFilter === 'allowed' && b !== 'ordered' && b !== 'rejected' && b !== 'allowed') return false
+        if (detailFilter === 'gate' && b !== 'gate') return false
+        if (detailFilter === 'route' && b !== 'route') return false
+        if (detailFilter === 'excluded' && b !== 'excluded') return false
+        if (!q) return true
+        return [item.symbol, item.name ?? '', item.reason, item.reject_reason ?? '', item.order_id ?? '']
+          .some((v) => v.toLowerCase().includes(q))
+      })
+      .map((x) => x.item)
+    return { items: baseDetail.items, counts: baseDetail.counts, filtered }
+  }, [baseDetail, detailFilter, detailQuery])
 
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="运行记录未启用" />
@@ -215,7 +225,7 @@ export function RunsPage() {
     <Panel title="运行明细" flush info="点击行查看候选过滤、闸门与摘要。计划时刻缺失不补。">
       <Table size="small" pagination={false} rowKey="event_key" dataSource={d.runs} scroll={{ x: 'max-content' }}
         rowClassName={(r) => (r.event_key === sel?.event_key ? 'qs-row-sel' : '')}
-        onRow={(r) => ({ onClick: () => setSel(r), style: { cursor: 'pointer' } })} columns={[
+        onRow={(r) => clickableRowProps(() => setSel(r))} columns={[
         { title: '计划', dataIndex: 'scheduled_at', render: (v) => v ? <Num color={p.muted}>{dateTime(v).slice(11)}</Num> : <Missing why="调度记录未关联" /> },
         { title: '实际', dataIndex: 'started_at', render: (v) => v ? <Num>{dateTime(v).slice(11)}</Num> : '—' },
         { title: '阶段', dataIndex: 'phase', render: (v) => <span style={{ color: p.head }}>{label(v)}</span> },
@@ -270,7 +280,7 @@ export function RunsPage() {
       <div style={{ margin: '14px 0 8px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
         <span style={{ color: p.head, fontWeight: 600 }}>候选如何被过滤？</span>
         {detailState.items.length > 0 && (
-          <Input size="small" allowClear placeholder="按代码、名称或原因筛选" value={detailQuery}
+          <Input size="small" allowClear aria-label="按代码、名称或原因筛选" placeholder="按代码、名称或原因筛选" spellCheck={false} value={detailQuery}
             onChange={(e) => setDetailQuery(e.target.value)} style={{ width: 210 }} />
         )}
       </div>

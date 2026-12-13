@@ -38,7 +38,7 @@ function Item({ i, live, shadow, onPick }: { i: CompareItem; live: boolean; shad
   const seal = parseLocal(i.first_seal)
   const ready = shadow?.state === 'ready'
   return (
-    <div data-item={i.symbol} role="button" tabIndex={0} onClick={() => onPick(i.symbol)} onKeyDown={(e) => { if (e.key === 'Enter') onPick(i.symbol) }}
+    <div data-item={i.symbol} role="button" tabIndex={0} onClick={() => onPick(i.symbol)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPick(i.symbol) } }}
       style={{ cursor: 'pointer', display: 'grid', gridTemplateColumns: 'minmax(0, 1.4fr) 64px minmax(0, 1.2fr) 72px', gap: 6, alignItems: 'center',
         padding: '4px 6px', borderBottom: `1px solid ${p.border}`, opacity: promoted || i.status === 'rush' || i.status === 'unknown' ? 1 : 0.7, fontSize: 12 }}>
       <span style={{ color: p.head, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{i.name || i.symbol}</span>

@@ -1,7 +1,9 @@
 import { Drawer, Result, Segmented, Table } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
-import { fetchOrders, type TradingOrder } from '../../api/trading'
+import { fetchOrders, type TradingOrder, type TradingOrders } from '../../api/trading'
+import { clickableRowProps, scrollBehavior } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
@@ -38,7 +40,7 @@ export function laneOf(order: TradingOrder): Lane {
   const origin = Math.min(created, ...stamped.map((s) => s.ms))
   const points: Lane['points'] = []
   let lastName = ''
-  for (const st of [...stamped].sort((a, b) => a.ms - b.ms)) {
+  for (const st of stamped.toSorted((a, b) => a.ms - b.ms)) {
     const offset = Math.max(0.01, (st.ms - origin) / 1000)
     const name = label(st.state)
     const prev = points.at(-1)
@@ -82,7 +84,7 @@ function LifecycleLanes({ rows, onPick }: { rows: TradingOrder[]; onPick(row: Tr
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const x = (raw as { data?: { names?: string[]; at?: string; order?: TradingOrder; value?: [number, number] } }).data
         if (!x?.order) return ''
-        return `<b>${x.order.id}</b><br/>${(x.names?.length ? x.names : ['（同上一阶段）']).join(' · ')}　${dateTime(x.at!)}<br/>距意图 +${x.value![0] < 1 ? `${Math.round(x.value![0] * 1000)}ms` : `${x.value![0].toFixed(2)}s`}`
+        return `<b>${escapeHtml(x.order.id)}</b><br/>${escapeHtml((x.names?.length ? x.names : ['（同上一阶段）']).join(' · '))}　${escapeHtml(dateTime(x.at!))}<br/>距意图 +${x.value![0] < 1 ? `${Math.round(x.value![0] * 1000)}ms` : `${x.value![0].toFixed(2)}s`}`
       } },
       xAxis: { type: 'log', min: 0.01, max: axisMax, name: '距意图（秒，对数）', nameLocation: 'middle', nameGap: 22, nameTextStyle: { color: p.muted, fontSize: 11 },
         axisLabel: { color: p.muted, formatter: fmt }, axisLine: { lineStyle: { color: p.border } }, splitLine: { lineStyle: { color: p.grid } } },
@@ -122,15 +124,25 @@ export function OrdersPage() {
     setPicked(null)
     if (orderParam) setSearch({ order: null }, { replace: true })
   }
+  const fillsByOrder = useMemo(() => {
+    const map = new Map<string, TradingOrders['fills']>()
+    if (!data?.enabled) return map
+    for (const f of data.fills) {
+      const list = map.get(f.order_id)
+      if (list) list.push(f)
+      else map.set(f.order_id, [f])
+    }
+    return map
+  }, [data])
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="委托查询未启用" />
   const d = data
   // API 兼容旧节点的 DESC 读取顺序；页面始终按委托发生时间正序呈现。
-  const chronologicalOrders = [...d.orders].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
-  const chronologicalRejects = [...d.rejects].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+  const chronologicalOrders = d.orders.toSorted((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+  const chronologicalRejects = d.rejects.toSorted((a, b) => Date.parse(a.at) - Date.parse(b.at))
   const unknown = chronologicalOrders.filter((o) => o.unknown_no_retry).length
   const pending = chronologicalOrders.filter((o) => !o.unknown_no_retry && isOpen(o)).length
-  const fillsOf = (id: string) => d.fills.filter((f) => f.order_id === id)
+  const fillsOf = (id: string) => fillsByOrder.get(id) ?? []
   const filled = chronologicalOrders.filter((o) => o.status === 'terminal' && o.remaining_qty === 0 && fillsOf(o.id).length > 0).length
   const title = !chronologicalOrders.length ? '当日没有委托'
     : unknown ? `${chronologicalOrders.length} 笔委托，${unknown} 笔状态未知`
@@ -146,10 +158,13 @@ export function OrdersPage() {
         { k: '未终结', v: pending, color: pending ? p.running : undefined, onClick: () => setScope('open') },
         { k: '状态未知', v: unknown, color: unknown ? p.bad : undefined, sub: '不自动重发', onClick: () => setScope('open') },
         { k: '风控拦截', v: d.rejects.length, color: d.rejects.length ? p.warn : undefined, sub: '不计入委托',
-          onClick: () => document.getElementById('order-rejects')?.scrollIntoView({ behavior: 'smooth' }) },
+          onClick: () => document.getElementById('order-rejects')?.scrollIntoView({ behavior: scrollBehavior() }) },
         { k: '意图 → 券商受理 中位', v: ackMid == null ? <Missing why="当日没有同时记录意图与券商受理时刻的委托" /> : `${ackMid.toFixed(2)}s`,
           sub: ackMid == null ? undefined : `${ackSamples} 笔有记录` },
       ]} />
+    {unknown > 0 && <div role={day ? 'note' : 'alert'} style={{ border: `1px solid ${p.bad}`, background: `${p.bad}14`, color: p.bad, padding: '8px 12px', borderRadius: 4, marginBottom: 10, fontSize: 12 }}>
+      <b>{day ? `${d.day.selected ?? day} 存在` : '存在'} {unknown} 笔状态未知委托</b>：按交易契约不自动重发，请先核查券商事实并对账。
+    </div>}
     <Panel title="每笔委托走到哪一步了？" info="每行一笔，依次经过：意图生成 → 风控通过 → 已发送 → 券商受理 → 成交 / 终态。横轴为距意图的耗时（对数）；同一时刻的阶段合成一点；journal 没记时刻的环节不画点，不推算。状态未知以红色虚线延伸并明确不重发。">
       <LifecycleLanes rows={chronologicalOrders} onPick={setPicked} />
     </Panel>
@@ -157,7 +172,7 @@ export function OrdersPage() {
       extra={<Segmented size="small" value={scope} onChange={(v) => setScope(v as 'all' | 'open')} options={[{ label: '全部', value: 'all' }, { label: `只看未决（${pending + unknown}）`, value: 'open' }]} />}>
       <Table size="small" rowKey="id" dataSource={rows} scroll={{ x: 'max-content' }} pagination={{ pageSize: 30, hideOnSinglePage: true }}
         locale={{ emptyText: scope === 'open' ? '没有未决委托' : '当日没有委托' }}
-        onRow={(r) => ({ onClick: () => setPicked(r), style: { cursor: 'pointer' } })}
+        onRow={(r) => clickableRowProps(() => setPicked(r))}
         expandable={{ rowExpandable: (r) => fillsOf(r.id).length > 0, expandedRowRender: (r) => <Table size="small" pagination={false} rowKey={(f) => `${f.filled_at}-${f.broker_trade_id}`} dataSource={fillsOf(r.id)} columns={[
           { title: '成交时间', dataIndex: 'filled_at', render: (v) => <Num>{dateTime(v)}</Num> }, { title: '数量', dataIndex: 'qty', align: 'right', render: (v) => <Num>{v}</Num> },
           { title: '价格', dataIndex: 'price', align: 'right', render: (v) => <Num>{v}</Num> }, { title: '费用', dataIndex: 'fee', align: 'right', render: (v) => <Num>{yuan(v)}</Num> },

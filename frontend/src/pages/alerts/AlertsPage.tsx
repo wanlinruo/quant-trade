@@ -1,9 +1,12 @@
 import { useCallback, useMemo, useState } from 'react'
 import { Button, Descriptions, Drawer, Result, Segmented, Table, Tag } from 'antd'
 import { ackAlert, fetchAlertDetail, fetchAlerts, type AlertCenter, type AlertItem } from '../../api/alerts'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { DrawerNav } from '../../page/DrawerNav'
+import { Freshness } from '../../page/Freshness'
 import { Hero } from '../../page/Hero'
+import { PageHead } from '../../page/PageHead'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
 import { usePolling } from '../../page/usePolling'
@@ -28,7 +31,7 @@ const TABS = [
 export const ACK_NOTE = '只记录已知悉，不改变任何交易状态'
 
 function AlertDrawer({ item, rows, day, onPick, onClose, onAcked }: {
-  item: AlertItem; rows: AlertItem[]; day: string | null; onPick(item: AlertItem): void; onClose(): void; onAcked(): void
+  item: AlertItem; rows: AlertItem[]; day: string | null; onPick(item: AlertItem): void; onClose(): void; onAcked(title: string): void
 }) {
   const p = usePalette()
   const { data: d, error } = useFetch((s) => fetchAlertDetail(item.key, item.subject, day, s), [item.key, item.subject, day])
@@ -36,7 +39,7 @@ function AlertDrawer({ item, rows, day, onPick, onClose, onAcked }: {
   const [err, setErr] = useState<string | null>(null)
   const ack = async () => {
     setBusy(true); setErr(null)
-    try { await ackAlert(item.key, item.subject, item.last_at); onAcked(); onClose() } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
+    try { await ackAlert(item.key, item.subject, item.last_at); onAcked(item.title); onClose() } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
   }
   const canAck = !day && (item.status === 'unhandled')
   return (
@@ -55,8 +58,8 @@ function AlertDrawer({ item, rows, day, onPick, onClose, onAcked }: {
         {day && <span style={{ fontSize: 12, color: p.warn }}>回看 {day}：只读，不能确认</span>}
         {err && <span role="alert" style={{ color: p.bad }}>{err}</span>}
       </div>
-      <div style={{ fontWeight: 600, marginBottom: 6 }}>时间线</div>
-      {error && <div style={{ color: p.bad }}>{error}</div>}
+      <h4 style={{ fontSize: 13, fontWeight: 600, margin: '0 0 6px' }}>时间线</h4>
+      {error && <div role="alert" style={{ color: p.bad }}>{error}</div>}
       {!d && !error && <div style={{ color: p.muted }}>加载中</div>}
       {d && (
         <Table size="small" pagination={false} rowKey="event_id" dataSource={d.events} scroll={{ x: 'max-content' }}
@@ -80,7 +83,8 @@ export function AlertsPage() {
   const fetcher = useCallback((s: AbortSignal) => fetchAlerts(day, s), [day])
   const poll = usePolling(fetcher, { intervalMs: 60_000, enabled: !day })
   const [tab, setTab] = useState<string>('unhandled')
-  const [picked, setPicked] = useState<AlertItem | null>(null)
+  const [pickedId, setPickedId] = useState<string | null>(null)
+  const [ackMsg, setAckMsg] = useState<string | null>(null)
   const d = poll.data
   const option = useMemo<EChartsOption | null>(() => {
     if (!d || !d.enabled || d.trend.length === 0) return null
@@ -107,9 +111,13 @@ export function AlertsPage() {
         ]} />
   const current = TABS.find((t) => t.key === tab) ?? TABS[0]
   const rows = c.items.filter(current.pick)
+  const alertId = (x: AlertItem) => `${x.key}|${x.subject}`
+  const picked = pickedId ? c.items.find((x) => alertId(x) === pickedId) ?? null : null
   return (
     <>
+      <PageHead><Freshness at={poll.fetchedAt} paused={poll.paused} onTogglePause={() => poll.setPaused(!poll.paused)} onRefresh={poll.refresh} error={poll.error} /></PageHead>
       {hero}
+      <div role="status" aria-live="polite" style={{ color: p.ok, fontSize: 12, marginBottom: ackMsg ? 8 : 0 }}>{ackMsg}</div>
       {/* 原型：趋势在左、列表在右；窄屏改单栏 */}
       <div className="qs-grid-12">
       <Panel title="告警是在变多还是变少？" info="近 14 日按天堆叠：严重、警告、通知；已恢复单独一列。同一问题自动合并计数。">{option ? <EChart option={option} height={240} /> : <div style={{ color: p.muted }}>没有趋势数据</div>}</Panel>
@@ -117,10 +125,10 @@ export function AlertsPage() {
         extra={<Segmented size="small" value={current.key} onChange={(v) => setTab(String(v))}
           options={TABS.map((t) => ({ value: t.key, label: `${t.label}${c.items.filter(t.pick).length ? ` ${c.items.filter(t.pick).length}` : ''}` }))} />}>
         <div data-testid="alerts-table">
-          <Table<AlertItem> size="small" rowKey={(r) => `${r.key}|${r.subject}`} dataSource={rows} scroll={{ x: 'max-content' }}
+          <Table<AlertItem> size="small" rowKey={alertId} dataSource={rows} scroll={{ x: 'max-content' }}
             pagination={{ pageSize: 30, hideOnSinglePage: true }} locale={{ emptyText: `没有${current.label}的告警` }}
-            rowClassName={(r) => (picked && r.key === picked.key && r.subject === picked.subject ? 'qs-row-sel' : '')}
-            onRow={(r) => ({ onClick: () => setPicked(r), style: { cursor: 'pointer' } })}
+            rowClassName={(r) => (picked && alertId(r) === alertId(picked) ? 'qs-row-sel' : '')}
+            onRow={(r) => clickableRowProps(() => { setPickedId(alertId(r)); setAckMsg(null) })}
             columns={[
               { title: '告警', dataIndex: 'title', render: (v: string, r) => <div>
                 <div style={{ color: p.head }}>{v}{r.kind === 'unregistered' && <Tag color="red" style={{ marginLeft: 6 }}>未登记键</Tag>}</div>
@@ -133,7 +141,8 @@ export function AlertsPage() {
         </div>
       </Panel>
       </div>
-      {picked && <AlertDrawer item={picked} rows={rows} day={day} onPick={setPicked} onClose={() => setPicked(null)} onAcked={poll.refresh} />}
+      {picked && <AlertDrawer key={alertId(picked)} item={picked} rows={rows} day={day} onPick={(x) => setPickedId(alertId(x))} onClose={() => setPickedId(null)}
+        onAcked={(title) => { setAckMsg(`已确认已知悉「${title}」（${ACK_NOTE}）。`); poll.refresh() }} />}
     </>
   )
 }

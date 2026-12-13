@@ -30,22 +30,27 @@ export function SearchPalette({ open, recent, onClose, onPick }: { open: boolean
   return (
     <Modal open={open} onCancel={onClose} footer={null} closable={false} width={520} destroyOnHidden styles={{ body: { padding: 0 } }}>
       <Input autoFocus size="large" variant="borderless" placeholder="搜索页面…" value={q}
+        role="combobox" aria-expanded={open} aria-controls="qs-search-listbox"
+        aria-activedescendant={items[i] ? `qs-search-opt-${i}` : undefined}
         onChange={(e) => { setQ(e.target.value); setI(0) }}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return
           if (e.key === 'ArrowDown') { e.preventDefault(); setI((n) => Math.min(n + 1, items.length - 1)) }
           else if (e.key === 'ArrowUp') { e.preventDefault(); setI((n) => Math.max(n - 1, 0)) }
-          else if (e.key === 'Enter' && items[i]) pick(items[i])
+          else if (e.key === 'Enter' && items[i]) { e.preventDefault(); pick(items[i]) }
         }} />
       <div style={{ borderTop: `1px solid ${p.border}`, maxHeight: 360, overflow: 'auto', padding: 4 }}>
         <div style={{ color: p.muted, fontSize: 11, padding: '6px 10px' }}>{q.trim() ? '页面、委托、服务、策略、数据表、指标、告警、节点' : '最近访问'}</div>
         {missing.length > 0 && <div style={{ color: p.warn, fontSize: 11, padding: '2px 10px' }}>部分索引缺失：{missing.join('；')}</div>}
         {items.length === 0 && <div style={{ color: p.muted, padding: '8px 10px' }}>{q.trim() ? '没有匹配的页面' : '还没有访问记录'}</div>}
-        {items.map((x, n) => (
-          <div key={`${x.kind}-${x.key}`} role="option" aria-selected={n === i} onMouseEnter={() => setI(n)} onClick={() => pick(x)}
-            style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 10px', borderRadius: 3, cursor: 'pointer', background: n === i ? 'rgba(127,127,127,.14)' : undefined }}>
-            <span style={{ color: p.head }}><small style={{ color: p.muted, marginRight: 8 }}>{x.kind}</small>{x.label}</span><span style={{ color: p.muted, fontSize: 12 }}>{x.hint}</span>
-          </div>
-        ))}
+        <div id="qs-search-listbox" role="listbox" aria-label="搜索结果">
+          {items.map((x, n) => (
+            <div key={`${x.kind}-${x.key}`} id={`qs-search-opt-${n}`} role="option" aria-selected={n === i} onMouseEnter={() => setI(n)} onClick={() => pick(x)}
+              style={{ display: 'flex', justifyContent: 'space-between', padding: '7px 10px', borderRadius: 3, cursor: 'pointer', background: n === i ? 'rgba(127,127,127,.14)' : undefined }}>
+              <span style={{ color: p.head }}><small style={{ color: p.muted, marginRight: 8 }}>{x.kind}</small>{x.label}</span><span style={{ color: p.muted, fontSize: 12 }}>{x.hint}</span>
+            </div>
+          ))}
+        </div>
       </div>
     </Modal>
   )

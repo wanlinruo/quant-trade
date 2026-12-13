@@ -11,6 +11,7 @@ export function useConfirmAction(): { confirm(title: string, impact: ReactNode):
   const [state, setState] = useState<{ title: string; impact: ReactNode } | null>(null)
   const resolver = useRef<((ok: boolean) => void) | null>(null)
   const confirm = useCallback((title: string, impact: ReactNode) => new Promise<boolean>((resolve) => {
+    resolver.current?.(false)
     resolver.current = resolve
     setState({ title, impact })
   }), [])

@@ -3,7 +3,9 @@ import { dateTime } from '../../shell/time'
 import { WARNING_SOURCE_LABEL } from './labels'
 import { Descriptions, Drawer, Result, Segmented, Table, Tag } from 'antd'
 import { fetchQuality, fetchRule, qualitySampleUrl, type QualitySummary, type RuleRow } from '../../api/data'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { DrawerNav } from '../../page/DrawerNav'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -64,15 +66,15 @@ export function QualityPage() {
   const d = poll.data as QualitySummary | null
   const option = useMemo<EChartsOption | null>(() => {
     if (!d || !d.enabled || d.runs.length === 0) return null
-    const runs = [...d.runs].reverse()
+    const runs = d.runs.toReversed()
     const bar = (name: string, key: 'passed' | 'warning' | 'blocking', color: string) => ({ name, type: 'bar' as const, stack: 'fields', data: runs.map((r) => r.fields[key]), itemStyle: { color } })
     return {
       grid: { left: 40, right: 12, top: 28, bottom: 40 }, legend: { top: 0, textStyle: { color: p.muted } },
       tooltip: { trigger: 'axis', formatter: (x: unknown) => {
         const items = x as { dataIndex: number }[]; const r = runs[items[0]?.dataIndex ?? 0]
         if (!r) return ''
-        const t = r.tables ? `表级 红${r.tables.red} 黄${r.tables.yellow} 灰${r.tables.gray} 绿${r.tables.green}` : '无表级记录'
-        return `${r.run_id}<br/>${dateTime(r.checked_at)}<br/>字段 通过${r.fields.passed} 警告${r.fields.warning} 阻断${r.fields.blocking}<br/>${t}`
+        const t = r.tables ? `表级 红${escapeHtml(r.tables.red)} 黄${escapeHtml(r.tables.yellow)} 灰${escapeHtml(r.tables.gray)} 绿${escapeHtml(r.tables.green)}` : '无表级记录'
+        return `${escapeHtml(r.run_id)}<br/>${escapeHtml(dateTime(r.checked_at))}<br/>字段 通过${escapeHtml(r.fields.passed)} 警告${escapeHtml(r.fields.warning)} 阻断${escapeHtml(r.fields.blocking)}<br/>${t}`
       } },
       xAxis: { type: 'category', data: runs.map((r) => String(r.checked_at).slice(5, 16).replace('T', ' ')), axisLabel: { color: p.muted, rotate: 30 } },
       yAxis: { type: 'value', minInterval: 1, splitLine: { lineStyle: { color: p.grid } } },
@@ -85,7 +87,7 @@ export function QualityPage() {
   const unclassified = d.warning_sources.find((w) => w.key === 'unclassified')?.count ?? 0
   const missingTables = d.runs.filter((r) => r.tables === null).length
   const layerOf = (r: RuleRow) => r.category === 'dataset/relation' ? (r.id.startsWith('R') ? '关系' : '表') : '字段'
-  const rules = [...d.rules].sort((a, b) => RANK[a.latest_status] - RANK[b.latest_status] || a.id.localeCompare(b.id))
+  const rules = d.rules.toSorted((a, b) => RANK[a.latest_status] - RANK[b.latest_status] || a.id.localeCompare(b.id))
   const shownRules = layer === '全部' ? rules : rules.filter((r) => layerOf(r) === layer)
   return (
     <>
@@ -122,7 +124,7 @@ export function QualityPage() {
         extra={<Segmented size="small" value={layer} onChange={(v) => setLayer(String(v))} options={['全部', '字段', '表', '关系']} />}>
         <Table size="small" rowKey="id" dataSource={shownRules} scroll={{ x: 'max-content' }} pagination={{ pageSize: 30, hideOnSinglePage: true, showSizeChanger: false }}
           rowClassName={(r) => (r.id === rule ? 'qs-row-sel' : '')}
-          onRow={(r) => ({ onClick: () => setSearch({ rule: r.id }), style: { cursor: 'pointer' } })}
+          onRow={(r) => clickableRowProps(() => setSearch({ rule: r.id }))}
           columns={[
             { title: '规则', dataIndex: 'id', render: (v: string, r) => <div><span style={{ fontFamily: MONO, color: p.head }}>{v}</span><div style={{ color: p.muted, fontSize: 12 }}>{r.name}</div></div> },
             { title: '对象', dataIndex: 'scope', render: (v: string) => <span style={{ color: p.muted }}>{v}</span> },
@@ -131,7 +133,7 @@ export function QualityPage() {
             { title: '结果', dataIndex: 'latest_status', render: (v: RuleRow['latest_status']) => <StatusTag s={RULE_STATUS[v][0]} text={RULE_STATUS[v][1]} /> },
             { title: '已知问题', dataIndex: 'known_issues', render: (v: string[], r) => v.length ? <span>{r.upstream_self_consistency && <Tag>上游自相矛盾</Tag>}{v.join('；')}</span> : '—' },
             { title: 'Issue', key: 'issue', render: (_, r) => { const ids = r.known_issues.join(' ').match(/#\d+/g) ?? []
-              return ids.length ? ids.map((x) => <a key={x} href={`${ISSUE_BASE}${x.slice(1)}`} target="_blank" rel="noreferrer" style={{ marginRight: 6 }}>{x}</a>) : '—' } },
+              return ids.length ? ids.map((x) => <a key={x} href={`${ISSUE_BASE}${x.slice(1)}`} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} style={{ marginRight: 6 }}>{x}</a>) : '—' } },
           ]} />
       </Panel>
       {rule && <RuleDrawer key={rule} id={rule} rows={rules} onPick={(id) => setSearch({ rule: id })} onClose={() => setSearch({ rule: null })} />}

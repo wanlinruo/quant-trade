@@ -1,6 +1,7 @@
 import { Button, Descriptions, Drawer, Result, Table } from 'antd'
 import { useMemo, useState } from 'react'
 import { fetchLive, fetchOrders, type RiskLimit, type TradingPosition } from '../../api/trading'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -13,7 +14,7 @@ import { Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
 import { ackMedian, dayNote, useTradingDay, yuan } from './common'
 import { DrawerNav } from '../../page/DrawerNav'
-import { navigate } from '../../shell/router'
+import { Link, navigate } from '../../shell/router'
 
 const NODE_NAME: Record<string, string> = { core: 'live-core', redis_rtt: 'Redis 隧道', agent: '执行网关', executor: 'QMT 执行器' }
 const CHAIN_SOURCES = ['core', 'redis_rtt', 'agent', 'executor'] as const
@@ -78,7 +79,7 @@ export function LivePage() {
       }
     }
     const first = points.find((x) => x.total_value != null)?.total_value ?? null
-    const last = [...points].reverse().find((x) => x.total_value != null && x.total_value !== undefined)
+    const last = points.findLast((x) => x.total_value != null && x.total_value !== undefined)
     const markLines = [...(first == null ? [] : [{ yAxis: first, name: `开盘 ${first.toFixed(2)}`, label: { formatter: `开盘 ${first.toFixed(2)}` } }]), ...eventMarks]
     return {
       grid: { left: 64, right: 68, top: 28, bottom: 24 }, tooltip: { trigger: 'axis' },
@@ -120,16 +121,21 @@ export function LivePage() {
   const exposure = d.risks.find((r) => r.id === 'total_exposure')
   return <>
     <Hero s={posture} statusText={d.posture_label} title={d.posture_label}
-      subtitle={<>{dayNote(d.day)} · {d.historical ? '只展示该日已留存事实；未留存项不以当前值替代。' : '总资产为券商原始观测；缺完整资金流水时不计算收益。'} <a onClick={() => navigate('recon')}>去对账与风控 →</a></>}
+      subtitle={<>{dayNote(d.day)} · {d.historical ? '只展示该日已留存事实；未留存项不以当前值替代。' : '总资产为券商原始观测；缺完整资金流水时不计算收益。'} <Link to="recon" style={{ textDecoration: 'underline' }}>去对账与风控 →</Link></>}
       kpis={[
         { k: '总资产（原始观测）', v: total == null ? <Missing why={d.missing.account ?? '缺失'} /> : yuan(total), sub: <>收益率 <Missing why={d.missing.return_ratio ?? '缺资金变动流水，不能把总资产变化当投资收益'} /></> },
         { k: '持仓市值 / 敞口', v: mv == null ? <Missing why="券商未上报" /> : yuan(mv), sub: mv != null && total ? `${pct(mv / total)}${exposure ? ` · 上限 ${pct(exposure.limit)}` : ''}` : undefined },
         { k: '今日委托', v: d.order_count ?? <Missing why="券商未上报" />, onClick: () => navigate('orders') },
         { k: '停机闸', v: d.historical ? <Missing why={d.missing.kill ?? '历史状态未留存'} /> : d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => navigate('recon') },
       ]} />
+    {!d.historical && (d.kill.state === 'stopped' || d.posture === 'reduce_only') && (
+      <div role="alert" style={{ border: `1px solid ${p.bad}`, background: `${p.bad}14`, color: p.bad, padding: '8px 12px', borderRadius: 4, marginBottom: 10, fontSize: 12 }}>
+        <b>交易受限（{d.posture_label}）：</b>{d.kill.state === 'stopped' ? `停机闸已触发（${d.kill.label}），禁止自动开仓；解除必须走受管入口。` : '当前处于只减仓姿态，请先核查对账与风控状态。'}
+      </div>
+    )}
     <div className="qs-grid-21">
       <Panel title="链路每一段现在通吗？" info="从决策到下单的各环节，按数据流从左到右；框内是最近一次直取心跳的年龄 / 阈值。读不到为未知。">
-        <div data-region="topology" style={{ display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', padding: '6px 0 12px' }}>
+        <div data-region="topology" role="region" tabIndex={0} aria-label="下单链路拓扑" style={{ display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', padding: '6px 0 12px' }}>
           {chainHeartbeats.map((x, i) => <div key={x.source} style={{ display: 'contents' }}>
             {i > 0 && <span aria-hidden style={{ color: p.muted, whiteSpace: 'nowrap', fontSize: 11 }}>──→</span>}
             <div data-chain-node={x.source} title={x.at ? `最后心跳 ${dateTime(x.at)}` : '没有心跳记录'} style={{ minWidth: 150, padding: '8px 10px', border: `1px solid ${x.fresh === true ? p.ok : x.fresh === false ? p.bad : p.border}`, background: p.panel2, borderRadius: 4 }}>
@@ -164,7 +170,7 @@ export function LivePage() {
       extra={<span style={{ color: p.muted, fontSize: 12 }}>{d.observation.at ? `券商快照 ${dateTime(d.observation.at).slice(11)} · ` : ''}{d.positions.length} 只</span>}>
       {d.historical && d.missing.positions ? <MissingBlock why={d.missing.positions} height={120} /> : <Table size="small" pagination={false} rowKey="symbol" dataSource={d.positions} scroll={{ x: 'max-content' }} locale={{ emptyText: '当前没有持仓' }}
         rowClassName={(r) => (r.symbol === position?.symbol ? 'qs-row-sel' : '')}
-        onRow={(r) => ({ onClick: () => setPosition(r), style: { cursor: 'pointer' } })}
+        onRow={(r) => clickableRowProps(() => setPosition(r))}
         summary={() => d.positions.length ? <Table.Summary.Row style={{ background: p.panel2 }}>
           <Table.Summary.Cell index={0} colSpan={8}><span style={{ color: p.muted }}>合计 · 市值 <Num color={p.text}>{mv == null ? '—' : yuan(mv)}</Num></span></Table.Summary.Cell>
           <Table.Summary.Cell index={8} align="right">{pnlSum == null ? '—' : <Num color={pnlSum >= 0 ? p.up : p.down}>{signed(pnlSum)}</Num>}</Table.Summary.Cell>

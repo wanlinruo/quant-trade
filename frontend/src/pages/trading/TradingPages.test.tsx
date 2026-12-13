@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../shell/ThemeProvider'
 import { LivePage } from './LivePage'
@@ -361,5 +361,84 @@ test('orders page opens matching order drawer from ?order query parameter', asyn
   }
   wrap(<OrdersPage />)
   expect(await screen.findByText('委托 ord-jump')).toBeInTheDocument()
+  history.replaceState(null, '', '/app/orders')
+})
+
+test('orders page announces unknown_no_retry orders via role=alert', async () => {
+  payload = {
+    schema_version: 1, enabled: true, day, fills: [], rejects: [], missing: {},
+    orders: [{
+      id: 'ord-unk', event_key: 'e1', symbol: '600000.SH', side: 'buy', qty: 100, remaining_qty: 100,
+      order_type: 'limit', limit_price: 10.5, status: 'unknown',
+      created_at: '2026-11-19T09:25:01+08:00', updated_at: '2026-11-19T09:25:05+08:00',
+      broker_order_id: null, broker_accepted_at: null, unknown_no_retry: true,
+      stages: [{ state: 'created', at: '2026-11-19T09:25:01+08:00', detail: null }],
+    }],
+  }
+  wrap(<OrdersPage />)
+  expect(await screen.findByRole('alert')).toHaveTextContent('存在 1 笔状态未知委托')
+})
+
+test('paper webhook form validates URL, blocks POST, and announces save status or failure', async () => {
+  const user = userEvent.setup()
+  let postCount = 0
+  let failNext = false
+  vi.stubGlobal('fetch', vi.fn(async (u: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      postCount += 1
+      if (failNext) return new Response(JSON.stringify({ error: { code: 'http_500', message: '写入失败' } }), { status: 500 })
+      return new Response('{}', { status: 200 })
+    }
+    if (u.includes('/paper/acc1')) {
+      return new Response(JSON.stringify({
+        schema_version: 1, enabled: true, id: 'acc1', name: '模拟一号', status: 'running',
+        strategy_name: 'S1', version_id: 'v123456789012', day, error: null, notify_mask: null,
+        equity: [], source_backtest: [], positions: [], orders: [], fills: [], rejects: [], events: [], runs: [],
+        missing: { recovery: '', fill_reference: '' },
+      }))
+    }
+    return new Response(JSON.stringify({
+      schema_version: 1, enabled: true,
+      accounts: [{ id: 'acc1', name: '模拟一号', strategy_name: 'S1', version_id: 'v123456789012', status: 'running', return_ratio: null, max_drawdown_ratio: null, position_count: 0, recent_nav: [], activation_date: '2026-11-01' }],
+    }))
+  }))
+  wrap(<PaperPage />)
+  await user.click(await screen.findByRole('tab', { name: '通知设置' }))
+  const input = await screen.findByLabelText('通知 Webhook')
+  await user.type(input, 'not-a-url')
+  await user.click(screen.getByRole('button', { name: '保存通知' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('http:// 或 https://')
+  expect(input).toHaveAttribute('aria-invalid', 'true')
+  expect(postCount).toBe(0)
+
+  await user.clear(input)
+  await user.type(input, 'https://hooks.example.com/abc')
+  await user.click(screen.getByRole('button', { name: '保存通知' }))
+  await waitFor(() => expect(postCount).toBe(1))
+  expect(await screen.findByText(/已保存通知 Webhook/)).toHaveAttribute('role', 'status')
+
+  failNext = true
+  const inputAfter = await screen.findByLabelText('通知 Webhook')
+  await user.type(inputAfter, 'https://hooks.example.com/fail')
+  await user.click(await screen.findByRole('button', { name: /保存通知/ }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('写入失败')
+})
+
+test('historical orders with unknown_no_retry downgrade banner from alert to note', async () => {
+  history.replaceState(null, '', '/app/orders?day=2026-11-18')
+  payload = {
+    schema_version: 1, enabled: true, day: { selected: '2026-11-18', available: ['2026-11-19', '2026-11-18'] },
+    fills: [], rejects: [], missing: {},
+    orders: [{
+      id: 'ord-unk-hist', event_key: 'e1', symbol: '600000.SH', side: 'buy', qty: 100, remaining_qty: 100,
+      order_type: 'limit', limit_price: 10.5, status: 'unknown',
+      created_at: '2026-11-18T09:25:01+08:00', updated_at: '2026-11-18T09:25:05+08:00',
+      broker_order_id: null, broker_accepted_at: null, unknown_no_retry: true,
+      stages: [{ state: 'created', at: '2026-11-18T09:25:01+08:00', detail: null }],
+    }],
+  }
+  wrap(<OrdersPage />)
+  expect(await screen.findByRole('note')).toHaveTextContent('2026-11-18 存在 1 笔状态未知委托')
+  expect(screen.queryByRole('alert')).toBeNull()
   history.replaceState(null, '', '/app/orders')
 })

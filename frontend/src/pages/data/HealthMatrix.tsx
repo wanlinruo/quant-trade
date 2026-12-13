@@ -1,8 +1,9 @@
 import { useMemo } from 'react'
 import type { Dim, Health, OverviewTable } from '../../api/data'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { goTo } from '../../shell/router'
-import { usePalette } from '../../theme/context'
+import { useMode, usePalette } from '../../theme/context'
 import type { Palette } from '../../theme/palette'
 import { HEALTH_LABEL, HEALTH_ORDER } from './healthStatus'
 import { DIMENSION_LABEL, domainLabel } from './labels'
@@ -15,28 +16,34 @@ const colorOf = (p: Palette, h: Health) => ({ red: p.bad, yellow: p.warn, green:
 /** 核心表 × 五维健康矩阵（原型热力格）：按 红 → 黄 → 灰 → 绿 稳定排序；格内符号 + 颜色，不单靠颜色；点格子看表详情。 */
 export function HealthMatrix({ tables }: { tables: OverviewTable[] }) {
   const p = usePalette()
-  const sorted = useMemo(() => [...tables].sort((a, b) => HEALTH_ORDER.indexOf(a.status) - HEALTH_ORDER.indexOf(b.status) || a.name.localeCompare(b.name, 'zh')), [tables])
+  const mode = useMode()
+  const sorted = useMemo(() => tables.toSorted((a, b) => HEALTH_ORDER.indexOf(a.status) - HEALTH_ORDER.indexOf(b.status) || a.name.localeCompare(b.name, 'zh')), [tables])
   const option = useMemo<EChartsOption>(() => {
     const cols = ['总体', ...DIMS.map((d) => DIMENSION_LABEL[d] ?? d)]
+    const cellText = (h: Health) => {
+      if (h === 'gray') return p.text
+      if (mode === 'dark' && (h === 'yellow' || h === 'green')) return '#111217'
+      return '#fff'
+    }
     const data = sorted.flatMap((t, y) => [t.status, ...DIMS.map((d) => t.dimensions[d] ?? 'gray')].map((h, x) => ({
       value: [x, y, HEALTH_ORDER.indexOf(h)], h, id: t.id, name: t.name, dim: cols[x], domain: domainLabel(t.domain),
       itemStyle: { color: colorOf(p, h), borderColor: p.panel, borderWidth: x === 0 ? 3 : 2, borderRadius: 2, opacity: x === 0 ? 1 : 0.92 },
-      label: { show: true, formatter: SYMBOL[h], color: h === 'gray' ? p.muted : '#fff', fontSize: 10 },
+      label: { show: true, formatter: SYMBOL[h], color: cellText(h), fontSize: 10 },
     })))
     return {
       animation: false,
       grid: { left: 190, right: 8, top: 24, bottom: 4 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const x = (raw as { data: typeof data[number] }).data
-        return `<b>${x.name}</b> <span style="opacity:.6">${x.id} · ${x.domain}</span><br/>${x.dim}：${SYMBOL[x.h]} ${HEALTH_LABEL[x.h]}<br/><span style="opacity:.6">点击打开表详情</span>`
+        return `<b>${escapeHtml(x.name)}</b> <span style="opacity:.6">${escapeHtml(x.id)} · ${escapeHtml(x.domain)}</span><br/>${escapeHtml(x.dim)}：${escapeHtml(SYMBOL[x.h])} ${escapeHtml(HEALTH_LABEL[x.h])}<br/><span style="opacity:.6">点击打开表详情</span>`
       } },
       xAxis: { type: 'category', position: 'top', data: cols, axisLabel: { color: p.text, fontSize: 12 }, axisTick: { show: false }, axisLine: { show: false } },
       yAxis: { type: 'category', inverse: true, data: sorted.map((t) => t.name), axisLabel: { color: p.text, fontSize: 12, width: 180, overflow: 'truncate' }, axisTick: { show: false }, axisLine: { show: false } },
       series: [{ type: 'heatmap', data, emphasis: { itemStyle: { borderColor: p.head, borderWidth: 1 } } }],
     }
-  }, [sorted, p])
+  }, [sorted, p, mode])
   return (
-    <div data-testid="health-matrix" style={{ maxHeight: 640, overflowY: 'auto', overflowX: 'auto' }}>
+    <div data-testid="health-matrix" tabIndex={0} role="region" aria-label="核心表健康度矩阵" style={{ maxHeight: 640, overflowY: 'auto', overflowX: 'auto' }}>
       <div style={{ minWidth: 520 }}>
         <EChart option={option} height={sorted.length * ROW + 32}
           onClick={(raw) => { const x = (raw as { data?: { id?: string } }).data; if (x?.id) goTo('tables', { id: x.id }) }} />
