@@ -25,7 +25,7 @@ afterEach(() => { vi.unstubAllGlobals() })
 
 test('alerts page shows unhandled conclusion and unknown state', async () => {
   render(<AlertsPage />)
-  expect((await screen.findByTestId('hero-title')).textContent).toBe('2 条未处理 · 2 条严重')
+  await waitFor(() => expect(screen.getByTestId('hero-title').textContent).toBe('2 条未处理 · 2 条严重'))
   const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
   expect(kpis[0]).toContain('未处理')
   expect(kpis[0]).toContain('2')
@@ -62,6 +62,7 @@ test('drawer acks with note and refreshes', async () => {
   await waitFor(() => expect(calls.some(([u, i]) => u === '/api/app/alerts/ack' && i?.method === 'POST')).toBe(true))
   const post = calls.find(([u]) => u === '/api/app/alerts/ack')!
   expect(JSON.parse(String(post[1]!.body))).toMatchObject({ key: 'observer.process.down', subject: 'paper' })
+  expect(await screen.findByRole('status')).toHaveTextContent('已确认已知悉「模拟交易已停止」')
   await waitFor(() => expect(calls.filter(([u]) => u.startsWith('/api/app/alerts?') || u === '/api/app/alerts').length).toBeGreaterThan(1))
 })
 

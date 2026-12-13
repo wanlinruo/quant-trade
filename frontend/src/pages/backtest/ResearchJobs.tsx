@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { dateTime } from '../../shell/time'
 import { Button, Input, InputNumber, Modal, Result, Space, Table, Tooltip } from 'antd'
 import { cancelResearchJob, fetchResearchJobs, researchArtifactUrl, resubmitResearchJob, submitResearchJob, type ResearchJob, type ResearchJobList } from '../../api/research'
@@ -46,10 +46,13 @@ export function ResearchJobs() {
   useEffect(() => { if (d?.enabled) setHasActive(d.jobs.some((j) => ACTIVE.has(j.state))) }, [d])
   const [err, setErr] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [submitBusy, setSubmitBusy] = useState(false)
+  const submittingRef = useRef(false)
   const [task, setTask] = useState('')
   const [params, setParams] = useState('{}')
   const [timeout, setTimeoutS] = useState<number | null>(null)
   const [formErr, setFormErr] = useState<string | null>(null)
+  const [invalidField, setInvalidField] = useState<'task' | 'params' | null>(null)
   const [selectedReport, setSelectedReport] = useState<{ id: string; path: string } | null>(null)
 
   useEffect(() => {
@@ -67,13 +70,25 @@ export function ResearchJobs() {
     try { await run(); setErr(null); poll.refresh() } catch (e) { setErr((e as Error).message) }
   }
   const submit = async () => {
+    if (submittingRef.current) return
     let parsed: unknown
     try { parsed = JSON.parse(params) } catch { parsed = null }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { setFormErr('参数必须是 JSON 对象'); return }
-    if (!task.trim()) { setFormErr('任务名不能为空'); return }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { setInvalidField('params'); setFormErr('参数必须是 JSON 对象'); return }
+    if (!task.trim()) { setInvalidField('task'); setFormErr('任务名不能为空'); return }
+    submittingRef.current = true
+    setInvalidField(null)
     setFormErr(null)
-    if (!(await confirm('提交研究任务', `提交任务 ${task.trim()}，在隔离的研究运行器中按当前代码与数据快照执行。`))) return
-    try { await submitResearchJob(task.trim(), parsed as Record<string, unknown>, timeout ?? undefined); setSubmitting(false); poll.refresh() } catch (e) { setFormErr((e as Error).message) }
+    try {
+      if (!(await confirm('提交研究任务', `提交任务 ${task.trim()}，在隔离的研究运行器中按当前代码与数据快照执行。`))) return
+      setSubmitBusy(true)
+      await submitResearchJob(task.trim(), parsed as Record<string, unknown>, timeout ?? undefined)
+      setSubmitting(false); poll.refresh()
+    } catch (e) {
+      setFormErr((e as Error).message)
+    } finally {
+      setSubmitBusy(false)
+      submittingRef.current = false
+    }
   }
 
   const counts = (s: string) => d.jobs.filter((j) => j.state === s).length
@@ -86,7 +101,7 @@ export function ResearchJobs() {
       <Hero s={counts('failed') + counts('interrupted') ? 'warn' : running ? 'running' : 'ok'}
         title={`共 ${d.jobs.length} 个任务 · 运行中 ${running} · 成功 ${counts('succeeded')} · 失败 ${counts('failed') + counts('interrupted')}`}
         subtitle={d.submission_enabled ? '每个任务绑定提交时的代码与数据快照哈希。' : '本节点未开启网页提交：只能查看历史任务。'} />
-      <Panel title="任务跑完了吗？" extra={d.submission_enabled ? <Button size="small" onClick={() => { setSubmitting(true); setFormErr(null) }}>提交研究任务</Button> : undefined}>
+      <Panel title="任务跑完了吗？" extra={d.submission_enabled ? <Button size="small" onClick={() => { setSubmitting(true); setFormErr(null); setInvalidField(null) }}>提交研究任务</Button> : undefined}>
         {err && <div role="alert" style={{ color: p.bad, marginBottom: 8 }}>{err}</div>}
         <Table<ResearchJob> size="small" rowKey="id" dataSource={d.jobs} scroll={{ x: 'max-content' }} pagination={{ pageSize: 20, hideOnSinglePage: true }}
           expandable={{ expandedRowRender: (j) => (
@@ -120,20 +135,29 @@ export function ResearchJobs() {
           ]} />
       </Panel>
       {selectedReport && <EtfOverlayReportView jobId={selectedReport.id} artifactPath={selectedReport.path} />}
-      <Modal open={submitting} title="提交研究任务" okText="提交" onOk={submit} onCancel={() => setSubmitting(false)} destroyOnHidden>
-        <div style={{ display: 'grid', gap: 8 }}>
+      <Modal open={submitting} title="提交研究任务" okText="提交" confirmLoading={submitBusy} onOk={submit} onCancel={() => { setSubmitting(false); setFormErr(null); setInvalidField(null) }} destroyOnHidden>
+        <form onSubmit={(e) => { e.preventDefault(); void submit() }} noValidate style={{ display: 'grid', gap: 8 }}>
           <Space size={6} wrap>
             {TASK_PRESETS.map((pr) => (
-              <Button key={pr.task} size="small" onClick={() => { setTask(pr.task); setParams(pr.params); setFormErr(null) }}>
+              <Button key={pr.task} size="small" onClick={() => { setTask(pr.task); setParams(pr.params); setFormErr(null); setInvalidField(null) }}>
                 预设：{pr.label}
               </Button>
             ))}
           </Space>
-          <Input aria-label="任务名" placeholder="任务名（运行器白名单内）" value={task} onChange={(e) => setTask(e.target.value)} />
-          <Input.TextArea aria-label="参数 JSON" rows={5} value={params} onChange={(e) => setParams(e.target.value)} style={{ fontFamily: MONO }} />
-          <InputNumber aria-label="超时秒数" style={{ width: '100%' }} min={60} max={86400} placeholder="超时秒数（可选，60–86400）" value={timeout} onChange={setTimeoutS} />
-          {formErr && <div role="alert" style={{ color: p.bad }}>{formErr}</div>}
-        </div>
+          <div style={{ display: 'grid', gap: 4 }}>
+            <label htmlFor="rj-task" style={{ color: p.head, fontSize: 12 }}>任务名</label>
+            <Input id="rj-task" placeholder="任务名（运行器白名单内）" spellCheck={false} autoCapitalize="none" aria-invalid={invalidField === 'task'} aria-describedby={formErr && invalidField === 'task' ? 'rj-form-err' : undefined} value={task} onChange={(e) => { setTask(e.target.value); if (invalidField === 'task') { setInvalidField(null); setFormErr(null) } }} />
+          </div>
+          <div style={{ display: 'grid', gap: 4 }}>
+            <label htmlFor="rj-params" style={{ color: p.head, fontSize: 12 }}>参数 JSON</label>
+            <Input.TextArea id="rj-params" rows={5} spellCheck={false} autoCapitalize="none" aria-invalid={invalidField === 'params'} aria-describedby={formErr && invalidField === 'params' ? 'rj-form-err' : undefined} value={params} onChange={(e) => { setParams(e.target.value); if (invalidField === 'params') { setInvalidField(null); setFormErr(null) } }} style={{ fontFamily: MONO }} />
+          </div>
+          <div style={{ display: 'grid', gap: 4 }}>
+            <label htmlFor="rj-timeout" style={{ color: p.head, fontSize: 12 }}>超时秒数（可选）</label>
+            <InputNumber id="rj-timeout" style={{ width: '100%' }} min={60} max={86400} placeholder="60–86400" value={timeout} onChange={setTimeoutS} />
+          </div>
+          {formErr && <div id="rj-form-err" role="alert" style={{ color: p.bad }}>{formErr}</div>}
+        </form>
       </Modal>
       {holder}
     </>

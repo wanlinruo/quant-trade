@@ -91,6 +91,10 @@ export function ReconciliationPage() {
         { k: '下一次对账', v: '15:30', sub: '每个交易日收盘后自动运行', color: p.muted },
         { k: '停机闸', v: d.kill.state === 'stopped' ? '已触发' : d.kill.state === 'clear' ? '已解除' : '未知', sub: d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => document.getElementById('kill-log')?.scrollIntoView({ behavior: 'smooth' }) },
       ]} />
+    {(d.kill.state === 'stopped' || failed > 0) && <div role={d.kill.state === 'stopped' || !day ? 'alert' : 'note'} style={{ border: `1px solid ${p.bad}`, background: `${p.bad}14`, color: p.bad, padding: '8px 12px', borderRadius: 4, marginBottom: 10, fontSize: 12 }}>
+      <b>风控告警：</b>
+      {[d.kill.state === 'stopped' ? `停机闸已触发（${d.kill.label}），解除必须走受管入口` : null, failed > 0 ? `${day ? `${d.day.selected ?? day} ` : '当日'}存在 ${failed} 次对账不一致` : null].filter(Boolean).join('；')}。
+    </div>}
     {showReview && <Panel title="解除停机闸前还差什么？" info="读取 kill.py review live --record 的机器可读输出；记录过期也不能当通过。" extra={<Tag color="error">只读 · 解除走受管入口</Tag>}>
       {!d.review ? <Missing why={d.missing.kill_review ?? '核对记录缺失'} /> : <>
         <div style={{ marginBottom: 8 }}><StatusTag s={reviewState} text={`${d.review.overall}${d.review.stale ? ' · 已过期' : ''}`} /> <span style={{ color: p.muted }}>核对于 {dateTime(d.review.reviewed_at)}</span></div>

@@ -151,6 +151,9 @@ export function OrdersPage() {
         { k: '意图 → 券商受理 中位', v: ackMid == null ? <Missing why="当日没有同时记录意图与券商受理时刻的委托" /> : `${ackMid.toFixed(2)}s`,
           sub: ackMid == null ? undefined : `${ackSamples} 笔有记录` },
       ]} />
+    {unknown > 0 && <div role={day ? 'note' : 'alert'} style={{ border: `1px solid ${p.bad}`, background: `${p.bad}14`, color: p.bad, padding: '8px 12px', borderRadius: 4, marginBottom: 10, fontSize: 12 }}>
+      <b>{day ? `${d.day.selected ?? day} 存在` : '存在'} {unknown} 笔状态未知委托</b>：按交易契约不自动重发，请先核查券商事实并对账。
+    </div>}
     <Panel title="每笔委托走到哪一步了？" info="每行一笔，依次经过：意图生成 → 风控通过 → 已发送 → 券商受理 → 成交 / 终态。横轴为距意图的耗时（对数）；同一时刻的阶段合成一点；journal 没记时刻的环节不画点，不推算。状态未知以红色虚线延伸并明确不重发。">
       <LifecycleLanes rows={chronologicalOrders} onPick={setPicked} />
     </Panel>

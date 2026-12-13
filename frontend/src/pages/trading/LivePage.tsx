@@ -127,6 +127,11 @@ export function LivePage() {
         { k: '今日委托', v: d.order_count ?? <Missing why="券商未上报" />, onClick: () => navigate('orders') },
         { k: '停机闸', v: d.historical ? <Missing why={d.missing.kill ?? '历史状态未留存'} /> : d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => navigate('recon') },
       ]} />
+    {!d.historical && (d.kill.state === 'stopped' || d.posture === 'reduce_only') && (
+      <div role="alert" style={{ border: `1px solid ${p.bad}`, background: `${p.bad}14`, color: p.bad, padding: '8px 12px', borderRadius: 4, marginBottom: 10, fontSize: 12 }}>
+        <b>交易受限（{d.posture_label}）：</b>{d.kill.state === 'stopped' ? `停机闸已触发（${d.kill.label}），禁止自动开仓；解除必须走受管入口。` : '当前处于只减仓姿态，请先核查对账与风控状态。'}
+      </div>
+    )}
     <div className="qs-grid-21">
       <Panel title="链路每一段现在通吗？" info="从决策到下单的各环节，按数据流从左到右；框内是最近一次直取心跳的年龄 / 阈值。读不到为未知。">
         <div data-region="topology" style={{ display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', padding: '6px 0 12px' }}>

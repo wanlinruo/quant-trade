@@ -98,6 +98,22 @@ test('new backtest dialog builds params from spec and posts', async () => {
   await waitFor(() => expect(location.pathname + location.search).toBe('/app/backtest?id=job123'))
 })
 
+test('create strategy modal displays validation error inside dialog and clears input on cancel', async () => {
+  mockApi(() => fx.strategies())
+  render(<StrategiesPage />)
+  await userEvent.click(await screen.findByRole('button', { name: '新建策略' }))
+  const dlg = await screen.findByRole('dialog')
+  await userEvent.click(within(dlg).getByRole('button', { name: '创建' }))
+  expect(await within(dlg).findByRole('alert')).toHaveTextContent('名称不能为空')
+  const nameInput = within(dlg).getByLabelText('策略名称')
+  expect(nameInput).toHaveAttribute('aria-invalid', 'true')
+  await userEvent.type(nameInput, '草稿A')
+  await userEvent.click(within(dlg).getByRole('button', { name: '取消' }))
+  await userEvent.click(screen.getByRole('button', { name: '新建策略' }))
+  const reopened = await screen.findByRole('dialog')
+  expect((within(reopened).getByLabelText('策略名称') as HTMLInputElement).value).toBe('')
+})
+
 test('workbench disabled shows message', async () => {
   mockApi(() => ({ enabled: false }))
   render(<StrategiesPage />)
