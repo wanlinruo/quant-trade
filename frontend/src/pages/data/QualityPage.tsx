@@ -66,7 +66,7 @@ export function QualityPage() {
   const d = poll.data as QualitySummary | null
   const option = useMemo<EChartsOption | null>(() => {
     if (!d || !d.enabled || d.runs.length === 0) return null
-    const runs = [...d.runs].reverse()
+    const runs = d.runs.toReversed()
     const bar = (name: string, key: 'passed' | 'warning' | 'blocking', color: string) => ({ name, type: 'bar' as const, stack: 'fields', data: runs.map((r) => r.fields[key]), itemStyle: { color } })
     return {
       grid: { left: 40, right: 12, top: 28, bottom: 40 }, legend: { top: 0, textStyle: { color: p.muted } },
@@ -87,7 +87,7 @@ export function QualityPage() {
   const unclassified = d.warning_sources.find((w) => w.key === 'unclassified')?.count ?? 0
   const missingTables = d.runs.filter((r) => r.tables === null).length
   const layerOf = (r: RuleRow) => r.category === 'dataset/relation' ? (r.id.startsWith('R') ? '关系' : '表') : '字段'
-  const rules = [...d.rules].sort((a, b) => RANK[a.latest_status] - RANK[b.latest_status] || a.id.localeCompare(b.id))
+  const rules = d.rules.toSorted((a, b) => RANK[a.latest_status] - RANK[b.latest_status] || a.id.localeCompare(b.id))
   const shownRules = layer === '全部' ? rules : rules.filter((r) => layerOf(r) === layer)
   return (
     <>

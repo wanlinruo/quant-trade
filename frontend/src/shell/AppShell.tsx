@@ -137,7 +137,7 @@ export function AppShell() {
   })), [status.data])
 
   return (
-    <Layout style={{ minHeight: '100vh' }}>
+    <Layout className="qs-shell">
       <div ref={topRef} className="qs-top" style={{ position: 'sticky', top: 0, zIndex: 100 }}>
         <Layout.Header style={{ borderBottom: `1px solid ${p.border}`, lineHeight: 'normal' }}>
           <TopBar status={status.data} error={status.error} collapsed={collapsed} onOpenSearch={() => setSearch(true)} onOpenHelp={() => setHelp(true)} />
@@ -153,9 +153,9 @@ export function AppShell() {
         </div>}
       </div>
       <Layout>
-        <Layout.Sider width={196} collapsible collapsed={collapsed} onCollapse={(c, type) => { if (type !== 'responsive') setCollapsed(c) }} collapsedWidth={56}
+        <Layout.Sider className="qs-sider" width={196} collapsible collapsed={collapsed} onCollapse={(c, type) => { if (type !== 'responsive') setCollapsed(c) }} collapsedWidth={56}
           breakpoint="lg" onBreakpoint={(broken) => { setNarrow(broken); setNarrowOpen(false) }}
-          style={{ borderRight: `1px solid ${p.border}`, position: 'sticky', top: topH, height: `calc(100vh - ${topH}px)`, overflow: 'auto' }}>
+          style={{ borderRight: `1px solid ${p.border}`, position: 'sticky', top: topH, ['--qs-top-h' as string]: `${topH}px`, overflow: 'auto' }}>
           <Menu mode="inline" selectedKeys={[page.key]} items={items} onClick={(e) => navigate(e.key)} style={{ borderInlineEnd: 'none', paddingTop: 4, paddingBottom: 56 }} />{/* 底部留出折叠按钮的高度，滚到底时最后一项（发布与版本）不被挡住 */}
         </Layout.Sider>
         {/* isolation：页面内的 sticky / 固定列 z-index 只在内容区内比较，不能画到顶栏上（11-23 服务看板固定列盖住停机闸标签） */}

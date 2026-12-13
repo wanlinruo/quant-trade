@@ -162,7 +162,7 @@ export function ReleasesPage() {
           { title: '保留', dataIndex: 'retained_releases', align: 'right', render: (v: number | null | undefined) => v == null ? <Missing why="快照没有保留数" /> : <Num>{v} 个</Num> },
         ]} />
     </Panel>
-    {sel && drawer && <Drawer open onClose={() => setSel(null)} width={560}
+    {sel && drawer && <Drawer open onClose={() => setSel(null)} width="min(560px, 100vw)"
       title={`${comp?.label ?? labelOf(ev!.component_id)} · ${selSha ? shortSha(selSha) : '版本未知'}`}
       extra={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
         <DrawerNav<Sel> rows={navRows} current={sel} identify={(x) => `${x.kind}:${x.id}`} onPick={(x) => setSel(x)} copyText={comp?.record_id ?? ev?.run_id ?? sel.id} />

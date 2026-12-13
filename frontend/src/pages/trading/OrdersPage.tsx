@@ -40,7 +40,7 @@ export function laneOf(order: TradingOrder): Lane {
   const origin = Math.min(created, ...stamped.map((s) => s.ms))
   const points: Lane['points'] = []
   let lastName = ''
-  for (const st of [...stamped].sort((a, b) => a.ms - b.ms)) {
+  for (const st of stamped.toSorted((a, b) => a.ms - b.ms)) {
     const offset = Math.max(0.01, (st.ms - origin) / 1000)
     const name = label(st.state)
     const prev = points.at(-1)
@@ -138,8 +138,8 @@ export function OrdersPage() {
   if (!data.enabled) return <Result status="info" title="委托查询未启用" />
   const d = data
   // API 兼容旧节点的 DESC 读取顺序；页面始终按委托发生时间正序呈现。
-  const chronologicalOrders = [...d.orders].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
-  const chronologicalRejects = [...d.rejects].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+  const chronologicalOrders = d.orders.toSorted((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
+  const chronologicalRejects = d.rejects.toSorted((a, b) => Date.parse(a.at) - Date.parse(b.at))
   const unknown = chronologicalOrders.filter((o) => o.unknown_no_retry).length
   const pending = chronologicalOrders.filter((o) => !o.unknown_no_retry && isOpen(o)).length
   const fillsOf = (id: string) => fillsByOrder.get(id) ?? []

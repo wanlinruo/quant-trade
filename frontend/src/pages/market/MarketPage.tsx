@@ -62,7 +62,7 @@ function heightKpi(s: MarketSnapshot, sent: BoardSentimentLatest | null): Kpi {
 function kpisOf(s: MarketSnapshot, d: MarketOverview, p: Palette, sent: BoardSentimentLatest | null): Kpi[] {
   const sh = s.indices.find((x) => x.name.includes('上证')) ?? s.indices[0]
   // 较昨：取近 60 日情绪序列中快照日之前最近一个交易日的成交额（纯派生）
-  const prev = (d.regime ?? []).filter((x) => x.dt < s.session && x.market_total_money != null).at(-1)
+  const prev = (d.regime ?? []).findLast((x) => x.dt < s.session && x.market_total_money != null)
   return [
     { k: sh?.name ?? '上证指数', v: sh ? sh.price.toFixed(2) : <Missing why="行情网关未发布指数快照" />, sub: sh ? <span style={{ color: upDown(p, sh.change_pct) }}>{signedPct(sh.change_pct)}</span> : undefined },
     { k: '两市成交', v: yi(s.market_total_money), sub: prev?.market_total_money ? `较昨 ${signedPct(s.market_total_money / prev.market_total_money - 1)}` : undefined },

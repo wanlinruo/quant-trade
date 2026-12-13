@@ -79,7 +79,7 @@ export function LivePage() {
       }
     }
     const first = points.find((x) => x.total_value != null)?.total_value ?? null
-    const last = [...points].reverse().find((x) => x.total_value != null && x.total_value !== undefined)
+    const last = points.findLast((x) => x.total_value != null && x.total_value !== undefined)
     const markLines = [...(first == null ? [] : [{ yAxis: first, name: `开盘 ${first.toFixed(2)}`, label: { formatter: `开盘 ${first.toFixed(2)}` } }]), ...eventMarks]
     return {
       grid: { left: 64, right: 68, top: 28, bottom: 24 }, tooltip: { trigger: 'axis' },
@@ -121,7 +121,7 @@ export function LivePage() {
   const exposure = d.risks.find((r) => r.id === 'total_exposure')
   return <>
     <Hero s={posture} statusText={d.posture_label} title={d.posture_label}
-      subtitle={<>{dayNote(d.day)} · {d.historical ? '只展示该日已留存事实；未留存项不以当前值替代。' : '总资产为券商原始观测；缺完整资金流水时不计算收益。'} <Link to="recon">去对账与风控 →</Link></>}
+      subtitle={<>{dayNote(d.day)} · {d.historical ? '只展示该日已留存事实；未留存项不以当前值替代。' : '总资产为券商原始观测；缺完整资金流水时不计算收益。'} <Link to="recon" style={{ textDecoration: 'underline' }}>去对账与风控 →</Link></>}
       kpis={[
         { k: '总资产（原始观测）', v: total == null ? <Missing why={d.missing.account ?? '缺失'} /> : yuan(total), sub: <>收益率 <Missing why={d.missing.return_ratio ?? '缺资金变动流水，不能把总资产变化当投资收益'} /></> },
         { k: '持仓市值 / 敞口', v: mv == null ? <Missing why="券商未上报" /> : yuan(mv), sub: mv != null && total ? `${pct(mv / total)}${exposure ? ` · 上限 ${pct(exposure.limit)}` : ''}` : undefined },
@@ -135,7 +135,7 @@ export function LivePage() {
     )}
     <div className="qs-grid-21">
       <Panel title="链路每一段现在通吗？" info="从决策到下单的各环节，按数据流从左到右；框内是最近一次直取心跳的年龄 / 阈值。读不到为未知。">
-        <div data-region="topology" style={{ display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', padding: '6px 0 12px' }}>
+        <div data-region="topology" role="region" tabIndex={0} aria-label="下单链路拓扑" style={{ display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', padding: '6px 0 12px' }}>
           {chainHeartbeats.map((x, i) => <div key={x.source} style={{ display: 'contents' }}>
             {i > 0 && <span aria-hidden style={{ color: p.muted, whiteSpace: 'nowrap', fontSize: 11 }}>──→</span>}
             <div data-chain-node={x.source} title={x.at ? `最后心跳 ${dateTime(x.at)}` : '没有心跳记录'} style={{ minWidth: 150, padding: '8px 10px', border: `1px solid ${x.fresh === true ? p.ok : x.fresh === false ? p.bad : p.border}`, background: p.panel2, borderRadius: 4 }}>

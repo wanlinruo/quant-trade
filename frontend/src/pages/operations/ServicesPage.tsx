@@ -69,7 +69,7 @@ function DurationSpark({ row }: { row: ServiceRow }) {
 function RunDrawer({ run, runs, onPick, onClose }: {
   run: ServiceRunItem; runs: ServiceRunItem[]; onPick: (run: ServiceRunItem) => void; onClose: () => void
 }) {
-  return <Drawer open onClose={onClose} title={`${run.service_id} · ${run.session ?? run.started_at.slice(0, 10)}`} width={620}
+  return <Drawer open onClose={onClose} title={`${run.service_id} · ${run.session ?? run.started_at.slice(0, 10)}`} width="min(620px, 100vw)"
     extra={<DrawerNav rows={runs} current={run} identify={(x) => x.run_id} onPick={onPick} copyText={run.run_id} />}>
     <Descriptions size="small" bordered column={1} items={[
       { key: 'state', label: '结果', children: stateTag(runState(run.state)) },

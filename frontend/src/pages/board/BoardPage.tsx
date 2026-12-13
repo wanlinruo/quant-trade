@@ -17,7 +17,6 @@ import { HeightLadder } from './HeightLadder'
 import { sentimentKpis, sentimentLine } from './SentimentBar'
 import { RelayChart } from './RelayChart'
 import { SealScatter } from './SealScatter'
-import './board.css'
 import { StockDrawer } from './StockDrawer'
 
 export const STALE_SECONDS = 45

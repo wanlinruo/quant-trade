@@ -17,7 +17,7 @@ const colorOf = (p: Palette, h: Health) => ({ red: p.bad, yellow: p.warn, green:
 export function HealthMatrix({ tables }: { tables: OverviewTable[] }) {
   const p = usePalette()
   const mode = useMode()
-  const sorted = useMemo(() => [...tables].sort((a, b) => HEALTH_ORDER.indexOf(a.status) - HEALTH_ORDER.indexOf(b.status) || a.name.localeCompare(b.name, 'zh')), [tables])
+  const sorted = useMemo(() => tables.toSorted((a, b) => HEALTH_ORDER.indexOf(a.status) - HEALTH_ORDER.indexOf(b.status) || a.name.localeCompare(b.name, 'zh')), [tables])
   const option = useMemo<EChartsOption>(() => {
     const cols = ['总体', ...DIMS.map((d) => DIMENSION_LABEL[d] ?? d)]
     const cellText = (h: Health) => {
@@ -43,7 +43,7 @@ export function HealthMatrix({ tables }: { tables: OverviewTable[] }) {
     }
   }, [sorted, p, mode])
   return (
-    <div data-testid="health-matrix" style={{ maxHeight: 640, overflowY: 'auto', overflowX: 'auto' }}>
+    <div data-testid="health-matrix" tabIndex={0} role="region" aria-label="核心表健康度矩阵" style={{ maxHeight: 640, overflowY: 'auto', overflowX: 'auto' }}>
       <div style={{ minWidth: 520 }}>
         <EChart option={option} height={sorted.length * ROW + 32}
           onClick={(raw) => { const x = (raw as { data?: { id?: string } }).data; if (x?.id) goTo('tables', { id: x.id }) }} />

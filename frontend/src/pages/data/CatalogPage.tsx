@@ -19,7 +19,7 @@ function MetricDetail({ id }: { id: string }) {
   const { data: d, error } = useFetch((s) => fetchMetric(id, s), [id])
   const option = useMemo<EChartsOption | null>(() => {
     if (!d || !d.enabled || d.history.length === 0) return null
-    const rows = [...d.history].sort((a, b) => String(a.checked_at).localeCompare(String(b.checked_at)))
+    const rows = d.history.toSorted((a, b) => String(a.checked_at).localeCompare(String(b.checked_at)))
     return {
       grid: { left: 40, right: 12, top: 12, bottom: 24 },
       xAxis: { type: 'category', data: rows.map((r) => dateTime(r.checked_at).slice(0, 16)) },

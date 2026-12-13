@@ -233,7 +233,7 @@ export function NodesPage() {
       <Panel flush title="常驻进程" info="运行时长＝快照采集时刻 − 本次启动时刻（纯派生）。页面只读：重启、停用不在网页提供。">{procTable}</Panel>
     </div>
     <Panel title="安全核验结论是什么？" info="只展示结论、项名和计数，不展示 key、指纹、地址或配置原文。">{security}</Panel>
-    {sel && (link || proc) && <Drawer open onClose={() => setSel(null)} width={560} title={link?.label ?? proc?.label}
+    {sel && (link || proc) && <Drawer open onClose={() => setSel(null)} width="min(560px, 100vw)" title={link?.label ?? proc?.label}
       extra={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
         <DrawerNav<Sel> rows={navRows} current={sel} identify={(x) => `${x.kind}:${x.id}`} onPick={(x) => setSel(x)} copyText={sel.id} />{stateTag((link ?? proc)!.state)}</span>}>
       {link && <LinkDetail l={link} p={p} />}

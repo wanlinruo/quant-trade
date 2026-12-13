@@ -8,10 +8,10 @@ export function antdTheme(mode: Mode): ThemeConfig {
     algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm,
     token: {
       colorPrimary: p.accent, colorSuccess: p.ok, colorWarning: p.warn, colorError: p.bad, colorInfo: p.info,
-      ...(dark ? { colorTextLightSolid: '#111217' } : {}),
+      ...(dark ? { colorTextLightSolid: '#111217', colorLink: '#6ca8ff', colorLinkHover: '#8ec0ff' } : {}),
       colorBgLayout: p.bg, colorBgContainer: p.panel, colorBgElevated: p.panel2,
       colorBorder: p.border, colorBorderSecondary: p.border,
-      colorText: p.text, colorTextHeading: p.head, colorTextSecondary: p.muted,
+      colorText: p.text, colorTextHeading: p.head, colorTextSecondary: p.muted, colorTextDescription: p.muted, colorTextTertiary: p.muted,
       borderRadius: 4, fontSize: 13,
       fontFamily: '-apple-system, "Inter", "PingFang SC", "Microsoft YaHei", sans-serif',
     },

@@ -340,7 +340,7 @@ const ShapChart = memo(function ShapChart({ pick }: { pick: ArenaPickCard }) {
 const MonitorChart = memo(function MonitorChart({ points }: { points: ArenaMonitorPoint[] }) {
   const p = usePalette()
   const option = useMemo<EChartsOption>(() => {
-    const sorted = [...points].sort((a, b) => a.prediction_date.localeCompare(b.prediction_date))
+    const sorted = points.toSorted((a, b) => a.prediction_date.localeCompare(b.prediction_date))
     return {
       tooltip: { trigger: 'axis' },
       legend: { top: 0, left: 0, textStyle: { color: p.muted, fontSize: 11 }, data: ['建议仓位系数', 'p_close 分布 PSI'] },
@@ -522,7 +522,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
 
   const slotStandings = v.standings.filter((s) => s.slot_key === activePool.slot_key)
   const briefingSlotKeys = new Set(v.champion_pools.map((c) => c.slot_key))
-  const allStandings = [...v.standings].sort((a, b) => {
+  const allStandings = v.standings.toSorted((a, b) => {
     const aActive = a.slot_key === activePool.slot_key ? 0 : 1
     const bActive = b.slot_key === activePool.slot_key ? 0 : 1
     if (aActive !== bActive) return aActive - bActive
