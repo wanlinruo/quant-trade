@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import today from './fixtures/today.json' with { type: 'json' }
 import { mockApi } from './mocks'
 
 test.beforeEach(async ({ page }) => { await mockApi(page) })
@@ -162,4 +163,24 @@ test('live drill-down keeps the chosen session across refresh, back and forward'
   await recon.click()
   await reconRequest
   await expect(page).toHaveURL('/app/recon' + query)
+})
+
+test('today keeps the selected day separate from later quotes and refresh time', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.route('**/api/app/today?day=2026-11-18', (r) => r.fulfill({ json: {
+    ...today, day: '2026-11-18', title: '历史运行', market_session: today.day, is_trading_day: true,
+    market_published_at: '2026-11-19T07:00:00Z', events: [], links: [], phases: [], index_intraday: null,
+    kpis: { ...today.kpis, account_total: null, account_at: null },
+  } }))
+  await page.goto('/app/today?day=2026-11-18')
+  const note = page.getByTestId('hero-subtitle')
+  await expect(note).toContainText('查看日 2026-11-18')
+  await expect(note).toContainText('行情快照日 2026-11-19')
+  await expect(note).toContainText('指数源行情事实日未知')
+  await expect(page.getByTestId('hero-kpi').nth(1)).toContainText('缺失')
+  await expect(page.getByText(/截至 11-18 定版/)).toBeVisible()
+  await expect(page.getByText(/页面刷新/)).toBeVisible()
+  await noOverflow(page)
+  await page.getByRole('button', { name: /账户总资产/ }).click()
+  await expect(page).toHaveURL('/app/live?day=2026-11-18')
 })

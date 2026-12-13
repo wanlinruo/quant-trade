@@ -20,13 +20,13 @@ import { Num } from '../../ui/Num'
 import { Spark } from '../../ui/Spark'
 import { StatusTag } from '../../ui/StatusTag'
 import { IndexIntradayChart } from '../../page/IndexIntradayChart'
-import { dayNote, label, useTradingDay, yuan } from '../trading/common'
+import { label, useTradingDay, yuan } from '../trading/common'
 
 type PhaseState = TodayPhase['state']
 const PHASE_STATUS: Record<PhaseState, 'ok' | 'warn' | 'bad' | 'running' | 'idle'> = {
-  ok: 'ok', warning: 'warn', failed: 'bad', running: 'running', not_started: 'idle', unknown: 'idle',
+  ok: 'ok', warning: 'warn', failed: 'bad', running: 'running', not_started: 'idle', not_due: 'idle', unknown: 'idle',
 }
-const PHASE_TEXT: Record<PhaseState, string> = { ok: '完成', warning: '警告', failed: '失败', running: '进行中', not_started: '未到', unknown: '未知' }
+const PHASE_TEXT: Record<PhaseState, string> = { ok: '完成', warning: '警告', failed: '失败', running: '进行中', not_started: '未到', not_due: '无需执行', unknown: '未知' }
 const phaseColor = (p: Palette, s: PhaseState) => s === 'ok' ? p.ok : s === 'warning' ? p.warn : s === 'failed' ? p.bad : s === 'running' ? p.info : p.idle
 const hhmm = (iso: string | null) => iso ? dateTime(iso).slice(11, 16) : '—'
 const md = (day: string) => day.slice(5)
@@ -47,20 +47,20 @@ function PhaseStrip({ phases }: { phases: TodayPhase[] }) {
           <span style={{ color: p.head, fontWeight: 600 }}>{x.label}</span>
           <StatusTag s={PHASE_STATUS[x.state]} text={PHASE_TEXT[x.state]} />
         </div>
-        <Num color={p.muted} size={11}>{x.time_label} · {x.recorded ? `${x.completed}/${x.recorded} 记录完成` : '无运行记录'}</Num>
-        <div role="progressbar" aria-label={x.recorded ? `${x.label} 完成 ${x.completed}/${x.recorded}` : `${x.label} 无运行记录`} aria-valuenow={Math.round(ratio * 100)} aria-valuemin={0} aria-valuemax={100}
+        <Num color={p.muted} size={11}>{x.time_label} · {x.recorded ? `${x.completed}/${x.recorded} 记录完成` : x.state === 'not_due' ? '休市' : '无运行记录'}</Num>
+        {x.state !== 'not_due' && <div role="progressbar" aria-label={x.recorded ? `${x.label} 完成 ${x.completed}/${x.recorded}` : `${x.label} 无运行记录`} aria-valuenow={Math.round(ratio * 100)} aria-valuemin={0} aria-valuemax={100}
           style={{ height: 3, background: p.idle, borderRadius: 2, marginTop: 5 }}>
           <div style={{ height: 3, borderRadius: 2, background: phaseColor(p, x.state), width: `${Math.round(ratio * 100)}%` }} />
-        </div>
+        </div>}
       </section>
     })}
   </div>
 }
 
-function EventList({ events }: { events: TodayEvent[] }) {
+function EventList({ events, day, error }: { events: TodayEvent[]; day: string; error?: string }) {
   const p = usePalette()
-  return <Table size="small" pagination={false} rowKey="event_key" showHeader={false} dataSource={events} locale={{ emptyText: '当日没有策略事件记录' }}
-    onRow={() => clickableRowProps(() => navigate('runs'))} columns={[
+  return <Table size="small" pagination={false} rowKey="event_key" showHeader={false} dataSource={events} locale={{ emptyText: error ?? '当日没有策略事件记录' }}
+    onRow={() => clickableRowProps(() => navigate(`runs?day=${day}`))} columns={[
       { dataIndex: 'scheduled_at', width: 56, render: (v, x) => <Num color={p.muted}>{hhmm(v ?? x.started_at)}</Num> },
       { dataIndex: 'phase', render: (v, x) => <div><div style={{ color: p.head }}>{label(v)}</div>
         {(x.detail || x.summary) && <div style={{ color: p.muted, fontSize: 11 }}>{x.detail || x.summary}</div>}</div> },
@@ -69,11 +69,16 @@ function EventList({ events }: { events: TodayEvent[] }) {
 }
 
 export function TodayPage() {
-  const p = usePalette(); const day = useTradingDay()
+  const day = useTradingDay()
+  return <TodaySession key={day} day={day} />
+}
+
+function TodaySession({ day }: { day: string | null }) {
+  const p = usePalette()
   const fetcher = useCallback((s: AbortSignal) => fetchToday(day, s), [day])
   const poll = usePolling(fetcher, { intervalMs: 15_000, minIntervalMs: 15_000, enabled: !day })
   const { data, error } = poll
-  const fresh = <Freshness at={poll.fetchedAt} paused={poll.paused} onTogglePause={() => poll.setPaused(!poll.paused)} onRefresh={poll.refresh} error={poll.error} />
+  const fresh = <Freshness timeLabel="页面刷新" at={poll.fetchedAt} paused={poll.paused} onTogglePause={() => poll.setPaused(!poll.paused)} onRefresh={poll.refresh} error={data ? poll.error : null} />
 
   /** 链路状态时间轴：保留真实首尾、状态变化与至多每两分钟一个实际样本；没有采样就留空。 */
   const linkTimeline = useMemo<EChartsOption | null>(() => {
@@ -107,17 +112,27 @@ export function TodayPage() {
 
   if (!data) return <><PageHead>{fresh}</PageHead><Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} /></>
   if (!data.enabled) return <><PageHead>{fresh}</PageHead><Result status="info" title="今日运行数据源未配置" /></>
+  if (day && data.day !== day) return <><PageHead>{fresh}</PageHead><Hero s="warn" title="响应日期与查看日不符" /></>
   const d = data
+  // 旧版接口没有快照日期，不能把查看日或刷新时间当作行情事实日。
+  const accountAt = dateTime(d.kpis.account_at)
+  const sameAccountDay = accountAt.slice(0, 10) === d.day
+  const sameSession = d.market_session === d.day
+  const calendar = d.is_trading_day == null ? '交易日历未知' : d.is_trading_day ? '交易日' : '休市'
+  const marketGap = d.missing.market ?? (sameSession ? '快照未记录该指标' : '未取得查看日的行情快照')
+  const intraday = d.index_intraday?.session === d.day ? d.index_intraday : null
   const concernState = d.concerns.some((x) => x.severity === 'critical') ? 'bad'
     : d.concerns.some((x) => x.severity === 'warning' || x.severity === 'unknown') ? 'warn' : null
-  const hero = concernState ?? (d.state === 'running' ? 'running' : d.state === 'reduce_only' ? 'bad' : d.state === 'unknown' ? 'warn' : 'idle')
-  const s = d.sentiment
+  const hero = d.state === 'reduce_only' ? 'bad' : concernState ?? (d.state === 'running' ? 'running' : d.state === 'unknown' ? 'warn' : 'idle')
+  const s = d.sentiment.filter((row) => row.day <= d.day)
   const prev = s.length > 1 ? s[s.length - 2] : null
   const last = s.at(-1) ?? null
-  const lastIndex = d.index_intraday?.points.at(-1) ?? null
+  const lastIndex = intraday?.points.at(-1) ?? null
   const ageSeries = d.links.flatMap((l) => l.points).sort((a, b) => a.sampled_at.localeCompare(b.sampled_at)).map((x) => x.age_seconds)
+  const target = (page: string) => day && ['alerts', 'orders', 'runs', 'live', 'board'].includes(page)
+    ? `${page}?day=${day}` : page
   const concerns = d.concerns.length ? <span data-testid="hero-concerns" style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '2px 14px', marginTop: 2 }}>
-    {d.concerns.map((x) => <Link key={x.id} to={x.page} style={{ color: x.severity === 'critical' ? p.bad : x.severity === 'warning' ? p.warn : p.muted }}>
+    {d.concerns.map((x) => <Link key={x.id} to={target(x.page)} style={{ color: x.severity === 'critical' ? p.bad : x.severity === 'warning' ? p.warn : p.muted }}>
       {x.severity === 'critical' ? '✕' : x.severity === 'warning' ? '▲' : '○'} {x.label}{x.detail ? ` · ${x.detail}` : ''}</Link>)}
   </span> : null
   const sentimentRows = [
@@ -130,27 +145,30 @@ export function TodayPage() {
   return <>
     <PageHead>{fresh}</PageHead>
     <Hero s={hero} title={`${d.title}${d.concerns.length ? ` · ${d.concerns.length} 项需要留意` : ''}`}
-      subtitle={<>{dayNote({ selected: d.day, available: d.days })} · 页面只组合已有事实，不提供交易或运维控制。{concerns && <br />}{concerns}</>}
-      kpis={[{ k: '账户总资产', v: d.kpis.account_total == null ? <Missing why={d.missing.live ?? '未记录'} /> : yuan(d.kpis.account_total), sub: '原始观测', onClick: () => navigate('live') },
-        { k: d.kpis.index_name ?? '上证指数', v: d.kpis.index_price ?? <Missing why={d.missing.market ?? '未记录'} />, sub: d.kpis.index_change_ratio == null ? undefined : pct(d.kpis.index_change_ratio), onClick: () => navigate('market') },
-        { k: '涨停 / 跌停', v: d.kpis.limit_up == null || d.kpis.limit_down == null ? <Missing why="市场快照缺失" /> : `${d.kpis.limit_up} / ${d.kpis.limit_down}`, sub: d.kpis.seal_ratio == null ? undefined : `封板率 ${pct(d.kpis.seal_ratio)}`, onClick: () => navigate('board'),
-          spark: s.length > 1 ? s.map((x) => x.limit_up) : undefined, sparkColor: p.up },
+      subtitle={<>查看日 {d.day} · {calendar}{d.missing.calendar && `（${d.missing.calendar}）`}<br />
+        {d.market_session ? `行情快照日 ${d.market_session} · 发布 ${dateTime(d.market_published_at)} · 指数源行情事实日未知` : '快照日及行情事实日未知'}
+        {!sameSession && ` · ${marketGap}`}{day && ' · 顶栏风险为当前状态'}{concerns && <br />}{concerns}</>}
+      kpis={[{ k: '账户总资产', v: !sameAccountDay || d.kpis.account_total == null ? <Missing why={d.missing.live ?? '缺少查看日的账户观测'} /> : yuan(d.kpis.account_total), sub: `观测 ${accountAt}`, onClick: () => navigate(target('live')) },
+        { k: (sameSession && d.kpis.index_name) || '上证指数', v: sameSession && d.kpis.index_price != null ? d.kpis.index_price : <Missing why={marketGap} />, sub: !sameSession || d.kpis.index_change_ratio == null ? undefined : pct(d.kpis.index_change_ratio), onClick: () => navigate('market') },
+        { k: '涨停 / 跌停', v: !sameSession || d.kpis.limit_up == null || d.kpis.limit_down == null ? <Missing why={marketGap} /> : `${d.kpis.limit_up} / ${d.kpis.limit_down}`, sub: !sameSession || d.kpis.seal_ratio == null ? undefined : `封板率 ${pct(d.kpis.seal_ratio)}`, onClick: () => navigate(target('board')),
+          spark: sameSession && s.length > 1 ? s.map((x) => x.limit_up) : undefined, sparkColor: p.up },
         { k: '链路心跳', v: d.kpis.link_max_age_seconds == null ? <Missing why={d.missing.links ?? '未采样'} /> : `${d.kpis.link_max_age_seconds.toFixed(1)}s`, sub: d.kpis.link_total == null ? undefined : `${d.kpis.link_fresh}/${d.kpis.link_total} 新鲜`, onClick: () => navigate('nodes'),
           spark: ageSeries.length > 1 ? ageSeries : undefined, sparkColor: p.ok }]} />
     <PhaseStrip phases={d.phases} />
     <div className="qs-grid-21">
-      <Panel title="大盘今天怎么走的？" info="上证指数分时：按行情快照约每 60 秒采样，交易时间轴折叠午休，真实缺采样处断开；虚线为昨收，竖线为真实策略事件时刻。缺失时不从当前价生成曲线。"
+      <Panel title={day ? `${d.day} 大盘分时` : '大盘今天怎么走的？'} info="上证指数分时：按行情快照约每 60 秒采样，交易时间轴折叠午休，真实缺采样处断开；虚线为昨收，竖线为真实策略事件时刻。缺失时不从当前价生成曲线。"
         extra={lastIndex ? <span style={{ color: p.muted, fontSize: 12 }}>{hhmm(lastIndex.at)} · <Num size={12} weight={600} color={p.head}>{lastIndex.price.toFixed(3)}</Num> · <span style={{ color: lastIndex.change_pct >= 0 ? p.up : p.down }}>{pct(lastIndex.change_pct)}</span></span> : undefined}>
-        {d.index_intraday
-          ? <IndexIntradayChart data={d.index_intraday} height={290} events={d.events.flatMap((event) => {
+        {intraday
+          ? <IndexIntradayChart data={intraday} height={290} events={d.events.flatMap((event) => {
             const at = event.started_at ?? event.scheduled_at
             return at ? [{ at, label: `${hhmm(at)} ${label(event.phase)}` }] : []
           })} />
+          : d.index_not_due ? <div style={{ height: 290, display: 'grid', placeItems: 'center', color: p.muted }}>休市，无需采样</div>
           : <MissingBlock why={d.missing.index_intraday ?? '上证分时尚未采集'} issue={675} height={290} />}
       </Panel>
       <Panel title="策略事件按时完成了吗？" flush info="当日策略事件；点击进入运行记录查看同日证据。"
-        extra={<span style={{ color: p.muted, fontSize: 12 }}>{d.events.filter((x) => x.state === 'completed').length} / {d.events.length} 完成</span>}>
-        <EventList events={d.events} />
+        extra={<span style={{ color: p.muted, fontSize: 12 }}>{d.missing.runs ?? `${d.events.filter((x) => x.state === 'completed').length} / ${d.events.length} 完成`}</span>}>
+        <EventList events={d.events} day={d.day} error={d.missing.runs} />
       </Panel>
     </div>
     <div className="qs-grid-21">
@@ -166,7 +184,7 @@ export function TodayPage() {
               <div style={{ color: p.muted, fontSize: 11 }}>{prev == null ? '前值 —' : `${md(prev.day)} ${r.prev == null ? '—' : r.fmt(r.prev)}`}</div></div>
             <Spark data={r.series} color={r.color} height={30} label={`${r.k}近 ${s.length} 日`} />
           </div>)}
-        </div> : <Missing why="市场情绪历史不可读" />}
+        </div> : <Missing why={d.missing.sentiment ?? '没有查看日或此前的情绪记录'} />}
       </Panel>
     </div>
   </>

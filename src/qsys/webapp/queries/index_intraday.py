@@ -12,7 +12,7 @@ SSE = "000001.SH"
 UNCONFIGURED = "健康观察库未配置，指数分时不可用"
 
 
-def index_intraday(health, day: date, symbol: str = SSE) -> tuple[IndexIntraday | None, str | None]:
+def index_intraday(health, day: date, symbol: str = SSE, *, closed: bool = False) -> tuple[IndexIntraday | None, str | None]:
     """返回 (分时, 缺失原因)。读不到、当日没有采样时只给原因，不补点。"""
     if health is None:
         return None, UNCONFIGURED
@@ -28,6 +28,8 @@ def index_intraday(health, day: date, symbol: str = SSE) -> tuple[IndexIntraday 
             continue
         points.append(IndexPoint(at=at, price=float(r["price"]), change_pct=float(r["change_pct"])))
     if not points:
+        if closed and not rows:
+            return None, None  # 仅表示休市无需采样，不证明底层存储健康
         return None, f"{day} 没有指数分时采样（观察器只在交易日 09:15–15:05 采样，#675）"
     last = points[-1]
     prev_close = last.price / (1 + last.change_pct) if last.change_pct > -1 else None

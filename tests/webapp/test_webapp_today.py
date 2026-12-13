@@ -175,3 +175,167 @@ def test_today_links_read_real_health_store_iso_timestamps(tmp_path):
     assert [(link.source, len(link.points)) for link in got.links] == [("agent", 1)]
     point = got.links[0].points[0]
     assert point.fresh is True and point.sampled_at == NOW
+
+
+class EmptyIndex(Health):
+    def index_samples(self, start, end, symbol):
+        return []
+
+
+def test_closed_calendar_keeps_real_service_failure_and_evening_plan(tmp_path):
+    class Down:
+        def daily_latest(self, start, end):
+            return [{"service_id": "daily-archive", "observed_at_utc": NOW, "state": "down"}]
+
+    class FailedClose:
+        def runs(self, day):
+            runs = Trading().runs(day)
+            event = runs.runs[0].model_copy(update={
+                "event_key": "close", "phase": "close", "status": "failed",
+                "scheduled_at": NOW.replace(hour=15), "started_at": NOW.replace(hour=15),
+                "finished_at": NOW.replace(hour=15, second=1), "summary": "失败",
+            })
+            return runs.model_copy(update={"runs": [event]})
+
+    # 月末另有休市日，查看日无需月度演练。归档按登记的 17:00 截止时间归入晚间。
+    ops = OperationsQuery(tmp_path, Down(), now=lambda: NOW.replace(hour=20),
+                          trading_days=lambda a, b: {DAY: False, b: False})
+    got = TodayQuery(operations=ops, trading=FailedClose(), health=EmptyIndex(),
+                     clock=lambda: NOW.replace(hour=20)).overview()
+    assert got.is_trading_day is False and got.state == "closed" and "休市" in got.title
+    assert [p.state for p in got.phases[:3]] == ["not_due"] * 3
+    assert got.phases[3].state == "failed"
+    assert got.phases[-1].recorded > 0
+    assert got.phases[-1].state == "failed" and got.phases[-1].recorded >= 2
+    assert got.index_not_due and "index_intraday" not in got.missing
+
+
+def test_weekend_needs_calendar_and_read_errors_survive_closure(tmp_path):
+    sunday = DAY + timedelta(days=3)
+    ops = OperationsQuery(tmp_path, now=lambda: NOW, trading_days=lambda a, b: {DAY: False})
+    query = TodayQuery(operations=ops, health=Health(), clock=lambda: NOW + timedelta(days=4))
+    unknown = query.overview(sunday)
+    assert unknown.is_trading_day is None and "calendar" in unknown.missing
+    assert unknown.phases[0].state == "unknown"
+    closed = query.overview(DAY)
+    assert closed.is_trading_day is False and not closed.index_not_due
+    assert "读取失败" in closed.missing["index_intraday"]
+
+
+def test_history_excludes_later_market_snapshot_and_sentiment():
+    from qsys.webapp.contracts.market import RegimeDay
+
+    previous = DAY - timedelta(days=1)
+
+    class History(Market):
+        def overview(self):
+            rows = [RegimeDay(**{k: dt if k == "dt" else None for k in RegimeDay.model_fields})
+                    for dt in (previous, DAY)]
+            return super().overview().model_copy(update={"regime": rows})
+
+    got = TodayQuery(market=History(), clock=lambda: NOW).overview(previous)
+    assert got.market_session == DAY and got.market_published_at == NOW
+    assert got.kpis.index_price is got.kpis.index_change_ratio is None
+    assert got.kpis.limit_up is got.kpis.limit_down is got.kpis.seal_ratio is None
+    assert "market" in got.missing and [r.day for r in got.sentiment] == [previous]
+    older = TodayQuery(market=History(), clock=lambda: NOW).overview(previous - timedelta(days=1))
+    assert older.sentiment == [] and "sentiment" in older.missing
+
+
+def test_market_monitoring_independent_of_kill_and_conflicting_calendar(tmp_path):
+    class Stopped(Trading):
+        def live(self, day):
+            item = super().live(day)
+            return item.model_copy(update={"kill": item.kill.model_copy(update={"state": "stopped"})})
+
+    class PriorSession(Market):
+        def overview(self):
+            item = super().overview()
+            snap = item.live.snapshot.model_copy(update={"session": DAY - timedelta(days=1)})
+            return item.model_copy(update={"live": item.live.model_copy(update={"snapshot": snap})})
+
+    ops = OperationsQuery(tmp_path, now=lambda: NOW, trading_days=lambda a, b: {DAY: False})
+    got = TodayQuery(trading=Stopped(), market=PriorSession(), operations=ops,
+                     health=EmptyIndex(), clock=lambda: NOW).overview()
+    assert got.state == "reduce_only" and "冲突" in got.missing["calendar"]
+    assert got.kpis.index_price is None and not got.index_not_due
+    assert "market:stale" in {item.id for item in got.concerns}
+
+
+def test_shanghai_day_ignores_prior_schedule_and_stale_service_cache(tmp_path):
+    clock = datetime(2026, 11, 19, 16, 10, tzinfo=ZoneInfo("UTC"))
+    tomorrow = DAY + timedelta(days=1)
+    ops = OperationsQuery(tmp_path, now=lambda: clock, trading_days=lambda a, b: {tomorrow: False})
+    stale = ops._stale_services(ops.services(tomorrow), OSError())
+    class Cached:
+        def services(self, day):
+            return stale
+
+    got = TodayQuery(operations=Cached(), market=Market(), clock=lambda: clock).overview()
+    assert got.day == tomorrow and got.state == "unknown"
+    assert got.is_trading_day is None and "刷新失败" in got.missing["calendar"]
+    assert got.kpis.index_price is None
+
+
+def test_account_date_mismatch_cannot_hide_current_stop_or_seed_history():
+    class Stopped:
+        def live(self, day):
+            item = Trading().live(day)
+            return item.model_copy(update={"kill": item.kill.model_copy(update={"state": "stopped"})})
+
+    query = TodayQuery(trading=Stopped(), clock=lambda: NOW + timedelta(days=1))
+    current = query.overview()
+    assert current.state == "reduce_only" and current.kpis.account_total is None
+    history = query.overview(DAY - timedelta(days=1))
+    assert history.kill is None and history.kpis.account_total is None
+
+
+def test_frozen_schedule_cannot_hide_open_window_or_extend_it_after_close(tmp_path):
+    class Frozen(Market):
+        def overview(self):
+            item = super().overview()
+            schedule = item.schedule.model_copy(update={"checked_at": NOW.replace(hour=12), "is_open": False})
+            return item.model_copy(update={"schedule": schedule, "live": item.live.model_copy(update={"stale": True})})
+
+    class StaleMarketLink:
+        def link_samples(self, start):
+            return [{"source": "market", "sampled_at_utc": NOW, "fresh": False}]
+
+    afternoon = NOW.replace(hour=13, minute=10)
+    ops = OperationsQuery(tmp_path, now=lambda: afternoon, trading_days=lambda a, b: {DAY: True})
+    for market in (Frozen(), None):
+        got = TodayQuery(operations=ops, market=market, health=StaleMarketLink(), clock=lambda: afternoon).overview()
+        assert got.state == "unknown"
+        assert {"market:stale", "links:stale"} <= {item.id for item in got.concerns}
+    after = TodayQuery(market=Market(), health=StaleMarketLink(), clock=lambda: NOW.replace(hour=16)).overview()
+    assert after.state == "closed"
+    assert not {"market:stale", "links:stale"}.intersection(item.id for item in after.concerns)
+
+
+def test_confirmed_trading_day_keeps_monitoring_when_gateway_reports_holiday(tmp_path):
+    class Holiday(Market):
+        def overview(self):
+            item = super().overview()
+            schedule = item.schedule.model_copy(update={"is_trading_day": False, "is_open": False})
+            return item.model_copy(update={"schedule": schedule, "live": item.live.model_copy(update={"stale": True})})
+
+    class StaleLink:
+        def link_samples(self, start):
+            return [{"source": "market", "sampled_at_utc": NOW, "fresh": False}]
+
+    ops = OperationsQuery(tmp_path, now=lambda: NOW, trading_days=lambda a, b: {DAY: True})
+    got = TodayQuery(operations=ops, market=Holiday(), health=StaleLink(), clock=lambda: NOW).overview()
+    assert got.is_trading_day is None and "冲突" in got.missing["calendar"]
+    assert {"market:stale", "links:stale"} <= {item.id for item in got.concerns}
+
+
+def test_account_observation_must_match_day_even_if_request_matches():
+    class OldAccount(Trading):
+        def live(self, day):
+            item = super().live(day)
+            observation = item.observation.model_copy(update={"at": NOW - timedelta(days=1)})
+            return item.model_copy(update={"observation": observation})
+
+    got = TodayQuery(trading=OldAccount(), clock=lambda: NOW).overview()
+    assert got.kpis.account_total is None and got.kpis.account_at == NOW - timedelta(days=1)
+    assert "观测" in got.missing["live"] and got.kill.state == "clear"

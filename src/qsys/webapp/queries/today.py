@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta
 
 from qsys.ops.health import SHANGHAI
 from qsys.ops.services import SERVICE_BY_ID
+from qsys.paper.quotes import build_market_schedule
 from qsys.webapp.contracts.operations import ServicesView
 from qsys.webapp.contracts.today import (
     TodayConcern, TodayDisabled, TodayEvent, TodayKpis, TodayLink, TodayLinkPoint,
@@ -32,7 +33,8 @@ class TodayQuery:
         now = self.clock()
         if now.tzinfo is None:
             now = now.replace(tzinfo=SHANGHAI)
-        day = selected or now.astimezone(SHANGHAI).date()
+        now = now.astimezone(SHANGHAI)
+        day = selected or now.date()
         live = self._call(self.trading, "live", day)
         orders = self._call(self.trading, "orders", day)
         runs = self._call(self.trading, "runs", day)
@@ -41,21 +43,67 @@ class TodayQuery:
         services = self._call(self.operations, "services", day)
         links = self._links(day)
         from qsys.webapp.queries.index_intraday import index_intraday
-        intraday, why = index_intraday(self.health, day)
-        missing: dict[str, str] = {} if intraday is not None else {"index_intraday": why or "指数分时不可用"}
-        if not isinstance(live, LiveTradingOverview): missing["live"] = "实盘状态不可读或未启用"
-        if market is None: missing["market"] = "市场状态不可读或未配置"
+        missing: dict[str, str] = {}
+        schedule = market.schedule if market else None
+        if day != now.date() or (schedule and schedule.checked_at.date() != day):
+            schedule = None
+        calendar = self._calendar(day, services, missing)
+        trading_day = calendar
+        if schedule and calendar is not None and (
+                schedule.is_trading_day != calendar or (schedule.is_open and not calendar)):
+            missing["calendar"] = "交易日历与当前行情时段冲突"
+            trading_day = None
+        intraday, why = index_intraday(self.health, day, closed=trading_day is False)
+        if why:
+            missing["index_intraday"] = why
+        # session 由聚合器按发布时间写入，不是单个指数的原始报价时间。
+        snap = market.live.snapshot if market and market.live else None
+        same_day = snap if snap and snap.session == day else None
+        if market is None:
+            missing["market"] = "市场状态不可读或未配置"
+        elif snap is None:
+            missing["market"] = "未取得市场快照"
+        elif same_day is None:
+            missing["market"] = f"快照属于 {snap.session}，没有 {day} 的同日快照"
+        sentiment = self._sentiment(market, day)
+        if market is None or market.regime is None:
+            missing["sentiment"] = "市场情绪定版数据不可读"
+        elif not sentiment:
+            missing["sentiment"] = "已读取的定版数据中没有查看日或此前的记录"
+        # 当日风险不依赖账户日期校验；回看时不能拿当前闸替代历史。
+        kill = live.kill if isinstance(live, LiveTradingOverview) and (
+            day == now.date() or live.day.selected == day) else None
+        if not isinstance(live, LiveTradingOverview):
+            missing["live"] = "实盘状态不可读或未启用"
+        elif live.day.selected != day:
+            missing["live"] = "账户与查看日不一致"
+            live = None
+        elif live.observation.at is None or live.observation.at.date() != day:
+            missing["live"] = "缺少查看日的账户观测"
         if alerts is None: missing["alerts"] = "告警汇总不可读或未配置"
         if not links: missing["links"] = "所选日期没有链路采样"
+        if not isinstance(runs, TradingRuns) or runs.day.selected != day:
+            missing["runs"] = "查看日策略记录不可读或未启用"
+            runs = None
+        elif "runs" in runs.missing:
+            missing["runs"] = runs.missing["runs"]
         events = self._events(runs)
-        kill = live.kill if isinstance(live, LiveTradingOverview) else None
-        state, title = self._state(day, now, kill, market)
-        concerns = self._concerns(alerts, orders, events, market, links, state)
+        # 网关的时段消息可能停留在午休或盘中。沿用发布方的窗口，不能把应监测当成已运行。
+        open_day = calendar is True or bool(schedule and (schedule.is_trading_day or schedule.is_open))
+        monitoring = day == now.date() and open_day and build_market_schedule(
+            now.replace(tzinfo=None), [day]).is_open
+        state, title = self._state(day, now, kill, schedule, trading_day, monitoring)
+        stale = monitoring and (same_day is None or market.live.stale)
+        concerns = self._concerns(alerts, orders, events, links, monitoring, stale)
         available = runs.day.available if isinstance(runs, TradingRuns) else [day]
         if day not in available: available = [day, *available]
         return TodayView(day=day, days=available, state=state, title=title, kill=kill, concerns=concerns,
-                         kpis=self._kpis(live, market, links), phases=self._phases(day, now, events, services),
-                         events=events, links=links, sentiment=self._sentiment(market),
+                         is_trading_day=trading_day, market_session=snap.session if snap else None,
+                         market_published_at=snap.published_at if snap else None,
+                         index_not_due=intraday is None and why is None,
+                         kpis=self._kpis(live, same_day, links, "live" not in missing),
+                         phases=self._phases(day, now, events, services, trading_day),
+                         events=events, links=links, sentiment=sentiment,
                          index_intraday=intraday, missing=missing)
 
     @staticmethod
@@ -129,23 +177,38 @@ class TodayQuery:
         return kept
 
     @staticmethod
-    def _state(day, now, kill, market):
+    def _calendar(day, services, missing):
+        if not isinstance(services, ServicesView) or services.selected_day != day:
+            missing["calendar"] = "未取得查看日的交易日历"
+            return None
+        if "cache_stale" in services.missing:
+            missing["calendar"] = services.missing["cache_stale"]
+            return None
+        value = services.trading_days.get(day)
+        if value is None:
+            missing["calendar"] = services.missing.get("calendar", "交易日历缺少查看日")
+        return value
+
+    @staticmethod
+    def _state(day, now, kill, schedule, trading_day, monitoring):
         if kill is not None and kill.state == "stopped": return "reduce_only", "停机闸已触发 · 仅允许减仓"
-        if day != now.date(): return "closed", f"{day} 历史运行"
-        schedule = getattr(market, "schedule", None)
-        if schedule is not None and schedule.is_open: return "running", "运行中"
+        if trading_day is False: return "closed", "休市"
+        if day < now.date(): return "closed", f"{day} 历史运行"
+        if day > now.date(): return "waiting", "尚未到查看日"
+        if monitoring:
+            if schedule and schedule.is_open: return "running", "运行中"
+            return "unknown", "行情时段状态待核实"
         if schedule is not None and schedule.is_trading_day and now.time() >= time(15, 30): return "closed", "已收盘"
-        if schedule is not None: return "waiting", "等待交易时段"
+        if schedule is not None and schedule.is_trading_day: return "waiting", "等待交易时段"
         return "unknown", "运行状态未知"
 
     @staticmethod
-    def _kpis(live, market, links):
-        snap = market.live.snapshot if market and market.live and market.live.snapshot else None
+    def _kpis(live, snap, links, account_matches):
         index = next((i for i in (snap.indices if snap else []) if i.symbol == "000001.SH" or "上证" in i.name), None)
         latest = [l.points[-1] for l in links if l.points]
         known = [p.age_seconds for p in latest if p.age_seconds is not None]
         return TodayKpis(
-            account_total=live.observation.total_value if isinstance(live, LiveTradingOverview) else None,
+            account_total=live.observation.total_value if account_matches else None,
             account_at=live.observation.at if isinstance(live, LiveTradingOverview) else None,
             index_name=index.name if index else None, index_price=index.price if index else None,
             # MarketIndexQuote.change_pct 的契约已经是比例（0.01 = 1%），不得再次除以 100。
@@ -157,7 +220,7 @@ class TodayQuery:
             link_total=len(latest) if latest else None)
 
     @staticmethod
-    def _concerns(alerts, orders, events, market, links, state):
+    def _concerns(alerts, orders, events, links, monitoring, stale):
         out = []
         if alerts is not None:
             for i in alerts.items:
@@ -168,18 +231,18 @@ class TodayQuery:
         failed = sum(e.state == "failed" for e in events)
         if failed: out.append(TodayConcern(id="runs:failed", severity="critical", label=f"{failed} 个策略事件失败", detail=None, page="runs"))
         # 收盘或等待交易时段后，行情停止发布是正常终态；只有市场正在运行时才要求快照新鲜。
-        if state == "running" and market and market.live and market.live.stale:
+        if stale:
             out.append(TodayConcern(id="market:stale", severity="warning", label="市场快照已过期", detail=None, page="market"))
         # 行情网关在非交易时段停止发布是正常状态；其余链路（Redis、执行器、核心、watchdog）
         # 仍按真实采样判断。不能让正常收盘把整页染红。
         latest = [l.points[-1] for l in links
-                  if l.points and (state == "running" or l.source != "market")]
+                  if l.points and (monitoring or l.source != "market")]
         bad = sum(p.fresh is False for p in latest)
         if bad: out.append(TodayConcern(id="links:stale", severity="critical", label=f"{bad} 个链路采样过期", detail=None, page="nodes"))
         return out
 
     @staticmethod
-    def _phases(day, now, events, services=None):
+    def _phases(day, now, events, services=None, trading_day=None):
         defs = [("pre", "盘前", time(0), time(9, 25)), ("auction", "竞价", time(9, 25), time(9, 30)),
                 ("intraday", "盘中", time(9, 30), time(15)), ("close", "收盘", time(15), time(15, 40)),
                 ("evening", "晚间任务", time(15, 40), time(23, 59, 59))]
@@ -195,6 +258,7 @@ class TodayQuery:
             elif "warning" in service_states: state = "warning"
             elif "running" in service_states: state = "running"
             elif total and completed == total: state = "ok"
+            elif not total and trading_day is False and ident != "evening": state = "not_due"
             elif day < now.date() or (day == now.date() and now.time() >= end): state = "unknown"
             elif day == now.date() and start <= now.time() < end:
                 overdue_unknown = any(value == "unknown" and due <= now.time()
@@ -207,27 +271,29 @@ class TodayQuery:
     @staticmethod
     def _phase_service_facts(day, start, end, services) -> list[tuple[str, time]]:
         """从受管服务登记表与所选日 ServiceRun 单元格取得阶段任务，不从时间或文件名猜结果。"""
-        if not isinstance(services, ServicesView):
+        if not isinstance(services, ServicesView) or services.selected_day != day:
             return []
         states = []
         for row in services.services:
             spec = SERVICE_BY_ID.get(row.id)
             if spec is None or spec.kind != "timer" or spec.due is None:
                 continue
-            # 交易日任务只有规范 trade_cal 明确为开市才纳入；日历缺行时不猜。
-            if spec.cadence == "daily" and services.trading_days.get(day) is not True:
-                continue
             due = time.fromisoformat(spec.due)
             if not start < due <= end:
                 continue
             cell = next((item for item in row.cells if item.day == day), None)
-            if cell is not None and cell.state != "not_due":
-                states.append((cell.state, due))
+            if cell is None or cell.state == "not_due":
+                continue
+            # 日历仅决定是否预期执行，不能抹掉已观测的失败或告警。
+            if (spec.cadence == "daily" and services.trading_days.get(day) is not True
+                    and cell.state == "unknown" and cell.run_id is None):
+                continue
+            states.append((cell.state, due))
         return states
 
     @staticmethod
-    def _sentiment(market):
-        regime = market.regime if market and market.regime else []
+    def _sentiment(market, day):
+        regime = [r for r in market.regime if r.dt <= day] if market and market.regime else []
         return [TodaySentimentPoint(day=r.dt, limit_up=r.limit_up_count, limit_down=r.limit_down_count,
                                     broken_board_ratio=r.broken_board_rate,
                                     prior_limitup_return_ratio=r.prior_limitup_nextday_return_mean)

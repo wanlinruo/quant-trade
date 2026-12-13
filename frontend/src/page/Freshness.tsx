@@ -7,7 +7,7 @@ import { Num } from '../ui/Num'
 
 /** 数据时间与刷新控制（原型页头 §5.4）：绿点 + 数据截至 + n 秒前 + 暂停 / 刷新。
  *  刷新失败时明确标出“显示的是上一次结果”，不把旧数据当新数据。 */
-export function Freshness({ at, paused, onTogglePause, onRefresh, error }: { at: Date | null; paused: boolean; onTogglePause(): void; onRefresh(): void; error?: string | null }) {
+export function Freshness({ at, timeLabel = '数据截至', paused, onTogglePause, onRefresh, error }: { at: Date | null; timeLabel?: string; paused: boolean; onTogglePause(): void; onRefresh(): void; error?: string | null }) {
   const p = usePalette()
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
@@ -30,7 +30,7 @@ export function Freshness({ at, paused, onTogglePause, onRefresh, error }: { at:
     <span data-region="freshness" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: p.muted, fontSize: 12, flexWrap: 'wrap' }}>
       <span aria-live="polite" style={{ color: p.warn }}>{error ? '▲ 刷新失败，显示的是上一次结果' : null}</span>
       <span aria-hidden style={{ width: 6, height: 6, borderRadius: 3, background: paused ? p.idle : p.ok, boxShadow: paused ? undefined : `0 0 0 3px ${p.ok}22` }} />
-      {at ? <span>数据截至 <Num size={12} color={p.text}>{hms(at)}</Num> {ago != null && ago <= 1 ? '刚刚' : `${ago} 秒前`}</span> : <span>尚未取得数据</span>}
+      {at ? <span>{timeLabel} <Num size={12} color={p.text}>{hms(at)}</Num> {ago != null && ago <= 1 ? '刚刚' : `${ago} 秒前`}</span> : <span>尚未取得数据</span>}
       <Tooltip title={paused ? '恢复自动刷新' : '暂停自动刷新'}>
         <Button size="small" type="text" aria-label={paused ? '继续刷新' : '暂停'} icon={paused ? <CaretRightOutlined /> : <PauseOutlined />} onClick={onTogglePause} />
       </Tooltip>

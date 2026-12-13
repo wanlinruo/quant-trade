@@ -41,7 +41,7 @@ class TodayPhase(Contract):
     id: str
     label: str
     time_label: str
-    state: Literal["ok", "warning", "failed", "running", "not_started", "unknown"]
+    state: Literal["ok", "warning", "failed", "running", "not_started", "unknown", "not_due"]
     completed: int
     recorded: int
 
@@ -82,6 +82,10 @@ class TodayView(Contract):
     enabled: Literal[True] = True
     day: date
     days: list[date]
+    is_trading_day: bool | None
+    market_session: date | None
+    market_published_at: Timestamp | None
+    index_not_due: bool
     state: Literal["running", "closed", "reduce_only", "waiting", "unknown"]
     title: str
     kill: KillStatus | None
