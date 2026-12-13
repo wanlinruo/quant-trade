@@ -1,4 +1,6 @@
-import { render, screen } from '@testing-library/react'
+import today from '../../../e2e/fixtures/today.json'
+import { setSearch } from '../../shell/router'
+import { act, render, screen } from '@testing-library/react'
 import { PAGE_HEAD_SLOT } from '../../page/PageHead'
 import { ThemeProvider } from '../../shell/ThemeProvider'
 import { TodayPage } from './TodayPage'
@@ -60,4 +62,67 @@ test('concerns live in the hero, phases show real completion, sentiment uses dir
   expect(screen.getByText(/截至 11-19 定版/)).toBeInTheDocument()
   expect(screen.queryByText(/情绪温度/)).not.toBeInTheDocument()
   expect(screen.queryByTestId('link-timeline')).toBeNull()
+})
+
+test('old payload without a market session never supplies dated snapshot figures', async () => {
+  render(<ThemeProvider><TodayPage /></ThemeProvider>)
+  expect(await screen.findByTestId('hero-subtitle')).toHaveTextContent('查看日 2026-11-19')
+  expect(screen.getByTestId('hero-subtitle')).toHaveTextContent('行情事实日未知')
+  expect(screen.getAllByTestId('hero-kpi')[1]).toHaveTextContent('缺失')
+  expect(screen.getAllByTestId('hero-kpi')[2]).not.toHaveTextContent('封板率')
+  expect(screen.getByText(/页面刷新/)).toBeInTheDocument()
+})
+
+test('same-session snapshot shows its own publication time and date', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...today, is_trading_day: true,
+    market_session: today.day, market_published_at: '2026-11-19T07:00:00Z' })))
+  render(<ThemeProvider><TodayPage /></ThemeProvider>)
+  expect(await screen.findByTestId('hero-subtitle')).toHaveTextContent('行情快照日 2026-11-19')
+  expect(screen.getByTestId('hero-subtitle')).toHaveTextContent('指数源行情事实日未知')
+  expect(screen.getByTestId('hero-subtitle')).toHaveTextContent('发布 2026-11-19 15:00:00')
+  expect(screen.getAllByTestId('hero-kpi')[1]).toHaveTextContent('3452.18')
+})
+
+test('closed day has no false missing samples, failure or zero progress', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...today, is_trading_day: false, title: '休市',
+    index_not_due: true, index_intraday: null, phases: [{ ...today.phases[0], recorded: 0, completed: 0, state: 'not_due' }] })))
+  render(<ThemeProvider><TodayPage /></ThemeProvider>)
+  expect(await screen.findByText('休市，无需采样')).toBeVisible()
+  expect(screen.getByTestId('phase')).toHaveTextContent('无需执行')
+  expect(screen.queryByRole('progressbar')).toBeNull()
+  expect(screen.getByTestId('hero-concerns')).toHaveTextContent('调仓迟到')
+})
+
+test('switching history days discards a failed or late response and excludes future mood', async () => {
+  let resolveOld!: (response: Response) => void
+  const slow = new Promise<Response>((resolve) => { resolveOld = resolve })
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    if (path.endsWith('11-17')) return slow
+    if (path.endsWith('11-16')) return new Response('', { status: 503 })
+    return Response.json({ ...today, day: '2026-11-18', market_session: today.day })
+  }))
+  history.replaceState(null, '', '/app/today?day=2026-11-17')
+  render(<ThemeProvider><TodayPage /></ThemeProvider>)
+  act(() => setSearch({ day: '2026-11-18' }))
+  expect(await screen.findByTestId('hero-subtitle')).toHaveTextContent('查看日 2026-11-18')
+  await act(async () => resolveOld(Response.json({ ...today, day: '2026-11-17' })))
+  expect(screen.getByTestId('hero-subtitle')).toHaveTextContent('查看日 2026-11-18')
+  expect(screen.getByText(/截至 11-18 定版/)).toBeVisible()
+  expect(screen.getAllByTestId('hero-kpi')[1]).toHaveTextContent('缺失')
+  expect(screen.getAllByTestId('hero-kpi')[0]).toHaveTextContent('缺失')
+  expect(screen.getAllByTestId('hero-kpi')[0]).toHaveTextContent('观测 2026-11-19')
+  expect(screen.queryByText('3452.180')).toBeNull()
+  act(() => setSearch({ day: '2026-11-16' }))
+  expect(await screen.findByText('接口返回 503')).toBeVisible()
+  expect(screen.queryByTestId('hero-subtitle')).toBeNull()
+})
+
+test('historical risk links retain the selected day on date-aware pages', async () => {
+  history.replaceState(null, '', '/app/today?day=2026-11-19&focus=other')
+  const concerns = ['alerts', 'orders', 'runs'].map((page) => ({ ...today.concerns[0], id: page, label: page, page }))
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ...today, concerns })))
+  render(<ThemeProvider><TodayPage /></ThemeProvider>)
+  for (const { page } of concerns) {
+    expect(await screen.findByRole('link', { name: new RegExp(page) })).toHaveAttribute('href', `/app/${page}?day=2026-11-19`)
+  }
 })

@@ -1737,7 +1737,7 @@ export interface TodayPhase {
   id: string
   label: string
   time_label: string
-  state: "ok" | "warning" | "failed" | "running" | "not_started" | "unknown"
+  state: "ok" | "warning" | "failed" | "running" | "not_started" | "unknown" | "not_due"
   completed: number
   recorded: number
 }
@@ -1755,6 +1755,10 @@ export interface TodayView {
   enabled: true
   day: string
   days: string[]
+  is_trading_day: boolean | null
+  market_session: string | null
+  market_published_at: string | null
+  index_not_due: boolean
   state: "running" | "closed" | "reduce_only" | "waiting" | "unknown"
   title: string
   kill: KillStatus | null

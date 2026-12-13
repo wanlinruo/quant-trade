@@ -46,11 +46,18 @@ function Bullet({ r }: { r: RiskLimit }) {
 }
 
 export function LivePage() {
-  const p = usePalette(); const day = useTradingDay()
-  const [position, setPosition] = useState<TradingPosition | null>(null)
+  const day = useTradingDay()
+  return <LiveSession key={day} day={day} />
+}
+
+function LiveSession({ day }: { day: string | null }) {
+  const p = usePalette()
+  const [selectedPosition, setPosition] = useState<TradingPosition | null>(null)
   const { data, error } = useFetch((s) => fetchLive(day, s), [day])
   // 下单往返：取所选交易日委托，复用委托页的“意图 → 券商受理”中位（纯派生）
   const orders = useFetch((s) => fetchOrders(day, s), [day])
+  const sessionOrders = data?.enabled && data.day.selected && orders.data?.enabled &&
+    orders.data.day.selected === data.day.selected ? orders.data : null
   // 当日分时（health-observer 每 60 秒留存，#709 B2）优先；没有样本时退回近 30 日收盘观测并标注
   const intraday = data?.enabled ? (data.intraday ?? []) : []
   const intradayOption = useMemo<EChartsOption | null>(() => {
@@ -66,7 +73,7 @@ export function LivePage() {
     }
     const eventMarks: { xAxis: string; name: string; label: { formatter: string; position: 'insideEndTop' }; lineStyle: { color: string; type: 'solid'; opacity: number } }[] = []
     const seen = new Set<string>()
-    for (const order of orders.data?.enabled ? orders.data.orders : []) {
+    for (const order of sessionOrders?.orders ?? []) {
       const add = (at: string | null, label: string) => {
         if (!at || !inAccountSession(Date.parse(at), session)) return
         const key = `${hm(Date.parse(at))}:${label}`; if (seen.has(key)) return; seen.add(key)
@@ -90,7 +97,7 @@ export function LivePage() {
         markPoint: last && last.total_value != null ? { symbol: 'circle', symbolSize: 7, data: [{ name: '最新', coord: [hm(Date.parse(last.at)), last.total_value], value: last.total_value,
           label: { formatter: last.total_value == null ? '—' : last.total_value.toFixed(2), position: 'right', color: p.line } }] } : undefined }],
     }
-  }, [intraday, orders.data, data, p])
+  }, [intraday, sessionOrders, data, p])
   const option = useMemo<EChartsOption | null>(() => data?.enabled && data.equity.length ? ({
     grid: { left: 64, right: 12, top: 12, bottom: 24 }, tooltip: { trigger: 'axis' },
     xAxis: { type: 'category', data: data.equity.map((x) => x.day), boundaryGap: false },
@@ -100,6 +107,8 @@ export function LivePage() {
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="实盘查询未启用" />
   const d = data
+  // 无 day 参数时刷新也可能跨日，详情只认本次响应里的持仓。
+  const position = selectedPosition && d.positions.includes(selectedPosition) ? selectedPosition : null
   // 兼容尚未刷新到新契约的测试节点：行情心跳不是委托链路，不能展示在下单拓扑中。
   const observedHeartbeats = new Map(d.heartbeats.filter((x) => x.source !== 'market').map((x) => [x.source, x]))
   // 拓扑是固定的四段架构；旧版生产 API 未提供的心跳显示为未知，不删除节点也不补造健康状态。
@@ -110,7 +119,11 @@ export function LivePage() {
   const posture = d.posture === 'trading' ? 'ok' : d.posture === 'reduce_only' ? 'bad' : 'idle'
   const total = d.observation.total_value
   const mv = d.observation.market_value
-  const ack = orders.data?.enabled ? ackMedian(orders.data.orders) : null
+  const targetDay = day ?? (d.historical ? d.day.selected : null)
+  const target = (page: 'orders' | 'recon') => targetDay ? `${page}?day=${encodeURIComponent(targetDay)}` : page
+  const unavailable = orders.error ?? (!orders.data ? '委托数据加载中' : !orders.data.enabled ? '委托查询未启用'
+    : !sessionOrders ? '委托与账户日期不一致' : sessionOrders.missing.orders ?? sessionOrders.missing.live_store)
+  const ack = sessionOrders ? ackMedian(sessionOrders.orders) : null
   // 现价 = 直取市值 ÷ 持仓（纯派生）；浮动盈亏 = 市值 − 成本 × 持仓；占总资产 = 市值 ÷ 总资产
   const lastOf = (r: TradingPosition) => r.last_price ?? (r.market_value != null && r.total_qty ? r.market_value / r.total_qty : null)
   // 今日涨跌 = 现价 ÷ 昨收 − 1（昨收为 stk_limit 直取 pre_close，纯派生）
@@ -120,13 +133,15 @@ export function LivePage() {
   const pnlSum = d.positions.reduce<number | null>((a, r) => { const v = pnlOf(r); return v == null || a == null ? null : a + v }, 0)
   const exposure = d.risks.find((r) => r.id === 'total_exposure')
   return <>
-    <Hero s={posture} statusText={d.posture_label} title={d.posture_label}
-      subtitle={<>{dayNote(d.day)} · {d.historical ? '只展示该日已留存事实；未留存项不以当前值替代。' : '总资产为券商原始观测；缺完整资金流水时不计算收益。'} <Link to="recon" style={{ textDecoration: 'underline' }}>去对账与风控 →</Link></>}
+    <Hero s={posture} statusText={d.posture_label} title={d.historical ? <><span>{d.posture_label}</span> · {d.day.selected}</> : d.posture_label}
+      subtitle={<>{dayNote(d.day)} · {d.historical ? '本页展示所选日记录，顶栏为当前状态。' : '总资产为券商原始观测；缺完整资金流水时不计算收益。'} <Link to={target('recon')} style={{ textDecoration: 'underline' }}>去对账与风控 →</Link></>}
       kpis={[
         { k: '总资产（原始观测）', v: total == null ? <Missing why={d.missing.account ?? '缺失'} /> : yuan(total), sub: <>收益率 <Missing why={d.missing.return_ratio ?? '缺资金变动流水，不能把总资产变化当投资收益'} /></> },
         { k: '持仓市值 / 敞口', v: mv == null ? <Missing why="券商未上报" /> : yuan(mv), sub: mv != null && total ? `${pct(mv / total)}${exposure ? ` · 上限 ${pct(exposure.limit)}` : ''}` : undefined },
-        { k: '今日委托', v: d.order_count ?? <Missing why="券商未上报" />, onClick: () => navigate('orders') },
-        { k: '停机闸', v: d.historical ? <Missing why={d.missing.kill ?? '历史状态未留存'} /> : d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => navigate('recon') },
+        { k: '系统当日累计委托', v: unavailable ? <Missing why={unavailable} /> : sessionOrders?.orders.length,
+          sub: d.historical ? '仅所选日记录' : <>券商活动委托 {d.order_count ?? <Missing why="券商未上报" />}</>,
+          onClick: () => navigate(target('orders')) },
+        { k: '停机闸', v: d.historical ? <Missing why={d.missing.kill ?? '历史状态未留存'} /> : d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => navigate(target('recon')) },
       ]} />
     {!d.historical && (d.kill.state === 'stopped' || d.posture === 'reduce_only') && (
       <div role="alert" style={{ border: `1px solid ${p.bad}`, background: `${p.bad}14`, color: p.bad, padding: '8px 12px', borderRadius: 4, marginBottom: 10, fontSize: 12 }}>
@@ -134,7 +149,7 @@ export function LivePage() {
       </div>
     )}
     <div className="qs-grid-21">
-      <Panel title="链路每一段现在通吗？" info="从决策到下单的各环节，按数据流从左到右；框内是最近一次直取心跳的年龄 / 阈值。读不到为未知。">
+      <Panel title={d.historical ? `${d.day.selected} 链路观测` : '链路每一段现在通吗？'} info="从决策到下单的各环节，按数据流从左到右；框内是最近一次直取心跳的年龄 / 阈值。读不到为未知。">
         <div data-region="topology" role="region" tabIndex={0} aria-label="下单链路拓扑" style={{ display: 'flex', alignItems: 'center', gap: 6, overflowX: 'auto', padding: '6px 0 12px' }}>
           {chainHeartbeats.map((x, i) => <div key={x.source} style={{ display: 'contents' }}>
             {i > 0 && <span aria-hidden style={{ color: p.muted, whiteSpace: 'nowrap', fontSize: 11 }}>──→</span>}
@@ -146,11 +161,11 @@ export function LivePage() {
           </div>)}
         </div>
         <div data-region="link-stats" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', borderTop: `1px solid ${p.border}` }}>
-          {[{ k: '今日断线', v: d.link_faults == null ? <Missing why={d.missing.link_faults ?? '告警存储不可读'} /> : `${d.link_faults} 次`,
+          {[{ k: d.historical ? '当日断线' : '今日断线', v: d.link_faults == null ? <Missing why={d.missing.link_faults ?? '告警存储不可读'} /> : `${d.link_faults} 次`,
               sub: '心跳超时 / 实盘链路失败告警', c: d.link_faults ? p.warn : p.ok },
-            { k: '下单往返 中位', v: ack == null ? <Missing why={orders.error ?? '委托数据加载中'} />
-              : ack.median == null ? <Missing why="当日没有同时记录意图与券商受理时刻的委托" /> : `${ack.median.toFixed(2)}s`,
-              sub: ack?.median == null ? '意图 → 券商受理' : `意图 → 券商受理 · ${ack.samples} 笔`, c: p.head },
+            { k: '下单往返 中位', v: ack == null ? <Missing why={unavailable ?? '委托数据缺失'} />
+              : ack.median == null ? <Missing why={unavailable ?? sessionOrders?.missing.transitions ?? '没有有效的意图与券商受理时间对'} /> : `${ack.median.toFixed(2)}s`,
+              sub: ack ? `意图 → 券商受理 · ${ack.samples} 笔${unavailable || sessionOrders?.missing.transitions ? '（仅已读）' : ''}` : '意图 → 券商受理', c: p.head },
             { k: '执行器版本', v: chainHeartbeats.find((x) => x.source === 'executor')?.version?.slice(0, 7) ?? <Missing why="所选日期没有执行器版本留存（#736）" />, sub: 'QMT 执行器 epoch', c: p.head }].map((x, i) => (
             <div key={x.k} style={{ padding: '8px 10px', borderLeft: i ? `1px solid ${p.border}` : 'none' }}>
               <div style={{ color: p.muted, fontSize: 11 }}>{x.k}</div><Num color={x.c} weight={600}>{x.v}</Num><div style={{ color: p.muted, fontSize: 11 }}>{x.sub}</div>
@@ -161,7 +176,7 @@ export function LivePage() {
         <div data-region="bullets">{d.risks.length ? d.risks.map((r) => <Bullet key={r.id} r={r} />) : <Missing why="没有风控配置" />}</div>
       </Panel>
     </div>
-    <Panel title="今天账户怎么走的？" info="总资产原始观测（含入出金，不是收益）。当日分时为健康观察每 60 秒留存的券商快照（09:15–15:05，快照未更新不重复记）；所选交易日没有分时样本时显示近 30 个交易日收盘观测。">
+    <Panel title={d.historical ? `${d.day.selected} 账户走势` : '今天账户怎么走的？'} info="总资产原始观测（含入出金，不是收益）。当日分时为健康观察每 60 秒留存的券商快照（09:15–15:05，快照未更新不重复记）；所选交易日没有分时样本时显示近 30 个交易日收盘观测。">
       {intradayOption ? <><div style={{ fontSize: 11, color: p.muted }}>{d.day.selected} 当日分时 · {intraday.length} 个券商快照</div><EChart option={intradayOption} height={220} /></>
         : option ? <><div style={{ fontSize: 11, color: p.muted }}>该日没有分时样本（{d.missing.intraday ?? '观察器未留存'}）· 近 {d.equity.length} 个交易日收盘观测</div><EChart option={option} height={220} /></>
         : <MissingBlock why={d.missing.equity ?? '没有账户观测'} height={220} />}
@@ -181,7 +196,7 @@ export function LivePage() {
           { title: '名称', dataIndex: 'name', render: (v: string | null) => v ?? <Missing why="warehouse 名称历史中没有该代码" /> },
           { title: '持仓', dataIndex: 'total_qty', align: 'right', render: (v) => <Num>{v}</Num> },
           { title: '可用', dataIndex: 'available_qty', align: 'right', render: (v) => <Num color={v ? p.text : p.muted}>{v}</Num> },
-          { title: '本系统预留', dataIndex: 'reserved_qty', align: 'right', render: (v) => v == null ? <Missing why="状态库不可读" /> : v ? <Num color={p.warn}>▲ {v}</Num> : <Num color={p.muted}>0</Num> },
+          { title: '本系统预留', dataIndex: 'reserved_qty', align: 'right', render: (v) => v == null ? <Missing why={d.missing.orders ?? '状态库不可读'} /> : v ? <Num color={p.warn}>▲ {v}</Num> : <Num color={p.muted}>0</Num> },
           { title: '成本', dataIndex: 'avg_cost', align: 'right', render: (v) => v == null ? '—' : <Num>{v.toFixed(2)}</Num> },
           { title: '现价', key: 'last', align: 'right', render: (_, r) => { const v = lastOf(r); return v == null ? <Missing why="券商未上报价格与市值" /> : <span title={r.last_price == null ? '直取市值 ÷ 持仓' : '券商直取'}><Num>{v.toFixed(2)}</Num></span> } },
           { title: '今日涨跌', key: 'chg', align: 'right', render: (_, r) => { const v = chgOf(r)
@@ -198,10 +213,10 @@ export function LivePage() {
         { key: 'total', label: '持仓', children: <Num>{position.total_qty}</Num> }, { key: 'available', label: '可用', children: <Num>{position.available_qty}</Num> },
         { key: 'cost', label: '成本', children: position.avg_cost?.toFixed(2) ?? '—' }, { key: 'last', label: '现价', children: lastOf(position)?.toFixed(2) ?? '—' },
         { key: 'pnl', label: '浮动盈亏', children: pnlOf(position) == null ? '—' : <Num color={pnlOf(position)! >= 0 ? p.up : p.down}>{signed(pnlOf(position)!)}</Num> },
-        { key: 'reserved', label: '本系统预留', children: position.reserved_qty ?? <Missing why="状态库不可读" /> },
+        { key: 'reserved', label: '本系统预留', children: position.reserved_qty ?? <Missing why={d.missing.orders ?? '状态库不可读'} /> },
         { key: 'value', label: '直取市值', children: yuan(position.market_value) ?? '—' },
       ]} />
-      <Button style={{ marginTop: 12 }} onClick={() => navigate('orders')}>在委托与成交中查看 →</Button>
+      <Button style={{ marginTop: 12 }} onClick={() => navigate(target('orders'))}>在委托与成交中查看 →</Button>
     </Drawer>}
   </>
 }

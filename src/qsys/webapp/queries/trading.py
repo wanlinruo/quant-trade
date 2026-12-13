@@ -37,6 +37,8 @@ REVIEW_MAX_AGE_SECONDS = 300.0
 UNKNOWN_NO_RETRY = frozenset({"unknown", "dispatch:unknown"})
 # 模拟账户列表迷你图取最近 40 个交易日（原型“近 40 日净值”）
 PAPER_NAV_DAYS = 40
+ORDER_WINDOW = 1000
+ORDER_TABLES = {"orders": "委托", "transitions": "委托阶段", "fills": "成交", "rejects": "风控拦截"}
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -98,15 +100,17 @@ class TradingQuery:
         self.workbench, self.backtests = workbench, backtests
         self.review_path, self.clock = review_path, clock
 
-    def _sessions(self) -> list[date]:
+    def _sessions(self, missing: dict[str, str] | None = None) -> list[date]:
         try:
             return self.journal.sessions() if self.journal is not None else []
         except Exception as exc:  # noqa: BLE001
+            if missing is not None:
+                missing["heatmap"] = "对账会话列表读取失败"
             log.info("webapp.trading.sessions_unavailable", error_type=type(exc).__name__)
             return []
 
-    def _days(self, selected: date | None) -> TradingDayInfo:
-        available = self._sessions()
+    def _days(self, selected: date | None, missing: dict[str, str] | None = None) -> TradingDayInfo:
+        available = self._sessions(missing)
         return TradingDayInfo(selected=selected or (available[-1] if available else self.clock().date()),
                               available=list(reversed(available[-60:])))
 
@@ -239,14 +243,14 @@ class TradingQuery:
         return rows
 
     def _historical_risks(self, point: AccountPoint | None,
-                          orders: list[dict[str, Any]]) -> list[RiskLimit]:
+                          orders: list[dict[str, Any]] | None) -> list[RiskLimit]:
         """历史只展示能由留存总额和当日委托确定的两项；持仓/日亏损保持未知。"""
         total = point.total_value if point else None
         gross = (point.market_value / total
                  if point and point.market_value is not None and total else None)
         order_values = [int(o["qty"]) * float(o["limit_price"])
-                        for o in orders if o.get("limit_price") is not None]
-        maximum_order = max(order_values) if order_values else (0.0 if not orders else None)
+                        for o in (orders or []) if o.get("limit_price") is not None]
+        maximum_order = max(order_values) if order_values else (0.0 if orders == [] else None)
 
         def row(id: str, label: str, value: float | None, limit: float, unit: str) -> RiskLimit:
             ratio = value / limit if value is not None and limit else None
@@ -262,14 +266,14 @@ class TradingQuery:
         ]
 
     def _risk_rows(self, account: AccountSnapshot | None, positions: list[TradingPosition],
-                   orders: list[dict[str, Any]]) -> list[RiskLimit]:
+                   orders: list[dict[str, Any]] | None) -> list[RiskLimit]:
         total = account.total_asset if account else None
         gross = (account.market_value / total) if account and total else None
         weights = [p.market_value / total for p in positions
                    if p.market_value is not None and total]
         max_weight = max(weights) if weights else (0.0 if total and not positions else None)
-        order_values = [o["qty"] * o["limit_price"] for o in orders if o.get("limit_price") is not None]
-        maximum_order = max(order_values) if order_values else (0.0 if not orders else None)
+        order_values = [o["qty"] * o["limit_price"] for o in (orders or []) if o.get("limit_price") is not None]
+        maximum_order = max(order_values) if order_values else (0.0 if orders == [] else None)
 
         def row(id: str, label: str, value: float | None, limit: float, unit: str) -> RiskLimit:
             ratio = value / limit if value is not None and limit else None
@@ -285,12 +289,23 @@ class TradingQuery:
             row("max_order_value", "单笔委托", maximum_order, self.risk.max_order_value, "yuan"),
         ]
 
-    def _live_rows(self, table: str) -> list[dict[str, Any]]:
+    def _live_rows(self, table: str, missing: dict[str, str] | None = None) -> list[dict[str, Any]]:
         if self.store is None:
+            if missing is not None:
+                missing[table] = f"{ORDER_TABLES[table]}状态库未配置"
             return []
         try:
-            return self.store.read_rows(table)
+            if missing is None:
+                return self.store.read_rows(table)
+            # 先按全库时间倒序取窗，再按日筛选。多读一行区分恰好满窗和被截断。
+            rows = self.store.read_rows(table, limit=ORDER_WINDOW + 1)
+            if len(rows) > ORDER_WINDOW:
+                missing[table] = f"{ORDER_TABLES[table]}只读取最近 {ORDER_WINDOW} 条，所选日可能不完整"
+            return rows[:ORDER_WINDOW]
         except Exception as exc:  # noqa: BLE001
+            if missing is not None:
+                reason = "读取权限不足" if isinstance(exc, PermissionError) else "读取失败"
+                missing[table] = ORDER_TABLES[table] + reason
             log.info("webapp.trading.live_store_unavailable", table=table, error_type=type(exc).__name__)
             return []
 
@@ -327,7 +342,8 @@ class TradingQuery:
         account = self._account()
         state = self._live_rows("state")
         positions_raw = self._live_rows("positions")
-        orders = self._live_rows("orders")
+        orders = self._live_rows("orders", missing)
+        complete = "orders" not in missing
         selected_orders = [o for o in orders if _day(o.get("created_at")) == target]
         pending_sell: dict[str, int] = defaultdict(int)
         for o in orders:
@@ -343,7 +359,7 @@ class TradingQuery:
             positions = [TradingPosition(
                 symbol=symbol, name=names.get(symbol), total_qty=p.total_qty, available_qty=p.available_qty,
                 avg_cost=p.avg_cost, last_price=None, market_value=p.market_value,
-                reserved_qty=pending_sell.get(symbol, 0),
+                reserved_qty=pending_sell.get(symbol, 0) if complete else None,
                 pre_close=closes[symbol][1] if symbol in closes else None,
                 pre_close_day=closes[symbol][0] if symbol in closes else None)
                 for symbol, p in sorted(account.positions.items()) if p.total_qty != 0]
@@ -353,7 +369,7 @@ class TradingQuery:
                 available_qty=int(p["available_qty"]),
                 avg_cost=(float(p["cost_basis"]) / int(p["total_qty"]) if int(p["total_qty"]) else None),
                 last_price=float(p["last_price"]) if p.get("last_price") is not None else None,
-                market_value=None, reserved_qty=pending_sell.get(str(p["symbol"]), 0),
+                market_value=None, reserved_qty=pending_sell.get(str(p["symbol"]), 0) if complete else None,
                 pre_close=closes[str(p["symbol"])][1] if str(p["symbol"]) in closes else None,
                 pre_close_day=closes[str(p["symbol"])][0] if str(p["symbol"]) in closes else None)
                 for p in positions_raw]
@@ -394,9 +410,11 @@ class TradingQuery:
                            {"trading": "可下单", "reduce_only": "仅允许减仓",
                             "unknown": "交易状态未知"}[posture]),
             observation=observation, positions=positions, heartbeats=self._chain_heartbeats(target), kill=kill,
-            risks=(self._historical_risks(intraday[-1] if intraday else None, selected_orders)
-                   if historical else self._risk_rows(account, positions, orders)), equity=equity,
-            order_count=(len(selected_orders) if historical else account.active_order_count if account else None),
+            risks=(self._historical_risks(intraday[-1] if intraday else None,
+                                          selected_orders if complete else None)
+                   if historical else self._risk_rows(account, positions, orders if complete else None)), equity=equity,
+            order_count=((len(selected_orders) if complete else None) if historical
+                         else account.active_order_count if account else None),
             intraday=intraday,
             link_faults=self._link_faults(days.selected or self.clock().date(), missing), missing=missing)
 
@@ -424,10 +442,11 @@ class TradingQuery:
             return TradingDisabled()
         days = self._days(selected)
         target = days.selected
-        raw_orders = [o for o in self._live_rows("orders") if _day(o.get("created_at")) == target]
-        raw_stages = sorted(self._live_rows("transitions"), key=lambda r: int(r.get("id") or 0))
-        raw_fills = [f for f in self._live_rows("fills") if _day(f.get("filled_at")) == target]
-        raw_rejects = [r for r in self._live_rows("rejects") if _day(r.get("at")) == target]
+        missing = {"broker_accepted_at": "券商受理时刻未记录时保持缺失，不用成交时刻反推"}
+        raw_orders = [o for o in self._live_rows("orders", missing) if _day(o.get("created_at")) == target]
+        raw_stages = sorted(self._live_rows("transitions", missing), key=lambda r: int(r.get("id") or 0))
+        raw_fills = [f for f in self._live_rows("fills", missing) if _day(f.get("filled_at")) == target]
+        raw_rejects = [r for r in self._live_rows("rejects", missing) if _day(r.get("at")) == target]
         by_order: dict[str, list[OrderStage]] = defaultdict(list)
         for s in raw_stages:
             if any(o["order_id"] == s.get("order_id") for o in raw_orders):
@@ -466,19 +485,23 @@ class TradingQuery:
                     filled_at=f["filled_at"], broker_order_id=f.get("broker_order_id"),
                     broker_trade_id=f.get("broker_trade_id"))
                     for f in self.journal.fills(target).iter_rows(named=True)]
+                missing.pop("fills", None)
+            except Exception:  # noqa: BLE001
+                missing["fills"] = "成交日志读取失败"
+            try:
                 rejects = [TradingReject(
                     order_id=str(r["client_order_id"]), symbol=str(r["symbol"]), side="unknown",
                     qty=int(r["qty"]), reason=str(r["reason"]), at=r["at"])
                     for r in self.journal.rejects(target).iter_rows(named=True)]
+                missing.pop("rejects", None)
             except Exception:  # noqa: BLE001
-                pass
+                missing["rejects"] = "风控拦截日志读取失败"
         # 交易页按事实发生时间正序阅读：先看到最早的意图，再看到后续委托/拦截。
         # 底层 live_store 为读取窗口使用 DESC，这里在 API 边界恢复页面语义，避免
         # 泳道与明细表把最新委托放在最前而逆着生命周期阅读。
         orders.sort(key=lambda row: row.created_at)
         fills.sort(key=lambda row: row.filled_at)
         rejects.sort(key=lambda row: row.at)
-        missing = {"broker_accepted_at": "券商受理时刻未记录时保持缺失，不用成交时刻反推"}
         if self.store is None:
             missing["live_store"] = "实盘状态库未配置"
         return TradingOrders(day=days, orders=orders, fills=fills, rejects=rejects, missing=missing)
@@ -511,17 +534,26 @@ class TradingQuery:
     def reconciliation(self, selected: date | None) -> TradingReconciliation | TradingDisabled:
         if not self.live_mode or self.journal is None:
             return TradingDisabled()
-        days = self._days(selected)
+        missing = {"orders_reconciliation": "现有对账记录未拆出独立委托/成交层"}
+        days = self._days(selected, missing)
         sessions = list(reversed(list(reversed(days.available))[-30:]))
         heatmap: list[ReconCell] = []
         selected_rows: list[dict[str, Any]] = []
-        for d in sessions:
+        # 选定日独立于近 30 个会话，不挤掉热图中的任一天。
+        extra = [days.selected] if days.selected and days.selected not in sessions else []
+        for d in sessions + extra:
             try:
                 rows = list(self.journal.reconciliations(d).iter_rows(named=True))
             except Exception:  # noqa: BLE001
                 rows = []
+                if d == days.selected:
+                    missing["reconciliation"] = "所选日对账记录读取失败"
+                if d in sessions:
+                    missing["heatmap"] = "近 30 个会话部分对账记录读取失败"
             if d == days.selected:
                 selected_rows = rows
+            if d not in sessions:
+                continue
             for layer in ("cash", "positions", "orders"):
                 state, at, detail = self._recon_state(rows, layer)
                 heatmap.append(ReconCell(day=d, layer=layer, state=state, at=at, detail=detail))
@@ -530,7 +562,6 @@ class TradingQuery:
                                         cash_diff=r.get("cash_diff"), mismatches=int(r["n_mismatches"]),
                                         detail=str(r.get("detail") or "")) for r in selected_rows]
         review, review_error = self._review()
-        missing = {"orders_reconciliation": "现有对账记录未拆出独立委托/成交层"}
         if review_error:
             missing["kill_review"] = review_error
         live = self.live(days.selected)

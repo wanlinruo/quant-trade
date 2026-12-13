@@ -1,4 +1,7 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import trading from '../../../e2e/fixtures/trading.json'
+import { refreshPage } from '../../shell/refresh'
+import { setSearch } from '../../shell/router'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../shell/ThemeProvider'
 import { LivePage } from './LivePage'
@@ -441,4 +444,104 @@ test('historical orders with unknown_no_retry downgrade banner from alert to not
   expect(await screen.findByRole('note')).toHaveTextContent('2026-11-18 存在 1 笔状态未知委托')
   expect(screen.queryByRole('alert')).toBeNull()
   history.replaceState(null, '', '/app/orders')
+})
+
+test('default historical live links use actual day without copying other query params', async () => {
+  history.replaceState(null, '', '/app/live?focus=other')
+  payload = { ...trading.live, historical: true, posture_label: '历史账户快照' }
+  wrap(<LivePage />)
+  expect(await screen.findByRole('link', { name: /去对账/ })).toHaveAttribute('href', '/app/recon?day=2026-11-19')
+  await userEvent.click(screen.getByRole('button', { name: /停机闸/ }))
+  expect(location.pathname + location.search).toBe('/app/recon?day=2026-11-19')
+})
+
+test('broker active and system cumulative counts stay separate and live links stay undated', async () => {
+  payload = trading.live
+  ordersPayload = { ...trading.orders, orders: [{ ...trading.orders.orders[0], status: 'terminal', remaining_qty: 0, unknown_no_retry: false }] }
+  wrap(<LivePage />)
+  const card = await screen.findByRole('button', { name: /系统当日累计/ })
+  expect(card).toHaveTextContent(/系统当日累计.*1.*券商活动委托 0/)
+  await userEvent.click(card)
+  expect(location.pathname + location.search).toBe('/app/orders')
+})
+
+test('cross-day orders do not supply count or latency to live', async () => {
+  payload = trading.live
+  ordersPayload = { ...trading.orders, day: { ...day, selected: '2026-11-18' } }
+  wrap(<LivePage />)
+  expect(await screen.findByRole('button', { name: /系统当日累计/ })).toHaveTextContent('缺失')
+})
+
+test('order lifecycle distinguishes a confirmed empty day', async () => {
+  payload = { ...trading.orders, orders: [], fills: [], rejects: [], missing: {} }
+  wrap(<OrdersPage />)
+  expect(await screen.findByText('当日无委托，无生命周期')).toBeVisible()
+})
+
+test('unreadable orders do not claim an empty day', async () => {
+  payload = { ...trading.orders, orders: [], missing: { orders: '委托读取权限不足' } }
+  wrap(<OrdersPage />)
+  expect(await screen.findByTestId('hero-subtitle')).toHaveTextContent('委托读取权限不足')
+  expect(document.body.textContent).not.toMatch(/当日没有委托|当日无委托|全部终态/)
+})
+
+test('partial transitions keep the unknown warning and never claim a complete timeline', async () => {
+  payload = { ...trading.orders, missing: { transitions: '阶段记录不完整' } }
+  wrap(<OrdersPage />)
+  expect(await screen.findByTestId('hero-subtitle')).toHaveTextContent('阶段记录不完整')
+  expect(screen.getByText(/按交易契约不自动重发/)).toBeVisible()
+})
+
+test('selected reconciliation outside heatmap uses actual records without extending the matrix', async () => {
+  payload = { ...trading.reconciliation, day, heatmap: [], records: [
+    { consistent: true, mode: 'shadow', cash_diff: 123, at: '2026-11-19T15:30:00+08:00' },
+  ] }
+  wrap(<ReconciliationPage />)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 联合对账记录一致，分项状态未知')
+  expect(document.body.textContent).not.toContain('资金、持仓对账一致')
+  expect(screen.getAllByText('分项未知')).toHaveLength(3)
+  expect(document.body.textContent).toContain('共 0 个有记录交易日')
+})
+
+test('position drawer links to orders on the explicitly selected day only', async () => {
+  history.replaceState(null, '', '/app/live?day=2026-11-19&focus=other')
+  payload = trading.live
+  wrap(<LivePage />)
+  await userEvent.click(await screen.findByText('600000.SH'))
+  await userEvent.click(await screen.findByText(/在委托与成交中查看/))
+  expect(location.pathname + location.search).toBe('/app/orders?day=2026-11-19')
+})
+
+test('latency counts only complete, valid and ordered stage pairs', async () => {
+  const created = '2026-11-19T09:25:01+08:00'
+  const orders = [null, 'invalid', '2026-11-19T09:25:00+08:00', '2026-11-19T09:25:03+08:00'].map((at, i) => ({
+    ...trading.orders.orders[0], id: String(i), stages: [{ state: 'created', at: created }, { state: 'accepted', at }],
+  }))
+  payload = { ...trading.orders, orders }
+  wrap(<OrdersPage />)
+  expect(await screen.findByText('有效样本 1 笔')).toBeVisible()
+  expect(screen.getByText('2.00s')).toBeVisible()
+})
+
+test('changing day closes old order details and replaces stale deep links', async () => {
+  history.replaceState(null, '', '/app/orders?day=2026-11-19&order=o1')
+  payload = trading.orders
+  wrap(<OrdersPage />)
+  expect(await screen.findByText('委托 o1')).toBeInTheDocument()
+  payload = { ...trading.orders, day: { selected: '2026-11-18', available: ['2026-11-18'] }, orders: [], fills: [], rejects: [] }
+  act(() => setSearch({ day: '2026-11-18' }))
+  expect(await screen.findByText('当日无委托，无生命周期')).toBeVisible()
+  expect(screen.queryByText('委托 o1')).not.toBeInTheDocument()
+  expect(location.search).toBe('?day=2026-11-18')
+})
+
+test('refreshing an undated live page cannot reopen the previous session position', async () => {
+  payload = trading.live
+  wrap(<LivePage />)
+  await userEvent.click(await screen.findByText('600000.SH'))
+  expect(await screen.findByText(/在委托与成交中查看/)).toBeVisible()
+  payload = { ...trading.live, day: { selected: '2026-11-20', available: ['2026-11-20'] }, positions: [] }
+  act(() => refreshPage())
+  expect(await screen.findByText('当前没有持仓')).toBeInTheDocument()
+  expect(screen.queryByText(/在委托与成交中查看/)).not.toBeInTheDocument()
 })

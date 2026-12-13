@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import today from './fixtures/today.json' with { type: 'json' }
 import { mockApi } from './mocks'
 
 test.beforeEach(async ({ page }) => { await mockApi(page) })
@@ -140,4 +141,46 @@ test('service row expands recent runs and opens evidence drawer', async ({ page 
   await expect(page.getByText('运行步骤与证据')).toBeVisible()
   await expect(page.getByText('输入指纹已绑定')).toBeVisible()
   await expect(page.getByRole('button', { name: /补跑|重启|停用/ })).toHaveCount(0)
+})
+
+test('live drill-down keeps the chosen session across refresh, back and forward', async ({ page }) => {
+  const query = '?day=2026-11-19'
+  await page.goto('/app/live' + query)
+  const recon = page.getByRole('link', { name: /去对账与风控/ })
+  await expect(recon).toHaveAttribute('href', '/app/recon' + query)
+  await page.getByRole('button', { name: /系统当日累计/ }).click()
+  await expect(page).toHaveURL('/app/orders' + query)
+  const ordersRequest = page.waitForRequest('**/api/app/trading/orders' + query)
+  await page.reload()
+  await ordersRequest
+  await expect(page.getByTestId('hero-subtitle')).toContainText('2026-11-19')
+  await page.goBack()
+  await expect(page).toHaveURL('/app/live' + query)
+  await page.goForward()
+  await expect(page).toHaveURL('/app/orders' + query)
+  await page.goBack()
+  const reconRequest = page.waitForRequest('**/api/app/trading/reconciliation' + query)
+  await recon.click()
+  await reconRequest
+  await expect(page).toHaveURL('/app/recon' + query)
+})
+
+test('today keeps the selected day separate from later quotes and refresh time', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.route('**/api/app/today?day=2026-11-18', (r) => r.fulfill({ json: {
+    ...today, day: '2026-11-18', title: '历史运行', market_session: today.day, is_trading_day: true,
+    market_published_at: '2026-11-19T07:00:00Z', events: [], links: [], phases: [], index_intraday: null,
+    kpis: { ...today.kpis, account_total: null, account_at: null },
+  } }))
+  await page.goto('/app/today?day=2026-11-18')
+  const note = page.getByTestId('hero-subtitle')
+  await expect(note).toContainText('查看日 2026-11-18')
+  await expect(note).toContainText('行情快照日 2026-11-19')
+  await expect(note).toContainText('指数源行情事实日未知')
+  await expect(page.getByTestId('hero-kpi').nth(1)).toContainText('缺失')
+  await expect(page.getByText(/截至 11-18 定版/)).toBeVisible()
+  await expect(page.getByText(/页面刷新/)).toBeVisible()
+  await noOverflow(page)
+  await page.getByRole('button', { name: /账户总资产/ }).click()
+  await expect(page).toHaveURL('/app/live?day=2026-11-18')
 })
