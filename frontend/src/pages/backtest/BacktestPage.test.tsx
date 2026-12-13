@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import type { EChartsOption } from '../../page/EChart'
 import { ThemeProvider } from '../../shell/ThemeProvider'
 import { BacktestPage as Page } from './BacktestPage'
+import { BacktestReport } from './BacktestReport'
 import { fx } from '../research-fixtures'
 import type { BacktestDetail, BacktestList } from '../../api/research'
 
@@ -55,6 +56,25 @@ test('report shows kpis, warnings and charts with null benchmark gaps', async ()
   expect(await screen.findByText('1,000.00')).toBeInTheDocument()
   expect(screen.getByText('990.00')).toBeInTheDocument()
   expect(document.body.textContent).toContain('入场口径 连续竞价判定')
+})
+
+test('FIFO gross returns are already percentages, including small moves and later pages', async () => {
+  const report = fx.backtest()
+  const values = [10, -1, 0, 0.04, null, '4', NaN, Infinity, ...Array<number>(12).fill(4), -4.210526]
+  const lots = values.map((value, i) => ({
+    ...report.lots?.[0], lot_id: i, symbol: `LOT-${i}`, return_pct: value,
+    entry_price: 10, exit_price: typeof value === 'number' && Number.isFinite(value) ? 10 * (1 + value / 100) : null,
+  }))
+  render(<ThemeProvider><BacktestReport d={{ ...report, lots, lots_total: lots.length }} /></ThemeProvider>)
+  const grossReturn = (i: number) => within(screen.getByText(`LOT-${i}`).closest('tr')!).getAllByRole('cell').at(-1)
+  expect(grossReturn(0)).toHaveTextContent(/^\+10\.00%$/)
+  expect(grossReturn(1)).toHaveTextContent(/^-1\.00%$/)
+  expect(grossReturn(2)).toHaveTextContent(/^0\.00%$/)
+  expect(grossReturn(3)).toHaveTextContent(/^\+0\.04%$/)
+  for (const i of [4, 5, 6, 7]) expect(grossReturn(i)).toHaveTextContent(/^—$/)
+  await userEvent.click(screen.getByRole('button', { name: '页 2' }))
+  await screen.findByText('LOT-20')
+  expect(grossReturn(20)).toHaveTextContent(/^-4\.21%$/)
 })
 
 test('trade times are formatted to seconds without timezone reinterpretation', async () => {
