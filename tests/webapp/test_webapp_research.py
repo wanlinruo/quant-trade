@@ -288,3 +288,83 @@ def test_research_artifact_download_checks_manifest(env, tmp_path):
 def test_core_label_follows_deployment_mode_even_with_explicit_deps(env):
     env.core_label = "实盘"
     assert env.client().get("/api/app/strategies").json()["core_label"] == "实盘"
+
+
+def test_strategy_separates_draft_backtest_paper_and_live_versions_after_draft_edit(env):
+    """#851：草稿改版后，旧回测、模拟与实盘版本仍清晰归属各自旧版，且新草稿仍可保存。"""
+    from types import SimpleNamespace
+    from qsys.backtest.workbench import version_id_for
+
+    s = env.wb.create_strategy("demo", SOURCE)
+    old_ver = version_id_for(s.id, SOURCE)
+    bt = succeeded_backtest(env, s.id)
+    # 模拟账户与实盘均冻结在旧版本
+    env.paper.create(bt, "模拟一号", 100_000, date(2024, 2, 1))
+    env.lineage = SimpleNamespace(strategy_id=s.id, version_id=old_ver)
+    # 修改草稿，尚未重测
+    new_source = SOURCE + "\n# edited draft\n"
+    env.wb.save_strategy(s.id, "demo", new_source)
+    new_ver = version_id_for(s.id, new_source)
+    assert new_ver != old_ver
+
+    c = env.client()
+    row = c.get("/api/app/strategies").json()["strategies"][0]
+    assert row["version_id"] == new_ver
+    assert row["in_use"] is False and row["used_by"] == []
+    assert row["latest_backtest"]["id"] == bt
+    assert row["latest_backtest"]["version_id"] == old_ver
+    assert row["paper_versions"] == [{"label": "模拟一号", "version_id": old_ver}]
+    assert row["live_version_id"] == old_ver
+
+    detail = c.get(f"/api/app/strategies/{s.id}").json()
+    versions_by_id = {v["id"]: v for v in detail["versions"]}
+    assert "模拟账户 模拟一号" in versions_by_id[old_ver]["used_by"]
+    assert "影子盘" in versions_by_id[old_ver]["used_by"]
+    # 新草稿未在模拟/实盘使用，仍允许继续保存（不会因旧版在用而误拦截）
+    saved = c.put(f"/api/app/strategies/{s.id}", json={"name": "demo", "source": new_source + "# v2\n"})
+    assert saved.status_code == 200
+
+
+def test_backtest_runs_int_parser_rejects_non_finite_and_fractional():
+    """#851：_int / _nonneg_int 对 inf/nan/小数/布尔值及负股票池规模 fail-closed 返回 None。"""
+    from qsys.webapp.queries.backtest_runs import _int, _nonneg_int
+
+    assert _int(5120) == 5120
+    assert _int(5120.0) == 5120
+    assert _int(" 300 ") == 300
+    assert _nonneg_int(0) == 0 and _nonneg_int(5120) == 5120
+    assert _nonneg_int(-1) is None and _nonneg_int("-5") is None
+    for bad in (None, True, False, float("inf"), float("-inf"), float("nan"), 3.9, "3.9", "abc", []):
+        assert _int(bad) is None
+        assert _nonneg_int(bad) is None
+
+
+def test_backtest_report_extracts_benchmark_universe_version_and_oos_evidence(env):
+    """#851：提取 benchmark/universe_size/strategy_version/out_of_sample；无证据不猜 OOS。"""
+    s = env.wb.create_strategy("demo", SOURCE)
+    bt = succeeded_backtest(env, s.id)
+    cfg_path = env.runs / bt / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg.update({"benchmark": "000300.SH", "universe_size": 5120, "out_of_sample": "2024-07~2024-12"})
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    c = env.client()
+    report = c.get(f"/api/app/backtests/{bt}").json()
+    assert report["summary"]["benchmark"] == "000300.SH"
+    assert report["summary"]["universe_size"] == 5120
+    assert report["summary"]["out_of_sample"] == "2024-07~2024-12"
+    # Web job 优先用 job.version_id，与策略草稿同源
+    assert report["summary"]["strategy_version"] == env.wb.job(bt).version_id
+
+    # CLI 运行且 out_of_sample=False / 缺 benchmark 时均为 None，不误打标签
+    cli = env.runs / "cli-no-bench"
+    cli.mkdir()
+    (cli / "run_status.csv").write_text(STATUS, encoding="utf-8")
+    (cli / "config.json").write_text(json.dumps({
+        "strategy_version": "deadbeef12345678", "universe_size": 300, "out_of_sample": False,
+    }), encoding="utf-8")
+    cli_report = c.get("/api/app/backtests/cli-no-bench").json()
+    assert cli_report["summary"]["strategy_version"] == "deadbeef12345678"
+    assert cli_report["summary"]["benchmark"] is None
+    assert cli_report["summary"]["universe_size"] == 300
+    assert cli_report["summary"]["out_of_sample"] is None

@@ -17,14 +17,15 @@ from fastapi import HTTPException
 
 from qsys.webapp.contracts.research import (
     ArtifactInfo, BacktestJobInfo, BacktestList, BacktestPending, BacktestReport, BacktestRequest,
-    BacktestRow, Cancelled, Created, ResearchJobRequest, Resubmitted, StrategyInput, TemplateImport,
-    Episode, MonthReturn, ParameterSpec, ResearchDisabled, ResearchJob, ResearchJobList,
-    RunFileInfo, ReturnPoint, RunSummary, StrategyDetail, StrategyList, StrategyRow, StrategyVersion,
+    BacktestRow, Cancelled, Created, ResearchJobRequest, Resubmitted, StageVersionRef, StrategyInput,
+    TemplateImport, Episode, MonthReturn, ParameterSpec, ResearchDisabled, ResearchJob,
+    ResearchJobList, RunFileInfo, ReturnPoint, RunSummary, StrategyDetail, StrategyList,
+    StrategyRow, StrategyVersion,
 )
 from qsys.webapp.files import Expected, controlled_file
 from qsys.webapp.queries.backtest_runs import RUN_FILE_SUFFIXES, BacktestRuns, RunInfo
 from qsys.webapp.queries.research_derive import (
-    aligned_series, backtest_warnings, drawdown_episodes, in_use_versions, strategy_stage,
+    _active, aligned_series, backtest_warnings, drawdown_episodes, in_use_versions, strategy_stage,
 )
 
 log = structlog.get_logger(__name__)
@@ -126,6 +127,9 @@ class ResearchQuery:
                 "total_return": None, "benchmark_return": None, "max_drawdown": None, "sharpe": None,
                 "has_report": False,
                 "cost_model": "聚宽兼容" if job.config.get("jq_compat") else "qsys 实盘档位"}
+            bench = run.benchmark if run and run.benchmark else (
+                str(job.config["benchmark"]) if job.config.get("benchmark") else None
+            )
             rows.append((BacktestRow(
                 id=job.id, strategy=job.strategy_name, strategy_id=job.strategy_id,
                 start=parse_day(job.config.get("start")), end=parse_day(job.config.get("end")),
@@ -133,7 +137,8 @@ class ResearchQuery:
                 finished_at=parse_time(job.finished_at),
                 duration_seconds=_duration(job.started_at, job.finished_at), status=job.status,
                 source="web", progress=job.progress, total=job.total,
-                current_session=parse_day(job.current_session), **report), run_name if run else None))
+                current_session=parse_day(job.current_session),
+                version_id=(job.version_id or None), benchmark=bench, **report), run_name if run else None))
             seen.add(run_name)
         for name, run in runs.items():
             if name in seen:
@@ -142,7 +147,8 @@ class ResearchQuery:
                 id=name, strategy=run.strategy, strategy_id=None, start=parse_day(run.start),
                 end=parse_day(run.end), created_at=parse_time(run.generated_at), started_at=None,
                 finished_at=None, duration_seconds=None, status="succeeded", source=run.source,
-                progress=None, total=None, current_session=None, **self._row_from_run(run)), name))
+                progress=None, total=None, current_session=None,
+                version_id=run.strategy_version, benchmark=run.benchmark, **self._row_from_run(run)), name))
         # 没有时间的排在最后，不猜它的先后
         rows.sort(key=lambda p: (p[0].created_at is not None,
                                  p[0].created_at.timestamp() if p[0].created_at else 0),
@@ -165,10 +171,21 @@ class ResearchQuery:
         latest, run_name = (max(mine, key=lambda p: p[0].created_at.timestamp() if p[0].created_at else 0)
                             if mine else (None, None))
         nav = [v for _, v in self.runs.nav(run_name)] if run_name and self.runs is not None else []
+        paper_versions = [
+            StageVersionRef(label=a.name, version_id=a.version_id)
+            for a in _active(accts)
+            if a.strategy_id == s.id and getattr(a, "version_id", "")
+        ]
+        live_version_id = (
+            lin.version_id
+            if lin is not None and getattr(lin, "strategy_id", "") == s.id and getattr(lin, "version_id", "")
+            else None
+        )
         return {"id": s.id, "name": s.name, "updated_at": parse_time(s.updated_at), "version_id": version,
                 "stage": stage["stage"], "stage_label": stage["label"], "stage_detail": stage["detail"],
-                "in_use": version in used, "used_by": used.get(version, []), "latest_backtest": latest,
-                "latest_backtest_nav": nav}
+                "in_use": version in used, "used_by": used.get(version, []),
+                "paper_versions": paper_versions, "live_version_id": live_version_id,
+                "latest_backtest": latest, "latest_backtest_nav": nav}
 
     def _context(self):
         rows, accts, lin = self._backtest_pairs(), self.accounts(), self.lineage()
@@ -194,7 +211,8 @@ class ResearchQuery:
         return StrategyDetail(
             **self._strategy_row(s, **ctx), core_label=self.core_label, source=s.draft,
             parameters=[ParameterSpec(**{**asdict(p), "choices": list(p.choices)}) for p in s.parameters],
-            versions=[StrategyVersion(id=v["id"], created_at=parse_time(v["created_at"]))
+            versions=[StrategyVersion(id=v["id"], created_at=parse_time(v["created_at"]),
+                                      used_by=ctx["used"].get(v["id"], []))
                       for v in self.workbench.versions(s.id)],
             backtests=[r for r, _ in ctx["rows"] if r.strategy_id == s.id])
 
@@ -228,8 +246,12 @@ class ResearchQuery:
         has_lots = any(f.name == "closed_lots.csv" for f in files)
         lots = self.runs.table(run_name, "closed_lots.csv") if has_lots else []
         daily = self.runs.table(run_name, "daily_nav.csv")
-        summary = asdict(run) | {"start": parse_day(run.start), "end": parse_day(run.end),
-                                 "generated_at": parse_time(run.generated_at)}
+        summary = asdict(run) | {
+            "start": parse_day(run.start), "end": parse_day(run.end),
+            "generated_at": parse_time(run.generated_at),
+            # Web job 的 version_id 与策略草稿/模拟/实盘同源，优先展示；无 job 时保留 config.strategy_version。
+            "strategy_version": (job.version_id or None) if job else run.strategy_version,
+        }
         return BacktestReport(
             name=run_name, strategy_id=job.strategy_id if job else None,
             job=self._job_info(job) if job else None, summary=RunSummary(**summary),

@@ -331,6 +331,8 @@ export interface BacktestRow {
   progress: number | null
   total: number | null
   current_session: string | null
+  version_id: string | null
+  benchmark: string | null
 }
 
 export interface Board {
@@ -1494,6 +1496,10 @@ export interface RunSummary {
   closed_lots: number | null
   cost_model: string | null
   entry_fill: string | null
+  strategy_version: string | null
+  benchmark: string | null
+  universe_size: number | null
+  out_of_sample: string | null
   params: Record<string, JsonValue>
   generated_at: string | null
   source: "web" | "cli"
@@ -1605,6 +1611,11 @@ export interface SourceRef {
   status: "active" | "frozen" | "dead" | null
 }
 
+export interface StageVersionRef {
+  label: string
+  version_id: string
+}
+
 export interface StrategyDetail {
   id: string
   name: string
@@ -1615,6 +1626,8 @@ export interface StrategyDetail {
   stage_detail: string
   in_use: boolean
   used_by: string[]
+  paper_versions: StageVersionRef[]
+  live_version_id: string | null
   latest_backtest: BacktestRow | null
   latest_backtest_nav: (number | null)[]
   schema_version: 1
@@ -1644,6 +1657,8 @@ export interface StrategyRow {
   stage_detail: string
   in_use: boolean
   used_by: string[]
+  paper_versions: StageVersionRef[]
+  live_version_id: string | null
   latest_backtest: BacktestRow | null
   latest_backtest_nav: (number | null)[]
 }
@@ -1673,6 +1688,7 @@ export interface StrategyRunInfo {
 export interface StrategyVersion {
   id: string
   created_at: string | null
+  used_by: string[]
 }
 
 export interface TableArrival {

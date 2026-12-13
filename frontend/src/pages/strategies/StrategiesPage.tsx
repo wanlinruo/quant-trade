@@ -1,12 +1,12 @@
 import { useCallback, useRef, useState } from 'react'
 import { Button, Input, Modal, Result, Select, Table, Tag } from 'antd'
 import { createStrategy, fetchStrategies, importTemplate, type StrategyList } from '../../api/research'
-import { clickableRowProps } from '../../page/a11y'
+import { clickableRowProps, shouldHandleSpaClick } from '../../page/a11y'
 import { useConfirmAction } from '../../page/ConfirmAction'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { usePolling } from '../../page/usePolling'
-import { setSearch, useSearch } from '../../shell/router'
+import { goTo, setSearch, useSearch } from '../../shell/router'
 import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { Missing } from '../../ui/Missing'
@@ -14,7 +14,7 @@ import { MONO, Num } from '../../ui/Num'
 import { Spark } from '../../ui/Spark'
 import { StageSteps } from './StageSteps'
 import { StrategyDetail } from './StrategyDetail'
-import { signedPct } from '../../page/format'
+import { signedDrawdown, signedPct } from '../../page/format'
 
 const BLANK = 'from qsys.strategy.base import Strategy\n\nPARAMETERS = {}\n\n\nclass MyStrategy(Strategy):\n    pass\n'
 
@@ -68,7 +68,7 @@ export function StrategiesPage() {
     <>
       <Hero s={d.strategies.length ? 'ok' : 'idle'}
         title={`${d.strategies.length} 个策略 · ${count('live')} 个在${d.core_label}`}
-        subtitle={live.length ? `${d.core_label}：${live.map((s) => `${s.name}（${s.version_id.slice(0, 8)}）`).join('、')}` : '推进位置：部署承袭 → 未结束的模拟账户 → 成功回测 → 草稿，命中即停。'}
+        subtitle={live.length ? `${d.core_label}：${live.map((s) => `${s.name}（${s.live_version_id ? s.live_version_id.slice(0, 8) : '版本未知'}）`).join('、')}` : '推进位置：部署承袭 → 未结束的模拟账户 → 成功回测 → 草稿，命中即停。'}
         kpis={[
           { k: `在${d.core_label}`, v: count('live'), color: count('live') ? p.accent : undefined, sub: `模拟中 ${count('paper')}` },
           { k: '仅回测', v: count('backtest') },
@@ -87,14 +87,53 @@ export function StrategiesPage() {
           columns={[
             { title: '策略', dataIndex: 'name', render: (v: string, r) => <div><span style={{ fontFamily: MONO, color: p.head }}>{v}</span>
               <div style={{ color: p.muted, fontSize: 12 }}>{r.in_use ? `${r.used_by.join('、')}使用中` : r.stage_detail}</div></div> },
-            { title: '版本', dataIndex: 'version_id', render: (v: string) => <Tag style={{ fontFamily: MONO }}>{v.slice(0, 8)}</Tag> },
+            { title: '版本（草稿 / 回测 / 模拟 / 实盘）', dataIndex: 'version_id', render: (v: string, r) => {
+              const btVer = r.latest_backtest?.version_id ?? null
+              const staleBt = btVer !== null && btVer !== v
+              const paperList = r.paper_versions ?? []
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+                    <Tag style={{ fontFamily: MONO, marginInlineEnd: 0 }}>草稿 {v.slice(0, 8)}</Tag>
+                    {btVer && <Tag color={staleBt ? 'gold' : undefined} style={{ fontFamily: MONO, marginInlineEnd: 0 }}>回测 {btVer.slice(0, 8)}</Tag>}
+                    {r.live_version_id && <Tag color="red" style={{ fontFamily: MONO, marginInlineEnd: 0 }}>{d.core_label} {r.live_version_id.slice(0, 8)}</Tag>}
+                  </div>
+                  {paperList.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {paperList.map((pv) => (
+                        <Tag key={`${pv.label}:${pv.version_id}`} color="blue" style={{ fontFamily: MONO, marginInlineEnd: 0 }}>
+                          模拟 {pv.label} {pv.version_id.slice(0, 8)}
+                        </Tag>
+                      ))}
+                    </div>
+                  )}
+                  {staleBt && <span style={{ fontSize: 11, color: p.warn }}>旧版回测（草稿未重测）</span>}
+                </div>
+              )
+            } },
             { title: '推进', key: 's', render: (_, r) => <span title={r.stage_detail}><StageSteps stage={r.stage} coreLabel={d.core_label} /></span> },
-            { title: '累计收益（最近回测）', key: 'ret', align: 'right', render: (_, r) => r.latest_backtest?.total_return == null ? <span style={{ color: p.muted }}>—</span>
-              : <span style={{ fontFamily: MONO, color: r.latest_backtest.total_return >= 0 ? p.up : p.down }}>{signedPct(r.latest_backtest.total_return)}</span> },
+            { title: '累计收益（最近回测）', key: 'ret', align: 'right', render: (_, r) => {
+              const bt = r.latest_backtest
+              if (!bt) return <span style={{ color: p.muted }}>—</span>
+              const range = bt.start && bt.end ? `${bt.start} ~ ${bt.end}` : '区间未知'
+              return (
+                <div style={{ textAlign: 'right' }}>
+                  {bt.total_return == null
+                    ? <span style={{ color: p.muted }}>—</span>
+                    : <span style={{ fontFamily: MONO, color: bt.total_return >= 0 ? p.up : p.down }}>{signedPct(bt.total_return)}</span>}
+                  <div style={{ fontSize: 11, color: p.muted, fontFamily: MONO }}>
+                    {range} · <a href={`/app/backtest?id=${encodeURIComponent(bt.id)}`} onClick={(e) => { e.stopPropagation(); if (!shouldHandleSpaClick(e)) return; e.preventDefault(); goTo('backtest', { id: bt.id }) }}>{bt.id.slice(0, 8)}</a>
+                  </div>
+                </div>
+              )
+            } },
             { title: '夏普', key: 'sharpe', align: 'right', render: (_, r) => !r.latest_backtest ? <span style={{ color: p.muted }}>—</span>
               : r.latest_backtest.sharpe == null ? <Missing why="该回测报告的 metrics.csv 没有 sharpe" /> : <Num>{r.latest_backtest.sharpe.toFixed(2)}</Num> },
-            { title: '最大回撤', key: 'dd', align: 'right', render: (_, r) => r.latest_backtest?.max_drawdown == null ? <span style={{ color: p.muted }}>—</span>
-              : <span style={{ fontFamily: MONO, color: p.down }}>{signedPct(r.latest_backtest.max_drawdown)}</span> },
+            { title: '最大回撤', key: 'dd', align: 'right', render: (_, r) => {
+              const text = signedDrawdown(r.latest_backtest?.max_drawdown)
+              return text == null ? <span style={{ color: p.muted }}>—</span>
+                : <span style={{ fontFamily: MONO, color: p.down }}>{text}</span>
+            } },
             { title: '回测净值', key: 'nav', width: 140, render: (_, r) => {
               if (!r.latest_backtest) return <span style={{ color: p.muted }}>—</span>
               const nav = r.latest_backtest_nav

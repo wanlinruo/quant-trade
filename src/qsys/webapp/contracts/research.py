@@ -43,6 +43,16 @@ class BacktestRow(Contract):
     progress: int | None
     total: int | None
     current_session: date | None
+    # #851：Web job 取 job.version_id（与草稿/模拟/实盘同源）；无 job 的 CLI 行取 config.json.strategy_version。
+    version_id: str | None = None
+    benchmark: str | None = None
+
+
+class StageVersionRef(Contract):
+    """策略在某个活跃模拟账户上冻结的版本（#851）。"""
+
+    label: str
+    version_id: str
 
 
 class StrategyRow(Contract):
@@ -55,6 +65,8 @@ class StrategyRow(Contract):
     stage_detail: str
     in_use: bool
     used_by: list[str]
+    paper_versions: list[StageVersionRef] = []
+    live_version_id: str | None = None
     latest_backtest: BacktestRow | None
     # 最近一次成功回测 daily_nav.csv 的逐日总资产（时间正序，直取；缺值为 None）
     latest_backtest_nav: list[float | None]
@@ -74,6 +86,7 @@ class ParameterSpec(Contract):
 class StrategyVersion(Contract):
     id: str
     created_at: Timestamp | None
+    used_by: list[str] = []
 
 
 class StrategyList(Contract):
@@ -127,6 +140,10 @@ class RunSummary(Contract):
     closed_lots: int | None
     cost_model: str | None
     entry_fill: str | None
+    strategy_version: str | None = None
+    benchmark: str | None = None
+    universe_size: int | None = None
+    out_of_sample: str | None = None
     params: dict[str, JsonValue]
     generated_at: Timestamp | None
     source: Literal["web", "cli"]

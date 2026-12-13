@@ -178,3 +178,49 @@ test('benchmark toggle hides benchmark and excess, range buttons narrow the zoom
   await userEvent.click(screen.getByText('1月'))
   expect(zoom() >= all).toBe(true)
 })
+
+test('report metadata bar shows version, benchmark object, sample bounds, drawdown sign and OOS only with evidence (#851)', async () => {
+  const base = fx.backtest() as Report
+  const withEvidence: Report = {
+    ...base,
+    metrics: { ...base.metrics, max_drawdown: 0.236 },
+    summary: {
+      ...base.summary,
+      run_id: 'run-internal-99',
+      strategy_version: 'ver1234567890abc',
+      benchmark: '000300.SH',
+      universe_size: 5120,
+      out_of_sample: '2024-07~2024-12',
+    },
+  }
+  const { unmount } = render(<ThemeProvider><BacktestReport d={withEvidence} /></ThemeProvider>)
+  expect(screen.getAllByTestId('bt-banner-cell')[2].textContent).toContain('-23.60%')
+  const bar = screen.getByTestId('bt-meta-bar')
+  expect(bar.textContent).toContain('版本 ver12345')
+  expect(bar.textContent).toContain('运行 run-internal-99')
+  expect(bar.textContent).toContain('沪深300 (000300.SH)')
+  expect(bar.textContent).toContain('有效 4 交易日')
+  expect(bar.textContent).toContain('股票池 5120 只')
+  expect(bar.textContent).toContain('样本外 · 2024-07~2024-12')
+  unmount()
+
+  // 无基准对象、无 OOS 证据、零回撤：显示基准对象未记录、不展示样本外标签、零回撤显示 0.00%
+  const noEvidence: Report = {
+    ...base,
+    metrics: { ...base.metrics, max_drawdown: 0 },
+    summary: {
+      ...base.summary,
+      strategy_version: null,
+      benchmark: null,
+      universe_size: null,
+      out_of_sample: null,
+    },
+  }
+  render(<ThemeProvider><BacktestReport d={noEvidence} /></ThemeProvider>)
+  expect(screen.getAllByTestId('bt-banner-cell')[2].textContent).toContain('0.00%')
+  expect(screen.getAllByTestId('bt-banner-cell')[2].textContent).not.toContain('-0.00%')
+  const bar2 = screen.getByTestId('bt-meta-bar')
+  expect(bar2.textContent).toContain('版本 未记录')
+  expect(bar2.textContent).toContain('基准对象未记录')
+  expect(bar2.textContent).not.toContain('样本外')
+})

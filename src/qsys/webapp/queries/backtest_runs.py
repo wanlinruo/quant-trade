@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ _RUN_KEYS = frozenset({
     "strategy", "strategy_file", "strategy_version", "cost_model", "jq_compat", "source",
     "benchmark", "universe_size", "generated_at", "params", "entry_fill",
     "entry_fill_mode", "entry_fill_stats", "corporate_action_days", "checkpoints",
+    "out_of_sample", "oos_period", "sample_split",
 })
 
 
@@ -50,6 +52,10 @@ class RunInfo:
     closed_lots: int | None
     cost_model: str | None
     entry_fill: str | None
+    strategy_version: str | None = None
+    benchmark: str | None = None
+    universe_size: int | None = None
+    out_of_sample: str | None = None
     params: dict[str, object] = field(default_factory=dict)
     generated_at: str | None = None
     source: Literal["web", "cli"] = "cli"
@@ -66,11 +72,42 @@ def _float(v) -> float | None:
 
 
 def _int(v) -> int | None:
-    return None if v is None else int(v)
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return int(v) if math.isfinite(v) and v.is_integer() else None
+    if isinstance(v, str):
+        try:
+            return int(v.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _nonneg_int(v) -> int | None:
+    parsed = _int(v)
+    return parsed if parsed is not None and parsed >= 0 else None
 
 
 def _text(v) -> str | None:
     return None if v is None or v == "" else str(v)
+
+
+def _oos_label(config: Mapping[str, object]) -> str | None:
+    """仅当 config.json 存在明确样本外证据字段时提取标识，绝不凭日期范围推断（#851）。"""
+    for key in ("out_of_sample", "oos_period", "sample_split"):
+        val = config.get(key)
+        if val is None or val is False or val == "":
+            continue
+        if val is True:
+            return "样本外"
+        if isinstance(val, str):
+            text = val.strip()
+            if text:
+                return text
+    return None
 
 
 def _params(config: Mapping[str, object]) -> dict[str, object]:
@@ -148,6 +185,10 @@ class BacktestRuns:
             buys=_int(row.get("buys")), sells=_int(row.get("sells")),
             rejects=_int(row.get("rejects")), closed_lots=_int(row.get("closed_lots")),
             cost_model=_text(config.get("cost_model")), entry_fill=_text(config.get("entry_fill")),
+            strategy_version=_text(config.get("strategy_version")),
+            benchmark=_text(config.get("benchmark")),
+            universe_size=_nonneg_int(config.get("universe_size")),
+            out_of_sample=_oos_label(config),
             params=_params(config), generated_at=_text(config.get("generated_at")),
             source="web" if config.get("source") == "web" else "cli")
 
