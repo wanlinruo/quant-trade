@@ -147,3 +147,59 @@ def test_external_spa_root_requires_an_absolute_path(monkeypatch, tmp_path: Path
     monkeypatch.setenv("QSYS_WEB_SPA_ROOT", "relative/spa")
     with pytest.raises(ValueError, match="absolute path"):
         _spa_root_from_environment()
+
+
+def test_security_headers_applied_across_spa_api_and_errors(spa_tmp, client_factory) -> None:
+    c = client_factory(spa_tmp)
+    for url in ("/app", "/app/assets/index-abc.js", "/healthz", "/api/app/shell/status", "/app/assets/missing.js"):
+        r = c.get(url)
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["x-frame-options"] == "DENY"
+        assert r.headers["referrer-policy"] == "no-referrer"
+        csp = r.headers["content-security-policy"]
+        assert "default-src 'self'" in csp
+        assert "script-src 'self'" in csp
+        assert "frame-ancestors 'none'" in csp
+        assert "object-src 'none'" in csp
+
+
+def test_gzip_compresses_large_assets_and_respects_identity(tmp_path: Path, client_factory) -> None:
+    root = tmp_path / "spa_gzip"
+    (root / "assets").mkdir(parents=True)
+    big_js = b"console.log('qsys-bundle-payload');\n" * 200
+    (root / "index.html").write_bytes(INDEX)
+    (root / "assets" / "big.js").write_bytes(big_js)
+    files = {"index.html": _sha(INDEX), "assets/big.js": _sha(big_js)}
+    (root / "build-info.json").write_text(
+        json.dumps({"schema_version": 1, "files": files, "index_sha256": files["index.html"]})
+    )
+    c = client_factory(root)
+
+    gzipped = c.get("/app/assets/big.js", headers={"Accept-Encoding": "gzip"})
+    assert gzipped.status_code == 200
+    assert gzipped.headers.get("content-encoding") == "gzip"
+    assert gzipped.content == big_js
+    assert gzipped.headers["x-content-type-options"] == "nosniff"
+
+    plain = c.get("/app/assets/big.js", headers={"Accept-Encoding": "identity"})
+    assert plain.status_code == 200
+    assert "content-encoding" not in plain.headers
+    assert plain.content == big_js
+
+    head = c.head("/app/assets/big.js", headers={"Accept-Encoding": "gzip"})
+    assert head.status_code == 200
+
+
+def test_security_headers_present_on_unhandled_500_responses(spa_tmp) -> None:
+    app = create_app(WebappDeps(live_kill=LiveKillReader(None, None), spa_root=spa_tmp), WebConfig())
+
+    @app.get("/_boom")
+    def _boom() -> None:
+        raise RuntimeError("boom")
+
+    r = TestClient(app, raise_server_exceptions=False).get("/_boom")
+    assert r.status_code == 500
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["x-frame-options"] == "DENY"
+    assert r.headers["referrer-policy"] == "no-referrer"
+    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]

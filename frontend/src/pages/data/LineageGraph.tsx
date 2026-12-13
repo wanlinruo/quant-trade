@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from 'react'
 import type { LineageNode } from '../../api/data'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { goTo } from '../../shell/router'
 import { usePalette } from '../../theme/context'
 import type { Palette } from '../../theme/palette'
@@ -65,7 +66,7 @@ export function LineageGraph({ nodes, edges }: { nodes: LineageNode[]; edges: { 
     }))
     const option: EChartsOption = {
       animation: false,
-      tooltip: { formatter: (x: unknown) => { const d = (x as { data?: { name?: string; kind?: string } }).data; return d?.name ? `${d.name}（${KIND_LABEL[d.kind ?? ''] ?? d.kind}）` : '' } },
+      tooltip: { formatter: (x: unknown) => { const d = (x as { data?: { name?: string; kind?: string } }).data; return d?.name ? `${escapeHtml(d.name)}（${escapeHtml(KIND_LABEL[d.kind ?? ''] ?? d.kind)}）` : '' } },
       series: [{
         type: 'graph', layout: 'none', roam: false, top: 12, left: 12, right: 130, bottom: 8,
         data: [...headers, ...data], links: edges.map((e) => ({ source: e.source, target: e.target })),

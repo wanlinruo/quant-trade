@@ -4,6 +4,7 @@ import { fetchReleases, type ReleaseEvent, type ReleasesView } from '../../api/o
 import type { ReleaseStep } from '../../api/contracts.gen'
 import { DrawerNav } from '../../page/DrawerNav'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { Hero, type Kpi } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
@@ -184,8 +185,8 @@ function scatterOption(p: Palette, data: ReleasesView, m: ReturnType<typeof buil
       const e = (raw as { data: { ev: ReleaseEvent } }).data.ev
       const c = byComp.get(e.component_id)
       const prText = e.detail ?? (e.current && c?.pr_number != null ? `PR #${c.pr_number}` : '无 PR 记录')
-      return `<b>${c?.label ?? e.component_id}</b>　${dateTime(e.at)}<br/>${e.sha ? shortSha(e.sha) : '版本未知'}　${e.state === 'failed' ? '▲ ' : '● '}${stateLabel(e.state)}`
-        + `<br/>${prText}${e.current ? '<br/><span style="opacity:.7">当前在用</span>' : ''}`
+      return `<b>${escapeHtml(c?.label ?? e.component_id)}</b>　${escapeHtml(dateTime(e.at))}<br/>${escapeHtml(e.sha ? shortSha(e.sha) : '版本未知')}　${e.state === 'failed' ? '▲ ' : '● '}${escapeHtml(stateLabel(e.state))}`
+        + `<br/>${escapeHtml(prText)}${e.current ? '<br/><span style="opacity:.7">当前在用</span>' : ''}`
     } },
     xAxis: { type: 'time', min: m.start, max: m.end, minInterval: DAY_MS, axisLabel: { formatter: mdOf, hideOverlap: true }, splitLine: { show: false } },
     yAxis: { type: 'category', inverse: true, data: m.rows.map((r) => r.label), axisLabel: { color: p.text, fontSize: 11, fontFamily: 'Menlo, monospace', width: 118, overflow: 'truncate' },

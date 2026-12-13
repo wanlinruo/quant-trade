@@ -15,6 +15,7 @@ import {
   type ArenaState,
 } from '../../api/ailu'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { Freshness } from '../../page/Freshness'
 import { Hero } from '../../page/Hero'
 import { PageHead } from '../../page/PageHead'
@@ -76,8 +77,7 @@ const ATTR_METHOD_LABEL: Record<string, string> = {
   unknown: '未记录归因方法',
 }
 
-const esc = (raw: string) =>
-  raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+const esc = escapeHtml
 
 const fmtPct = (v: number | null | undefined, digits = 2, signed = false): string => {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—'
@@ -224,9 +224,9 @@ const QuadrantChart = memo(function QuadrantChart({
           const d = item.data
           if (!d || !d.value) return ''
           if (item.seriesName === '今日精选') {
-            return `${esc(d.name ?? '')} (${esc(d.symbol ?? '')})<br/>p_fill: ${d.value[0]}% · 综合效用: ${d.value[1]}%<br/>预期净收益: ${fmtPct(d.expRet, 2, true)} · Q10: ${fmtPct(d.q10, 2, true)}`
+            return `${esc(d.name ?? '')} (${esc(d.symbol ?? '')})<br/>p_fill: ${esc(d.value[0])}% · 综合效用: ${esc(d.value[1])}%<br/>预期净收益: ${fmtPct(d.expRet, 2, true)} · Q10: ${fmtPct(d.q10, 2, true)}`
           }
-          return `${esc(d.name ?? '')}<br/>p_fill: ${d.value[0]}% · 综合效用: ${d.value[1]}%<br/>拦截原因: ${esc(d.reason ?? '')}`
+          return `${esc(d.name ?? '')}<br/>p_fill: ${esc(d.value[0])}% · 综合效用: ${esc(d.value[1])}%<br/>拦截原因: ${esc(d.reason ?? '')}`
         },
       },
       grid: { left: 48, right: 18, top: 20, bottom: 34 },

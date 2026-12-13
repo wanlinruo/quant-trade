@@ -8,7 +8,7 @@ import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { PageHead } from '../../page/PageHead'
 import { Freshness } from '../../page/Freshness'
-import { pct } from '../../page/format'
+import { escapeHtml, pct } from '../../page/format'
 import { usePolling } from '../../page/usePolling'
 import { axisHm, dateTime } from '../../shell/time'
 import { navigate } from '../../shell/router'
@@ -93,7 +93,7 @@ export function TodayPage() {
       grid: { left: 150, right: 12, top: 6, bottom: 24 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const x = (raw as { data: typeof points[number] }).data
-        return `<b>${LINK_LABEL[x.link] ?? x.link}</b><br/>${dateTime(x.pt.sampled_at)} · ${x.pt.fresh == null ? '未知' : x.pt.fresh ? '新鲜' : '异常'}${x.pt.age_seconds == null ? '' : `<br/>年龄 ${x.pt.age_seconds.toFixed(1)}s / 阈值 ${x.pt.threshold_seconds?.toFixed(1) ?? '—'}s`}`
+        return `<b>${escapeHtml(LINK_LABEL[x.link] ?? x.link)}</b><br/>${escapeHtml(dateTime(x.pt.sampled_at))} · ${x.pt.fresh == null ? '未知' : x.pt.fresh ? '新鲜' : '异常'}${x.pt.age_seconds == null ? '' : `<br/>年龄 ${x.pt.age_seconds.toFixed(1)}s / 阈值 ${x.pt.threshold_seconds?.toFixed(1) ?? '—'}s`}`
       } },
       xAxis: { type: 'time', axisLabel: { color: p.muted, formatter: axisHm }, axisLine: { lineStyle: { color: p.border } }, splitLine: { show: false } },
       yAxis: { type: 'category', inverse: true, data: links.map((l) => {

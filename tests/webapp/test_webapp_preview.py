@@ -111,3 +111,50 @@ def test_cli_preview_mode_does_not_build_or_open_business_stores(
     assert captured["root"] == spa
     assert captured["upstream"] == "http://127.0.0.1:8420"
     assert captured["uvicorn"] == {"host": "127.0.0.1", "port": 8421, "log_level": "info"}
+
+
+def test_preview_emits_security_headers_and_gzip(tmp_path: Path) -> None:
+    root = tmp_path / ("b" * 40) / "spa_dist"
+    (root / "assets").mkdir(parents=True)
+    index = b"<html>candidate</html>"
+    big_js = b"console.log('preview-chunk');\n" * 200
+    (root / "index.html").write_bytes(index)
+    (root / "assets" / "big.js").write_bytes(big_js)
+    files = {
+        "index.html": hashlib.sha256(index).hexdigest(),
+        "assets/big.js": hashlib.sha256(big_js).hexdigest(),
+    }
+    (root / "build-info.json").write_text(
+        json.dumps({"schema_version": 1, "files": files, "index_sha256": files["index.html"]}),
+        encoding="utf-8",
+    )
+    client = TestClient(create_readonly_preview_app(root, "http://127.0.0.1:8420", session=FakeSession()))
+
+    for url in ("/app/today", "/healthz", "/api/app/today"):
+        r = client.get(url)
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["x-frame-options"] == "DENY"
+        assert r.headers["referrer-policy"] == "no-referrer"
+        assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+
+    blocked = client.post("/api/app/backtests", json={"strategy_id": "x"})
+    assert blocked.status_code == 405
+    assert blocked.headers["x-content-type-options"] == "nosniff"
+
+    gzipped = client.get("/app/assets/big.js", headers={"Accept-Encoding": "gzip"})
+    assert gzipped.status_code == 200
+    assert gzipped.headers.get("content-encoding") == "gzip"
+    assert gzipped.content == big_js
+
+    app = create_readonly_preview_app(root, "http://127.0.0.1:8420", session=FakeSession())
+
+    @app.get("/_boom")
+    def _boom() -> None:
+        raise RuntimeError("boom")
+
+    boom = TestClient(app, raise_server_exceptions=False).get("/_boom")
+    assert boom.status_code == 500
+    assert boom.headers["x-content-type-options"] == "nosniff"
+    assert boom.headers["x-frame-options"] == "DENY"
+    assert boom.headers["referrer-policy"] == "no-referrer"
+    assert "frame-ancestors 'none'" in boom.headers["content-security-policy"]

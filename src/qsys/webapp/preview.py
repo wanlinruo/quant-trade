@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
 from qsys.webapp.legacy import mount_legacy_redirects
-from qsys.webapp.spa import mount_spa
+from qsys.webapp.spa import install_http_hardening, mount_spa
 
 PREVIEW_MODE = "production-read-only-preview"
 _ALLOWED_REQUEST_HEADERS = ("accept", "range", "if-none-match", "if-modified-since")
@@ -64,6 +64,7 @@ def create_readonly_preview_app(
     if hasattr(client, "trust_env"):
         client.trust_env = False
     app = FastAPI(title="qsys 生产数据只读预览", docs_url=None, redoc_url=None)
+    install_http_hardening(app)
     app.state.preview_mode = PREVIEW_MODE
     app.state.preview_upstream = origin
 

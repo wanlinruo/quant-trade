@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import type { Dim, Health, OverviewTable } from '../../api/data'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { goTo } from '../../shell/router'
 import { usePalette } from '../../theme/context'
 import type { Palette } from '../../theme/palette'
@@ -28,7 +29,7 @@ export function HealthMatrix({ tables }: { tables: OverviewTable[] }) {
       grid: { left: 190, right: 8, top: 24, bottom: 4 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const x = (raw as { data: typeof data[number] }).data
-        return `<b>${x.name}</b> <span style="opacity:.6">${x.id} · ${x.domain}</span><br/>${x.dim}：${SYMBOL[x.h]} ${HEALTH_LABEL[x.h]}<br/><span style="opacity:.6">点击打开表详情</span>`
+        return `<b>${escapeHtml(x.name)}</b> <span style="opacity:.6">${escapeHtml(x.id)} · ${escapeHtml(x.domain)}</span><br/>${escapeHtml(x.dim)}：${escapeHtml(SYMBOL[x.h])} ${escapeHtml(HEALTH_LABEL[x.h])}<br/><span style="opacity:.6">点击打开表详情</span>`
       } },
       xAxis: { type: 'category', position: 'top', data: cols, axisLabel: { color: p.text, fontSize: 12 }, axisTick: { show: false }, axisLine: { show: false } },
       yAxis: { type: 'category', inverse: true, data: sorted.map((t) => t.name), axisLabel: { color: p.text, fontSize: 12, width: 180, overflow: 'truncate' }, axisTick: { show: false }, axisLine: { show: false } },

@@ -15,6 +15,7 @@ import { Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
 import { dayNote, label, riskReasonLabel, useTradingDay } from './common'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 
 interface RunDetailItem {
   idx: number
@@ -116,7 +117,7 @@ export function RunsPage() {
         const r = data.runs[x.data[1]]
         if (!r) return ''
         const lag = r.scheduled_at && r.started_at ? (Date.parse(r.started_at) - Date.parse(r.scheduled_at)) / 1000 : null
-        return `<b>${label(r.phase)}</b> <span style="opacity:.6">${r.event_key}</span><br/>计划 ${r.scheduled_at ? dateTime(r.scheduled_at).slice(11) : '未记录'}<br/>实际 ${r.started_at ? dateTime(r.started_at).slice(11) : '未记录'}${lag == null ? '' : `（${lag >= 0 ? '+' : ''}${lag.toFixed(1)}s）`}<br/>耗时 ${(r.duration_ms / 1000).toFixed(1)}s · ${r.status === 'failed' ? '失败' : '完成'}`
+        return `<b>${escapeHtml(label(r.phase))}</b> <span style="opacity:.6">${escapeHtml(r.event_key)}</span><br/>计划 ${r.scheduled_at ? escapeHtml(dateTime(r.scheduled_at).slice(11)) : '未记录'}<br/>实际 ${r.started_at ? escapeHtml(dateTime(r.started_at).slice(11)) : '未记录'}${lag == null ? '' : `（${lag >= 0 ? '+' : ''}${lag.toFixed(1)}s）`}<br/>耗时 ${(r.duration_ms / 1000).toFixed(1)}s · ${r.status === 'failed' ? '失败' : '完成'}`
       } },
       xAxis: { type: 'time', min: lo, max: hi, axisLabel: { color: p.muted, formatter: (v: number) => axisHm(v) }, axisLine: { lineStyle: { color: p.border } }, splitLine: { lineStyle: { color: p.grid } } },
       yAxis: { type: 'category', inverse: true, data: data.runs.map((x) => `${dateTime(x.scheduled_at ?? x.started_at).slice(11, 16)} ${label(x.phase)}`),

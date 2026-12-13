@@ -4,7 +4,7 @@ import { useMemo, useState } from 'react'
 import { fetchServices, type ServiceRow, type ServiceRunItem } from '../../api/operations'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { DrawerNav } from '../../page/DrawerNav'
-import { pct } from '../../page/format'
+import { escapeHtml, pct } from '../../page/format'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
@@ -160,9 +160,9 @@ export function ServicesPage() {
       grid: { left: 150, right: 10, top: 4, bottom: 24 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const item = (raw as { data: typeof cells[number] }).data
-        const extra = item.detail ? `<br/><span style="opacity:.75">${clip(item.detail, 80)}</span>` : ''
+        const extra = item.detail ? `<br/><span style="opacity:.75">${escapeHtml(clip(item.detail, 80))}</span>` : ''
         const hint = item.runId ? '<br/><span style="opacity:.7">点击打开这次运行</span>' : ''
-        return `<b>${item.service}</b>　${item.day}<br/>${STATE_LABEL[item.state]}${extra}${hint}`
+        return `<b>${escapeHtml(item.service)}</b>　${escapeHtml(item.day)}<br/>${escapeHtml(STATE_LABEL[item.state])}${extra}${hint}`
       } },
       xAxis: { type: 'category', data: data.days.map(md), axisLabel: { color: p.muted, interval: 2 }, axisTick: { show: false }, axisLine: { lineStyle: { color: p.border } }, splitArea: { show: false } },
       yAxis: { type: 'category', inverse: true, data: model.matrixRows.map((x) => x.name), axisLabel: { color: p.text, fontSize: 12, width: 138, overflow: 'truncate' }, axisTick: { show: false }, axisLine: { show: false } },
@@ -193,7 +193,7 @@ export function ServicesPage() {
       grid: { left: 150, right: 18, top: 8, bottom: 36 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const item = (raw as { data: { run: ServiceRunItem } }).data.run
-        return `<b>${item.service_id}</b><br/>${dateTime(item.started_at)} – ${dateTime(item.finished_at!)}`
+        return `<b>${escapeHtml(item.service_id)}</b><br/>${escapeHtml(dateTime(item.started_at))} – ${escapeHtml(dateTime(item.finished_at!))}`
       } },
       xAxis: { type: 'time', min: minStart - padding, max: maxEnd + padding, axisLabel: { color: p.muted, formatter: axisHm }, axisLine: { lineStyle: { color: p.border } }, splitLine: { lineStyle: { color: p.grid } } },
       yAxis: { type: 'category', inverse: true, data: complete.map((x) => `${x.service_id} ${x.started_at.slice(11, 16)}`), axisLabel: { color: p.text, width: 138, overflow: 'truncate' }, axisLine: { lineStyle: { color: p.border } } },

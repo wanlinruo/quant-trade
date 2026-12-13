@@ -5,7 +5,7 @@ import type { ReconCell } from '../../api/contracts.gen'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
-import { pct } from '../../page/format'
+import { escapeHtml, pct } from '../../page/format'
 import { useFetch } from '../../page/useFetch'
 import { setSearch } from '../../shell/router'
 import { dateTime } from '../../shell/time'
@@ -52,7 +52,7 @@ export function ReconciliationPage() {
       grid: { left: 90, right: 10, top: 4, bottom: 24 },
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const c = (raw as { data: typeof cells[number] }).data
-        return `<b>${LAYER_NAME[c.layer]}</b>　${c.day}<br/>${CELL_LABEL[c.state]}${c.detail ? `<br/><span style="opacity:.75">${c.detail}</span>` : ''}${c.at ? `<br/><span style="opacity:.6">${dateTime(c.at)}</span>` : ''}<br/><span style="opacity:.6">点击查看当天原始对账记录</span>`
+        return `<b>${escapeHtml(LAYER_NAME[c.layer])}</b>　${escapeHtml(c.day)}<br/>${escapeHtml(CELL_LABEL[c.state])}${c.detail ? `<br/><span style="opacity:.75">${escapeHtml(c.detail)}</span>` : ''}${c.at ? `<br/><span style="opacity:.6">${escapeHtml(dateTime(c.at))}</span>` : ''}<br/><span style="opacity:.6">点击查看当天原始对账记录</span>`
       } },
       xAxis: { type: 'category', data: days.map((x) => x.slice(5)), axisLabel: { color: p.muted, interval: 2 }, axisTick: { show: false }, axisLine: { lineStyle: { color: p.border } } },
       yAxis: { type: 'category', inverse: true, data: LAYERS.map((l) => LAYER_NAME[l]), axisLabel: { color: p.text, fontSize: 12 }, axisTick: { show: false }, axisLine: { show: false } },

@@ -2,6 +2,7 @@ import { Drawer, Result, Segmented, Table } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
 import { fetchOrders, type TradingOrder } from '../../api/trading'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
@@ -82,7 +83,7 @@ function LifecycleLanes({ rows, onPick }: { rows: TradingOrder[]; onPick(row: Tr
       tooltip: { trigger: 'item', formatter: (raw: unknown) => {
         const x = (raw as { data?: { names?: string[]; at?: string; order?: TradingOrder; value?: [number, number] } }).data
         if (!x?.order) return ''
-        return `<b>${x.order.id}</b><br/>${(x.names?.length ? x.names : ['（同上一阶段）']).join(' · ')}　${dateTime(x.at!)}<br/>距意图 +${x.value![0] < 1 ? `${Math.round(x.value![0] * 1000)}ms` : `${x.value![0].toFixed(2)}s`}`
+        return `<b>${escapeHtml(x.order.id)}</b><br/>${escapeHtml((x.names?.length ? x.names : ['（同上一阶段）']).join(' · '))}　${escapeHtml(dateTime(x.at!))}<br/>距意图 +${x.value![0] < 1 ? `${Math.round(x.value![0] * 1000)}ms` : `${x.value![0].toFixed(2)}s`}`
       } },
       xAxis: { type: 'log', min: 0.01, max: axisMax, name: '距意图（秒，对数）', nameLocation: 'middle', nameGap: 22, nameTextStyle: { color: p.muted, fontSize: 11 },
         axisLabel: { color: p.muted, formatter: fmt }, axisLine: { lineStyle: { color: p.border } }, splitLine: { lineStyle: { color: p.grid } } },

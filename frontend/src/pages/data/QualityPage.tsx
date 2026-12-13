@@ -4,6 +4,7 @@ import { WARNING_SOURCE_LABEL } from './labels'
 import { Descriptions, Drawer, Result, Segmented, Table, Tag } from 'antd'
 import { fetchQuality, fetchRule, qualitySampleUrl, type QualitySummary, type RuleRow } from '../../api/data'
 import { EChart, type EChartsOption } from '../../page/EChart'
+import { escapeHtml } from '../../page/format'
 import { DrawerNav } from '../../page/DrawerNav'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -71,8 +72,8 @@ export function QualityPage() {
       tooltip: { trigger: 'axis', formatter: (x: unknown) => {
         const items = x as { dataIndex: number }[]; const r = runs[items[0]?.dataIndex ?? 0]
         if (!r) return ''
-        const t = r.tables ? `表级 红${r.tables.red} 黄${r.tables.yellow} 灰${r.tables.gray} 绿${r.tables.green}` : '无表级记录'
-        return `${r.run_id}<br/>${dateTime(r.checked_at)}<br/>字段 通过${r.fields.passed} 警告${r.fields.warning} 阻断${r.fields.blocking}<br/>${t}`
+        const t = r.tables ? `表级 红${escapeHtml(r.tables.red)} 黄${escapeHtml(r.tables.yellow)} 灰${escapeHtml(r.tables.gray)} 绿${escapeHtml(r.tables.green)}` : '无表级记录'
+        return `${escapeHtml(r.run_id)}<br/>${escapeHtml(dateTime(r.checked_at))}<br/>字段 通过${escapeHtml(r.fields.passed)} 警告${escapeHtml(r.fields.warning)} 阻断${escapeHtml(r.fields.blocking)}<br/>${t}`
       } },
       xAxis: { type: 'category', data: runs.map((r) => String(r.checked_at).slice(5, 16).replace('T', ' ')), axisLabel: { color: p.muted, rotate: 30 } },
       yAxis: { type: 'value', minInterval: 1, splitLine: { lineStyle: { color: p.grid } } },
