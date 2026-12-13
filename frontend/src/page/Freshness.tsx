@@ -10,7 +10,21 @@ import { Num } from '../ui/Num'
 export function Freshness({ at, paused, onTogglePause, onRefresh, error }: { at: Date | null; paused: boolean; onTogglePause(): void; onRefresh(): void; error?: string | null }) {
   const p = usePalette()
   const [now, setNow] = useState(() => Date.now())
-  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t) }, [])
+  useEffect(() => {
+    if (!at) return
+    let t: ReturnType<typeof setInterval> | undefined
+    const stop = () => { if (t !== undefined) { clearInterval(t); t = undefined } }
+    const start = () => {
+      stop()
+      if (typeof document !== 'undefined' && document.hidden) return
+      setNow(Date.now())
+      t = setInterval(() => setNow(Date.now()), 1000)
+    }
+    start()
+    const onVis = () => { if (document.hidden) stop(); else start() }
+    document.addEventListener('visibilitychange', onVis)
+    return () => { document.removeEventListener('visibilitychange', onVis); stop() }
+  }, [at])
   const ago = at ? Math.max(0, Math.round((now - at.getTime()) / 1000)) : null
   return (
     <span data-region="freshness" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: p.muted, fontSize: 12, flexWrap: 'wrap' }}>

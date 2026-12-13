@@ -135,35 +135,43 @@ export function RunsPage() {
     }
   }, [data, p])
 
-  const detailState = useMemo(() => {
+  const baseDetail = useMemo(() => {
     const raw = (sel?.details ?? []) as Record<string, unknown>[]
-    const items = raw.map((item, idx) => normalizeDetail(item, idx)).sort((a, b) => {
-      const diff = BUCKET_RANK[bucketOf(a)] - BUCKET_RANK[bucketOf(b)]
-      return diff !== 0 ? diff : a.idx - b.idx
+    const tagged = raw.map((item, idx) => {
+      const norm = normalizeDetail(item, idx)
+      return { item: norm, bucket: bucketOf(norm) }
     })
-    const counts = { all: items.length, outcome: 0, allowed: 0, gate: 0, route: 0, excluded: 0 }
-    for (const item of items) {
-      const b = bucketOf(item)
+    tagged.sort((a, b) => {
+      const diff = BUCKET_RANK[a.bucket] - BUCKET_RANK[b.bucket]
+      return diff !== 0 ? diff : a.item.idx - b.item.idx
+    })
+    const counts = { all: tagged.length, outcome: 0, allowed: 0, gate: 0, route: 0, excluded: 0 }
+    for (const { bucket: b } of tagged) {
       if (b === 'ordered' || b === 'rejected') counts.outcome += 1
       if (b === 'ordered' || b === 'rejected' || b === 'allowed') counts.allowed += 1
       if (b === 'gate') counts.gate += 1
       if (b === 'route') counts.route += 1
       if (b === 'excluded') counts.excluded += 1
     }
+    return { tagged, items: tagged.map((x) => x.item), counts }
+  }, [sel])
+
+  const detailState = useMemo(() => {
     const q = detailQuery.trim().toLowerCase()
-    const filtered = items.filter((item) => {
-      const b = bucketOf(item)
-      if (detailFilter === 'outcome' && b !== 'ordered' && b !== 'rejected') return false
-      if (detailFilter === 'allowed' && b !== 'ordered' && b !== 'rejected' && b !== 'allowed') return false
-      if (detailFilter === 'gate' && b !== 'gate') return false
-      if (detailFilter === 'route' && b !== 'route') return false
-      if (detailFilter === 'excluded' && b !== 'excluded') return false
-      if (!q) return true
-      return [item.symbol, item.name ?? '', item.reason, item.reject_reason ?? '', item.order_id ?? '']
-        .some((v) => v.toLowerCase().includes(q))
-    })
-    return { items, counts, filtered }
-  }, [sel, detailFilter, detailQuery])
+    const filtered = baseDetail.tagged
+      .filter(({ item, bucket: b }) => {
+        if (detailFilter === 'outcome' && b !== 'ordered' && b !== 'rejected') return false
+        if (detailFilter === 'allowed' && b !== 'ordered' && b !== 'rejected' && b !== 'allowed') return false
+        if (detailFilter === 'gate' && b !== 'gate') return false
+        if (detailFilter === 'route' && b !== 'route') return false
+        if (detailFilter === 'excluded' && b !== 'excluded') return false
+        if (!q) return true
+        return [item.symbol, item.name ?? '', item.reason, item.reject_reason ?? '', item.order_id ?? '']
+          .some((v) => v.toLowerCase().includes(q))
+      })
+      .map((x) => x.item)
+    return { items: baseDetail.items, counts: baseDetail.counts, filtered }
+  }, [baseDetail, detailFilter, detailQuery])
 
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="运行记录未启用" />

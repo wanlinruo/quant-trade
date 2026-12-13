@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Progress, Result } from 'antd'
 import { cancelBacktest, fetchBacktest, type BacktestDetail } from '../../api/research'
 import { useConfirmAction } from '../../page/ConfirmAction'
@@ -22,10 +22,16 @@ export function BacktestDetailView({ id, onFinished }: { id: string; onFinished(
   const poll = usePolling(fetcher, { intervalMs: 5_000, enabled: active })
   const d = poll.data as BacktestDetail | null
   const running = !!d && d.enabled && d.report === false && ACTIVE.has(d.job.status)
+  const wasRunning = useRef(false)
+  useEffect(() => {
+    wasRunning.current = false
+    setActive(true)
+  }, [id])
   useEffect(() => {
     if (!d) return
     setActive(running)
-    if (!running) onFinished()
+    if (wasRunning.current && !running) onFinished()
+    wasRunning.current = running
   }, [d, running, onFinished])
 
   if (!d) return poll.error ? <Hero s="bad" title="回测接口无法访问" subtitle={poll.error} /> : <Hero s="running" title="加载中" />

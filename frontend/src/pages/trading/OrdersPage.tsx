@@ -1,6 +1,6 @@
 import { Drawer, Result, Segmented, Table } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
-import { fetchOrders, type TradingOrder } from '../../api/trading'
+import { fetchOrders, type TradingOrder, type TradingOrders } from '../../api/trading'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { escapeHtml } from '../../page/format'
 import { Hero } from '../../page/Hero'
@@ -123,6 +123,16 @@ export function OrdersPage() {
     setPicked(null)
     if (orderParam) setSearch({ order: null }, { replace: true })
   }
+  const fillsByOrder = useMemo(() => {
+    const map = new Map<string, TradingOrders['fills']>()
+    if (!data?.enabled) return map
+    for (const f of data.fills) {
+      const list = map.get(f.order_id)
+      if (list) list.push(f)
+      else map.set(f.order_id, [f])
+    }
+    return map
+  }, [data])
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="委托查询未启用" />
   const d = data
@@ -131,7 +141,7 @@ export function OrdersPage() {
   const chronologicalRejects = [...d.rejects].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
   const unknown = chronologicalOrders.filter((o) => o.unknown_no_retry).length
   const pending = chronologicalOrders.filter((o) => !o.unknown_no_retry && isOpen(o)).length
-  const fillsOf = (id: string) => d.fills.filter((f) => f.order_id === id)
+  const fillsOf = (id: string) => fillsByOrder.get(id) ?? []
   const filled = chronologicalOrders.filter((o) => o.status === 'terminal' && o.remaining_qty === 0 && fillsOf(o.id).length > 0).length
   const title = !chronologicalOrders.length ? '当日没有委托'
     : unknown ? `${chronologicalOrders.length} 笔委托，${unknown} 笔状态未知`

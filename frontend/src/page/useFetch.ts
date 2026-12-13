@@ -9,7 +9,10 @@ export function useFetch<T>(fn: (signal: AbortSignal) => Promise<T>, deps: unkno
   useEffect(() => {
     const c = new AbortController()
     setS({ data: null, error: null, fetchedAt: null })
-    fn(c.signal).then((data) => setS({ data, error: null, fetchedAt: new Date() }), (e: Error) => { if (e.name !== 'AbortError') setS({ data: null, error: e.message, fetchedAt: null }) })
+    fn(c.signal).then(
+      (data) => { if (!c.signal.aborted) setS({ data, error: null, fetchedAt: new Date() }) },
+      (e: Error) => { if (!c.signal.aborted && e.name !== 'AbortError') setS({ data: null, error: e.message, fetchedAt: null }) },
+    )
     return () => c.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, generation])

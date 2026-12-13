@@ -1,3 +1,4 @@
+import { useCallback, useMemo } from 'react'
 import { Button, Result } from 'antd'
 import { fetchBoardSentiment, type BoardSentimentLatest } from '../../api/board'
 import { fetchMarket, type MarketOverview, type MarketSnapshot } from '../../api/market'
@@ -74,30 +75,37 @@ function kpisOf(s: MarketSnapshot, d: MarketOverview, p: Palette, sent: BoardSen
 function Distribution({ snap, why }: { snap: MarketSnapshot; why?: string }) {
   const p = usePalette()
   const dist = snap.return_distribution
-  if (dist) {
-    // 网关同一次聚合的 11 档（#675）：合计 = 有效家数；涨停 / 跌停只计封板证据成立的
-    const color = (k: string) => (k === 'limit_down' ? p.down : k === 'limit_up' ? p.up : k === 'flat' ? p.idle : undefined)
-    const option: EChartsOption = {
-      grid: { left: 44, right: 8, top: 18, bottom: 28 }, tooltip: { trigger: 'axis' },
-      xAxis: { type: 'category', data: dist.bins.map((b) => b.label), axisLabel: { interval: 0, fontSize: 10, hideOverlap: false } },
-      yAxis: { type: 'value' },
-      series: [{ type: 'bar', barWidth: '70%', label: { show: true, position: 'top', color: p.muted, fontSize: 10 },
-        data: dist.bins.map((b) => ({ value: b.count, itemStyle: { color: color(b.kind) ?? ((b.upper ?? 1) <= 0 ? p.down : p.up), opacity: b.kind === 'range' ? 0.75 : 1, borderRadius: [2, 2, 0, 0] } })) }],
+  const onChartClick = useCallback((raw: unknown) => {
+    if ((raw as { name?: string }).name === '涨停') navigate('board')
+  }, [])
+  const option = useMemo<EChartsOption>(() => {
+    if (dist) {
+      // 网关同一次聚合的 11 档（#675）：合计 = 有效家数；涨停 / 跌停只计封板证据成立的
+      const color = (k: string) => (k === 'limit_down' ? p.down : k === 'limit_up' ? p.up : k === 'flat' ? p.idle : undefined)
+      return {
+        grid: { left: 44, right: 8, top: 18, bottom: 28 }, tooltip: { trigger: 'axis' },
+        xAxis: { type: 'category', data: dist.bins.map((b) => b.label), axisLabel: { interval: 0, fontSize: 10, hideOverlap: false } },
+        yAxis: { type: 'value' },
+        series: [{ type: 'bar', barWidth: '70%', label: { show: true, position: 'top', color: p.muted, fontSize: 10 },
+          data: dist.bins.map((b) => ({ value: b.count, itemStyle: { color: color(b.kind) ?? ((b.upper ?? 1) <= 0 ? p.down : p.up), opacity: b.kind === 'range' ? 0.75 : 1, borderRadius: [2, 2, 0, 0] } })) }],
+      }
     }
-    return <><EChart option={option} height={260} onClick={(raw) => { if ((raw as { name?: string }).name === '涨停') navigate('board') }} />
+    const bars = [
+      { k: '跌停', v: snap.limit_down_count, c: p.down }, { k: '下跌', v: snap.decline_count, c: p.down },
+      { k: '平盘', v: snap.flat_count, c: p.idle }, { k: '上涨', v: snap.advance_count, c: p.up }, { k: '涨停', v: snap.limit_up_count, c: p.up },
+    ]
+    return {
+      grid: { left: 44, right: 8, top: 18, bottom: 24 }, tooltip: { trigger: 'axis' },
+      xAxis: { type: 'category', data: bars.map((x) => x.k) }, yAxis: { type: 'value' },
+      series: [{ type: 'bar', barWidth: '55%', label: { show: true, position: 'top', color: p.muted, fontSize: 11 },
+        data: bars.map((x) => ({ value: x.v, itemStyle: { color: x.c, opacity: x.k === '涨停' || x.k === '跌停' ? 1 : 0.7 } })) }],
+    }
+  }, [dist, snap.limit_down_count, snap.decline_count, snap.flat_count, snap.advance_count, snap.limit_up_count, p])
+  if (dist) {
+    return <><EChart option={option} height={260} onClick={onChartClick} />
       <div data-testid="dist-total" style={{ fontSize: 11, color: p.muted }}>合计 {int(dist.sample_count)} 只 = 有效家数；按 现价 ÷ 昨收 − 1 分档，缺直取涨跌停价或封板未知的按涨跌幅归档。</div></>
   }
-  const bars = [
-    { k: '跌停', v: snap.limit_down_count, c: p.down }, { k: '下跌', v: snap.decline_count, c: p.down },
-    { k: '平盘', v: snap.flat_count, c: p.idle }, { k: '上涨', v: snap.advance_count, c: p.up }, { k: '涨停', v: snap.limit_up_count, c: p.up },
-  ]
-  const option: EChartsOption = {
-    grid: { left: 44, right: 8, top: 18, bottom: 24 }, tooltip: { trigger: 'axis' },
-    xAxis: { type: 'category', data: bars.map((x) => x.k) }, yAxis: { type: 'value' },
-    series: [{ type: 'bar', barWidth: '55%', label: { show: true, position: 'top', color: p.muted, fontSize: 11 },
-      data: bars.map((x) => ({ value: x.v, itemStyle: { color: x.c, opacity: x.k === '涨停' || x.k === '跌停' ? 1 : 0.7 } })) }],
-  }
-  return <><EChart option={option} height={260} onClick={(raw) => { if ((raw as { name?: string }).name === '涨停') navigate('board') }} />
+  return <><EChart option={option} height={260} onClick={onChartClick} />
     <div style={{ fontSize: 11, color: p.muted }}>上涨含涨停、下跌含跌停。涨跌幅分档：<Missing why={why ?? '行情快照没有涨跌幅分布（#675）'} /></div></>
 }
 

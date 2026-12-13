@@ -45,7 +45,8 @@ function Detail({ id, day, rev }: { id: string; day: string | null; rev: number 
   /** 原型：实线＝模拟净值，虚线＝来源回测；下方为偏离（bp），只在两边都有值的日子画（纯派生）。 */
   const charts = useMemo(() => {
     if (!data?.enabled || !data.equity.length) return null
-    const rows = data.equity.slice(-range).map((x) => ({ day: x.day, sim: x.strategy_ratio, src: data.source_backtest.find((b) => b.day === x.day)?.return_ratio ?? null }))
+    const srcByDay = new Map(data.source_backtest.map((b) => [b.day, b.return_ratio]))
+    const rows = data.equity.slice(-range).map((x) => ({ day: x.day, sim: x.strategy_ratio, src: srcByDay.get(x.day) ?? null }))
     const pctAxis = (v: number) => `${(v * 100).toFixed(1)}%`
     const nav: EChartsOption = {
       grid: { left: 56, right: 12, top: 24, bottom: 8 }, legend: { top: 0, right: 0, data: ['模拟净值', '来源回测'], textStyle: { color: p.muted } }, tooltip: { trigger: 'axis' },

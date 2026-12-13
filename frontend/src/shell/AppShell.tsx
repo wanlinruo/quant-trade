@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Badge, Layout, Menu, Modal, Tooltip } from 'antd'
+import { Component, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Badge, Button, Layout, Menu, Modal, Tooltip } from 'antd'
 import { useShellStatus } from '../api/shell'
 import { usePreviewInfo } from '../api/preview'
 import { usePalette } from '../theme/context'
 import { KillBanner } from './KillBanner'
 import { NAV, pageByKey, DEFAULT_PAGE } from './nav'
+import { Hero } from '../page/Hero'
 import { PAGE_HEAD_SLOT } from '../page/PageHead'
 import { PAGE_COMPONENTS } from '../pages/registry'
 import { Placeholder } from './Placeholder'
@@ -39,6 +40,30 @@ function readRecent(): string[] {
     const v = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]')
     return Array.isArray(v) ? v.filter((k) => typeof k === 'string' && pageByKey(k)) : []
   } catch { return [] }
+}
+
+class PageErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div role="alert">
+          <Hero
+            s="bad"
+            title="页面模块加载失败"
+            subtitle="可能是系统已发布新版本导致旧分包失效，或网络波动；刷新页面即可恢复，也可通过左侧导航切换到其他页面。"
+          />
+          <Button type="primary" onClick={() => window.location.reload()}>刷新页面</Button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
 }
 
 export function AppShell() {
@@ -143,7 +168,11 @@ export function AppShell() {
             <span id={PAGE_HEAD_SLOT} className="qs-page-head-slot" style={{ display: 'inline-flex', alignItems: 'center' }} />
             <span className="qs-page-head-fallback" style={{ color: p.muted, fontSize: 12 }}>{status.data?.checked_at ? `状态截至 ${hms(new Date(status.data.checked_at))} · R 刷新` : '状态时间未知'}</span>
           </div>
-          <div key={page.key} className="qs-page">{PageComponent ? <PageComponent /> : <Placeholder page={page} />}</div>
+          <div key={page.key} className="qs-page">
+            {PageComponent
+              ? <PageErrorBoundary><Suspense fallback={<Hero s="running" title="加载页面中" />}><PageComponent /></Suspense></PageErrorBoundary>
+              : <Placeholder page={page} />}
+          </div>
         </Layout.Content>
       </Layout>
       <SearchPalette open={search} recent={recent} onClose={() => setSearch(false)} onPick={(key, params) => params && Object.keys(params).length ? goTo(key, params) : navigate(key)} />

@@ -37,8 +37,9 @@ export function ReconciliationPage() {
   /** 30 日 × 3 层热力格：每列一个有记录的交易日、每行一个对账层；点格子切换到当天。 */
   const matrix = useMemo<EChartsOption | null>(() => {
     if (!data?.enabled || !days.length) return null
+    const cellMap = new Map(data.heatmap.map((h) => [`${h.day}|${h.layer}`, h]))
     const cells = LAYERS.flatMap((layer, y) => days.map((dt, x) => {
-      const c = data.heatmap.find((h) => h.day === dt && h.layer === layer)
+      const c = cellMap.get(`${dt}|${layer}`)
       const state: CellState = c?.state ?? 'unknown'
       const n = c && state === 'inconsistent' ? countOf(c) : null
       return {

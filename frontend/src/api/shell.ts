@@ -28,13 +28,25 @@ export function useShellStatus(intervalMs = 5000, paused = false): ShellResult &
     ctl.current?.abort()
     const c = new AbortController()
     ctl.current = c
-    fetchShellStatus(c.signal).then(setRes, () => {})
+    fetchShellStatus(c.signal).then((r) => { if (ctl.current === c) setRes(r) }, () => {})
   }, [])
   useEffect(() => {
     if (paused) return
-    refresh()
-    const t = setInterval(refresh, intervalMs)
-    return () => { clearInterval(t); ctl.current?.abort() }
+    let t: ReturnType<typeof setInterval> | undefined
+    const stop = () => {
+      if (t !== undefined) { clearInterval(t); t = undefined }
+      ctl.current?.abort()
+    }
+    const start = () => {
+      stop()
+      if (typeof document !== 'undefined' && document.hidden) return
+      refresh()
+      t = setInterval(refresh, intervalMs)
+    }
+    start()
+    const onVis = () => { if (document.hidden) stop(); else start() }
+    document.addEventListener('visibilitychange', onVis)
+    return () => { document.removeEventListener('visibilitychange', onVis); stop() }
   }, [intervalMs, paused, refresh])
   return { ...res, refresh }
 }

@@ -1,43 +1,24 @@
-import type { ComponentType } from 'react'
-import { AiluPage } from './ailu/AiluPage'
-import { AlertsPage } from './alerts/AlertsPage'
-import { BacktestPage } from './backtest/BacktestPage'
-import { BoardPage } from './board/BoardPage'
-import { CatalogPage } from './data/CatalogPage'
-import { DataOverviewPage } from './data/DataOverviewPage'
-import { MarketPage } from './market/MarketPage'
-import { QualityPage } from './data/QualityPage'
-import { TablesPage } from './data/TablesPage'
-import { StrategiesPage } from './strategies/StrategiesPage'
-import { LivePage } from './trading/LivePage'
-import { OrdersPage } from './trading/OrdersPage'
-import { PaperPage } from './trading/PaperPage'
-import { ReconciliationPage } from './trading/ReconciliationPage'
-import { RunsPage } from './trading/RunsPage'
-import { ServicesPage } from './operations/ServicesPage'
-import { NodesPage } from './operations/NodesPage'
-import { ReleasesPage } from './operations/ReleasesPage'
-import { TodayPage } from './today/TodayPage'
+import { lazy, type ComponentType } from 'react'
 
-/** 已上线的新页面；没有登记的页面显示占位并链接旧页。 */
+/** 按页面路由懒加载（#842），避免首屏一次性加载全部 19 页代码。 */
 export const PAGE_COMPONENTS: Partial<Record<string, ComponentType>> = {
-  today: TodayPage,
-  alerts: AlertsPage,
-  market: MarketPage,
-  ailu: AiluPage,
-  board: BoardPage,
-  strategies: StrategiesPage,
-  backtest: BacktestPage,
-  live: LivePage,
-  orders: OrdersPage,
-  recon: ReconciliationPage,
-  runs: RunsPage,
-  paper: PaperPage,
-  dataov: DataOverviewPage,
-  tables: TablesPage,
-  catalog: CatalogPage,
-  quality: QualityPage,
-  services: ServicesPage,
-  nodes: NodesPage,
-  releases: ReleasesPage,
+  today: lazy(() => import('./today/TodayPage').then((m) => ({ default: m.TodayPage }))),
+  alerts: lazy(() => import('./alerts/AlertsPage').then((m) => ({ default: m.AlertsPage }))),
+  market: lazy(() => import('./market/MarketPage').then((m) => ({ default: m.MarketPage }))),
+  ailu: lazy(() => import('./ailu/AiluPage').then((m) => ({ default: m.AiluPage }))),
+  board: lazy(() => import('./board/BoardPage').then((m) => ({ default: m.BoardPage }))),
+  strategies: lazy(() => import('./strategies/StrategiesPage').then((m) => ({ default: m.StrategiesPage }))),
+  backtest: lazy(() => import('./backtest/BacktestPage').then((m) => ({ default: m.BacktestPage }))),
+  live: lazy(() => import('./trading/LivePage').then((m) => ({ default: m.LivePage }))),
+  orders: lazy(() => import('./trading/OrdersPage').then((m) => ({ default: m.OrdersPage }))),
+  recon: lazy(() => import('./trading/ReconciliationPage').then((m) => ({ default: m.ReconciliationPage }))),
+  runs: lazy(() => import('./trading/RunsPage').then((m) => ({ default: m.RunsPage }))),
+  paper: lazy(() => import('./trading/PaperPage').then((m) => ({ default: m.PaperPage }))),
+  dataov: lazy(() => import('./data/DataOverviewPage').then((m) => ({ default: m.DataOverviewPage }))),
+  tables: lazy(() => import('./data/TablesPage').then((m) => ({ default: m.TablesPage }))),
+  catalog: lazy(() => import('./data/CatalogPage').then((m) => ({ default: m.CatalogPage }))),
+  quality: lazy(() => import('./data/QualityPage').then((m) => ({ default: m.QualityPage }))),
+  services: lazy(() => import('./operations/ServicesPage').then((m) => ({ default: m.ServicesPage }))),
+  nodes: lazy(() => import('./operations/NodesPage').then((m) => ({ default: m.NodesPage }))),
+  releases: lazy(() => import('./operations/ReleasesPage').then((m) => ({ default: m.ReleasesPage }))),
 }

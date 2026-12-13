@@ -455,7 +455,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       .catch(() => { if (!ctrl.signal.aborted) setLedger(null) })
       .finally(() => { if (!ctrl.signal.aborted) setLedgerLoading(false) })
     return () => ctrl.abort()
-  }, [ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key, poll.fetchedAt])
+  }, [ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key])
 
   const fresh = (
     <Freshness
@@ -698,14 +698,14 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       {/* Row 1: 净值与水下回撤 + 风险收益门控象限 */}
       <div className="qs-grid-32" style={{ marginBottom: 10 }}>
         <Panel title="Champion vs Challengers 累计净值与水下回撤" info="与晋级门禁共享同一套限槽并发仿真口径；点击曲线日期可切换对应历史 PIT 简报。">
-          <EquityChart series={slotEquity} standings={slotStandings} onPickDay={(d) => onPickDay(d)} />
+          <EquityChart series={slotEquity} standings={slotStandings} onPickDay={onPickDay} />
         </Panel>
         <Panel
           title="今日候选池 · 风险收益门控象限"
           extra={<span style={{ fontSize: 11, color: p.muted }}>全池 {activePool.eligible_count} 只 · 展示前沿 {activePool.frontier_count} 只</span>}
           info="横轴为成交概率 p_fill，纵轴为综合效用；虚线取自该模型真实 gate_policy 门槛，点击高亮气泡联动下方详情。"
         >
-          <QuadrantChart pool={activePool} selectedSymbol={activePick?.symbol ?? null} onSelectSymbol={(s) => setSelectedSym(s)} />
+          <QuadrantChart pool={activePool} selectedSymbol={activePick?.symbol ?? null} onSelectSymbol={setSelectedSym} />
         </Panel>
       </div>
 
