@@ -144,8 +144,9 @@ export function BacktestReport({ d }: { d: Report }) {
               { title: '出场价', dataIndex: 'exit_price', align: 'right', render: (v) => num(v, 3) },
               { title: '数量', dataIndex: 'qty', align: 'right', render: (v) => num(v, 0) },
               { title: '持有', dataIndex: 'holding_trade_days', align: 'right', render: (v) => v == null ? '—' : `${v} 天` },
-              { title: '收益', dataIndex: 'return_pct', align: 'right', render: (v) => typeof v === 'number'
-                ? <span style={{ color: v > 0 ? p.up : v < 0 ? p.down : undefined }}>{signedPct(v)}</span> : '—' },
+              // closed_lots.csv 的 return_pct 已是百分数（10 表示 +10%）。
+              { title: '价差毛收益率', dataIndex: 'return_pct', align: 'right', render: (v) => typeof v === 'number' && Number.isFinite(v)
+                ? <span style={{ color: v > 0 ? p.up : v < 0 ? p.down : undefined }}>{v > 0 ? '+' : ''}{v.toFixed(2)}%</span> : '—' },
             ]} />
           <Collapse size="small" style={{ marginTop: 8 }} items={[{ key: 'f', label: `成交流水（共 ${d.fills_total} 笔，显示最后 ${d.fills.length} 笔）`, children: fillsTable }]} />
         </> : <>
