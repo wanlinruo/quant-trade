@@ -3,7 +3,7 @@ import type { Board, BoardRelay, BoardSentimentLatest, BoardSeries, BoardUnavail
 
 /** /api/app/board 的类型由后端契约生成（src/qsys/webapp/contracts/board.py）。 */
 export type {
-  Board, BoardCard, BoardColumn, BoardRelay, BoardSentimentLatest, RelayDay, BoardEvent, BoardMeta, BoardSentiment, BoardSeries, BoardShadow,
+  Board, BoardCard, BoardColumn, BoardMismatch, BoardRelay, BoardSentimentLatest, RelayDay, BoardEvent, BoardMeta, BoardSentiment, BoardSeries, BoardShadow,
   BoardUnavailable, CompareGroup, CompareItem, ConceptCurve, EffectItem, LadderRow, LayerRow, MoneyEffect,
 } from './contracts.gen'
 

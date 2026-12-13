@@ -30,7 +30,8 @@ test('board hero shows counts and provisional tag in live mode', async () => {
   expect(title.textContent).toContain('涨停 2 · 跌停 1')
   expect(title.textContent).toContain('最高 2 板')
   expect(title.textContent).toContain('封板率 100.0%')
-  expect(screen.getByText('● 盘中 · 暂计')).toBeInTheDocument()
+  expect(screen.getByText('● 盘中 · 暂计 · ≈09:31:30')).toBeInTheDocument()
+  expect(screen.getByTestId('board-frame-badge').textContent).toContain('2026-11-13 ≈09:31:30 · 盘中暂计')
   expect(screen.getByTestId('hero-subtitle').textContent).toContain('≈09:31:30')
 })
 
@@ -38,7 +39,7 @@ test('live snapshot older than 45s while open is flagged stale', async () => {
   vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(2026, 10, 13, 9, 33, 0))
   mockFetch(board({ schedule: { checked_at: '2026-11-13T09:33:00', is_trading_day: true, is_open: true, next_open_at: null } }))
   render(<BoardPage />)
-  expect(await screen.findByText('▲ 快照已过期')).toBeInTheDocument()
+  expect(await screen.findByText('▲ 快照已过期 · ≈09:31:30')).toBeInTheDocument()
 })
 
 test('board hero warns on concept error', async () => {
@@ -51,16 +52,16 @@ test('board hero warns on concept error', async () => {
 })
 
 test('final mode shows mismatch count', async () => {
-  mockFetch(board({ mode: 'final', provisional: false, mismatch_count: 3 }))
+  mockFetch(board({ mode: 'final', provisional: false, reconciled: true, mismatch_count: 3 }))
   render(<BoardPage />)
-  expect(await screen.findByText('▲ 盘后定版 · ≠ 直取 3 处')).toBeInTheDocument()
+  expect(await screen.findByText('▲ 盘后定版 · 09:31:30 · ≠ 直取 3 处')).toBeInTheDocument()
 })
 
 test('history mode is read-only with back-to-today', async () => {
   history.replaceState(null, '', '/app/board?day=2026-11-12')
   mockFetch(board({ mode: 'history', provisional: false }))
   render(<BoardPage />)
-  expect(await screen.findByText('— 历史 · 只读')).toBeInTheDocument()
+  expect(await screen.findByText('— 历史 · 只读 · 09:31:30')).toBeInTheDocument()
   expect(screen.getByText('▲ 正在回看 · 只读')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: '回到今天' })).toBeInTheDocument()
 })
@@ -131,17 +132,58 @@ test('relay unavailable keeps the slot with the backend reason', async () => {
   expect(await within(panel).findByText('warehouse 中没有可用的 limit_list_d 交易日')).toBeInTheDocument()
 })
 
-test('reconciled day defaults to final with direct diffs and can switch to observed', async () => {
-  const d = board({ mode: 'final', mismatch_count: 1 })
+test('reconciled day defaults to final with direct diffs, filter and field comparison table (#850)', async () => {
+  const d = board({
+    mode: 'final', provisional: false, reconciled: true, is_replay: false, mismatch_count: 2,
+    mismatches: [
+      { symbol: 'A.SH', name: '甲科技', field: 'open_times', observed: 1, direct: 3, in_cards: true },
+      { symbol: 'MISS.SZ', name: '缺卡股', field: 'height', observed: null, direct: 2, in_cards: false },
+    ],
+  })
   d.meta = { ...(d.meta as object), reconciled_at: '2026-11-13T17:40:00+08:00', reconcile_error: null } as typeof d.meta
-  const first = Object.keys(d.cards)[0]
-  d.cards[first] = { ...d.cards[first], diffs: { open_times: 3 } }
+  d.cards['A.SH'] = { ...d.cards['A.SH'], diffs: { open_times: 3 } }
   mockFetch(d)
   render(<BoardPage />)
-  expect(await screen.findByText(/已与直取 limit_list_d 对账，1 处不一致/)).toBeInTheDocument()
-  expect(screen.getByText('≠ 直取开板 3')).toBeInTheDocument()
+  expect(await screen.findByText(/已与直取 limit_list_d 对账，2 处不一致/)).toBeInTheDocument()
+  expect(screen.getByText('≠ 直取开板次数 3')).toBeInTheDocument()
+
+  // 开启“只看差异”自动展开字段对照表并仅保留差异卡片
+  await userEvent.click(screen.getByRole('switch', { name: '只看差异' }))
+  const table = await screen.findByTestId('mismatch-table')
+  expect(table.textContent).toContain('开板次数')
+  expect(table.textContent).toContain('缺卡股')
+  expect(table.textContent).toContain('未在当前梯队')
+  expect(table.textContent).toContain('缺失')
+  expect(screen.getByTestId('height-ladder').querySelectorAll('[data-card]')).toHaveLength(1)
+
   await userEvent.click(screen.getByText('收盘实时'))
-  expect(screen.queryByText('≠ 直取开板 3')).toBeNull()
+  expect(screen.queryByText('≠ 直取开板次数 3')).toBeNull()
+
+  // 切回盘后定版时，此前开启的“只看差异”与字段对照表应已重置，不跨视图残留脏状态
+  await userEvent.click(screen.getByText('盘后定版'))
+  expect(screen.getByRole('switch', { name: '只看差异' })).not.toBeChecked()
+  expect(screen.queryByTestId('mismatch-table')).toBeNull()
+})
+
+test('replay frame blocks close-reconcile final overlay and shows replay badge (#850)', async () => {
+  history.replaceState(null, '', '/app/board?day=2026-11-13&at=09%3A31%3A15&view=final')
+  const d = board({ mode: 'final', provisional: false, reconciled: true, is_replay: true, at: '2026-11-13T09:31:15+08:00', mismatch_count: 0, mismatches: [] })
+  d.meta = { ...(d.meta as object), reconciled_at: '2026-11-13T17:40:00+08:00', reconcile_error: null } as typeof d.meta
+  mockFetch(d)
+  render(<BoardPage />)
+  expect(await screen.findByText('— 回放 · 09:31:15')).toBeInTheDocument()
+  expect(screen.getByTestId('board-frame-badge').textContent).toContain('回放（不含收盘差异）')
+  expect(screen.getByText(/当前为盘中回放帧/)).toBeInTheDocument()
+  expect(screen.queryByRole('switch', { name: '只看差异' })).toBeNull()
+})
+
+test('board zero touched displays uncomputable seal rate (#850)', async () => {
+  const d = board()
+  d.sentiment = { ...d.sentiment!, touched: 0, sealed: 0, broken: 0, seal_rate: null }
+  mockFetch(d)
+  render(<BoardPage />)
+  expect(await screen.findByText(/封板率 不可算/)).toBeInTheDocument()
+  expect(screen.getByTestId('hero-title').textContent).not.toContain('100.0%')
 })
 
 test('final view before reconciliation explains instead of showing observed values', async () => {

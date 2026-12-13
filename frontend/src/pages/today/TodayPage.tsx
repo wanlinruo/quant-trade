@@ -142,6 +142,23 @@ function TodaySession({ day }: { day: string | null }) {
     { k: '昨涨停今日', v: last?.prior_limitup_return_ratio, prev: prev?.prior_limitup_return_ratio, series: s.map((x) => x.prior_limitup_return_ratio), color: p.info, fmt: (v: number) => pct(v) ?? '—' },
   ]
 
+  const touched = d.kpis.touched_limit_up
+  const broken = d.kpis.broken_board
+  const unknown = d.kpis.limit_up_unknown
+  const sealSub = !sameSession
+    ? undefined
+    : touched === 0
+      ? `封板率 不可算（零触板） · 封板未知 ${unknown == null ? '未知' : unknown}`
+      : touched != null && d.kpis.seal_ratio == null
+        ? `封板率 不可算（计数异常） · 触板未封 ${broken ?? '未知'} / 触板 ${touched}`
+        : d.kpis.seal_ratio != null
+          ? [
+            `封板率 ${pct(d.kpis.seal_ratio)}`,
+            touched != null && broken != null ? `触板未封 ${broken} / 触板 ${touched}` : null,
+            touched != null ? `封板未知 ${unknown == null ? '未知' : unknown}` : null,
+          ].filter(Boolean).join(' · ')
+          : undefined
+
   return <>
     <PageHead>{fresh}</PageHead>
     <Hero s={hero} title={`${d.title}${d.concerns.length ? ` · ${d.concerns.length} 项需要留意` : ''}`}
@@ -150,7 +167,7 @@ function TodaySession({ day }: { day: string | null }) {
         {!sameSession && ` · ${marketGap}`}{day && ' · 顶栏风险为当前状态'}{concerns && <br />}{concerns}</>}
       kpis={[{ k: '账户总资产', v: !sameAccountDay || d.kpis.account_total == null ? <Missing why={d.missing.live ?? '缺少查看日的账户观测'} /> : yuan(d.kpis.account_total), sub: `观测 ${accountAt}`, onClick: () => navigate(target('live')) },
         { k: (sameSession && d.kpis.index_name) || '上证指数', v: sameSession && d.kpis.index_price != null ? d.kpis.index_price : <Missing why={marketGap} />, sub: !sameSession || d.kpis.index_change_ratio == null ? undefined : pct(d.kpis.index_change_ratio), onClick: () => navigate('market') },
-        { k: '涨停 / 跌停', v: !sameSession || d.kpis.limit_up == null || d.kpis.limit_down == null ? <Missing why={marketGap} /> : `${d.kpis.limit_up} / ${d.kpis.limit_down}`, sub: !sameSession || d.kpis.seal_ratio == null ? undefined : `封板率 ${pct(d.kpis.seal_ratio)}`, onClick: () => navigate(target('board')),
+        { k: '涨停 / 跌停', v: !sameSession || d.kpis.limit_up == null || d.kpis.limit_down == null ? <Missing why={marketGap} /> : `${d.kpis.limit_up} / ${d.kpis.limit_down}`, sub: sealSub, onClick: () => navigate(target('board')),
           spark: sameSession && s.length > 1 ? s.map((x) => x.limit_up) : undefined, sparkColor: p.up },
         { k: '链路心跳', v: d.kpis.link_max_age_seconds == null ? <Missing why={d.missing.links ?? '未采样'} /> : `${d.kpis.link_max_age_seconds.toFixed(1)}s`, sub: d.kpis.link_total == null ? undefined : `${d.kpis.link_fresh}/${d.kpis.link_total} 新鲜`, onClick: () => navigate('nodes'),
           spark: ageSeries.length > 1 ? ageSeries : undefined, sparkColor: p.ok }]} />

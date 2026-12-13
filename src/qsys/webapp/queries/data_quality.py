@@ -86,7 +86,7 @@ class DataQuality:
 
     def summary(self) -> QualitySummary:
         m, d, r = self._query.metric_checks(), self._query.dataset_checks(), self._query.relation_checks()
-        return QualitySummary(runs=quality_runs(m, d), warning_sources=warning_sources(m),
+        return QualitySummary(runs=quality_runs(m, d, r), warning_sources=warning_sources(m),
                               rules=self._rule_rows(m, d, r))
 
     def rule(self, check_id: str) -> RuleDetail | None:

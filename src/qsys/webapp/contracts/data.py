@@ -15,6 +15,7 @@ from qsys.webapp.contracts.base import Contract, Timestamp
 
 Health = Literal["red", "yellow", "green", "gray"]
 Dimension = Literal["freshness", "completeness", "structure", "validity", "lineage"]
+ImpactTier = Literal["live", "paper", "research", "other"]
 
 
 class DataDisabled(Contract):
@@ -149,6 +150,11 @@ class OverviewTable(Contract):
     domain: DomainRef
     status: Health
     dimensions: dict[Dimension, Health]
+    # #852：显式影响层级、缺证维度、直接下游与最近证据时刻（逐维日期见表详情）
+    impact_tier: ImpactTier = "other"
+    missing_dimensions: list[Dimension] = []
+    downstream_direct: list[str] = []
+    latest_evidence_at: Timestamp | None = None
 
 
 class DomainSummary(Contract):
@@ -209,6 +215,7 @@ class MetricRow(Contract):
     roots: list[str]  # 递归追溯到的根源接口
     status: MetricStatus
     issues: list[str]
+    last_checked_at: Timestamp | None = None
 
 
 class CatalogSummary(Contract):
@@ -216,6 +223,13 @@ class CatalogSummary(Contract):
     by_kind: dict[str, int]
     covered: int
     pending: int
+    # #852：严格互斥完备的 6 状态计数（passed + failed + known_issue + unverified + uncovered + unknown == total）
+    passed: int = 0
+    failed: int = 0
+    known_issue: int = 0
+    unverified: int = 0
+    uncovered: int = 0
+    unknown: int = 0
     latest_run: Timestamp | None
 
 
@@ -286,8 +300,10 @@ class FieldCounts(Contract):
 class QualityRun(Contract):
     run_id: str
     checked_at: Timestamp | None
-    fields: FieldCounts
+    fields: FieldCounts | None  # 该 run 没有字段级记录时为 None，不填全 0（#852）
     tables: dict[Health, int] | None  # 该 run 没有表级记录时为 None，不当 0
+    relations: dict[Health, int] | None = None  # 该 run 全量关系级记录；无记录为 None
+    relations_required: dict[Health, int] | None = None  # 该 run 必需关系（required=True）记录；无记录为 None
 
 
 class WarningSample(Contract):
@@ -376,6 +392,8 @@ class TableArrival(Contract):
     by: str | None
     due_at: Timestamp | None
     state: Literal["arrived", "pending", "overdue"]
+    # #852：区分任务未成功、监测缺证、目标服务运行记录缺失，不凭无关服务或 last_dt 臆断断供
+    reason: Literal["arrived", "pending", "task_failed", "monitoring_missing", "evidence_missing"] | None = None
 
 
 class DataArrival(Contract):

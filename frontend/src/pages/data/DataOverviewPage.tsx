@@ -46,10 +46,23 @@ function arrivalKpis(a: DataArrival | null, error: string | null, d: DataOvervie
   const usable = a && a.available
   const overdue = usable ? a.tables.filter((t) => t.state === 'overdue') : []
   const pending = usable ? a.tables.filter((t) => t.state === 'pending').length : 0
+  const taskFailed = overdue.filter((t) => t.reason === 'task_failed').length
+  const monitoringMissing = overdue.filter((t) => t.reason === 'monitoring_missing').length
+  const evidenceMissing = overdue.filter((t) => t.reason === 'evidence_missing' || !t.reason).length
+  const overdueParts = [
+    taskFailed ? `任务未到 ${taskFailed}` : null,
+    monitoringMissing ? `监测缺证 ${monitoringMissing}` : null,
+    evidenceMissing ? `记录缺失 ${evidenceMissing}` : null,
+  ].filter(Boolean)
+  const arrivalSub = usable
+    ? (overdue.length
+      ? `${overdueParts.join(' · ')}（基于 ServiceRun，未证实断供）`
+      : pending ? `未到截止 ${pending} 张` : '每日采集的核心表')
+    : undefined
   return [
     { k: usable ? `已到达（${a.session?.slice(5)}）` : '今日已到达', v: usable ? `${a.arrived} / ${a.expected}` : <Missing why={why} />,
       color: usable ? (overdue.length ? warn : a.arrived === a.expected ? ok : undefined) : undefined,
-      sub: usable ? (overdue.length ? `过截止未到 ${overdue.length} 张` : pending ? `未到截止 ${pending} 张` : '每日采集的核心表') : undefined },
+      sub: arrivalSub },
     { k: '最晚到达', v: usable && a.latest ? fmt(a.latest.arrived_at) ?? '—' : <Missing why={usable ? '该交易日还没有表到达' : why} />,
       sub: usable && a.latest ? `${a.latest.table} · ${a.latest.by}` : undefined },
     { k: '质检规则', v: d.rule_count, sub: '已登记（字段 + 表 / 关系）', onClick: () => navigate('quality') },
@@ -67,12 +80,15 @@ export function DataOverviewPage() {
   if (!d) return poll.error ? <Hero s="bad" title="数据接口无法访问" subtitle={poll.error} /> : <Hero s="running" title="加载中" />
   if (!d.enabled) return <Result status="info" title="数据资产未启用" subTitle="当前部署没有接入数据资产服务。" />
   const count = (h: Health) => d.tables.filter((t) => t.status === h).length
+  const total = d.tables.length
+  const red = count('red'), yellow = count('yellow'), gray = count('gray'), green = count('green')
+  const grayPct = total ? `${((gray / total) * 100).toFixed(1)}%` : '0.0%'
   const w = worst(d.tables.map((t) => t.status))
   return (
     <>
       <Hero s={w ? HEALTH_STATUS[w] : 'idle'}
-        title={`${d.tables.length} 张核心表 · ${count('green')} 健康${count('red') ? ` · ${count('red')} 张故障` : ''}${count('yellow') ? ` · ${count('yellow')} 张有风险` : ''}`}
-        subtitle={<>{HEALTH_ORDER.map((h) => `${HEALTH_SHORT[h]} ${count(h)}`).join(' · ')}。灰 = 缺证据（没有可用的质检结果），不等于健康；原始层不计入核心表。</>}
+        title={`${total} 张核心表 · ${green} 健康${red ? ` · ${red} 张故障` : ''}${yellow ? ` · ${yellow} 张有风险` : ''}${gray ? ` · ${gray} 张缺证据（${grayPct}）` : ''}`}
+        subtitle={<>{HEALTH_ORDER.map((h) => `${HEALTH_SHORT[h]} ${count(h)}`).join(' · ')}。灰 = 缺证据（暂无可用质检结果），不等于故障也不等于健康；按状态及影响层级（实盘 → 模拟 → 研究）排序；原始层不计入核心表。</>}
         kpis={arrivalKpis(arr.data, arr.error, d, ops.data, ops.error, p.ok, p.warn)} />
       {/* 原型：健康矩阵 2/5 + 血缘 3/5，数据域通栏 */}
       <div className="qs-grid-12">

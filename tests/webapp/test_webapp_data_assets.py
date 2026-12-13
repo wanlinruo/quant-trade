@@ -145,3 +145,37 @@ def test_pending_coverage_keeps_previous_result(warehouse, monkeypatch):
     monkeypatch.setattr(mod, "coverage", lambda wh: [])
     row = {r.id: r for r in DataAssets(warehouse, background_coverage=True).tables(False).rows}[PHYSICAL]
     assert row.coverage_state == "pending" and row.coverage is not None and row.coverage.rows == 5
+
+
+def test_overview_tables_expose_impact_tier_missing_dims_and_sort_by_impact(warehouse):
+    """#852：核心表按健康状态与显式影响层级（live < paper < research < other）排序并暴露缺证维度与下游。"""
+    ov = DataAssets(warehouse).overview()
+    assert ov.tables
+    by_id = {t.id: t for t in ov.tables}
+    assert by_id["daily_bars"].impact_tier == "live"
+    assert by_id["etf_daily"].impact_tier == "research"
+    # 同为 gray 状态时，live 表排在 research 表之前
+    gray_ids = [t.id for t in ov.tables if t.status == "gray"]
+    if "daily_bars" in gray_ids and "etf_daily" in gray_ids:
+        assert gray_ids.index("daily_bars") < gray_ids.index("etf_daily")
+    assert len(by_id["daily_bars"].missing_dimensions) == 5
+    assert isinstance(by_id["daily_bars"].downstream_direct, list)
+
+
+def test_latest_rows_handles_null_checked_at_without_type_error():
+    """#852：_latest_rows 遇到 checked_at 为 None 时不抛 TypeError，优先保留非空时间记录。"""
+    from datetime import datetime
+    from qsys.webapp.queries.data_assets import _latest_rows
+
+    t1, t2 = datetime(2026, 11, 1, 20), datetime(2026, 11, 2, 20)
+    rows = [
+        {"dimension": "validity", "check_id": "T1", "checked_at": None, "tag": "null-first"},
+        {"dimension": "validity", "check_id": "T1", "checked_at": t1, "tag": "t1"},
+        {"dimension": "validity", "check_id": "T1", "checked_at": None, "tag": "null-after"},
+        {"dimension": "validity", "check_id": "T1", "checked_at": t2, "tag": "t2"},
+        {"dimension": "freshness", "check_id": "T3", "checked_at": None, "tag": "both-null-1"},
+        {"dimension": "freshness", "check_id": "T3", "checked_at": None, "tag": "both-null-2"},
+    ]
+    got = {(r["dimension"], r["check_id"]): r["tag"] for r in _latest_rows(rows)}
+    assert got[("validity", "T1")] == "t2"
+    assert got[("freshness", "T3")] == "both-null-1"

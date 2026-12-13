@@ -1,10 +1,10 @@
 import { useMemo, useState } from 'react'
-import { Alert, Checkbox, Collapse, Dropdown, Segmented, Table } from 'antd'
+import { Alert, Checkbox, Collapse, Dropdown, Segmented, Table, Tag } from 'antd'
 import { backtestFileUrl, type BacktestDetail } from '../../api/research'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Panel } from '../../page/Panel'
 import { Value } from '../../page/Value'
-import { signedPct } from '../../page/format'
+import { signedDrawdown, signedPct } from '../../page/format'
 import { usePalette } from '../../theme/context'
 import { MONO, Num } from '../../ui/Num'
 import { MonthlyHeatmap } from './MonthlyHeatmap'
@@ -12,6 +12,14 @@ import { MonthlyHeatmap } from './MonthlyHeatmap'
 type Report = Extract<BacktestDetail, { report: true }>
 type Range = 'm1' | 'm3' | 'y1' | 'all'
 const ENTRY: Record<string, string> = { continuous: '连续竞价判定（09:31 分钟线）', open: '开盘价成交（原口径）' }
+const BENCHMARK_NAMES: Record<string, string> = {
+  '000300.SH': '沪深300 (000300.SH)',
+  '000905.SH': '中证500 (000905.SH)',
+  '000852.SH': '中证1000 (000852.SH)',
+  '000001.SH': '上证指数 (000001.SH)',
+  '399006.SZ': '创业板指 (399006.SZ)',
+}
+const benchmarkLabel = (code: string | null | undefined) => (code ? BENCHMARK_NAMES[code] ?? code : '基准对象未记录')
 const num = (v: unknown, digits: number) => (typeof v === 'number' && Number.isFinite(v) ? v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : String(v ?? ''))
 const known = (v: number | null) => (v === null ? '未知' : v)
 
@@ -94,7 +102,7 @@ export function BacktestReport({ d }: { d: Report }) {
         {[
           { k: '年化收益', v: m.annualized_return, f: signedPct, c: (v: number) => v >= 0 ? p.up : p.down },
           { k: '累计收益', v: m.total_return ?? s.cumulative_return, f: signedPct, c: (v: number) => v >= 0 ? p.up : p.down },
-          { k: '最大回撤', v: m.max_drawdown == null ? null : -Math.abs(m.max_drawdown), f: signedPct, c: () => p.down },
+          { k: '最大回撤', v: m.max_drawdown, f: (v: number) => signedDrawdown(v) ?? '—', c: () => p.down },
           { k: 'Sharpe', v: m.sharpe, f: (v: number) => v.toFixed(2), c: () => p.head },
           { k: '胜率', v: m.win_rate, f: (v: number) => `${(v * 100).toFixed(0)}%`, c: () => p.head },
           { k: '交易笔数', v: m.n_trades, f: (v: number) => String(Math.round(v)), c: () => p.head },
@@ -105,12 +113,21 @@ export function BacktestReport({ d }: { d: Report }) {
             {b.v == null ? <Value v={null} why="报告没有该指标" /> : <Num size={20} weight={600} color={b.c(b.v)}>{b.f(b.v)}</Num>}
           </div>))}
       </section>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 14px', alignItems: 'center', fontSize: 12, color: p.muted, marginBottom: 10 }}>
-        <span>{s.strategy} · {s.start} ~ {s.end} · 回测 <span style={{ fontFamily: MONO }}>{d.name}</span></span>
+      <div data-testid="bt-meta-bar" style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 14px', alignItems: 'center', fontSize: 12, color: p.muted, marginBottom: 10 }}>
+        <span>
+          {s.strategy}
+          {' · 版本 '}
+          <span style={{ fontFamily: MONO }}>{s.strategy_version ? s.strategy_version.slice(0, 8) : '未记录'}</span>
+          {` · ${s.start} ~ ${s.end} · 回测 `}
+          <span style={{ fontFamily: MONO }}>{d.job?.id ?? d.name}</span>
+          {s.run_id && s.run_id !== (d.job?.id ?? d.name) && <>（运行 <span style={{ fontFamily: MONO }}>{s.run_id}</span>）</>}
+        </span>
         <span>入场口径 {ENTRY[entry] ?? (entry || '未记录')}</span>
         <span>费用模型 {s.cost_model || '未知'}</span>
+        <span>样本 有效 {d.series.filter((x) => x.strategy != null).length} 交易日{s.universe_size != null ? ` · 股票池 ${s.universe_size} 只` : ''}</span>
         <span>买 / 卖 {known(s.buys)} / {known(s.sells)} · 被拒 {known(s.rejects)}</span>
-        <span>基准 {signedPct(d.metrics.benchmark_return) ?? '—'} · 超额（期末）{signedPct(last?.excess ?? null) ?? '—'}</span>
+        <span>基准 {signedPct(d.metrics.benchmark_return) ?? '—'}（{benchmarkLabel(s.benchmark)}） · 超额（期末）{signedPct(last?.excess ?? null) ?? '—'}</span>
+        {s.out_of_sample && <Tag color="blue" style={{ marginInlineEnd: 0 }}>样本外 · {s.out_of_sample}</Tag>}
         {d.files.length > 0 && <Dropdown menu={{ items: d.files.map((f) => ({ key: f.name, label: <a href={backtestFileUrl(d.name, f.name)}>{f.name}</a> })) }}>
           <button type="button" style={{ background: 'transparent', border: 'none', color: p.accent, cursor: 'pointer', padding: 0, font: 'inherit' }}>报告文件（{d.files.length}）▾</button></Dropdown>}
       </div>

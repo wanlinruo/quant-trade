@@ -2,8 +2,8 @@ import type { BoardMode, BoardCard as Card } from '../../api/board'
 import { signedPct } from '../../page/format'
 import { hms, parseLocal } from '../../shell/time'
 import { usePalette } from '../../theme/context'
+import { formatDiffField, formatDiffValue } from './mismatch'
 
-const DIFF_NAMES: Record<string, string> = { height: '高度', first_seal: '首封', open_times: '开板' }
 const t = (iso: string | null) => { const d = parseLocal(iso); return d ? hms(d) : '未知' }
 
 function Tag({ children, color }: { children: string; color: string }) {
@@ -46,7 +46,7 @@ export function BoardCard({ card, mode, onPick, dim = false }: { card: Card; mod
         {meta.map((m) => <span key={m.text} style={{ color: m.color }}>{m.text}</span>)}
       </div>
       {diffs.map(([f, v]) => (
-        <div key={f} style={{ fontSize: 11, color: p.bad }}>{`≠ 直取${DIFF_NAMES[f] ?? f} ${f === 'first_seal' && typeof v === 'string' ? t(v) : String(v)}`}</div>
+        <div key={f} style={{ fontSize: 11, color: p.bad }}>{`≠ 直取${formatDiffField(f)} ${formatDiffValue(f, v)}`}</div>
       ))}
     </div>
   )

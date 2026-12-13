@@ -10,7 +10,7 @@ import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { MONO } from '../../ui/Num'
 import { NewBacktestDialog } from './NewBacktestDialog'
-import { signedPct } from '../../page/format'
+import { signedDrawdown, signedPct } from '../../page/format'
 
 const BT_STATUS: Record<string, string> = { queued: '排队中', running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
 
@@ -86,16 +86,30 @@ export function StrategyDetail({ id, onChanged }: { id: string; onChanged(): voi
               <Table size="small" pagination={false} rowKey="id" dataSource={d.versions} columns={[
                 { title: '源码哈希', dataIndex: 'id', render: (v: string) => <span style={{ fontFamily: MONO, fontSize: 12 }}>{v.slice(0, 16)}</span> },
                 { title: '创建', dataIndex: 'created_at', render: (v: string | null) => <span style={{ color: p.muted, fontSize: 12 }}>{v ? dateTime(v) : '—'}</span> },
-                { title: '使用', key: 'u', render: (_, v) => v.id === d.version_id && d.in_use ? <Tag color="orange">{d.used_by.join('、')}</Tag> : '—' },
+                { title: '使用', key: 'u', render: (_, v) => {
+                  const usedBy = (v.used_by && v.used_by.length > 0) ? v.used_by : (v.id === d.version_id && d.in_use ? d.used_by : [])
+                  const tags: { text: string; color?: string }[] = []
+                  if (v.id === d.version_id) tags.push({ text: '当前草稿' })
+                  if (v.id === d.latest_backtest?.version_id) tags.push({ text: '最近回测', color: 'geekblue' })
+                  if (usedBy.length > 0) tags.push({ text: usedBy.join('、'), color: 'orange' })
+                  return tags.length > 0
+                    ? <Space size={4} wrap>{tags.map((t) => <Tag key={t.text} color={t.color} style={{ marginInlineEnd: 0 }}>{t.text}</Tag>)}</Space>
+                    : '—'
+                } },
               ]} />) },
             { key: 'backtests', label: '回测记录', children: d.backtests.length === 0 ? <div style={{ color: p.muted }}>还没有回测</div> : (
               <Table size="small" pagination={{ pageSize: 8, hideOnSinglePage: true }} rowKey="id" dataSource={d.backtests} scroll={{ x: 'max-content' }}
                 onRow={(r) => clickableRowProps(() => goTo('backtest', { id: r.id }))}
                 columns={[
                   { title: '回测', dataIndex: 'id', render: (v: string) => <a href={`/app/backtest?id=${encodeURIComponent(v)}`} onClick={(e) => { e.stopPropagation(); if (!shouldHandleSpaClick(e)) return; e.preventDefault(); goTo('backtest', { id: v }) }} style={{ fontFamily: MONO }}>{v.slice(0, 8)}</a> },
+                  { title: '版本', dataIndex: 'version_id', render: (v: string | null | undefined) => v ? <span style={{ fontFamily: MONO, fontSize: 12 }}>{v.slice(0, 8)}</span> : <span style={{ color: p.muted }}>未知</span> },
                   { title: '区间', key: 'r', render: (_, r) => <span style={{ fontSize: 12 }}>{r.start} ~ {r.end}</span> },
                   { title: '状态', dataIndex: 'status', render: (v: string) => BT_STATUS[v] ?? v },
                   { title: '收益', dataIndex: 'total_return', align: 'right', render: (v) => v == null ? '—' : <span style={{ fontFamily: MONO, color: v >= 0 ? p.up : p.down }}>{signedPct(v)}</span> },
+                  { title: '最大回撤', dataIndex: 'max_drawdown', align: 'right', render: (v) => {
+                    const text = signedDrawdown(v)
+                    return text == null ? '—' : <span style={{ fontFamily: MONO, color: p.down }}>{text}</span>
+                  } },
                 ]} />) },
           ]} />
         </div>

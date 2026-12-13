@@ -13,6 +13,7 @@ from qsys.webapp.contracts.today import (
     TodayPhase, TodaySentimentPoint, TodayView,
 )
 from qsys.webapp.contracts.trading import LiveTradingOverview, TradingOrders, TradingRuns
+from qsys.webapp.queries.market import compute_limit_up_rates
 
 
 TODAY_LINKS = ("agent", "market", "executor", "redis_rtt")
@@ -207,6 +208,7 @@ class TodayQuery:
         index = next((i for i in (snap.indices if snap else []) if i.symbol == "000001.SH" or "上证" in i.name), None)
         latest = [l.points[-1] for l in links if l.points]
         known = [p.age_seconds for p in latest if p.age_seconds is not None]
+        seal_ratio, broken_ratio = compute_limit_up_rates(snap) if snap else (None, None)
         return TodayKpis(
             account_total=live.observation.total_value if account_matches else None,
             account_at=live.observation.at if isinstance(live, LiveTradingOverview) else None,
@@ -214,7 +216,10 @@ class TodayQuery:
             # MarketIndexQuote.change_pct 的契约已经是比例（0.01 = 1%），不得再次除以 100。
             index_change_ratio=(index.change_pct if index else None),
             limit_up=snap.limit_up_count if snap else None, limit_down=snap.limit_down_count if snap else None,
-            seal_ratio=(1 - snap.broken_board_rate if snap else None),
+            touched_limit_up=snap.touched_limit_up_count if snap else None,
+            broken_board=snap.broken_board_count if snap else None,
+            limit_up_unknown=snap.limit_up_unknown_count if snap else None,
+            seal_ratio=seal_ratio, broken_board_ratio=broken_ratio,
             link_max_age_seconds=max(known) if known else None,
             link_fresh=sum(p.fresh is True for p in latest) if latest else None,
             link_total=len(latest) if latest else None)

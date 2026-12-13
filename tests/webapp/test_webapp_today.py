@@ -339,3 +339,44 @@ def test_account_observation_must_match_day_even_if_request_matches():
     got = TodayQuery(trading=OldAccount(), clock=lambda: NOW).overview()
     assert got.kpis.account_total is None and got.kpis.account_at == NOW - timedelta(days=1)
     assert "观测" in got.missing["live"] and got.kill.state == "clear"
+
+
+def test_today_and_market_share_same_seal_rate_definition_and_zero_denominator():
+    """#850：市场页与今日页共用同一口径；零触板不可算（非 100%），未知不计入封板分子。"""
+    import pytest
+    from qsys.live.messages import MarketOverviewSnapshot
+    from qsys.webapp.queries.market import MarketQuery
+    from tests.webapp.test_webapp_market import FakeTransport, regime_frame
+
+    for limit_up, touched, broken, unknown, exp_seal, exp_broken in [
+        (0, 0, 0, 0, None, None),          # 零触板：绝不能算出 1.0
+        (0, 3, 3, 0, 0.0, 1.0),            # 未曾封住
+        (6, 10, 3, 1, 0.6, 0.3),           # 封后打开 + 未知：封板率 6/10，非 1 - 0.3
+        (2, 4, 0, None, 0.5, 0.0),         # 旧快照未知为 None
+        (5, 4, 0, 0, None, None),          # 异常计数：fail-closed
+    ]:
+        t = FakeTransport()
+        t.keys["state:market_overview"] = MarketOverviewSnapshot(
+            session=DAY, published_at=NOW, indices=[], valid_stock_count=100,
+            advance_count=50, decline_count=40, flat_count=10,
+            limit_up_count=limit_up, limit_down_count=1,
+            touched_limit_up_count=touched, broken_board_count=broken,
+            broken_board_rate=0.0 if touched == 0 else broken / touched,
+            market_advance_ratio=0.55, market_median_return_1d=0.01,
+            market_total_money=1e11, limit_up_unknown_count=unknown,
+        ).model_dump_json()
+        mq = MarketQuery(t, regime_source=lambda: regime_frame([]),
+                         roster_source=frozenset, now=lambda: NOW, clock=lambda: 0.0)
+        mkt = mq.overview().live.snapshot
+        today_view = TodayQuery(market=mq, clock=lambda: NOW).overview()
+        assert today_view.market_published_at == mkt.published_at
+        assert today_view.kpis.touched_limit_up == touched
+        assert today_view.kpis.broken_board == broken
+        assert today_view.kpis.limit_up_unknown is unknown
+        assert today_view.kpis.seal_ratio == mkt.seal_rate
+        assert today_view.kpis.broken_board_ratio == mkt.broken_board_rate
+        if exp_seal is None:
+            assert today_view.kpis.seal_ratio is None and today_view.kpis.broken_board_ratio is None
+        else:
+            assert today_view.kpis.seal_ratio == pytest.approx(exp_seal)
+            assert today_view.kpis.broken_board_ratio == pytest.approx(exp_broken)

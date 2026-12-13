@@ -35,7 +35,68 @@ from qsys.webapp.queries.data_derive import lineage_graph, table_sample
 
 log = logging.getLogger(__name__)
 _ORDER = {HealthStatus.RED: 0, HealthStatus.YELLOW: 1, HealthStatus.GRAY: 2, HealthStatus.GREEN: 3}
+_IMPACT_ORDER = {"live": 0, "paper": 1, "research": 2, "other": 3}
 RETRY_SECONDS = 30
+
+# #852：显式维护的核心表影响层级映射（不从自由文本 ds.consumers 猜测；未登记一律归 other）。
+DATASET_IMPACT_TIER: dict[str, str] = {
+    # 实盘交易、行情、风控、日历、复权与实盘监控直接依赖
+    "quote_realtime_latest": "live",
+    "bar_daily_realtime": "live",
+    "bar_minute_realtime": "live",
+    "price_limits_daily": "live",
+    "price_limit_daily": "live",
+    "trading_calendar": "live",
+    "instruments": "live",
+    "suspend_daily": "live",
+    "stock_st_daily": "live",
+    "delisting_pool": "live",
+    "daily_bars": "live",
+    "tushare_daily": "live",
+    "daily_flags": "live",
+    "market_regime": "live",
+    "adj_factors": "live",
+    "corporate_actions": "live",
+    "valuation_snapshot": "live",
+    "strategy": "live",
+    "live_equity": "live",
+    "live_fills": "live",
+    "live_recon": "live",
+    "live_rejects": "live",
+    # 模拟盘、打板看板与回测主链路依赖
+    "minute_bars": "paper",
+    "tushare_minute_bars": "paper",
+    "paid_minute_bars": "paper",
+    "bar_minute_1m": "paper",
+    "auction_ticks": "paper",
+    "limit_list_daily": "paper",
+    "index_bars": "paper",
+    "market_flags_daily": "paper",
+    "market_regime_daily": "paper",
+    "name_history": "paper",
+    "security_master": "paper",
+    "security_name_history": "paper",
+    "security_status_daily": "paper",
+    "bar_daily": "paper",
+    "adjustment_factor_daily": "paper",
+    "valuation_daily": "paper",
+    # 离线研究、专项因子与质检运行表
+    "etf_daily": "research",
+    "etf_minute_bars": "research",
+    "auction_open_daily": "research",
+    "industry_membership": "research",
+    "moneyflow_daily": "research",
+    "block_trade_daily": "research",
+    "joinquant_minute_bars": "research",
+    "share_capital": "research",
+    "share_capital_history": "research",
+    "name_snapshots": "research",
+    "dataset_checks": "research",
+    "metric_checks": "research",
+    "metric_evidence": "research",
+    "relation_checks": "research",
+    "ingest_log": "research",
+}
 
 
 def json_value(v: Any) -> Any:
@@ -99,7 +160,12 @@ def _latest_rows(rows: list[dict]) -> list[dict]:
     latest: dict[tuple[str, str], dict] = {}
     for row in rows:
         key = (str(row.get("dimension", "")), str(row["check_id"]))
-        if key not in latest or row["checked_at"] > latest[key]["checked_at"]:
+        prev = latest.get(key)
+        if prev is None:
+            latest[key] = row
+            continue
+        cur_at, prev_at = row.get("checked_at"), prev.get("checked_at")
+        if cur_at is not None and (prev_at is None or cur_at > prev_at):
             latest[key] = row
     return list(latest.values())
 
@@ -228,15 +294,31 @@ class DataAssets:
 
     def overview(self) -> DataOverview:
         tables, status_by_id = [], {}
+        dep_downstream: dict[str, set[str]] = {}
+        for dep in DEPENDENCIES:
+            dep_downstream.setdefault(dep.upstream, set()).add(dep.downstream)
         for ds in DATASETS.values():
             if ds.layer is DatasetLayer.RAW:
                 continue
-            a = self.assessment(ds.id)
+            raw_rows = _latest_rows(self._query.dataset_checks(ds.id).to_dicts())
+            cache: dict = {}
+            checked_rows = [current_result(self._warehouse, r, cache=cache) for r in raw_rows]
+            a = aggregate_health(policy_for(ds.id), _evidence(checked_rows), datetime.now())
+            dims = self._dimensions(a)
+            missing_dims = [str(d) for d in ALL_DIMENSIONS if dims[str(d)] == "gray"]
+            times = [t for r in checked_rows if (t := r.get("evidence_at") or r.get("checked_at")) is not None]
+            latest_ev = max(times) if times else None
+            downstream = sorted(dep_downstream.get(ds.id, set()) | set(ds.consumers))
+            tier = DATASET_IMPACT_TIER.get(ds.id, "other")
             status_by_id[ds.id] = str(a.status)
-            tables.append(OverviewTable(id=ds.id, name=ds.name, layer=str(ds.layer), domain=domain_ref(ds.domain),
-                                        status=str(a.status), dimensions=self._dimensions(a)))
+            tables.append(OverviewTable(
+                id=ds.id, name=ds.name, layer=str(ds.layer), domain=domain_ref(ds.domain),
+                status=str(a.status), dimensions=dims, impact_tier=tier,
+                missing_dimensions=missing_dims, downstream_direct=downstream,
+                latest_evidence_at=latest_ev,
+            ))
         order = {"red": 0, "yellow": 1, "gray": 2, "green": 3}
-        tables.sort(key=lambda t: (order[t.status], t.id))
+        tables.sort(key=lambda t: (order[t.status], _IMPACT_ORDER[t.impact_tier], t.id))
         graph = lineage_graph()
         for n in graph["nodes"]:
             if n["id"].startswith("dataset:"):

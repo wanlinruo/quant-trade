@@ -31,7 +31,11 @@ class TodayKpis(Contract):
     index_change_ratio: float | None
     limit_up: int | None
     limit_down: int | None
+    touched_limit_up: int | None = None
+    broken_board: int | None = None
+    limit_up_unknown: int | None = None
     seal_ratio: float | None
+    broken_board_ratio: float | None = None
     link_max_age_seconds: float | None
     link_fresh: int | None
     link_total: int | None

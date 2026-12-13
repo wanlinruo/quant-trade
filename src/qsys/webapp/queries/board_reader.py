@@ -72,6 +72,15 @@ class Card(BaseModel):
     diffs: dict[str, str | int | None] = {}  # 字段 → 直取值原样（盘后对账差异）
 
 
+class MismatchRow(BaseModel):
+    symbol: str
+    name: str
+    field: str
+    observed: str | int | None
+    direct: str | int | None
+    in_cards: bool
+
+
 class Column(BaseModel):
     code: str
     name: str
@@ -134,6 +143,8 @@ class BoardView(BaseModel):
     day: date | None = None
     days: list[date] = []
     mode: Mode | None = None
+    is_replay: bool = False
+    reconciled: bool = False
     at: datetime | None = None
     times: list[datetime] = []
     status: dict = {}
@@ -148,6 +159,7 @@ class BoardView(BaseModel):
     timeline: list[TimelineEvent] = []
     curves: list[ConceptCurve] = []
     mismatch_count: int = 0
+    mismatches: list[MismatchRow] = []
 
 
 class SeriesPoint(BaseModel):
@@ -246,12 +258,14 @@ class LimitUpBoardReader:
         times = [datetime.fromisoformat(r[0]) for r in con.execute(
             "SELECT published_at FROM snapshots WHERE day=? ORDER BY published_at", (d,))]
         base = BoardView(available=True, message="", day=day, days=days, mode=mode,
-                         times=times, status=status, meta=meta)
+                         reconciled=reconciled, times=times, status=status, meta=meta)
         if not times:
             base.message = "盘前已准备，等待首份盘中快照"
             return base
         chosen = max((t for t in times if at is None or t <= at), default=times[0])
+        is_replay = at is not None and chosen < times[-1]
         base.at = chosen
+        base.is_replay = is_replay
         c = chosen.isoformat()
         srow = con.execute("SELECT * FROM snapshots WHERE day=? AND published_at=?",
                            (d, c)).fetchone()
@@ -303,11 +317,11 @@ class LimitUpBoardReader:
             sealed = state == SEALED
             if sealed:
                 status: CardStatus = "sealed"
-            elif state == UNKNOWN:
+            elif quote is None or state == UNKNOWN:
                 status = "unknown"
             elif symbol in first_seal:
                 status = "broken"
-            elif quote is not None and up is not None and quote.high >= up - 1e-6:
+            elif up is not None and quote.high >= up - 1e-6:
                 status = "touched"
             else:
                 status = "rush"
@@ -321,8 +335,10 @@ class LimitUpBoardReader:
                 pct=_pct(quote), is_st=None if st is None else symbol in st,
                 is_bj=symbol.endswith(".BJ"), entered_at=entered_at, reason=reason)
 
-        if reconciled:
-            base.mismatch_count = self._apply_mismatches(con, d, cards)
+        # #850：盘后对账差异对应收盘终态，仅在非回放的最后一帧叠加，避免把收盘差异混入盘中回放帧。
+        if reconciled and not is_replay:
+            base.mismatches = self._apply_mismatches(con, d, day, cards, names)
+            base.mismatch_count = len(base.mismatches)
         base.cards = cards
         base.columns = self._columns(cards, concepts, first_seal, meta)
         base.rows = self._rows(cards, base.columns, prev, heights_ok)
@@ -336,9 +352,12 @@ class LimitUpBoardReader:
             for _, ev_at, symbol, kind, detail in reversed(events)
             if kind != "enter"][:EVENT_LIMIT]
         base.curves = self._curves(events, concepts, base.columns)
-        base.message = {"live": "盘中观测（≈ 为快照观测值）",
-                        "final": "盘后定版：已与直取 limit_list_d 对账",
-                        "history": "历史日期"}[mode]
+        if is_replay:
+            base.message = "盘中回放快照（不含收盘直取对账差异）"
+        else:
+            base.message = {"live": "盘中观测（≈ 为快照观测值）",
+                            "final": "盘后定版：已与直取 limit_list_d 对账",
+                            "history": "历史日期（已与直取 limit_list_d 对账）" if reconciled else "历史日期"}[mode]
         return base
 
     # ---- 读取辅助 ----
@@ -418,14 +437,38 @@ class LimitUpBoardReader:
         return out
 
     @staticmethod
-    def _apply_mismatches(con, d: str, cards: dict[str, Card]) -> int:
-        rows = con.execute("SELECT symbol, field, direct FROM mismatches WHERE day=?",
-                           (d,)).fetchall()
-        for symbol, field, direct in rows:
+    def _parse_mismatch_val(raw: str | None) -> str | int | None:
+        if raw is None or raw == "":
+            return None
+        try:
+            val = json.loads(raw)
+        except (TypeError, ValueError):
+            return str(raw)
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            return str(val)
+        if isinstance(val, (int, str)):
+            return val
+        return str(val)
+
+    def _apply_mismatches(self, con, d: str, day: date, cards: dict[str, Card],
+                          names: Mapping[str, str]) -> list[MismatchRow]:
+        rows = con.execute(
+            "SELECT symbol, field, observed, direct FROM mismatches WHERE day=? "
+            "ORDER BY symbol, field", (d,)).fetchall()
+        out: list[MismatchRow] = []
+        for symbol, field, observed_raw, direct_raw in rows:
+            observed = self._parse_mismatch_val(observed_raw)
+            direct = self._parse_mismatch_val(direct_raw)
             card = cards.get(symbol)
             if card is not None:
-                card.diffs[field] = json.loads(direct) if direct else "null"
-        return len(rows)
+                card.diffs[field] = direct
+            name = (card.name if card is not None else names.get(symbol)) or self._name(symbol, day)
+            out.append(MismatchRow(
+                symbol=symbol, name=name, field=field,
+                observed=observed, direct=direct, in_cards=card is not None))
+        return out
 
     @staticmethod
     def _columns(cards: Mapping[str, Card], concepts, first_seal: Mapping[str, datetime],

@@ -126,3 +126,25 @@ test('historical risk links retain the selected day on date-aware pages', async 
     expect(await screen.findByRole('link', { name: new RegExp(page) })).toHaveAttribute('href', `/app/${page}?day=2026-11-19`)
   }
 })
+
+test('today seal ratio shows uncomputable on zero touched and shares market numerator/unknown semantics (#850)', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    ...today, is_trading_day: true, market_session: today.day, market_published_at: '2026-11-19T07:00:00Z',
+    kpis: { ...today.kpis, limit_up: 0, limit_down: 0, touched_limit_up: 0, broken_board: 0, limit_up_unknown: 0, seal_ratio: null, broken_board_ratio: null },
+  })))
+  const { unmount } = render(<ThemeProvider><TodayPage /></ThemeProvider>)
+  const zeroKpi = (await screen.findAllByTestId('hero-kpi'))[2]
+  expect(zeroKpi.textContent).toContain('封板率 不可算（零触板）')
+  expect(zeroKpi.textContent).not.toContain('100.0%')
+  unmount()
+
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    ...today, is_trading_day: true, market_session: today.day, market_published_at: '2026-11-19T07:00:00Z',
+    kpis: { ...today.kpis, limit_up: 6, limit_down: 1, touched_limit_up: 10, broken_board: 3, limit_up_unknown: 1, seal_ratio: 0.6, broken_board_ratio: 0.3 },
+  })))
+  render(<ThemeProvider><TodayPage /></ThemeProvider>)
+  const kpi = (await screen.findAllByTestId('hero-kpi'))[2]
+  expect(kpi.textContent).toContain('封板率 60.0%')
+  expect(kpi.textContent).toContain('触板未封 3 / 触板 10')
+  expect(kpi.textContent).toContain('封板未知 1')
+})

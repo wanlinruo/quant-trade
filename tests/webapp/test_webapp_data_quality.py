@@ -146,3 +146,45 @@ def test_monitor_cli_wires_data_queries_with_background_coverage(tmp_path, monke
     assert deps.data_assets._background is True
     assert deps.data_catalog is not None and deps.data_quality is not None
     assert deps.data_quality._sample_root == (tmp_path / "artifacts/metric_checks").resolve()
+
+
+def test_quality_runs_unions_three_layers_and_keeps_missing_fields_as_none(make, warehouse):
+    """#852：三表 run_id 并集聚合；仅有表/关系记录时 fields 为 None（不填 0），必需关系独立聚合。"""
+    write_partition(warehouse.root, "relation_checks", schema.RELATION_CHECKS, [
+        {**relation_row("r-rel-only", datetime(2026, 11, 5, 20), "red"), "required": True},
+        {**relation_row("r-rel-only", datetime(2026, 11, 5, 20), "gray", check="R2.independent_recompute"), "required": False},
+    ])
+    write_partition(warehouse.root, "metric_checks", schema.METRIC_CHECKS, [
+        metric_row("r-field-only", datetime(2026, 11, 4, 20), passed=True),
+    ])
+    body = make().get("/api/app/data/quality").json()
+    QualitySummary.model_validate(body)
+    by_id = {r["run_id"]: r for r in body["runs"]}
+    assert body["runs"][0]["run_id"] == "r-rel-only"
+    assert by_id["r-rel-only"]["fields"] is None
+    assert by_id["r-rel-only"]["tables"] is None
+    assert by_id["r-rel-only"]["relations"] == {"red": 1, "yellow": 0, "green": 0, "gray": 1}
+    assert by_id["r-rel-only"]["relations_required"] == {"red": 1, "yellow": 0, "green": 0, "gray": 0}
+    assert by_id["r-field-only"]["fields"]["passed"] == 1
+    assert by_id["r-field-only"]["relations"] is None and by_id["r-field-only"]["relations_required"] is None
+
+
+def test_quality_runs_optional_only_relations_keep_zero_required_not_none(make, warehouse):
+    """#852：区分全可选关系（全 0）、含 required=None 混排（无 red 则 fail-closed None，有 red 则保留 red）。"""
+    write_partition(warehouse.root, "relation_checks", schema.RELATION_CHECKS, [
+        {**relation_row("r-opt", datetime(2026, 11, 6, 20), "green"), "required": False},
+        {**relation_row("r-null-req", datetime(2026, 11, 7, 20), "green"), "required": None},
+        # 同 run 混有 required=True(green) + required=None → fail-closed None（绝不假绿）
+        {**relation_row("r-mix-green-null", datetime(2026, 11, 8, 20), "green"), "required": True},
+        {**relation_row("r-mix-green-null", datetime(2026, 11, 8, 20), "green", check="R2.independent_recompute"), "required": None},
+        # 同 run 混有 required=True(red) + required=None → 保留 red（绝不降级 red）
+        {**relation_row("r-mix-red-null", datetime(2026, 11, 9, 20), "red"), "required": True},
+        {**relation_row("r-mix-red-null", datetime(2026, 11, 9, 20), "green", check="R2.independent_recompute"), "required": None},
+    ])
+    body = make().get("/api/app/data/quality").json()
+    by_id = {r["run_id"]: r for r in body["runs"]}
+    assert by_id["r-opt"]["relations"] == {"red": 0, "yellow": 0, "green": 1, "gray": 0}
+    assert by_id["r-opt"]["relations_required"] == {"red": 0, "yellow": 0, "green": 0, "gray": 0}
+    assert by_id["r-null-req"]["relations_required"] is None
+    assert by_id["r-mix-green-null"]["relations_required"] is None
+    assert by_id["r-mix-red-null"]["relations_required"] == {"red": 1, "yellow": 0, "green": 0, "gray": 0}

@@ -331,6 +331,8 @@ export interface BacktestRow {
   progress: number | null
   total: number | null
   current_session: string | null
+  version_id: string | null
+  benchmark: string | null
 }
 
 export interface Board {
@@ -341,6 +343,8 @@ export interface Board {
   days: string[]
   mode: "live" | "final" | "history"
   provisional: boolean
+  is_replay: boolean
+  reconciled: boolean
   at: string | null
   times: string[]
   meta: BoardMeta
@@ -354,6 +358,7 @@ export interface Board {
   timeline: BoardEvent[]
   curves: ConceptCurve[]
   mismatch_count: number
+  mismatches: BoardMismatch[]
   effect: MoneyEffect | null
   layers: LayerRow[]
   schedule: MarketSchedule | null
@@ -405,6 +410,15 @@ export interface BoardMeta {
   reconciled_at: string | null
   reconcile_error: string | null
   has_raw: boolean
+}
+
+export interface BoardMismatch {
+  symbol: string
+  name: string
+  field: string
+  observed: string | number | null
+  direct: string | number | null
+  in_cards: boolean
 }
 
 export interface BoardRelay {
@@ -493,6 +507,12 @@ export interface CatalogSummary {
   by_kind: Record<string, number>
   covered: number
   pending: number
+  passed: number
+  failed: number
+  known_issue: number
+  unverified: number
+  uncovered: number
+  unknown: number
   latest_run: string | null
 }
 
@@ -967,7 +987,8 @@ export interface MarketSnapshot {
   limit_down_count: number
   touched_limit_up_count: number
   broken_board_count: number
-  broken_board_rate: number
+  broken_board_rate: number | null
+  seal_rate: number | null
   market_advance_ratio: number
   market_median_return_1d: number
   market_total_money: number
@@ -1047,6 +1068,7 @@ export interface MetricRow {
   roots: string[]
   status: "failed" | "unknown" | "uncovered" | "unverified" | "known_issue" | "ok"
   issues: string[]
+  last_checked_at: string | null
 }
 
 export interface MoneyEffect {
@@ -1116,6 +1138,10 @@ export interface OverviewTable {
   domain: DomainRef
   status: "red" | "yellow" | "green" | "gray"
   dimensions: Record<string, "red" | "yellow" | "green" | "gray">
+  impact_tier: "live" | "paper" | "research" | "other"
+  missing_dimensions: ("freshness" | "completeness" | "structure" | "validity" | "lineage")[]
+  downstream_direct: string[]
+  latest_evidence_at: string | null
 }
 
 export interface PaperAccountDetail {
@@ -1236,8 +1262,10 @@ export interface QmtStatus {
 export interface QualityRun {
   run_id: string
   checked_at: string | null
-  fields: FieldCounts
+  fields: FieldCounts | null
   tables: Record<string, number> | null
+  relations: Record<string, number> | null
+  relations_required: Record<string, number> | null
 }
 
 export interface QualitySummary {
@@ -1481,6 +1509,10 @@ export interface RunSummary {
   closed_lots: number | null
   cost_model: string | null
   entry_fill: string | null
+  strategy_version: string | null
+  benchmark: string | null
+  universe_size: number | null
+  out_of_sample: string | null
   params: Record<string, JsonValue>
   generated_at: string | null
   source: "web" | "cli"
@@ -1592,6 +1624,11 @@ export interface SourceRef {
   status: "active" | "frozen" | "dead" | null
 }
 
+export interface StageVersionRef {
+  label: string
+  version_id: string
+}
+
 export interface StrategyDetail {
   id: string
   name: string
@@ -1602,6 +1639,8 @@ export interface StrategyDetail {
   stage_detail: string
   in_use: boolean
   used_by: string[]
+  paper_versions: StageVersionRef[]
+  live_version_id: string | null
   latest_backtest: BacktestRow | null
   latest_backtest_nav: (number | null)[]
   schema_version: 1
@@ -1631,6 +1670,8 @@ export interface StrategyRow {
   stage_detail: string
   in_use: boolean
   used_by: string[]
+  paper_versions: StageVersionRef[]
+  live_version_id: string | null
   latest_backtest: BacktestRow | null
   latest_backtest_nav: (number | null)[]
 }
@@ -1660,6 +1701,7 @@ export interface StrategyRunInfo {
 export interface StrategyVersion {
   id: string
   created_at: string | null
+  used_by: string[]
 }
 
 export interface TableArrival {
@@ -1669,6 +1711,7 @@ export interface TableArrival {
   by: string | null
   due_at: string | null
   state: "arrived" | "pending" | "overdue"
+  reason: "arrived" | "pending" | "task_failed" | "monitoring_missing" | "evidence_missing" | null
 }
 
 export interface TableSample {
@@ -1715,7 +1758,11 @@ export interface TodayKpis {
   index_change_ratio: number | null
   limit_up: number | null
   limit_down: number | null
+  touched_limit_up: number | null
+  broken_board: number | null
+  limit_up_unknown: number | null
   seal_ratio: number | null
+  broken_board_ratio: number | null
   link_max_age_seconds: number | null
   link_fresh: number | null
   link_total: number | null

@@ -119,3 +119,62 @@ test('workbench disabled shows message', async () => {
   render(<StrategiesPage />)
   expect(await screen.findByText('策略工作台未启用')).toBeInTheDocument()
 })
+
+test('strategy table normalizes positive drawdown magnitude, splits stage versions and links latest backtest (#851)', async () => {
+  const data = fx.strategies() as StrategyList
+  const first = data.strategies[0]
+  first.version_id = 'newdraft11111111'
+  first.in_use = false
+  first.used_by = []
+  first.paper_versions = [{ label: '模拟一号', version_id: 'oldver0022222222' }]
+  first.live_version_id = 'livever033333333'
+  first.latest_backtest = {
+    ...first.latest_backtest!,
+    id: 'e81941e6abcdef',
+    start: '2024-01-02',
+    end: '2024-06-28',
+    max_drawdown: 0.236, // 引擎正幅度：策略列表必须统一展示 -23.60%，绝不出现 +23.60%
+    version_id: 'oldver0022222222',
+  }
+  const detail = fx.strategy()
+  detail.version_id = 'newdraft11111111'
+  detail.in_use = false
+  detail.used_by = []
+  detail.latest_backtest = first.latest_backtest
+  detail.versions = [
+    { id: 'newdraft11111111', created_at: '2024-07-01T10:00:00+08:00', used_by: [] },
+    { id: 'oldver0022222222', created_at: '2024-01-01T10:00:00+08:00', used_by: ['模拟账户 模拟一号', '影子盘'] },
+  ]
+  mockApi((u) => (u.includes(`/api/app/strategies/${first.id}`) ? detail : data))
+  render(<StrategiesPage />)
+  const row = (await screen.findByText('首板打板')).closest('tr') as HTMLElement
+  expect(row.textContent).toContain('-23.60%')
+  expect(row.textContent).not.toContain('+23.60%')
+  expect(row.textContent).toContain('草稿 newdraft')
+  expect(row.textContent).toContain('回测 oldver00')
+  expect(row.textContent).toContain('模拟 模拟一号 oldver00')
+  expect(row.textContent).toContain('影子盘 livever0')
+  expect(row.textContent).toContain('旧版回测（草稿未重测）')
+  expect(row.textContent).toContain('2024-01-02 ~ 2024-06-28')
+  const btLink = within(row).getByRole('link', { name: 'e81941e6' })
+  expect(btLink.getAttribute('href')).toBe('/app/backtest?id=e81941e6abcdef')
+
+  // 详情页版本表按逐版本展示使用状态，不因草稿未在用而隐藏旧版使用方
+  await userEvent.click(await screen.findByRole('tab', { name: '版本' }))
+  expect(await screen.findByText('模拟账户 模拟一号、影子盘')).toBeInTheDocument()
+  expect(screen.getByText('当前草稿')).toBeInTheDocument()
+  expect(screen.getByText('最近回测')).toBeInTheDocument()
+})
+
+test('live hero subtitle never falls back to draft version when N-1 omits live_version_id (#851)', async () => {
+  const data = fx.strategies() as StrategyList
+  const first = data.strategies[0]
+  first.stage = 'live'
+  first.version_id = 'draftonly9999999'
+  delete (first as { live_version_id?: string | null }).live_version_id
+  mockApi(() => data)
+  render(<StrategiesPage />)
+  const sub = await screen.findByTestId('hero-subtitle')
+  expect(sub.textContent).toContain('首板打板（版本未知）')
+  expect(sub.textContent).not.toContain('draftonl')
+})

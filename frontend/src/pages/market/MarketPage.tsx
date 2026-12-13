@@ -59,14 +59,46 @@ function heightKpi(s: MarketSnapshot, sent: BoardSentimentLatest | null): Kpi {
     sub: `打板看板 ${at ? hms(at) : ''}`.trim(), onClick: go }
 }
 
+const isValidRate = (v: number | null | undefined): v is number =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1
+
+/** 前端 fail-closed 计数守卫（与后端 compute_limit_up_rates 共用同一不变量，兼容 N-1 旧后端缺 seal_rate）。 */
+function resolveLimitUpRates(s: MarketSnapshot): { brokenRate: number | null; sealRate: number | null; uncomputableWhy: string } {
+  const touched = s.touched_limit_up_count
+  const limitUp = s.limit_up_count
+  const broken = s.broken_board_count
+  const countsOk = Number.isInteger(touched) && Number.isInteger(limitUp) && Number.isInteger(broken)
+    && touched >= 0 && limitUp >= 0 && broken >= 0
+  if (!countsOk || touched === 0 || limitUp > touched || broken > touched || limitUp + broken > touched) {
+    return {
+      brokenRate: null,
+      sealRate: null,
+      uncomputableWhy: countsOk && touched === 0 ? '零触板，分母为 0 不可算' : '快照计数异常，不可算',
+    }
+  }
+  const brokenRate = isValidRate(s.broken_board_rate) ? s.broken_board_rate : null
+  const sealRate = s.seal_rate === undefined
+    ? limitUp / touched
+    : isValidRate(s.seal_rate) ? s.seal_rate : null
+  return { brokenRate, sealRate, uncomputableWhy: '快照计数异常，不可算' }
+}
+
 function kpisOf(s: MarketSnapshot, d: MarketOverview, p: Palette, sent: BoardSentimentLatest | null): Kpi[] {
   const sh = s.indices.find((x) => x.name.includes('上证')) ?? s.indices[0]
   // 较昨：取近 60 日情绪序列中快照日之前最近一个交易日的成交额（纯派生）
   const prev = (d.regime ?? []).findLast((x) => x.dt < s.session && x.market_total_money != null)
+  const touched = s.touched_limit_up_count
+  const { brokenRate, sealRate, uncomputableWhy } = resolveLimitUpRates(s)
+  const unknownText = s.limit_up_unknown_count == null ? '未知' : String(s.limit_up_unknown_count)
+  const rateSub = [
+    `触板未封 ${s.broken_board_count} / 触板 ${touched}`,
+    `封板未知 ${unknownText}`,
+    sealRate != null ? `封板率 ${pct(sealRate)}` : '封板率 不可算',
+  ].join(' · ')
   return [
     { k: sh?.name ?? '上证指数', v: sh ? sh.price.toFixed(2) : <Missing why="行情网关未发布指数快照" />, sub: sh ? <span style={{ color: upDown(p, sh.change_pct) }}>{signedPct(sh.change_pct)}</span> : undefined },
     { k: '两市成交', v: yi(s.market_total_money), sub: prev?.market_total_money ? `较昨 ${signedPct(s.market_total_money / prev.market_total_money - 1)}` : undefined },
-    { k: '炸板率', v: pct(s.broken_board_rate), sub: `炸 ${s.broken_board_count} / 触板 ${s.touched_limit_up_count}` },
+    { k: '触板未封率', v: brokenRate != null ? pct(brokenRate) : <span data-testid="rate-uncomputable" title={uncomputableWhy} style={{ color: p.muted }}>不可算</span>, sub: rateSub },
     heightKpi(s, sent),
   ]
 }
