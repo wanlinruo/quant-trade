@@ -147,14 +147,12 @@ export function BoardPage() {
       <Hero {...h} subtitle={d.available && d.sentiment ? <>{h.subtitle}<br />{sentimentLine(d.sentiment, !!d.provisional)}</> : h.subtitle}
         kpis={d.available && d.sentiment ? sentimentKpis(d.sentiment, d.columns, !!d.provisional, d.cards) : undefined} />
       {d.available && <>
-        <Panel title={<span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <span>{shown === 'compare' ? '昨天的涨停，今天接上了吗？' : '今天的连板梯队'}</span>
+        <Panel title={shown === 'compare' ? '昨天的涨停，今天接上了吗？' : '今天的连板梯队'}
+          info={shown === 'compare' ? EFFECT_INFO : '按连板高度分列，最高板在左、首板在右；非封板入选卡片拆分为“曾封后开（炸板）”、“触板未封”、“冲板（卡片）”三列。仅同时间、同范围、同定义可比；盘中回放帧不含收盘对账差异。ST 只认 stock_st 直取；北交所仅用于情绪。≈ 为 15 秒快照观测值。'}
+          extra={<div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
             <span data-testid="board-frame-badge" style={{ fontSize: 11, fontWeight: 500, color: p.muted, padding: '1px 6px', border: `1px solid ${p.border}`, borderRadius: 3 }}>
               {d.day} {atBadge} · {frameTag}
             </span>
-          </span>}
-          info={shown === 'compare' ? EFFECT_INFO : '按连板高度分列，最高板在左、首板在右；非封板入选卡片拆分为“曾封后开（炸板）”、“触板未封”、“冲板（卡片）”三列。仅同时间、同范围、同定义可比；盘中回放帧不含收盘对账差异。ST 只认 stock_st 直取；北交所仅用于情绪。≈ 为 15 秒快照观测值。'}
-          extra={<div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
             <Segmented size="small" value={shown} onChange={(v) => setSearch({ view: v === dataMode ? null : String(v) })}
               options={[{ value: 'live', label: liveLabel }, { value: 'final', label: '盘后定版' }, { value: 'compare', label: '昨日涨停今日表现' }]} />
             {shown !== 'compare' && <Select size="small" allowClear aria-label="按题材高亮" placeholder="按题材高亮" style={{ width: 140 }} value={highlight ?? undefined} onChange={(v) => setHighlight(v ?? null)}
