@@ -355,3 +355,91 @@ def test_live_history_never_substitutes_current_account_and_uses_recorded_chain(
     assert got.heartbeats[-1].version == "abc123def456"
     assert got.risks[0].value is None  # 没有历史持仓明细，不能计算最大单票占比
     assert got.risks[1].value == 12_000 / 92_000
+
+
+def test_unreadable_orders_are_not_an_empty_day(warehouse, tmp_path, monkeypatch):
+    q, store, _ = query(warehouse, tmp_path)
+    previous = DAY - timedelta(days=1)
+    assert q.live(previous).order_count == 0
+    assert "orders" not in q.orders(previous).missing
+    original = store.read_rows
+
+    def denied(table, **kwargs):
+        if table == "orders":
+            raise PermissionError("private-path")
+        return original(table, **kwargs)
+
+    monkeypatch.setattr(store, "read_rows", denied)
+    assert "权限" in q.orders(previous).missing["orders"]
+    history = q.live(previous)
+    assert history.order_count is None and history.risks[-1].value is None
+    live = q.live(DAY)
+    assert live.order_count == 0  # 券商账户活动委托独立于状态库
+    assert live.positions[0].reserved_qty is None and live.risks[-1].value is None
+
+
+def test_order_read_window_marks_only_truncated_sources(warehouse, tmp_path, monkeypatch):
+    q, store, _ = query(warehouse, tmp_path)
+    original = store.read_rows
+
+    def window(table, *, limit=1000):
+        if table in ("orders", "fills", "rejects"):
+            field = {"orders": "created_at", "fills": "filled_at", "rejects": "at"}[table]
+            return [{field: NOW.isoformat()}] * min(limit, 1000 if table == "fills" else 1001)
+        return original(table, limit=limit)
+
+    monkeypatch.setattr(store, "read_rows", window)
+    previous = DAY - timedelta(days=1)
+    report = q.orders(previous)
+    assert "1000" in report.missing["orders"] and "1000" in report.missing["rejects"]
+    assert "fills" not in report.missing and "transitions" not in report.missing
+    assert q.live(previous).order_count is None
+
+
+def test_reconciliation_selected_day_outside_heatmap(warehouse, tmp_path, monkeypatch):
+    q, _, journal = query(warehouse, tmp_path)
+    newer = [DAY + timedelta(days=i) for i in range(1, 32)]
+    monkeypatch.setattr(journal, "sessions", lambda: [DAY, *newer])
+    report = q.reconciliation(DAY)
+    assert report.day.selected == DAY and report.records[0].consistent
+    assert {cell.day for cell in report.heatmap} == set(newer[-30:])
+    original = journal.reconciliations
+
+    def unavailable(day):
+        if day == DAY:
+            raise OSError("private-path")
+        return original(day)
+
+    monkeypatch.setattr(journal, "reconciliations", unavailable)
+    failed = q.reconciliation(DAY)
+    assert failed.records == [] and "读取失败" in failed.missing["reconciliation"]
+    assert "private-path" not in str(failed.missing)
+
+
+def test_order_journal_sources_fail_independently(warehouse, tmp_path, monkeypatch):
+    _, _, journal = query(warehouse, tmp_path)
+    q = TradingQuery(journal=journal, clock=lambda: NOW)
+
+    def denied(day):
+        raise PermissionError("private-path")
+
+    for failed, available in (("fills", "rejects"), ("rejects", "fills")):
+        with monkeypatch.context() as patch:
+            patch.setattr(journal, failed, denied)
+            report = q.orders(DAY)
+            assert "读取失败" in report.missing[failed]
+            assert available not in report.missing
+            assert "orders" in report.missing
+
+
+def test_session_listing_error_keeps_selected_reconciliation(warehouse, tmp_path, monkeypatch):
+    q, _, journal = query(warehouse, tmp_path)
+
+    def unavailable():
+        raise OSError("private-path")
+
+    monkeypatch.setattr(journal, "sessions", unavailable)
+    report = q.reconciliation(DAY)
+    assert report.records[0].consistent and report.heatmap == []
+    assert "读取失败" in report.missing["heatmap"]
+    assert "private-path" not in str(report.missing)

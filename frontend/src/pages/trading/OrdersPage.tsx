@@ -93,7 +93,7 @@ function LifecycleLanes({ rows, onPick }: { rows: TradingOrder[]; onPick(row: Tr
       series,
     }
   }, [rows, p])
-  if (!option) return <Missing why="当日没有委托" />
+  if (!option) return <span>当日无委托，无生命周期</span>
   return <div data-testid="order-lanes" style={{ minWidth: 620 }}>
     <EChart option={option} height={Math.max(160, rows.length * 46 + 60)}
       onClick={(raw) => { const x = (raw as { data?: { order?: TradingOrder } }).data; if (x?.order) onPick(x.order) }} />
@@ -103,11 +103,16 @@ function LifecycleLanes({ rows, onPick }: { rows: TradingOrder[]; onPick(row: Tr
 const isOpen = (o: TradingOrder) => o.unknown_no_retry || (o.status !== 'terminal' && o.status !== 'cancelled' && o.status !== 'rejected' && o.remaining_qty > 0)
 
 export function OrdersPage() {
+  const day = useTradingDay()
+  return <OrderSession key={day} day={day} />
+}
+
+function OrderSession({ day }: { day: string | null }) {
   const p = usePalette()
   const search = useSearch()
   const orderParam = search.get('order')
   const focusParam = search.get('focus')
-  const day = useTradingDay(); const [picked, setPicked] = useState<TradingOrder | null>(null)
+  const [picked, setPicked] = useState<TradingOrder | null>(null)
   const [scope, setScope] = useState<'all' | 'open'>('all')
   const { data, error } = useFetch((s) => fetchOrders(day, s), [day])
   useEffect(() => {
@@ -115,6 +120,7 @@ export function OrdersPage() {
     if (orderParam) {
       const matched = data.orders.find((o) => o.id === orderParam)
       if (matched) setPicked(matched)
+      else if (!data.missing.orders && !data.missing.live_store) setSearch({ order: null }, { replace: true })
     }
     if (focusParam === 'rejects') {
       document.getElementById('order-rejects')?.scrollIntoView({ behavior: 'smooth' })
@@ -144,34 +150,40 @@ export function OrdersPage() {
   const pending = chronologicalOrders.filter((o) => !o.unknown_no_retry && isOpen(o)).length
   const fillsOf = (id: string) => fillsByOrder.get(id) ?? []
   const filled = chronologicalOrders.filter((o) => o.status === 'terminal' && o.remaining_qty === 0 && fillsOf(o.id).length > 0).length
-  const title = !chronologicalOrders.length ? '当日没有委托'
-    : unknown ? `${chronologicalOrders.length} 笔委托，${unknown} 笔状态未知`
-      : pending ? `${chronologicalOrders.length} 笔委托，${pending} 笔未终结` : `${chronologicalOrders.length} 笔委托，全部终态`
+  const orderGap = d.missing.orders ?? d.missing.live_store
+  const statusGap = orderGap ?? d.missing.transitions
+  const gaps = [orderGap, d.missing.transitions, d.missing.fills, d.missing.rejects].filter(Boolean)
+  const title = statusGap ? `委托资料不完整 · 已读 ${d.orders.length} 笔`
+    : !chronologicalOrders.length ? '当日没有委托'
+      : unknown ? `${chronologicalOrders.length} 笔委托，${unknown} 笔状态未知`
+        : pending ? `${chronologicalOrders.length} 笔委托，${pending} 笔未终结` : `${chronologicalOrders.length} 笔委托，全部终态`
   const rows = scope === 'all' ? chronologicalOrders : chronologicalOrders.filter(isOpen)
   // 意图 → 券商受理：只用两端都有记录时刻的委托，取中位数（纯派生，不补缺）
   const { median: ackMid, samples: ackSamples } = ackMedian(chronologicalOrders)
   return <>
-    <Hero s={unknown ? 'bad' : pending ? 'running' : d.orders.length ? 'ok' : 'idle'} title={title}
-      subtitle={`${dayNote(d.day)} · ${unknown ? `${unknown} 笔状态未知，均不自动重发` : '生命周期只画真实记录节点；未记录的券商事实保持缺失。'}`}
+    <Hero s={unknown ? 'bad' : gaps.length ? 'warn' : pending ? 'running' : d.orders.length ? 'ok' : 'idle'} title={title}
+      subtitle={`${dayNote(d.day)} · ${gaps.length ? gaps.join('；') + '。' : ''} ${unknown ? `${unknown} 笔状态未知，均不自动重发` : '生命周期只画真实记录节点；未记录的券商事实保持缺失。'}`}
       kpis={[
-        { k: '有成交的委托', v: `${filled} / ${d.orders.length}`, sub: `成交记录 ${d.fills.length} 笔`, onClick: () => setScope('all') },
-        { k: '未终结', v: pending, color: pending ? p.running : undefined, onClick: () => setScope('open') },
-        { k: '状态未知', v: unknown, color: unknown ? p.bad : undefined, sub: '不自动重发', onClick: () => setScope('open') },
-        { k: '风控拦截', v: d.rejects.length, color: d.rejects.length ? p.warn : undefined, sub: '不计入委托',
+        { k: '有成交的委托', v: orderGap || d.missing.fills ? <Missing why={orderGap ?? d.missing.fills} /> : `${filled} / ${d.orders.length}`,
+          sub: `${d.missing.fills ? '已读' : ''}成交记录 ${d.fills.length} 笔`, onClick: () => setScope('all') },
+        { k: '未终结', v: statusGap ? <Missing why={statusGap} /> : pending, color: pending ? p.running : undefined, onClick: () => setScope('open') },
+        { k: '状态未知', v: statusGap ? <Missing why={statusGap} /> : unknown, color: unknown ? p.bad : undefined, sub: '不自动重发', onClick: () => setScope('open') },
+        { k: '风控拦截', v: d.missing.rejects ? <Missing why={d.missing.rejects} /> : d.rejects.length, color: d.rejects.length ? p.warn : undefined, sub: '不计入委托',
           onClick: () => document.getElementById('order-rejects')?.scrollIntoView({ behavior: scrollBehavior() }) },
-        { k: '意图 → 券商受理 中位', v: ackMid == null ? <Missing why="当日没有同时记录意图与券商受理时刻的委托" /> : `${ackMid.toFixed(2)}s`,
-          sub: ackMid == null ? undefined : `${ackSamples} 笔有记录` },
+        { k: '意图 → 券商受理 中位', v: ackMid == null ? <Missing why={statusGap ?? '没有有效的意图与券商受理时间对'} /> : `${ackMid.toFixed(2)}s`,
+          sub: `${statusGap ? '仅已读 · ' : ''}有效样本 ${ackSamples} 笔` },
       ]} />
     {unknown > 0 && <div role={day ? 'note' : 'alert'} style={{ border: `1px solid ${p.bad}`, background: `${p.bad}14`, color: p.bad, padding: '8px 12px', borderRadius: 4, marginBottom: 10, fontSize: 12 }}>
       <b>{day ? `${d.day.selected ?? day} 存在` : '存在'} {unknown} 笔状态未知委托</b>：按交易契约不自动重发，请先核查券商事实并对账。
     </div>}
     <Panel title="每笔委托走到哪一步了？" info="每行一笔，依次经过：意图生成 → 风控通过 → 已发送 → 券商受理 → 成交 / 终态。横轴为距意图的耗时（对数）；同一时刻的阶段合成一点；journal 没记时刻的环节不画点，不推算。状态未知以红色虚线延伸并明确不重发。">
-      <LifecycleLanes rows={chronologicalOrders} onPick={setPicked} />
+      {orderGap && !chronologicalOrders.length ? <Missing why={orderGap} />
+        : <LifecycleLanes rows={chronologicalOrders} onPick={(row) => setPicked(d.orders.find((o) => o.id === row.id) ?? null)} />}
     </Panel>
     <Panel title="委托" flush info="展开行看该笔的成交事实（价格、费用、券商成交号）；点击行看完整生命周期。券商单号缺失时显示缺失，不编造。"
-      extra={<Segmented size="small" value={scope} onChange={(v) => setScope(v as 'all' | 'open')} options={[{ label: '全部', value: 'all' }, { label: `只看未决（${pending + unknown}）`, value: 'open' }]} />}>
+      extra={<Segmented size="small" value={scope} onChange={(v) => setScope(v as 'all' | 'open')} options={[{ label: '全部', value: 'all' }, { label: statusGap ? '只看未决（仅已读）' : `只看未决（${pending + unknown}）`, value: 'open' }]} />}>
       <Table size="small" rowKey="id" dataSource={rows} scroll={{ x: 'max-content' }} pagination={{ pageSize: 30, hideOnSinglePage: true }}
-        locale={{ emptyText: scope === 'open' ? '没有未决委托' : '当日没有委托' }}
+        locale={{ emptyText: orderGap ?? (scope === 'open' ? d.missing.transitions ?? '没有未决委托' : '当日没有委托') }}
         onRow={(r) => clickableRowProps(() => setPicked(r))}
         expandable={{ rowExpandable: (r) => fillsOf(r.id).length > 0, expandedRowRender: (r) => <Table size="small" pagination={false} rowKey={(f) => `${f.filled_at}-${f.broker_trade_id}`} dataSource={fillsOf(r.id)} columns={[
           { title: '成交时间', dataIndex: 'filled_at', render: (v) => <Num>{dateTime(v)}</Num> }, { title: '数量', dataIndex: 'qty', align: 'right', render: (v) => <Num>{v}</Num> },
@@ -196,13 +208,13 @@ export function OrdersPage() {
     <Panel title="被风控拦下的" region="order-rejects" info="意图在发送前被规则拦截，没有到达网关；不计入委托。" flush>
       <span id="order-rejects" style={{ scrollMarginTop: 60 }} />
       <Table size="small" pagination={false} rowKey={(r) => `${r.order_id}-${r.at}-${r.reason}`} dataSource={chronologicalRejects} scroll={{ x: 'max-content' }}
-        locale={{ emptyText: '当日没有被风控拦下的意图' }} columns={[
+        locale={{ emptyText: d.missing.rejects ?? '当日没有被风控拦下的意图' }} columns={[
           { title: '时间', dataIndex: 'at', render: (v) => <Num>{dateTime(v).slice(11)}</Num> }, { title: '代码', dataIndex: 'symbol', render: (v) => <Num>{v}</Num> },
           { title: '数量', dataIndex: 'qty', align: 'right', render: (v) => <Num>{v}</Num> },
           { title: '规则', dataIndex: 'reason', render: (v) => <span title={v}><StatusTag s="bad" text={riskReasonLabel(v)} /></span> },
           { title: '说明', key: 'n', render: (_, r) => <span style={{ color: p.muted }}>{label(r.side)} · {r.order_id}</span> },
         ]} />
     </Panel>
-    {picked && <Lifecycle order={picked} rows={d.orders} onPick={setPicked} close={closePicked} />}
+    {picked && d.orders.includes(picked) && <Lifecycle order={picked} rows={d.orders} onPick={setPicked} close={closePicked} />}
   </>
 }

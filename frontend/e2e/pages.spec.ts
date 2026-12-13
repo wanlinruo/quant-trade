@@ -141,3 +141,25 @@ test('service row expands recent runs and opens evidence drawer', async ({ page 
   await expect(page.getByText('输入指纹已绑定')).toBeVisible()
   await expect(page.getByRole('button', { name: /补跑|重启|停用/ })).toHaveCount(0)
 })
+
+test('live drill-down keeps the chosen session across refresh, back and forward', async ({ page }) => {
+  const query = '?day=2026-11-19'
+  await page.goto('/app/live' + query)
+  const recon = page.getByRole('link', { name: /去对账与风控/ })
+  await expect(recon).toHaveAttribute('href', '/app/recon' + query)
+  await page.getByRole('button', { name: /系统当日累计/ }).click()
+  await expect(page).toHaveURL('/app/orders' + query)
+  const ordersRequest = page.waitForRequest('**/api/app/trading/orders' + query)
+  await page.reload()
+  await ordersRequest
+  await expect(page.getByTestId('hero-subtitle')).toContainText('2026-11-19')
+  await page.goBack()
+  await expect(page).toHaveURL('/app/live' + query)
+  await page.goForward()
+  await expect(page).toHaveURL('/app/orders' + query)
+  await page.goBack()
+  const reconRequest = page.waitForRequest('**/api/app/trading/reconciliation' + query)
+  await recon.click()
+  await reconRequest
+  await expect(page).toHaveURL('/app/recon' + query)
+})

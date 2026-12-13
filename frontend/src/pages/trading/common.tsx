@@ -40,7 +40,9 @@ export function ackMedian(orders: { stages: { state: string; at: string | null }
   const lags = orders.flatMap((o) => {
     const created = o.stages.find((x) => x.state === 'created' && x.at)?.at
     const accepted = o.stages.find((x) => x.state === 'accepted' && x.at)?.at
-    return created && accepted ? [(Date.parse(accepted) - Date.parse(created)) / 1000] : []
+    if (!created || !accepted) return []
+    const seconds = (Date.parse(accepted) - Date.parse(created)) / 1000
+    return Number.isFinite(seconds) && seconds >= 0 ? [seconds] : []
   }).sort((a, b) => a - b)
   const n = lags.length
   return { median: n ? (n % 2 ? lags[(n - 1) / 2] : (lags[n / 2 - 1] + lags[n / 2]) / 2) : null, samples: n }
