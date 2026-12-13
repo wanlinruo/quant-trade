@@ -11,12 +11,14 @@ echarts.use([LineChart, BarChart, CustomChart, GraphChart, HeatmapChart, Scatter
 export type { EChartsOption }
 
 /** 图表容器：按需注册组件，跟随容器尺寸与主题。缺口靠调用方保留 null 并设 connectNulls:false。 */
-export function EChart({ option, height = 240, onClick, animateOnce = false }: {
+export function EChart({ option, height = 240, onClick, animateOnce = false, label }: {
   option: EChartsOption
   height?: number
   onClick?: (params: unknown) => void
   /** 首次挂载播放动画，后续轮询或主题更新不再重播。 */
   animateOnce?: boolean
+  /** 供辅助技术读取的图表说明。 */
+  label?: string
 }) {
   const p = usePalette()
   const el = useRef<HTMLDivElement>(null)
@@ -46,12 +48,13 @@ export function EChart({ option, height = 240, onClick, animateOnce = false }: {
     }
     const o = option as Record<string, unknown>
     const tip = o.tooltip === undefined ? { trigger: 'axis' } : o.tooltip
+    const reducedMotion = typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
     chart.current?.setOption({
       backgroundColor: 'transparent',
       textStyle: { color: p.text, fontSize: 11 },
       color: [p.line, p.line2, p.up, p.down, p.accent],
       ...option,
-      ...(animateOnce ? { animation: !rendered.current, animationDurationUpdate: 0 } : {}),
+      ...(reducedMotion ? { animation: false } : animateOnce ? { animation: !rendered.current, animationDurationUpdate: 0 } : {}),
       ...(o.xAxis ? { xAxis: axis(o.xAxis) } : {}),
       ...(o.yAxis ? { yAxis: axis(o.yAxis) } : {}),
       ...(tip && !Array.isArray(tip) ? { tooltip: { confine: true, transitionDuration: 0, backgroundColor: p.panel2, borderColor: p.border,
@@ -67,5 +70,5 @@ export function EChart({ option, height = 240, onClick, animateOnce = false }: {
     return () => { c.off('click', onClick) }
   }, [onClick])
 
-  return <div ref={el} style={{ width: '100%', height, cursor: onClick ? 'pointer' : undefined }} />
+  return <div ref={el} role="img" aria-label={label ?? '数据图表'} style={{ width: '100%', height, cursor: onClick ? 'pointer' : undefined }} />
 }

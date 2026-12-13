@@ -14,6 +14,7 @@ import {
   type ArenaPoolBriefing,
   type ArenaState,
 } from '../../api/ailu'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { escapeHtml } from '../../page/format'
 import { Freshness } from '../../page/Freshness'
@@ -474,6 +475,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
           {v && v.history.length > 0 && (
             <Select
               size="small"
+              aria-label="历史简报日期"
               style={{ width: 220, maxWidth: '100%' }}
               value={v.prediction_date ?? undefined}
               onChange={(val) => onPickDay(val === v.history[0]?.prediction_date ? null : val)}
@@ -652,6 +654,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
               key={pool.slot_key}
               role="button"
               tabIndex={0}
+              aria-pressed={active}
               onClick={() => { setSelectedSlot(pool.slot_key); setSelectedSym(null) }}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedSlot(pool.slot_key); setSelectedSym(null) } }}
               style={{
@@ -730,7 +733,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
               columns={pickCols}
               dataSource={activePool.selected_cards}
               rowClassName={(r) => (r.symbol === activePick?.symbol ? 'qs-row-sel' : '')}
-              onRow={(r) => ({ onClick: () => setSelectedSym(r.symbol) })}
+              onRow={(r) => clickableRowProps(() => setSelectedSym(r.symbol))}
             />
           )}
         </Panel>

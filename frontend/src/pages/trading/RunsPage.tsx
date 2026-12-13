@@ -1,6 +1,7 @@
 import { Button, Collapse, Descriptions, Drawer, Input, Result, Segmented, Space, Table } from 'antd'
 import { CopyOutlined, DownloadOutlined } from '@ant-design/icons'
 import type { StrategyRunInfo } from '../../api/contracts.gen'
+import { clickableRowProps } from '../../page/a11y'
 import { DrawerNav } from '../../page/DrawerNav'
 import { useEffect, useMemo, useState } from 'react'
 import { fetchRuns, reportUrl } from '../../api/trading'
@@ -224,7 +225,7 @@ export function RunsPage() {
     <Panel title="运行明细" flush info="点击行查看候选过滤、闸门与摘要。计划时刻缺失不补。">
       <Table size="small" pagination={false} rowKey="event_key" dataSource={d.runs} scroll={{ x: 'max-content' }}
         rowClassName={(r) => (r.event_key === sel?.event_key ? 'qs-row-sel' : '')}
-        onRow={(r) => ({ onClick: () => setSel(r), style: { cursor: 'pointer' } })} columns={[
+        onRow={(r) => clickableRowProps(() => setSel(r))} columns={[
         { title: '计划', dataIndex: 'scheduled_at', render: (v) => v ? <Num color={p.muted}>{dateTime(v).slice(11)}</Num> : <Missing why="调度记录未关联" /> },
         { title: '实际', dataIndex: 'started_at', render: (v) => v ? <Num>{dateTime(v).slice(11)}</Num> : '—' },
         { title: '阶段', dataIndex: 'phase', render: (v) => <span style={{ color: p.head }}>{label(v)}</span> },
@@ -279,7 +280,7 @@ export function RunsPage() {
       <div style={{ margin: '14px 0 8px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
         <span style={{ color: p.head, fontWeight: 600 }}>候选如何被过滤？</span>
         {detailState.items.length > 0 && (
-          <Input size="small" allowClear placeholder="按代码、名称或原因筛选" value={detailQuery}
+          <Input size="small" allowClear aria-label="按代码、名称或原因筛选" placeholder="按代码、名称或原因筛选" spellCheck={false} value={detailQuery}
             onChange={(e) => setDetailQuery(e.target.value)} style={{ width: 210 }} />
         )}
       </div>

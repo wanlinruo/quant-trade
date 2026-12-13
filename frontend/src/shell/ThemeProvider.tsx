@@ -40,9 +40,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const p = palette[mode]
     document.body.style.background = p.bg
     document.documentElement.dataset.mode = mode
+    document.documentElement.style.colorScheme = mode
     document.documentElement.style.setProperty('--qs-accent', p.accent)
     document.documentElement.style.setProperty('--qs-border', p.border)
-    document.documentElement.style.setProperty('--qs-sel', mode === 'dark' ? '#ff983014' : '#e2711d10')
+    document.documentElement.style.setProperty('--qs-sel', mode === 'dark' ? '#ff983014' : '#b8530a12')
+    document.documentElement.style.setProperty('--qs-scroll-thumb', mode === 'dark' ? '#5a626b' : '#8b949e')
+    document.documentElement.style.setProperty('--qs-scroll-track', p.bg)
   }, [mode])
 
   const value = useMemo<ThemeCtx>(() => {

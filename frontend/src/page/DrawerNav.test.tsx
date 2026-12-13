@@ -20,3 +20,17 @@ test('drawer shortcuts do not capture editable fields', async () => {
   await userEvent.keyboard('j{ArrowDown}k{ArrowUp}')
   expect(pick).not.toHaveBeenCalled()
 })
+
+test('drawer shortcuts ignore modifier keys and copy button announces result', async () => {
+  const rows = [{ id: 'a' }, { id: 'b' }]
+  const pick = vi.fn()
+  const writeText = vi.fn(async () => {})
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+  render(<DrawerNav rows={rows} current={rows[0]} identify={(x) => x.id} onPick={pick} copyText="ord-1" />)
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true }))
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', ctrlKey: true }))
+  expect(pick).not.toHaveBeenCalled()
+  await userEvent.click(screen.getByRole('button', { name: '复制编号' }))
+  expect(writeText).toHaveBeenCalledWith('ord-1')
+  expect(await screen.findByRole('status')).toHaveTextContent('已复制编号')
+})

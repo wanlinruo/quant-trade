@@ -3,6 +3,7 @@ import { dateTime } from '../../shell/time'
 import { WARNING_SOURCE_LABEL } from './labels'
 import { Descriptions, Drawer, Result, Segmented, Table, Tag } from 'antd'
 import { fetchQuality, fetchRule, qualitySampleUrl, type QualitySummary, type RuleRow } from '../../api/data'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { escapeHtml } from '../../page/format'
 import { DrawerNav } from '../../page/DrawerNav'
@@ -123,7 +124,7 @@ export function QualityPage() {
         extra={<Segmented size="small" value={layer} onChange={(v) => setLayer(String(v))} options={['全部', '字段', '表', '关系']} />}>
         <Table size="small" rowKey="id" dataSource={shownRules} scroll={{ x: 'max-content' }} pagination={{ pageSize: 30, hideOnSinglePage: true, showSizeChanger: false }}
           rowClassName={(r) => (r.id === rule ? 'qs-row-sel' : '')}
-          onRow={(r) => ({ onClick: () => setSearch({ rule: r.id }), style: { cursor: 'pointer' } })}
+          onRow={(r) => clickableRowProps(() => setSearch({ rule: r.id }))}
           columns={[
             { title: '规则', dataIndex: 'id', render: (v: string, r) => <div><span style={{ fontFamily: MONO, color: p.head }}>{v}</span><div style={{ color: p.muted, fontSize: 12 }}>{r.name}</div></div> },
             { title: '对象', dataIndex: 'scope', render: (v: string) => <span style={{ color: p.muted }}>{v}</span> },
@@ -132,7 +133,7 @@ export function QualityPage() {
             { title: '结果', dataIndex: 'latest_status', render: (v: RuleRow['latest_status']) => <StatusTag s={RULE_STATUS[v][0]} text={RULE_STATUS[v][1]} /> },
             { title: '已知问题', dataIndex: 'known_issues', render: (v: string[], r) => v.length ? <span>{r.upstream_self_consistency && <Tag>上游自相矛盾</Tag>}{v.join('；')}</span> : '—' },
             { title: 'Issue', key: 'issue', render: (_, r) => { const ids = r.known_issues.join(' ').match(/#\d+/g) ?? []
-              return ids.length ? ids.map((x) => <a key={x} href={`${ISSUE_BASE}${x.slice(1)}`} target="_blank" rel="noreferrer" style={{ marginRight: 6 }}>{x}</a>) : '—' } },
+              return ids.length ? ids.map((x) => <a key={x} href={`${ISSUE_BASE}${x.slice(1)}`} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} style={{ marginRight: 6 }}>{x}</a>) : '—' } },
           ]} />
       </Panel>
       {rule && <RuleDrawer key={rule} id={rule} rows={rules} onPick={(id) => setSearch({ rule: id })} onClose={() => setSearch({ rule: null })} />}

@@ -2,6 +2,7 @@ import { Descriptions, Drawer, Result, Table, Timeline } from 'antd'
 import { memo, useMemo, useState, type ReactNode } from 'react'
 import { fetchNodes, type LinkInfo, type NodeInfo, type NodesView, type ProcessInfo } from '../../api/operations'
 import type { DiskInfo, MetricPoint } from '../../api/contracts.gen'
+import { clickableRowProps } from '../../page/a11y'
 import { DrawerNav } from '../../page/DrawerNav'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { pct } from '../../page/format'
@@ -193,7 +194,7 @@ export function NodesPage() {
   const proc = sel?.kind === 'proc' ? data.processes.find((x) => x.id === sel.id) : undefined
 
   const linkTable = data.links.length ? <Table size="small" pagination={false} rowKey="id" dataSource={data.links} className="qs-click" scroll={{ x: 'max-content' }}
-    onRow={(r) => ({ onClick: () => setSel({ kind: 'link', id: r.id }) })} rowClassName={(r) => (link?.id === r.id ? 'qs-row-sel' : '')} columns={[
+    onRow={(r) => clickableRowProps(() => setSel({ kind: 'link', id: r.id }))} rowClassName={(r) => (link?.id === r.id ? 'qs-row-sel' : '')} columns={[
       { title: '链路', dataIndex: 'label', render: (v, r) => <div><span style={{ color: p.head }}>{v}</span>
         {(r.direction || r.note) && <div style={{ color: p.muted, fontSize: 11 }}>{[r.direction, r.note].filter(Boolean).join(' · ')}</div>}</div> },
       { title: '状态', dataIndex: 'state', width: 90, render: stateTag },
@@ -206,7 +207,7 @@ export function NodesPage() {
     ]} /> : <MissingBlock height={120} why={data.missing.links ?? '快照没有链路记录'} />
 
   const procTable = data.processes.length ? <Table size="small" pagination={false} rowKey="id" dataSource={data.processes} className="qs-click" scroll={{ x: 'max-content' }}
-    onRow={(r) => ({ onClick: () => setSel({ kind: 'proc', id: r.id }) })} rowClassName={(r) => (proc?.id === r.id ? 'qs-row-sel' : '')} columns={[
+    onRow={(r) => clickableRowProps(() => setSel({ kind: 'proc', id: r.id }))} rowClassName={(r) => (proc?.id === r.id ? 'qs-row-sel' : '')} columns={[
       { title: '进程', dataIndex: 'label', render: (v, r) => <span title={r.id} style={{ color: p.head }}>{v}</span> },
       { title: '节点', dataIndex: 'node_id', width: 80, render: (v: string) => nodeLabel.get(v)?.replace(/\s*(主|交易)?节点$/, '') ?? v },
       { title: '状态', dataIndex: 'state', width: 86, render: stateTag },

@@ -149,7 +149,7 @@ export function AppShell() {
         </div>}
         {day && <div role="status" className="qs-history-banner" style={{ background: `${p.warn}20`, borderBottom: `1px solid ${p.warn}66`, color: p.warn, padding: '6px 16px', fontSize: 12 }}>
         <b>正在回看 {day} · 只读</b><span style={{ color: p.muted, marginLeft: 8 }}>页面不改变任何实时或交易状态。</span>
-          <button onClick={() => setQuery({ day: null })} style={{ marginLeft: 12, color: p.warn, background: 'transparent', border: `1px solid ${p.warn}66`, cursor: 'pointer' }}>回到今天</button>
+          <button type="button" onClick={() => setQuery({ day: null })} style={{ marginLeft: 12, color: p.warn, background: 'transparent', border: `1px solid ${p.warn}66`, cursor: 'pointer' }}>回到今天</button>
         </div>}
       </div>
       <Layout>

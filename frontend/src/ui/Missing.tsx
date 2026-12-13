@@ -8,7 +8,7 @@ export function Missing({ why }: { why: string }) {
   const p = usePalette()
   return (
     <Tooltip title={why}>
-      <span data-missing="inline" style={{ color: p.warn, fontSize: 12, borderBottom: `1px dashed ${p.warn}`, cursor: 'help' }}>缺失</span>
+      <span data-missing="inline" tabIndex={0} style={{ color: p.warn, fontSize: 12, borderBottom: `1px dashed ${p.warn}`, cursor: 'help' }}>缺失</span>
     </Tooltip>
   )
 }

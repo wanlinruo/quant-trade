@@ -1,6 +1,7 @@
 import { useCallback } from 'react'
 import { Checkbox, Result, Segmented, Table } from 'antd'
 import { fetchOverview, fetchTables, type DataOverview, type DataTableRow, type Dim, type Health, type TableList } from '../../api/data'
+import { clickableRowProps, scrollBehavior } from '../../page/a11y'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { usePolling } from '../../page/usePolling'
@@ -15,14 +16,15 @@ import { DIMENSION_LABEL, domainLabel } from './labels'
 import { HEALTH_LABEL, HEALTH_STATUS } from './healthStatus'
 import { TableDetail } from './TableDetail'
 
-/** 五维点（原型 Dots）：● 绿 ▲ 黄 ✕ 红 ○ 灰，悬停写维度与状态。 */
+/** 五维点（原型 Dots）：● 绿 ▲ 黄 ✕ 红 ○ 灰，图形与颜色双重编码，并向读屏暴露五维摘要。 */
 export function Dots({ dims }: { dims: Record<string, Health> }) {
   const p = usePalette()
-  const color = (h: Health) => ({ red: p.bad, yellow: p.warn, green: p.ok, gray: 'transparent' }[h])
-  return <span style={{ display: 'inline-flex', gap: 3 }}>{DIMS.map((d) => {
+  const color = (h: Health) => ({ red: p.bad, yellow: p.warn, green: p.ok, gray: p.muted }[h])
+  const sym: Record<Health, string> = { red: '✕', yellow: '▲', green: '●', gray: '○' }
+  const summary = DIMS.map((d) => `${DIMENSION_LABEL[d as Dim] ?? d}${HEALTH_LABEL[dims[d] ?? 'gray']}`).join('，')
+  return <span role="img" aria-label={`五维健康：${summary}`} style={{ display: 'inline-flex', gap: 3, alignItems: 'center', fontSize: 10, lineHeight: 1 }}>{DIMS.map((d) => {
     const h = dims[d] ?? 'gray'
-    return <span key={d} title={`${DIMENSION_LABEL[d as Dim] ?? d}：${HEALTH_LABEL[h]}`} style={{ width: 9, height: 9, borderRadius: h === 'yellow' ? 0 : 5,
-      background: color(h), border: h === 'gray' ? `1px solid ${p.muted}` : 'none', transform: h === 'yellow' ? 'rotate(45deg) scale(.85)' : undefined }} />
+    return <span key={d} aria-hidden title={`${DIMENSION_LABEL[d as Dim] ?? d}：${HEALTH_LABEL[h]}`} style={{ color: color(h) }}>{sym[h]}</span>
   })}</span>
 }
 
@@ -55,7 +57,7 @@ export function TablesPage() {
         </div>}>
         <Table size="small" rowKey="id" dataSource={rows} scroll={{ x: 'max-content' }} pagination={{ pageSize: 20, hideOnSinglePage: true }}
           rowClassName={(r) => (r.id === shown ? 'qs-row-sel' : '')}
-          onRow={(r) => ({ onClick: () => { setSearch({ id: r.id, tab: null }); setTimeout(() => document.getElementById('tbl-detail')?.scrollIntoView({ behavior: 'smooth' }), 50) }, style: { cursor: 'pointer' } })}
+          onRow={(r) => clickableRowProps(() => { setSearch({ id: r.id, tab: null }); setTimeout(() => document.getElementById('tbl-detail')?.scrollIntoView({ behavior: scrollBehavior() }), 50) })}
           columns={[
             { title: '表', dataIndex: 'name', render: (v: string, r) => <div><Num color={p.head}>{r.id}</Num><div style={{ color: p.muted, fontSize: 12 }}>{v}</div></div> },
             { title: '域', key: 'domain', render: (_, r) => domainLabel(r.domain) },

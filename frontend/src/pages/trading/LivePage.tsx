@@ -1,6 +1,7 @@
 import { Button, Descriptions, Drawer, Result, Table } from 'antd'
 import { useMemo, useState } from 'react'
 import { fetchLive, fetchOrders, type RiskLimit, type TradingPosition } from '../../api/trading'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -13,7 +14,7 @@ import { Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
 import { ackMedian, dayNote, useTradingDay, yuan } from './common'
 import { DrawerNav } from '../../page/DrawerNav'
-import { navigate } from '../../shell/router'
+import { Link, navigate } from '../../shell/router'
 
 const NODE_NAME: Record<string, string> = { core: 'live-core', redis_rtt: 'Redis 隧道', agent: '执行网关', executor: 'QMT 执行器' }
 const CHAIN_SOURCES = ['core', 'redis_rtt', 'agent', 'executor'] as const
@@ -120,7 +121,7 @@ export function LivePage() {
   const exposure = d.risks.find((r) => r.id === 'total_exposure')
   return <>
     <Hero s={posture} statusText={d.posture_label} title={d.posture_label}
-      subtitle={<>{dayNote(d.day)} · {d.historical ? '只展示该日已留存事实；未留存项不以当前值替代。' : '总资产为券商原始观测；缺完整资金流水时不计算收益。'} <a onClick={() => navigate('recon')}>去对账与风控 →</a></>}
+      subtitle={<>{dayNote(d.day)} · {d.historical ? '只展示该日已留存事实；未留存项不以当前值替代。' : '总资产为券商原始观测；缺完整资金流水时不计算收益。'} <Link to="recon">去对账与风控 →</Link></>}
       kpis={[
         { k: '总资产（原始观测）', v: total == null ? <Missing why={d.missing.account ?? '缺失'} /> : yuan(total), sub: <>收益率 <Missing why={d.missing.return_ratio ?? '缺资金变动流水，不能把总资产变化当投资收益'} /></> },
         { k: '持仓市值 / 敞口', v: mv == null ? <Missing why="券商未上报" /> : yuan(mv), sub: mv != null && total ? `${pct(mv / total)}${exposure ? ` · 上限 ${pct(exposure.limit)}` : ''}` : undefined },
@@ -169,7 +170,7 @@ export function LivePage() {
       extra={<span style={{ color: p.muted, fontSize: 12 }}>{d.observation.at ? `券商快照 ${dateTime(d.observation.at).slice(11)} · ` : ''}{d.positions.length} 只</span>}>
       {d.historical && d.missing.positions ? <MissingBlock why={d.missing.positions} height={120} /> : <Table size="small" pagination={false} rowKey="symbol" dataSource={d.positions} scroll={{ x: 'max-content' }} locale={{ emptyText: '当前没有持仓' }}
         rowClassName={(r) => (r.symbol === position?.symbol ? 'qs-row-sel' : '')}
-        onRow={(r) => ({ onClick: () => setPosition(r), style: { cursor: 'pointer' } })}
+        onRow={(r) => clickableRowProps(() => setPosition(r))}
         summary={() => d.positions.length ? <Table.Summary.Row style={{ background: p.panel2 }}>
           <Table.Summary.Cell index={0} colSpan={8}><span style={{ color: p.muted }}>合计 · 市值 <Num color={p.text}>{mv == null ? '—' : yuan(mv)}</Num></span></Table.Summary.Cell>
           <Table.Summary.Cell index={8} align="right">{pnlSum == null ? '—' : <Num color={pnlSum >= 0 ? p.up : p.down}>{signed(pnlSum)}</Num>}</Table.Summary.Cell>

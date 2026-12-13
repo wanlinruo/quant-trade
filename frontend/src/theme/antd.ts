@@ -8,6 +8,7 @@ export function antdTheme(mode: Mode): ThemeConfig {
     algorithm: dark ? theme.darkAlgorithm : theme.defaultAlgorithm,
     token: {
       colorPrimary: p.accent, colorSuccess: p.ok, colorWarning: p.warn, colorError: p.bad, colorInfo: p.info,
+      ...(dark ? { colorTextLightSolid: '#111217' } : {}),
       colorBgLayout: p.bg, colorBgContainer: p.panel, colorBgElevated: p.panel2,
       colorBorder: p.border, colorBorderSecondary: p.border,
       colorText: p.text, colorTextHeading: p.head, colorTextSecondary: p.muted,

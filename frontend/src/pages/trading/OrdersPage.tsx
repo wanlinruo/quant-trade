@@ -1,6 +1,7 @@
 import { Drawer, Result, Segmented, Table } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
 import { fetchOrders, type TradingOrder, type TradingOrders } from '../../api/trading'
+import { clickableRowProps, scrollBehavior } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { escapeHtml } from '../../page/format'
 import { Hero } from '../../page/Hero'
@@ -157,7 +158,7 @@ export function OrdersPage() {
         { k: '未终结', v: pending, color: pending ? p.running : undefined, onClick: () => setScope('open') },
         { k: '状态未知', v: unknown, color: unknown ? p.bad : undefined, sub: '不自动重发', onClick: () => setScope('open') },
         { k: '风控拦截', v: d.rejects.length, color: d.rejects.length ? p.warn : undefined, sub: '不计入委托',
-          onClick: () => document.getElementById('order-rejects')?.scrollIntoView({ behavior: 'smooth' }) },
+          onClick: () => document.getElementById('order-rejects')?.scrollIntoView({ behavior: scrollBehavior() }) },
         { k: '意图 → 券商受理 中位', v: ackMid == null ? <Missing why="当日没有同时记录意图与券商受理时刻的委托" /> : `${ackMid.toFixed(2)}s`,
           sub: ackMid == null ? undefined : `${ackSamples} 笔有记录` },
       ]} />
@@ -171,7 +172,7 @@ export function OrdersPage() {
       extra={<Segmented size="small" value={scope} onChange={(v) => setScope(v as 'all' | 'open')} options={[{ label: '全部', value: 'all' }, { label: `只看未决（${pending + unknown}）`, value: 'open' }]} />}>
       <Table size="small" rowKey="id" dataSource={rows} scroll={{ x: 'max-content' }} pagination={{ pageSize: 30, hideOnSinglePage: true }}
         locale={{ emptyText: scope === 'open' ? '没有未决委托' : '当日没有委托' }}
-        onRow={(r) => ({ onClick: () => setPicked(r), style: { cursor: 'pointer' } })}
+        onRow={(r) => clickableRowProps(() => setPicked(r))}
         expandable={{ rowExpandable: (r) => fillsOf(r.id).length > 0, expandedRowRender: (r) => <Table size="small" pagination={false} rowKey={(f) => `${f.filled_at}-${f.broker_trade_id}`} dataSource={fillsOf(r.id)} columns={[
           { title: '成交时间', dataIndex: 'filled_at', render: (v) => <Num>{dateTime(v)}</Num> }, { title: '数量', dataIndex: 'qty', align: 'right', render: (v) => <Num>{v}</Num> },
           { title: '价格', dataIndex: 'price', align: 'right', render: (v) => <Num>{v}</Num> }, { title: '费用', dataIndex: 'fee', align: 'right', render: (v) => <Num>{yuan(v)}</Num> },

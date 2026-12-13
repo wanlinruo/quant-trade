@@ -13,7 +13,11 @@ export function Panel({ title, info, extra, children, flush = false, style, regi
       <header style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, padding: '8px 12px 0', minHeight: 30 }}>
         <h3 style={{ margin: 0, fontSize: 13, fontWeight: 600, color: p.head }}>{title}</h3>
         {info !== undefined && (
-          <Tooltip title={info} placement="topLeft"><InfoCircleOutlined aria-label="口径说明" style={{ color: p.muted, fontSize: 12, cursor: 'help' }} /></Tooltip>
+          <Tooltip title={info} placement="topLeft">
+            <button type="button" aria-label="口径说明" style={{ background: 'transparent', border: 'none', padding: 0, display: 'inline-flex', alignItems: 'center', color: p.muted, fontSize: 12, cursor: 'help' }}>
+              <InfoCircleOutlined aria-hidden />
+            </button>
+          </Tooltip>
         )}
         <span style={{ flex: 1 }} />
         {extra}

@@ -2,6 +2,7 @@ import { Drawer, Result, Table, Tag } from 'antd'
 import { useMemo, useState } from 'react'
 import { fetchReconciliation } from '../../api/trading'
 import type { ReconCell } from '../../api/contracts.gen'
+import { clickableRowProps, scrollBehavior } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -90,7 +91,7 @@ export function ReconciliationPage() {
         }),
         { k: '近 30 日不一致', v: `${badDays} 天`, color: badDays ? p.warn : p.ok, sub: `共 ${days.length} 个有记录交易日` },
         { k: '下一次对账', v: '15:30', sub: '每个交易日收盘后自动运行', color: p.muted },
-        { k: '停机闸', v: d.kill.state === 'stopped' ? '已触发' : d.kill.state === 'clear' ? '已解除' : '未知', sub: d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => document.getElementById('kill-log')?.scrollIntoView({ behavior: 'smooth' }) },
+        { k: '停机闸', v: d.kill.state === 'stopped' ? '已触发' : d.kill.state === 'clear' ? '已解除' : '未知', sub: d.kill.label, color: d.kill.state === 'stopped' ? p.bad : d.kill.state === 'clear' ? p.ok : p.muted, onClick: () => document.getElementById('kill-log')?.scrollIntoView({ behavior: scrollBehavior() }) },
       ]} />
     {(d.kill.state === 'stopped' || failed > 0) && <div role={d.kill.state === 'stopped' || !day ? 'alert' : 'note'} style={{ border: `1px solid ${p.bad}`, background: `${p.bad}14`, color: p.bad, padding: '8px 12px', borderRadius: 4, marginBottom: 10, fontSize: 12 }}>
       <b>风控告警：</b>
@@ -159,7 +160,7 @@ export function ReconciliationPage() {
     </div>
     <Panel title="不一致记录" flush info="近 30 个有记录交易日内的全部不一致格；点击查看当天的原始对账记录。">
       {<Table size="small" pagination={false} rowKey={(r) => `${r.day}-${r.layer}`} dataSource={inconsistent} locale={{ emptyText: '近 30 日没有不一致' }}
-        onRow={(r) => ({ onClick: () => pick(r.day), style: { cursor: 'pointer' } })} columns={[
+        onRow={(r) => clickableRowProps(() => pick(r.day))} columns={[
           { title: '交易日', dataIndex: 'day', width: 110, render: (v) => <Num>{v}</Num> },
           { title: '层级', dataIndex: 'layer', width: 110, render: (v: ReconCell['layer']) => LAYER_NAME[v] },
           { title: '差异条数', key: 'n', width: 90, align: 'right', render: (_, r) => { const n = countOf(r); return n == null ? <Missing why="对账明细没有写明条数" /> : <Num color={p.bad}>{n}</Num> } },

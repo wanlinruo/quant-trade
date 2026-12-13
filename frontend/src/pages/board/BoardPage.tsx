@@ -106,9 +106,9 @@ export function BoardPage() {
           extra={<div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
             <Segmented size="small" value={shown} onChange={(v) => setSearch({ view: v === dataMode ? null : String(v) })}
               options={[{ value: 'live', label: liveLabel }, { value: 'final', label: '盘后定版' }, { value: 'compare', label: '昨日涨停今日表现' }]} />
-            {shown !== 'compare' && <Select size="small" allowClear placeholder="按题材高亮" style={{ width: 140 }} value={highlight ?? undefined} onChange={(v) => setHighlight(v ?? null)}
+            {shown !== 'compare' && <Select size="small" allowClear aria-label="按题材高亮" placeholder="按题材高亮" style={{ width: 140 }} value={highlight ?? undefined} onChange={(v) => setHighlight(v ?? null)}
               options={concepts.map((c) => ({ value: c.code, label: `${c.name}（${c.sealed_count}）` }))} />}
-            {shown !== 'compare' && <span style={{ color: p.muted, fontSize: 12 }}>隐藏炸板 <Switch size="small" checked={hideBroken} onChange={setHideBroken} /></span>}
+            {shown !== 'compare' && <label style={{ color: p.muted, fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>隐藏炸板 <Switch size="small" checked={hideBroken} onChange={setHideBroken} /></label>}
           </div>}>
           {shown === 'compare' ? <CompareView data={d} onPick={setPicked} />
             : shown === 'final' && !reconciled ? <div style={{ padding: '36px 0', textAlign: 'center', color: p.muted }}>
@@ -116,7 +116,7 @@ export function BoardPage() {
               <div style={{ fontSize: 12 }}>{d.meta.reconcile_error
                 ? <>与直取 limit_list_d 对账失败：{d.meta.reconcile_error}</>
                 : <>收盘后 limit_list_d 入库、与直取对账完成才有定版；定版前不拿盘中值冒充。</>}</div>
-              <div style={{ marginTop: 12 }}><a onClick={() => setSearch({ view: null })}>回到{liveLabel}</a></div>
+              <div style={{ marginTop: 12 }}><button type="button" onClick={() => setSearch({ view: null })} style={{ background: 'transparent', border: 'none', color: p.accent, cursor: 'pointer', padding: 0, textDecoration: 'underline' }}>回到{liveLabel}</button></div>
             </div>
             : <>
               {shown === 'final' && <div style={{ fontSize: 12, color: p.muted, marginBottom: 6 }}>已与直取 limit_list_d 对账{d.mismatch_count ? `，${d.mismatch_count} 处不一致在卡片上以“≠ 直取”标出` : '，没有不一致'}。</div>}

@@ -2,6 +2,7 @@ import { Descriptions, Drawer, Result, Segmented, Table, Tag, Typography } from 
 import type { CustomSeriesRenderItem } from 'echarts'
 import { useMemo, useState } from 'react'
 import { fetchServices, type ServiceRow, type ServiceRunItem } from '../../api/operations'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { DrawerNav } from '../../page/DrawerNav'
 import { escapeHtml, pct } from '../../page/format'
@@ -258,13 +259,13 @@ export function ServicesPage() {
   const kindNote = (r: ServiceRow) => KIND_LABEL[r.kind] ?? CADENCE_LABEL[r.cadence]
   const table = <Table size="small" rowKey="id" pagination={false} dataSource={rows} scroll={{ x: 1080 }}
     expandable={{ expandedRowRender: (row) => row.recent_runs.length ? <Table size="small" pagination={false} rowKey="run_id" dataSource={row.recent_runs}
-      onRow={(item) => ({ onClick: () => setRun(item), style: { cursor: 'pointer' } })} columns={[
+      onRow={(item) => clickableRowProps(() => setRun(item))} columns={[
         { title: '运行日', dataIndex: 'session', width: 110, render: (v, item) => <Num>{v ?? item.started_at.slice(0, 10)}</Num> },
         { title: '结果', dataIndex: 'state', width: 110, render: (v) => stateTag(runState(v)) },
         { title: '开始', dataIndex: 'started_at', width: 170, render: (v) => <Num color={p.muted}>{dateTime(v)}</Num> },
         { title: '耗时', key: 'duration', width: 100, align: 'right', render: (_, item) => <Num>{item.finished_at ? duration((Date.parse(item.finished_at) - Date.parse(item.started_at)) / 1000) : '运行中'}</Num> },
         { title: '说明', key: 'detail', render: (_, item) => item.error || item.note || '—' },
-        { title: '', key: 'open', width: 110, render: () => <a>打开这次运行</a> },
+        { title: '', key: 'open', width: 110, render: (_, item) => <button type="button" onClick={(e) => { e.stopPropagation(); setRun(item) }} style={{ background: 'transparent', border: 'none', color: p.accent, cursor: 'pointer', padding: 0, font: 'inherit' }}>打开这次运行</button> },
       ]} /> : <Missing why="近 30 日没有运行记录" /> }}
     columns={[
       { title: '服务', dataIndex: 'name', fixed: 'left', width: 220, sorter: (a, b) => a.name.localeCompare(b.name, 'zh'),

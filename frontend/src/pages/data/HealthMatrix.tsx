@@ -3,7 +3,7 @@ import type { Dim, Health, OverviewTable } from '../../api/data'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { escapeHtml } from '../../page/format'
 import { goTo } from '../../shell/router'
-import { usePalette } from '../../theme/context'
+import { useMode, usePalette } from '../../theme/context'
 import type { Palette } from '../../theme/palette'
 import { HEALTH_LABEL, HEALTH_ORDER } from './healthStatus'
 import { DIMENSION_LABEL, domainLabel } from './labels'
@@ -16,13 +16,19 @@ const colorOf = (p: Palette, h: Health) => ({ red: p.bad, yellow: p.warn, green:
 /** 核心表 × 五维健康矩阵（原型热力格）：按 红 → 黄 → 灰 → 绿 稳定排序；格内符号 + 颜色，不单靠颜色；点格子看表详情。 */
 export function HealthMatrix({ tables }: { tables: OverviewTable[] }) {
   const p = usePalette()
+  const mode = useMode()
   const sorted = useMemo(() => [...tables].sort((a, b) => HEALTH_ORDER.indexOf(a.status) - HEALTH_ORDER.indexOf(b.status) || a.name.localeCompare(b.name, 'zh')), [tables])
   const option = useMemo<EChartsOption>(() => {
     const cols = ['总体', ...DIMS.map((d) => DIMENSION_LABEL[d] ?? d)]
+    const cellText = (h: Health) => {
+      if (h === 'gray') return p.text
+      if (mode === 'dark' && (h === 'yellow' || h === 'green')) return '#111217'
+      return '#fff'
+    }
     const data = sorted.flatMap((t, y) => [t.status, ...DIMS.map((d) => t.dimensions[d] ?? 'gray')].map((h, x) => ({
       value: [x, y, HEALTH_ORDER.indexOf(h)], h, id: t.id, name: t.name, dim: cols[x], domain: domainLabel(t.domain),
       itemStyle: { color: colorOf(p, h), borderColor: p.panel, borderWidth: x === 0 ? 3 : 2, borderRadius: 2, opacity: x === 0 ? 1 : 0.92 },
-      label: { show: true, formatter: SYMBOL[h], color: h === 'gray' ? p.muted : '#fff', fontSize: 10 },
+      label: { show: true, formatter: SYMBOL[h], color: cellText(h), fontSize: 10 },
     })))
     return {
       animation: false,
@@ -35,7 +41,7 @@ export function HealthMatrix({ tables }: { tables: OverviewTable[] }) {
       yAxis: { type: 'category', inverse: true, data: sorted.map((t) => t.name), axisLabel: { color: p.text, fontSize: 12, width: 180, overflow: 'truncate' }, axisTick: { show: false }, axisLine: { show: false } },
       series: [{ type: 'heatmap', data, emphasis: { itemStyle: { borderColor: p.head, borderWidth: 1 } } }],
     }
-  }, [sorted, p])
+  }, [sorted, p, mode])
   return (
     <div data-testid="health-matrix" style={{ maxHeight: 640, overflowY: 'auto', overflowX: 'auto' }}>
       <div style={{ minWidth: 520 }}>

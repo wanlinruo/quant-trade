@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react'
 import { Button, Input, Modal, Result, Select, Table, Tag } from 'antd'
 import { createStrategy, fetchStrategies, importTemplate, type StrategyList } from '../../api/research'
+import { clickableRowProps } from '../../page/a11y'
 import { useConfirmAction } from '../../page/ConfirmAction'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -82,7 +83,7 @@ export function StrategiesPage() {
         {err && <div role="alert" style={{ color: p.bad, marginBottom: 8 }}>{err}</div>}
         <Table size="small" rowKey="id" dataSource={d.strategies} pagination={{ pageSize: 20, hideOnSinglePage: true }} scroll={{ x: 'max-content' }}
           rowClassName={(r) => (r.id === shown ? 'ant-table-row-selected' : '')}
-          onRow={(r) => ({ onClick: () => setSearch({ id: r.id }), style: { cursor: 'pointer' } })}
+          onRow={(r) => clickableRowProps(() => setSearch({ id: r.id }))}
           columns={[
             { title: '策略', dataIndex: 'name', render: (v: string, r) => <div><span style={{ fontFamily: MONO, color: p.head }}>{v}</span>
               <div style={{ color: p.muted, fontSize: 12 }}>{r.in_use ? `${r.used_by.join('、')}使用中` : r.stage_detail}</div></div> },

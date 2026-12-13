@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState } from 'react'
 import { Button, Descriptions, Drawer, Result, Segmented, Table, Tag } from 'antd'
 import { ackAlert, fetchAlertDetail, fetchAlerts, type AlertCenter, type AlertItem } from '../../api/alerts'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { DrawerNav } from '../../page/DrawerNav'
 import { Freshness } from '../../page/Freshness'
@@ -127,7 +128,7 @@ export function AlertsPage() {
           <Table<AlertItem> size="small" rowKey={alertId} dataSource={rows} scroll={{ x: 'max-content' }}
             pagination={{ pageSize: 30, hideOnSinglePage: true }} locale={{ emptyText: `没有${current.label}的告警` }}
             rowClassName={(r) => (picked && alertId(r) === alertId(picked) ? 'qs-row-sel' : '')}
-            onRow={(r) => ({ onClick: () => { setPickedId(alertId(r)); setAckMsg(null) }, style: { cursor: 'pointer' } })}
+            onRow={(r) => clickableRowProps(() => { setPickedId(alertId(r)); setAckMsg(null) })}
             columns={[
               { title: '告警', dataIndex: 'title', render: (v: string, r) => <div>
                 <div style={{ color: p.head }}>{v}{r.kind === 'unregistered' && <Tag color="red" style={{ marginLeft: 6 }}>未登记键</Tag>}</div>

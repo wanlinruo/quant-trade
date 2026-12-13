@@ -31,7 +31,7 @@ export function BoardCard({ card, mode, onPick, dim = false }: { card: Card; mod
   const diffs = mode !== 'live' ? Object.entries(card.diffs ?? {}) : []
   return (
     <div data-card={card.symbol} role="button" tabIndex={0} onClick={() => onPick(card.symbol)}
-      onKeyDown={(e) => { if (e.key === 'Enter') onPick(card.symbol) }}
+      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPick(card.symbol) } }}
       style={{ cursor: 'pointer', padding: '4px 6px', borderRadius: 3, minWidth: 0, opacity: dim ? 0.25 : card.is_bj ? 0.55 : 1,
         border: `1px ${dashed ? 'dashed' : 'solid'} ${card.status === 'sealed' ? p.up + '66' : p.border}`,
         background: card.status === 'sealed' && card.resealed ? `${p.warn}1f` : p.panel2 }}>

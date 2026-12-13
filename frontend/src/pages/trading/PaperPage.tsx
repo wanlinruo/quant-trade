@@ -2,6 +2,7 @@ import { Button, Dropdown, Input, Modal, Result, Segmented, Table, Tabs } from '
 import { MoreOutlined } from '@ant-design/icons'
 import { useId, useMemo, useRef, useState } from 'react'
 import { fetchPaper, fetchPaperAccounts, paperAction, paperNotify, type PaperAccountDetail } from '../../api/trading'
+import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -188,7 +189,7 @@ export function PaperPage() {
       {actionErr && <div role="alert" style={{ color: p.bad, marginBottom: 8 }}>{actionErr}</div>}
       <div role="status" aria-live="polite" style={{ color: p.ok, marginBottom: actionMsg ? 8 : 0 }}>{actionMsg}</div>
       <Table size="small" rowKey="id" pagination={false} dataSource={rows} scroll={{ x: 'max-content' }}
-        onRow={(r) => ({ onClick: () => setSearch({ id: r.id }), style: { cursor: 'pointer', background: r.id === selected ? p.panel2 : undefined } })}
+        onRow={(r) => clickableRowProps(() => setSearch({ id: r.id }), { style: { background: r.id === selected ? p.panel2 : undefined } })}
         columns={[
           { title: '账户', dataIndex: 'name', render: (v, r) => <span style={{ color: p.head }}>{r.id === selected ? '▸ ' : ''}{v}</span> },
           { title: '策略 / 版本', key: 'sv', render: (_, r) => <span style={{ color: p.muted }}>{r.strategy_name} · {r.version_id.slice(0, 8)}</span> },
