@@ -62,16 +62,25 @@ def data_arrival(runs_root: Path, core_tables: Iterable[str],
         return DataArrival(available=False, message="近 20 天没有交易日记录", session=None, expected=0,
                            arrived=0, latest=None, tables=[])
     mapping = producers(core_tables)
+    runs_root_ok = runs_root.is_dir()
     # 补跑可能在次日凌晨，多读一天
-    runs = load_runs(runs_root, session, min(today, session + timedelta(days=1)))
+    runs = load_runs(runs_root, session, min(today, session + timedelta(days=1))) if runs_root_ok else []
+    session_str = session.isoformat()
     best: dict[str, datetime] = {}
+    seen_services: set[str] = set()
+    session_run_count = 0
     for run in runs:
-        if run.get("status") != SUCCEEDED or run_session(run) != session.isoformat():
+        if run_session(run) != session_str:
+            continue
+        session_run_count += 1
+        sid = str(run.get("service", ""))
+        if sid:
+            seen_services.add(sid)
+        if run.get("status") != SUCCEEDED:
             continue
         finished = _aware(run.get("finished_at"))
         if finished is None:
             continue
-        sid = str(run.get("service", ""))
         if sid not in best or finished > best[sid]:
             best[sid] = finished
     rows: list[TableArrival] = []
@@ -81,9 +90,20 @@ def data_arrival(runs_root: Path, core_tables: Iterable[str],
         at, by = max(hits, key=lambda x: x[0]) if hits else (None, None)
         dues = [datetime.combine(session, time.fromisoformat(s.due), SHANGHAI) for s in specs if s.due]
         due = min(dues) if dues else None
-        state = "arrived" if at else ("overdue" if due is not None and now >= due else "pending")
+        if at is not None:
+            state, reason = "arrived", "arrived"
+        elif due is not None and now >= due:
+            state = "overdue"
+            if any(s.id in seen_services for s in specs):
+                reason = "task_failed"
+            elif not runs_root_ok or session_run_count == 0:
+                reason = "monitoring_missing"
+            else:
+                reason = "evidence_missing"
+        else:
+            state, reason = "pending", "pending"
         rows.append(TableArrival(table=table, services=[s.id for s in specs], arrived_at=at,
-                                 by=by.id if by else None, due_at=due, state=state))
+                                 by=by.id if by else None, due_at=due, state=state, reason=reason))
     arrived = [r for r in rows if r.arrived_at is not None]
     latest = max(arrived, key=lambda r: r.arrived_at) if arrived else None
     return DataArrival(available=True, message="", session=session, expected=len(rows), arrived=len(arrived),

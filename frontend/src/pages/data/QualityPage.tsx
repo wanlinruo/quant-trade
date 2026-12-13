@@ -2,7 +2,7 @@ import { useCallback, useMemo, useState } from 'react'
 import { dateTime } from '../../shell/time'
 import { WARNING_SOURCE_LABEL } from './labels'
 import { Descriptions, Drawer, Result, Segmented, Table, Tag } from 'antd'
-import { fetchQuality, fetchRule, qualitySampleUrl, type QualitySummary, type RuleRow } from '../../api/data'
+import { fetchQuality, fetchRule, qualitySampleUrl, type QualityRun, type QualitySummary, type RuleRow } from '../../api/data'
 import { clickableRowProps } from '../../page/a11y'
 import { EChart, type EChartsOption } from '../../page/EChart'
 import { escapeHtml } from '../../page/format'
@@ -21,6 +21,18 @@ import { MissingBlock } from '../../ui/Missing'
 export const ISSUE_BASE = 'https://github.com/wanlinruo/quant-trade/issues/'
 const RULE_STATUS: Record<RuleRow['latest_status'], [Status, string]> = { blocking: ['bad', '阻断'], warning: ['warn', '警告'], unknown: ['idle', '无结果'], passed: ['ok', '通过'] }
 const RANK: Record<RuleRow['latest_status'], number> = { blocking: 0, warning: 1, unknown: 2, passed: 3 }
+
+/** 按字段 / 表 / 必需关系三层落盘证据聚合整体展示状态（#852）；仅反映落盘证据，不等同流水线运行门禁。 */
+export function overallQualityStatus(last: QualityRun | undefined): Status {
+  if (!last) return 'idle'
+  const f = last.fields
+  const t = last.tables
+  const r = last.relations_required ?? null
+  if ((f?.blocking ?? 0) > 0 || (t?.red ?? 0) > 0 || (r?.red ?? 0) > 0) return 'bad'
+  if (!f || !t || !r) return 'warn'
+  if (f.warning > 0 || (t.yellow ?? 0) > 0 || (t.gray ?? 0) > 0 || (r.yellow ?? 0) > 0 || (r.gray ?? 0) > 0) return 'warn'
+  return 'ok'
+}
 
 function RuleDrawer({ id, rows, onPick, onClose }: { id: string; rows: RuleRow[]; onPick(id: string): void; onClose(): void }) {
   const p = usePalette()
@@ -65,16 +77,20 @@ export function QualityPage() {
   const poll = usePolling(fetcher, { intervalMs: 60_000, enabled: false })
   const d = poll.data as QualitySummary | null
   const option = useMemo<EChartsOption | null>(() => {
-    if (!d || !d.enabled || d.runs.length === 0) return null
-    const runs = d.runs.toReversed()
-    const bar = (name: string, key: 'passed' | 'warning' | 'blocking', color: string) => ({ name, type: 'bar' as const, stack: 'fields', data: runs.map((r) => r.fields[key]), itemStyle: { color } })
+    if (!d || !d.enabled) return null
+    const runs = d.runs.filter((r) => r.fields != null).toReversed()
+    if (runs.length === 0) return null
+    const bar = (name: string, key: 'passed' | 'warning' | 'blocking', color: string) => ({ name, type: 'bar' as const, stack: 'fields', data: runs.map((r) => r.fields![key]), itemStyle: { color } })
     return {
       grid: { left: 40, right: 12, top: 28, bottom: 40 }, legend: { top: 0, textStyle: { color: p.muted } },
       tooltip: { trigger: 'axis', formatter: (x: unknown) => {
         const items = x as { dataIndex: number }[]; const r = runs[items[0]?.dataIndex ?? 0]
-        if (!r) return ''
+        if (!r || !r.fields) return ''
         const t = r.tables ? `表级 红${escapeHtml(r.tables.red)} 黄${escapeHtml(r.tables.yellow)} 灰${escapeHtml(r.tables.gray)} 绿${escapeHtml(r.tables.green)}` : '无表级记录'
-        return `${escapeHtml(r.run_id)}<br/>${escapeHtml(dateTime(r.checked_at))}<br/>字段 通过${escapeHtml(r.fields.passed)} 警告${escapeHtml(r.fields.warning)} 阻断${escapeHtml(r.fields.blocking)}<br/>${t}`
+        const rel = r.relations_required
+          ? `必需关系 红${escapeHtml(r.relations_required.red)} 黄${escapeHtml(r.relations_required.yellow)} 灰${escapeHtml(r.relations_required.gray)} 绿${escapeHtml(r.relations_required.green)}`
+          : '无必需关系记录'
+        return `${escapeHtml(r.run_id)}<br/>${escapeHtml(dateTime(r.checked_at))}<br/>字段 通过${escapeHtml(r.fields.passed)} 警告${escapeHtml(r.fields.warning)} 阻断${escapeHtml(r.fields.blocking)}<br/>${t}<br/>${rel}`
       } },
       xAxis: { type: 'category', data: runs.map((r) => String(r.checked_at).slice(5, 16).replace('T', ' ')), axisLabel: { color: p.muted, rotate: 30 } },
       yAxis: { type: 'value', minInterval: 1, splitLine: { lineStyle: { color: p.grid } } },
@@ -86,24 +102,36 @@ export function QualityPage() {
   const last = d.runs[0]
   const unclassified = d.warning_sources.find((w) => w.key === 'unclassified')?.count ?? 0
   const missingTables = d.runs.filter((r) => r.tables === null).length
+  const missingRelReq = d.runs.filter((r) => (r.relations_required ?? null) === null).length
+  const blockingRuns = d.runs.filter((r) => (r.fields?.blocking ?? 0) > 0 || (r.tables?.red ?? 0) > 0 || (r.relations_required?.red ?? 0) > 0).length
   const layerOf = (r: RuleRow) => r.category === 'dataset/relation' ? (r.id.startsWith('R') ? '关系' : '表') : '字段'
   const rules = d.rules.toSorted((a, b) => RANK[a.latest_status] - RANK[b.latest_status] || a.id.localeCompare(b.id))
   const shownRules = layer === '全部' ? rules : rules.filter((r) => layerOf(r) === layer)
+  const relReq = last?.relations_required ?? null
+  const tableSummary = !last ? '' : last.tables
+    ? `表级 红 ${last.tables.red ?? 0} / 黄 ${last.tables.yellow ?? 0} / 灰 ${last.tables.gray ?? 0} / 绿 ${last.tables.green ?? 0}`
+    : '表级 缺证'
+  const relSummary = !last ? '' : relReq
+    ? `必需关系 红 ${relReq.red ?? 0} / 黄 ${relReq.yellow ?? 0} / 灰 ${relReq.gray ?? 0} / 绿 ${relReq.green ?? 0}`
+    : '必需关系 缺证'
   return (
     <>
-      <Hero s={!last ? 'idle' : last.fields.blocking ? 'bad' : last.fields.warning ? 'warn' : 'ok'}
-        title={last ? `最近一次质检：阻断 ${last.fields.blocking} · 警告 ${last.fields.warning} · 通过 ${last.fields.passed}` : '还没有质检记录'}
-        subtitle={last ? `${last.checked_at ? dateTime(last.checked_at) : '时间未记录'} · ${last.run_id}` : ''}
+      <Hero s={overallQualityStatus(last)}
+        title={!last ? '还没有质检记录'
+          : last.fields
+            ? `最近一次字段质检：阻断 ${last.fields.blocking} · 警告 ${last.fields.warning} · 通过 ${last.fields.passed}`
+            : '最近一次质检：无字段级记录'}
+        subtitle={last ? `${last.checked_at ? dateTime(last.checked_at) : '时间未记录'} · ${last.run_id} · ${tableSummary} · ${relSummary}（仅反映已落盘证据，不等同流水线运行门禁）` : '暂无字段、表或关系级落盘质检记录'}
         kpis={last ? [
-          { k: '字段级 阻断 / 警告', v: `${last.fields.blocking} / ${last.fields.warning}`, color: last.fields.blocking ? p.bad : last.fields.warning ? p.warn : p.ok, sub: `共 ${last.fields.total} 条` },
-          { k: '表级 红 / 黄', v: last.tables ? `${last.tables.red ?? 0} / ${last.tables.yellow ?? 0}` : '—', sub: last.tables ? undefined : '本次没有表级记录' },
-          { k: `近 ${d.runs.length} 次有阻断`, v: `${d.runs.filter((r) => r.fields.blocking > 0).length} 次`, color: d.runs.some((r) => r.fields.blocking > 0) ? p.bad : p.ok },
+          { k: '字段级 阻断 / 警告', v: last.fields ? `${last.fields.blocking} / ${last.fields.warning}` : '缺证', color: !last.fields ? p.warn : last.fields.blocking ? p.bad : last.fields.warning ? p.warn : p.ok, sub: last.fields ? `共 ${last.fields.total} 条` : '本次没有字段级记录' },
+          { k: '表级 红 / 黄 / 灰', v: last.tables ? `${last.tables.red ?? 0} / ${last.tables.yellow ?? 0} / ${last.tables.gray ?? 0}` : '缺证', color: !last.tables ? p.warn : (last.tables.red ?? 0) ? p.bad : ((last.tables.yellow ?? 0) || (last.tables.gray ?? 0)) ? p.warn : p.ok, sub: last.tables ? `绿 ${last.tables.green ?? 0} 张` : '本次没有表级记录' },
+          { k: '关系级（必需）红 / 黄 / 灰', v: relReq ? `${relReq.red ?? 0} / ${relReq.yellow ?? 0} / ${relReq.gray ?? 0}` : '缺证', color: !relReq ? p.warn : (relReq.red ?? 0) ? p.bad : ((relReq.yellow ?? 0) || (relReq.gray ?? 0)) ? p.warn : p.ok, sub: relReq ? `绿 ${relReq.green ?? 0} 条` : '本次没有必需关系记录' },
           { k: '待归类警告', v: unclassified, color: unclassified ? p.warn : p.ok, sub: unclassified ? '未登记 Issue 或已知问题' : '均已归类' },
         ] : []} />
       <div className="qs-grid-32">
-      <Panel title="近 30 次质检的结果构成" info="按 metric_checks.run_id 汇总：通过、警告（未通过且非阻断）、阻断；表级按同一 run 的 dataset_checks 统计。">
-        {option ? <EChart option={option} height={220} /> : <MissingBlock why="还没有质检记录" height={220} />}
-        {missingTables > 0 && <div style={{ fontSize: 12, color: p.muted }}>其中 {missingTables} 次质检没有表级记录（不按 0 计）。</div>}
+      <Panel title="近 30 次质检的结果构成" info="按字段/表/关系三层 run_id 并集汇总；柱图仅绘制有字段记录的 run，表级与必需关系缺证不按 0 计。">
+        {option ? <EChart option={option} height={220} /> : <MissingBlock why="还没有字段级质检记录" height={220} />}
+        {d.runs.length > 0 && <div style={{ fontSize: 12, color: p.muted }}>近 {d.runs.length} 次中有阻断/红项 {blockingRuns} 次{missingTables > 0 ? ` · ${missingTables} 次无表级记录` : ''}{missingRelReq > 0 ? ` · ${missingRelReq} 次无必需关系记录` : ''}（缺证不按 0 计）。</div>}
       </Panel>
       <Panel title="警告都来自哪？" info="只看最近一次质检中未通过且非阻断的记录：上游自相矛盾（#653）、已登记缺口（#594）、待归类。">
         <div data-region="warning-sources" style={{ display: 'grid', gap: 8 }}>

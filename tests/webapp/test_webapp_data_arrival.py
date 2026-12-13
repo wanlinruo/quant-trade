@@ -66,3 +66,22 @@ def test_calendar_missing_or_failing_is_unavailable(tmp_path):
         raise OSError("warehouse busy")
     a = data_arrival(tmp_path, CORE, boom, now)
     assert a.available is False and "读取失败" in a.message and a.tables == []
+
+
+def test_overdue_reasons_distinguish_task_failed_monitoring_missing_and_evidence_missing(tmp_path):
+    """#852：区分监测缺证（无 run 目录/0 记录）、任务未成功、与无关服务有记录但目标服务无记录。"""
+    late = datetime(2026, 11, 20, 20, 0, tzinfo=TZ)
+    # 1) runs_root 不存在或当日 0 记录 → monitoring_missing
+    missing_dir = data_arrival(tmp_path / "absent", CORE, lambda s, e: {DAY: True}, late)
+    assert all(r.reason == "monitoring_missing" for r in missing_dir.tables)
+
+    # 2) 其他服务有记录，但 tushare-sync 当日 0 记录 → evidence_missing（绝不误判为确定 task_failed）
+    write_run(tmp_path, "premarket-limits", finished="2026-11-20T09:01:00+08:00")
+    partial = {r.table: r for r in data_arrival(tmp_path, CORE, lambda s, e: {DAY: True}, late).tables}
+    assert partial["price_limits_daily"].reason == "arrived"
+    assert partial["limit_list_daily"].reason == "evidence_missing"
+
+    # 3) 目标服务有非成功运行记录 → task_failed
+    write_run(tmp_path, "tushare-sync", status="failed", finished="2026-11-20T19:00:00+08:00")
+    failed = {r.table: r for r in data_arrival(tmp_path, CORE, lambda s, e: {DAY: True}, late).tables}
+    assert failed["limit_list_daily"].reason == "task_failed"

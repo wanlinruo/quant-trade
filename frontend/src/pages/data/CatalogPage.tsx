@@ -38,13 +38,24 @@ function MetricDetail({ id }: { id: string }) {
       extra={<span style={{ color: METRIC_STATUS[r.status].pill === 'bad' ? p.bad : METRIC_STATUS[r.status].pill === 'warn' ? p.warn : METRIC_STATUS[r.status].pill === 'ok' ? p.ok : p.muted, fontSize: 12 }}>
         {METRIC_STATUS[r.status].pill === 'warn' || METRIC_STATUS[r.status].pill === 'bad' ? '▲ ' : ''}{METRIC_STATUS[r.status].label}{r.issues.length ? `：${r.issues[0]}` : ''}</span>}>
       <Descriptions size="small" bordered column={1} items={[
-        { key: 'k', label: '类别 / 来源', children: `${KIND[r.kind] ?? r.kind} · ${lineageText(r)}` },
-        { key: 'v', label: '有效性', children: r.validity },
-        { key: 'f', label: '公式', children: d.formula ? <span style={{ fontFamily: MONO }}>{d.formula}</span> : '—' },
-        { key: 'pa', label: '参数', children: Object.keys(d.params).length ? Object.entries(d.params).map(([k, v]) => `${k}=${String(v)}`).join(', ') : '—' },
-        { key: 'u', label: '上游 / 根数据源', children: `${join(d.upstream)} · ${join(r.roots)}` },
-        { key: 'd', label: '下游 / 外部消费者', children: `${join(d.downstream)} · ${join(d.ext_consumers)}` },
+        { key: 'def', label: '定义', children: r.meaning ?? '含义待查' },
+        { key: 'u_v', label: '单位 / 有效性', children: `单位未登记 · ${r.validity}` },
+        { key: 'k', label: '来源类型', children: KIND[r.kind] ?? r.kind },
+        { key: 'chk', label: '最后检查 / 状态', children: `${r.last_checked_at ? dateTime(r.last_checked_at) : '尚无检查记录'} · ${METRIC_STATUS[r.status].label}${r.issues.length ? `（${r.issues.join('；')}）` : ''}` },
       ]} />
+      <Collapse size="small" style={{ marginTop: 8 }} items={[{
+        key: 'lineage',
+        label: '来源与血缘详情（直取 / 公式 / 上下游）',
+        children: (
+          <Descriptions size="small" bordered column={1} items={[
+            { key: 'src', label: '来源明细', children: lineageText(r) },
+            { key: 'f', label: '公式', children: d.formula ? <span style={{ fontFamily: MONO }}>{d.formula}</span> : '—' },
+            { key: 'pa', label: '参数', children: Object.keys(d.params).length ? Object.entries(d.params).map(([k, v]) => `${k}=${String(v)}`).join(', ') : '—' },
+            { key: 'u', label: '上游 / 根数据源', children: `${join(d.upstream)} · ${join(r.roots)}` },
+            { key: 'd', label: '下游 / 外部消费者', children: `${join(d.downstream)} · ${join(d.ext_consumers)}` },
+          ]} />
+        ),
+      }]} />
       <div style={{ margin: '12px 0 4px', color: p.head, fontWeight: 600 }}>近期违规数</div>
       {option ? <EChart option={option} height={150} /> : <MissingBlock why="这个指标还没有检查历史" height={150} />}
       <div style={{ margin: '12px 0 4px', color: p.head, fontWeight: 600 }}>人工与第三方证据</div>
@@ -73,15 +84,46 @@ export function CatalogPage() {
   if (!d) return <Hero s="running" title="加载中" />
   if (!d.enabled) return <Result status="info" title="指标字典未启用" />
   const s = d.summary
+  const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0
+  const hasBuckets = isCount(s.passed) && isCount(s.failed) && isCount(s.known_issue)
+    && isCount(s.unverified) && isCount(s.uncovered) && isCount(s.unknown)
+    && s.passed + s.failed + s.known_issue + s.unverified + s.uncovered + s.unknown === s.total
+  const passed = hasBuckets ? s.passed : 0
+  const failed = hasBuckets ? s.failed : 0
+  const knownIssue = hasBuckets ? s.known_issue : 0
+  const unverified = hasBuckets ? s.unverified : 0
+  const uncovered = hasBuckets ? s.uncovered : 0
+  const unknown = hasBuckets ? s.unknown : 0
+  const waitCount = hasBuckets ? unverified + uncovered + unknown : s.pending
+  const heroStatus = !s.latest_run || s.total === 0
+    ? 'idle'
+    : !hasBuckets
+      ? 'warn'
+      : failed > 0
+        ? 'bad'
+        : (knownIssue + waitCount > 0)
+          ? 'warn'
+          : 'ok'
+  const heroTitle = hasBuckets
+    ? [
+      `${s.total} 个指标`,
+      `通过 ${passed}`,
+      failed ? `已检查且失败 ${failed}` : null,
+      knownIssue ? `已知缺陷 ${knownIssue}` : null,
+      waitCount ? `待验/未覆盖 ${waitCount}` : null,
+    ].filter(Boolean).join(' · ')
+    : `${s.total} 个指标 · 已覆盖 ${s.covered}${s.pending ? ` · 待处理 ${s.pending}` : ''}`
   // 原型：默认展开第一个指标（列表已按问题优先排序）；URL 指定 id 时以 URL 为准
   const shown = id ?? d.rows[0]?.id ?? null
   return (
     <>
-      <Hero s={!s.latest_run ? 'idle' : s.pending ? 'warn' : 'ok'} title={`${s.total} 个指标 · ${s.pending ? `${s.pending} 个待验证` : '全部已覆盖验证'}`}
-        subtitle={`每个指标标明直取或纯派生及来源字段 · 最近一次质检 ${s.latest_run ? dateTime(s.latest_run) : '无记录'}`}
+      <Hero s={heroStatus} title={heroTitle}
+        subtitle={`${hasBuckets ? '覆盖（有检查记录）≠ 全部通过' : '旧接口未提供互斥状态分桶，无法确认全部通过'} · 覆盖 ${s.covered}/${s.total} · 最近一次质检 ${s.latest_run ? dateTime(s.latest_run) : '无记录'}`}
         kpis={[
           ...Object.entries(s.by_kind).map(([k, n]) => ({ k: KIND[k] ?? k, v: n })),
-          { k: '已覆盖 / 待验证', v: `${s.covered} / ${s.pending}`, color: s.pending ? p.warn : p.ok },
+          hasBuckets
+            ? { k: '检查结果（通 / 败 / 知）', v: `${passed} / ${failed} / ${knownIssue}`, color: failed ? p.bad : (knownIssue + waitCount) ? p.warn : p.ok, sub: `覆盖 ${s.covered}/${s.total} · 待验/未覆盖 ${waitCount}` }
+            : { k: '已覆盖 / 待验证', v: `${s.covered} / ${s.pending}`, color: s.pending ? p.warn : p.ok },
         ]} />
       <div className="qs-master-detail">
       <Panel title="指标" flush extra={

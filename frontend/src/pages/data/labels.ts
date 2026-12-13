@@ -7,10 +7,16 @@ export const DIMENSION_LABEL: Record<Dim, string> = { freshness: '时效', compl
 
 export type Pill = 'bad' | 'todo' | 'warn' | 'ok'
 export const METRIC_STATUS: Record<MetricStatus, { label: string; pill: Pill }> = {
-  failed: { label: '失败', pill: 'bad' }, unknown: { label: '含义待查', pill: 'todo' }, uncovered: { label: '未覆盖', pill: 'todo' },
+  failed: { label: '已检查且失败', pill: 'bad' }, unknown: { label: '含义待查', pill: 'todo' }, uncovered: { label: '未覆盖', pill: 'todo' },
   unverified: { label: '未验证', pill: 'todo' }, known_issue: { label: '已知缺陷', pill: 'warn' }, ok: { label: '通过', pill: 'ok' },
 }
 export const METRIC_STATUS_ORDER: MetricStatus[] = ['failed', 'unknown', 'uncovered', 'unverified', 'known_issue', 'ok']
+
+export const IMPACT_TIER_ORDER = ['live', 'paper', 'research', 'other'] as const
+export type ImpactTier = (typeof IMPACT_TIER_ORDER)[number]
+export const IMPACT_TIER_LABEL: Record<ImpactTier, string> = {
+  live: '实盘', paper: '模拟', research: '研究', other: '未分类',
+}
 
 export const SOURCE_STATUS_LABEL: Record<NonNullable<SourceRef['status']>, string> = {
   active: '在采集', frozen: '已停采，历史仍在读', dead: '上游已失效',

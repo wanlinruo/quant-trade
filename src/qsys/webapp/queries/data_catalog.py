@@ -87,10 +87,12 @@ class DataCatalog:
             for r in results or ():
                 if r["known_issue"] and r["known_issue"] not in issues:
                     issues.append(r["known_issue"])
+            checked_times = [r["checked_at"] for r in (results or ()) if r.get("checked_at") is not None]
             rows.append(MetricRow(
                 id=mid, dataset=m.dataset, column=m.column, kind=str(m.kind), validity=str(m.validity),
                 meaning=None if m.meaning is UNKNOWN else m.meaning, direct=_direct(m),
-                roots=list(root_sources(mid)), status=_status(m, results), issues=issues))
+                roots=list(root_sources(mid)), status=_status(m, results), issues=issues,
+                last_checked_at=max(checked_times) if checked_times else None))
         rows = [r for r in rows if (not dataset or r.dataset == dataset) and (not kind or r.kind == kind)
                 and (status is None or r.status == status)]
         return sorted(rows, key=lambda r: (ORDER.index(r.status), r.id))
@@ -98,10 +100,18 @@ class DataCatalog:
     def summary(self, rows: list[MetricRow] | None = None) -> CatalogSummary:
         rows = self.rows() if rows is None else rows
         checks = self._query.latest_metric_checks()
+        passed = sum(r.status == "ok" for r in rows)
+        failed = sum(r.status == "failed" for r in rows)
+        known_issue = sum(r.status == "known_issue" for r in rows)
+        unverified = sum(r.status == "unverified" for r in rows)
+        uncovered = sum(r.status == "uncovered" for r in rows)
+        unknown = sum(r.status == "unknown" for r in rows)
         return CatalogSummary(
             total=len(rows), by_kind={str(k): sum(r.kind == str(k) for r in rows) for k in Kind},
-            covered=sum(r.status in ("ok", "failed", "known_issue") for r in rows),
-            pending=sum(r.status in ("failed", "unknown", "uncovered") for r in rows),
+            covered=passed + failed + known_issue,
+            pending=failed + unknown + uncovered,
+            passed=passed, failed=failed, known_issue=known_issue,
+            unverified=unverified, uncovered=uncovered, unknown=unknown,
             latest_run=checks["checked_at"].max() if checks.height else None)
 
     def list(self, dataset: str | None = None, kind: str | None = None, status: str | None = None) -> MetricList:

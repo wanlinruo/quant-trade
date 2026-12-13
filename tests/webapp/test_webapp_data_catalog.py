@@ -132,6 +132,19 @@ def test_catalog_list_cached_60s_per_filter(make, monkeypatch):
     assert calls["n"] > first
 
 
+def test_catalog_summary_mutually_exclusive_buckets_sum_to_total(make, warehouse):
+    """#852：6 状态互斥分桶总和严格等于 total，failed 明确计入 failed 而不误算作通过。"""
+    write_partition(warehouse.root, "metric_checks", schema.METRIC_CHECKS, [
+        check(METRIC, passed=False, severity="blocking"),
+    ])
+    body = make().get("/api/app/data/catalog").json()
+    s = body["summary"]
+    assert s["passed"] + s["failed"] + s["known_issue"] + s["unverified"] + s["uncovered"] + s["unknown"] == s["total"]
+    assert s["failed"] >= 1
+    row = next(r for r in body["rows"] if r["id"] == METRIC)
+    assert row["status"] == "failed" and row["last_checked_at"] == "2026-11-02T20:00:00+08:00"
+
+
 def test_catalog_disabled_without_service(make):
     c = make(catalog=False)
     for url in ("/api/app/data/catalog", f"/api/app/data/catalog/{METRIC}"):

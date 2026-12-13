@@ -26,32 +26,96 @@ UPSTREAM_SELF_CONTRADICTION = "上游数据自相矛盾"
 TABLE_STATUSES = ("red", "yellow", "green", "gray")
 
 
+def _status_buckets(frame: pl.DataFrame | None) -> tuple[dict[str, dict[str, int]], dict[str, Any]]:
+    buckets: dict[str, dict[str, int]] = {}
+    latest_at: dict[str, Any] = {}
+    if frame is None or frame.height == 0:
+        return buckets, latest_at
+    if "checked_at" in frame.columns:
+        for run_id, at in frame.group_by("run_id").agg(pl.col("checked_at").max()).iter_rows():
+            if run_id is not None and at is not None:
+                latest_at[str(run_id)] = at
+    for run_id, status, n in frame.group_by(["run_id", "status"]).len().iter_rows():
+        if run_id is None:
+            continue
+        rid = str(run_id)
+        bucket = buckets.setdefault(rid, dict.fromkeys(TABLE_STATUSES, 0))
+        if status in bucket:
+            bucket[status] = int(n)
+    return buckets, latest_at
+
+
 def quality_runs(metric_checks: pl.DataFrame, dataset_checks: pl.DataFrame,
+                 relation_checks: pl.DataFrame | None = None,
                  limit: int = RUN_LIMIT) -> list[dict]:
-    if metric_checks.height == 0:
+    """按字段/表/关系三表 run_id 并集聚合最近质检记录；缺某层时为 None，不填 0（#852）。"""
+    fields_by_run: dict[str, dict[str, int]] = {}
+    checked_at: dict[str, Any] = {}
+    if metric_checks.height:
+        agg = (metric_checks.group_by("run_id")
+               .agg(pl.col("checked_at").max().alias("checked_at"),
+                    pl.len().alias("total"),
+                    pl.col("passed").fill_null(False).sum().alias("passed"),
+                    ((~pl.col("passed").fill_null(False)) & (pl.col("severity") == BLOCKING)).sum().alias("blocking"),
+                    ((~pl.col("passed").fill_null(False)) & (pl.col("severity") != BLOCKING)).sum().alias("warning")))
+        for r in agg.iter_rows(named=True):
+            if r["run_id"] is None:
+                continue
+            rid = str(r["run_id"])
+            fields_by_run[rid] = {
+                "total": int(r["total"]), "passed": int(r["passed"]),
+                "blocking": int(r["blocking"]), "warning": int(r["warning"]),
+            }
+            if r["checked_at"] is not None:
+                checked_at[rid] = r["checked_at"]
+
+    tables_by_run, table_at = _status_buckets(dataset_checks)
+    rel_by_run, rel_at = _status_buckets(relation_checks)
+    has_required_col = relation_checks is not None and "required" in relation_checks.columns
+    req_frame = (relation_checks.filter(pl.col("required") == True)  # noqa: E712
+                 if has_required_col and relation_checks.height
+                 else None)
+    rel_req_by_run, _ = _status_buckets(req_frame)
+    # 仅当某 run 确实有关系级记录、且该 run 的 required 全部非空（无 NULL）时，才能认定必需关系完整：
+    # - 无 NULL 且全为 False → 补全零字典（0 条必需关系，不误报缺证）；
+    # - 存在 required=NULL：若已有必需 red 则保留（不降级 red），否则 fail-closed 置 None（绝不假绿，#852）。
+    if has_required_col and relation_checks.height:
+        runs_with_null_req = {
+            str(r[0])
+            for r in relation_checks.filter(pl.col("required").is_null()).select("run_id").unique().iter_rows()
+            if r[0] is not None
+        }
+        for rid in rel_by_run:
+            if rid in runs_with_null_req:
+                existing = rel_req_by_run.get(rid)
+                if not existing or existing.get("red", 0) == 0:
+                    rel_req_by_run.pop(rid, None)
+            else:
+                rel_req_by_run.setdefault(rid, dict.fromkeys(TABLE_STATUSES, 0))
+
+    for src in (table_at, rel_at):
+        for rid, at in src.items():
+            prev = checked_at.get(rid)
+            if prev is None or at > prev:
+                checked_at[rid] = at
+
+    all_ids = set(fields_by_run) | set(tables_by_run) | set(rel_by_run)
+    if not all_ids:
         return []
-    runs = (metric_checks.group_by("run_id")
-            .agg(pl.col("checked_at").max().alias("checked_at"),
-                 pl.len().alias("total"),
-                 pl.col("passed").fill_null(False).sum().alias("passed"),
-                 ((~pl.col("passed").fill_null(False)) & (pl.col("severity") == BLOCKING)).sum().alias("blocking"),
-                 ((~pl.col("passed").fill_null(False)) & (pl.col("severity") != BLOCKING)).sum().alias("warning"))
-            .sort("checked_at", descending=True).head(limit))
-    tables: dict[str, dict[str, int]] = {}
-    if dataset_checks.height:
-        ids = runs["run_id"].to_list()
-        counts = (dataset_checks.filter(pl.col("run_id").is_in(ids))
-                  .group_by(["run_id", "status"]).len())
-        for run_id, status, n in counts.iter_rows():
-            bucket = tables.setdefault(run_id, dict.fromkeys(TABLE_STATUSES, 0))
-            if status in bucket:
-                bucket[status] = int(n)
+
+    def _sort_key(rid: str):
+        at = checked_at.get(rid)
+        return (at is not None, at.isoformat() if isinstance(at, datetime) else str(at or ""), rid)
+
+    ordered = sorted(all_ids, key=_sort_key, reverse=True)[:limit]
     return [{
-        "run_id": r["run_id"], "checked_at": r["checked_at"],
-        "fields": {"total": int(r["total"]), "passed": int(r["passed"]),
-                   "blocking": int(r["blocking"]), "warning": int(r["warning"])},
-        "tables": tables.get(r["run_id"]),
-    } for r in runs.iter_rows(named=True)]
+        "run_id": rid,
+        "checked_at": checked_at.get(rid),
+        "fields": fields_by_run.get(rid),
+        "tables": tables_by_run.get(rid),
+        "relations": rel_by_run.get(rid),
+        "relations_required": rel_req_by_run.get(rid),
+    } for rid in ordered]
 
 
 def warning_sources(metric_checks: pl.DataFrame) -> list[dict]:

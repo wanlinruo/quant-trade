@@ -507,6 +507,12 @@ export interface CatalogSummary {
   by_kind: Record<string, number>
   covered: number
   pending: number
+  passed: number
+  failed: number
+  known_issue: number
+  unverified: number
+  uncovered: number
+  unknown: number
   latest_run: string | null
 }
 
@@ -1062,6 +1068,7 @@ export interface MetricRow {
   roots: string[]
   status: "failed" | "unknown" | "uncovered" | "unverified" | "known_issue" | "ok"
   issues: string[]
+  last_checked_at: string | null
 }
 
 export interface MoneyEffect {
@@ -1131,6 +1138,10 @@ export interface OverviewTable {
   domain: DomainRef
   status: "red" | "yellow" | "green" | "gray"
   dimensions: Record<string, "red" | "yellow" | "green" | "gray">
+  impact_tier: "live" | "paper" | "research" | "other"
+  missing_dimensions: ("freshness" | "completeness" | "structure" | "validity" | "lineage")[]
+  downstream_direct: string[]
+  latest_evidence_at: string | null
 }
 
 export interface PaperAccountDetail {
@@ -1251,8 +1262,10 @@ export interface QmtStatus {
 export interface QualityRun {
   run_id: string
   checked_at: string | null
-  fields: FieldCounts
+  fields: FieldCounts | null
   tables: Record<string, number> | null
+  relations: Record<string, number> | null
+  relations_required: Record<string, number> | null
 }
 
 export interface QualitySummary {
@@ -1698,6 +1711,7 @@ export interface TableArrival {
   by: string | null
   due_at: string | null
   state: "arrived" | "pending" | "overdue"
+  reason: "arrived" | "pending" | "task_failed" | "monitoring_missing" | "evidence_missing" | null
 }
 
 export interface TableSample {
