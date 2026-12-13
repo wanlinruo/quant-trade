@@ -87,7 +87,7 @@ export function StrategiesPage() {
           columns={[
             { title: '策略', dataIndex: 'name', render: (v: string, r) => <div><span style={{ fontFamily: MONO, color: p.head }}>{v}</span>
               <div style={{ color: p.muted, fontSize: 12 }}>{r.in_use ? `${r.used_by.join('、')}使用中` : r.stage_detail}</div></div> },
-            { title: '版本（草稿 / 回测 / 模拟 / 实盘）', dataIndex: 'version_id', render: (v: string, r) => {
+            { title: '版本', dataIndex: 'version_id', render: (v: string, r) => {
               const btVer = r.latest_backtest?.version_id ?? null
               const staleBt = btVer !== null && btVer !== v
               const paperList = r.paper_versions ?? []
