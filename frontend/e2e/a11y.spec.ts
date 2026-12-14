@@ -6,7 +6,7 @@ const ROUTES = [
   { path: '/app/today', ready: '已收盘' },
   { path: '/app/alerts', ready: '近 14 日窗口未处理：严重 2' },
   { path: '/app/live', ready: '可下单' },
-  { path: '/app/recon', ready: '对账' },
+  { path: '/app/recon', ready: '核对' },
   { path: '/app/market', ready: '涨停 54' },
   { path: '/app/dataov', ready: '核心表' },
   { path: '/app/services', ready: '定时任务' },
