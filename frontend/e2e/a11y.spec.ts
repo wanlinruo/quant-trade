@@ -4,9 +4,9 @@ import { mockApi } from './mocks'
 
 const ROUTES = [
   { path: '/app/today', ready: '已收盘' },
-  { path: '/app/alerts', ready: '2 条未处理' },
+  { path: '/app/alerts', ready: '近 14 日窗口未处理：严重 2' },
   { path: '/app/live', ready: '可下单' },
-  { path: '/app/recon', ready: '对账' },
+  { path: '/app/recon', ready: '核对' },
   { path: '/app/market', ready: '涨停 54' },
   { path: '/app/dataov', ready: '核心表' },
   { path: '/app/services', ready: '定时任务' },
@@ -42,7 +42,7 @@ test('prefers-reduced-motion disables page fade animation and keyboard navigatio
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.setViewportSize({ width: 1280, height: 900 })
   await page.goto('/app/alerts')
-  await expect(page.getByTestId('hero-title')).toContainText('2 条未处理')
+  await expect(page.getByTestId('hero-title')).toContainText('近 14 日窗口未处理：严重 2')
 
   const anim = await page.locator('.qs-page').evaluate((el) => getComputedStyle(el).animationName)
   expect(anim).toBe('none')

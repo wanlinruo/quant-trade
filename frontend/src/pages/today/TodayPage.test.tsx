@@ -148,3 +148,24 @@ test('today seal ratio shows uncomputable on zero touched and shares market nume
   expect(kpi.textContent).toContain('触板未封 3 / 触板 10')
   expect(kpi.textContent).toContain('封板未知 1')
 })
+
+test('today concerns display alert source, timestamp and aligned ops-snapshot note (#855)', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    ...today,
+    concerns: [{
+      id: 'alert:infra.disk.free:/data/qsys',
+      severity: 'warning',
+      label: '数据盘余量警告',
+      detail: '剩余 11.3 GiB',
+      page: 'alerts',
+      source: 'health-observer',
+      at: '2026-11-19T13:50:00+08:00',
+      snapshot_at: '2026-11-19T14:00:00+08:00',
+      snapshot_note: 'ops-snapshot 同源：数据盘余 11.1 GiB（距失败线余 +1.1 GiB）',
+    }],
+  })))
+  render(<ThemeProvider><TodayPage /></ThemeProvider>)
+  const concerns = await screen.findByTestId('hero-concerns')
+  expect(concerns).toHaveTextContent('来源 health-observer 13:50')
+  expect(concerns).toHaveTextContent('ops-snapshot 同源：数据盘余 11.1 GiB（距失败线余 +1.1 GiB） @ 14:00')
+})

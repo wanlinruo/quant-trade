@@ -3,6 +3,7 @@
 from datetime import date
 
 import polars as pl
+import pytest
 from qsys.data.pipeline.tushare_reference import (
     ingest_block_trade,
     ingest_index_daily,
@@ -87,6 +88,101 @@ def test_price_limits_get_pre_close_from_tushare_daily_when_api_omits_it(warehou
     provider.daily = lambda _day: provider.tables["daily"]
     ingest_price_limits(provider, warehouse, [DAY])
     assert WarehouseQuery(warehouse).price_limits(None, DAY, DAY)["pre_close"].item() == 11.70
+
+
+def test_price_limits_coalesce_partial_null_pre_close_without_overwriting_source(
+    warehouse, monkeypatch,
+):
+    """stk_limit 含部分 null 时逐行回退 daily.pre_close，且不覆盖已有非空源值并记录冲突告警 (#867)。"""
+    warnings: list[tuple[str, dict]] = []
+    from qsys.data.pipeline import tushare_reference as tr_mod
+    monkeypatch.setattr(tr_mod.log, "warning", lambda ev, **kw: warnings.append((ev, kw)))
+
+    provider = FakeProvider(
+        stk_limit=pl.DataFrame({
+            "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+            "trade_date": ["20260911", "20260911", "20260911"],
+            "pre_close": [11.70, None, None],
+            "up_limit": [12.87, 11.00, 5.50],
+            "down_limit": [10.53, 9.00, 4.50],
+        }),
+        daily=pl.DataFrame({
+            "ts_code": ["000001.SZ", "000002.SZ", "000002.SZ"],
+            "trade_date": [DAY, DAY, DAY],  # pl.Date 与 stk_limit 的 str 混用，且含重复键
+            "pre_close": [11.65, 9.90, 10.00],  # 000001.SZ 源值优先，不得被 11.65 覆盖
+        }),
+    )
+    provider.daily = lambda _day: provider.tables["daily"]
+    assert ingest_price_limits(provider, warehouse, [DAY]) == 3
+    got = WarehouseQuery(warehouse).price_limits(None, DAY, DAY).sort("symbol")
+    assert got.height == 3
+    assert got["pre_close"].to_list() == [11.70, 10.00, None]
+    assert any(ev == "price_limits.pre_close_mismatch" for ev, _ in warnings)
+    assert any(ev == "price_limits.duplicate_daily_keys" for ev, _ in warnings)
+
+
+def test_price_limits_omitted_pre_close_with_empty_daily_keeps_null(warehouse):
+    """stk_limit 缺 pre_close 且 daily 为空表时不崩溃，保留 limit_up/limit_down 与 pre_close=null (#867)。"""
+    provider = FakeProvider(
+        stk_limit=pl.DataFrame({
+            "ts_code": ["000001.SZ"], "trade_date": ["20260911"],
+            "up_limit": [12.87], "down_limit": [10.53],
+        }),
+        daily=pl.DataFrame(),
+    )
+    provider.daily = lambda _day: provider.tables["daily"]
+    assert ingest_price_limits(provider, warehouse, [DAY]) == 1
+    got = WarehouseQuery(warehouse).price_limits(None, DAY, DAY)
+    assert got["limit_up"].item() == 12.87
+    assert got["pre_close"].item() is None
+
+
+def test_price_limits_sanitizes_nan_inf_nonpositive_pre_close_and_falls_back(warehouse):
+    """stk_limit 含 NaN/inf/<=0 时清洗为 null 并回退 daily.pre_close；daily 也非法时落盘为 null (#867)。"""
+    provider = FakeProvider(
+        stk_limit=pl.DataFrame({
+            "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+            "trade_date": ["20260911", "20260911", "20260911"],
+            "pre_close": [float("nan"), float("inf"), -2.0],
+            "up_limit": [12.87, 11.00, 5.50],
+            "down_limit": [10.53, 9.00, 4.50],
+        }),
+        daily=pl.DataFrame({
+            "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+            "trade_date": ["20260911", "20260911", "20260911"],
+            "pre_close": [11.70, float("nan"), 0.0],
+        }),
+    )
+    provider.daily = lambda _day: provider.tables["daily"]
+    assert ingest_price_limits(provider, warehouse, [DAY]) == 3
+    got = WarehouseQuery(warehouse).price_limits(None, DAY, DAY).sort("symbol")
+    assert got["pre_close"].to_list() == [11.70, None, None]
+
+
+def test_price_limits_exact_duplicate_dedups_and_conflicting_duplicate_fails_closed(warehouse):
+    """stk_limit 完全重复行幂等去重；值冲突重复 (symbol, dt) 必须 fail-closed 报错 (#867)。"""
+    exact_dup_provider = FakeProvider(
+        stk_limit=pl.DataFrame({
+            "ts_code": ["000001.SZ", "000001.SZ"],
+            "trade_date": ["20260911", "20260911"],
+            "pre_close": [11.70, 11.70],
+            "up_limit": [12.87, 12.87],
+            "down_limit": [10.53, 10.53],
+        }),
+    )
+    assert ingest_price_limits(exact_dup_provider, warehouse, [DAY]) == 1
+
+    conflict_provider = FakeProvider(
+        stk_limit=pl.DataFrame({
+            "ts_code": ["000001.SZ", "000001.SZ"],
+            "trade_date": ["20260911", "20260911"],
+            "pre_close": [11.70, 11.80],
+            "up_limit": [12.87, 12.98],
+            "down_limit": [10.53, 10.62],
+        }),
+    )
+    with pytest.raises(ValueError, match="conflicting duplicate"):
+        ingest_price_limits(conflict_provider, warehouse, [DAY])
 
 
 def test_empty_reference_days_write_nothing(warehouse):

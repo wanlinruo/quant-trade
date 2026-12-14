@@ -209,11 +209,24 @@ def test_runs_binding_reads_lineage_and_release_pointer(warehouse, tmp_path):
     rel.mkdir(parents=True)
     (rel / "release.json").write_text(_json.dumps({"source_sha": "a" * 40}), encoding="utf-8")
     (comp / "current").symlink_to(rel)
-    q.lineage = lambda: SimpleNamespace(version_id="24f79413abcd", paper_account_name="结构模拟")
+    q.lineage = lambda: SimpleNamespace(
+        version_id="24f79413abcd",
+        paper_account_name="结构模拟",
+        strategy_id="strat-structural-v12",
+        strategy_name="Structural V1.2",
+    )
     q.live_release = comp / "current" / "release.json"
     b = q.runs(DAY).binding
     assert (b.version_id, b.paper_account_name, b.release_sha) == ("24f79413abcd", "结构模拟", "a" * 40)
+    assert (b.strategy_id, b.strategy_name) == ("strat-structural-v12", "Structural V1.2")
     assert b.released_at is not None and b.released_at.tzinfo is not None
+
+    # 空串策略字段应归一为 None（#857）
+    q.lineage = lambda: SimpleNamespace(
+        version_id="24f79413abcd", paper_account_name="  ", strategy_id="  ", strategy_name="",
+    )
+    b2 = q.runs(DAY).binding
+    assert b2.paper_account_name is None and b2.strategy_id is None and b2.strategy_name is None
 
 
 def test_runs_binding_missing_sources_are_null_with_reasons(warehouse, tmp_path):
@@ -441,5 +454,233 @@ def test_session_listing_error_keeps_selected_reconciliation(warehouse, tmp_path
     monkeypatch.setattr(journal, "sessions", unavailable)
     report = q.reconciliation(DAY)
     assert report.records[0].consistent and report.heatmap == []
+    assert {c.layer: c.state for c in report.selected_layers} == {
+        "cash": "consistent", "positions": "consistent", "orders": "unknown",
+    }
     assert "读取失败" in report.missing["heatmap"]
     assert "private-path" not in str(report.missing)
+
+
+def test_reconciliation_shadow_mode_marks_cash_not_applicable(warehouse, tmp_path):
+    q, _, journal = query(warehouse, tmp_path)
+    day_valued = DAY - timedelta(days=2)
+    day_unvalued = DAY - timedelta(days=1)
+    journal.record_reconciliation(
+        day_valued, "eod", mode="shadow", is_consistent=True, cash_diff=123.45,
+        n_mismatches=0, detail="reconcile: consistent", at=NOW - timedelta(days=2),
+    )
+    journal.record_reconciliation(
+        day_unvalued, "eod", mode="shadow", is_consistent=True, cash_diff=None,
+        n_mismatches=0, detail="reconcile: consistent", at=NOW - timedelta(days=1),
+    )
+    r1 = q.reconciliation(day_valued)
+    by_layer1 = {c.layer: c for c in r1.selected_layers}
+    assert by_layer1["cash"].state == "not_applicable"
+    assert "不参与一致性判定" in (by_layer1["cash"].reason or "")
+    assert "123.45" in (by_layer1["cash"].reason or "")
+    assert by_layer1["positions"].state == "consistent"
+    assert by_layer1["orders"].state == "unknown"
+    assert "无本地委托不自动免核" in (by_layer1["orders"].reason or "")
+    assert "#804" in (by_layer1["orders"].reason or "")
+
+    r2 = q.reconciliation(day_unvalued)
+    by_layer2 = {c.layer: c for c in r2.selected_layers}
+    assert by_layer2["cash"].state == "not_applicable"
+    assert "现金等价物缺市值" in (by_layer2["cash"].reason or "")
+
+
+def test_reconciliation_sticky_failure_does_not_wash_intraday_inconsistency(warehouse, tmp_path):
+    q, _, journal = query(warehouse, tmp_path)
+    day_pos = DAY - timedelta(days=2)
+    day_cash = DAY - timedelta(days=1)
+    journal.record_equity(day_pos, cash=90_000, market_value=10_000)
+    journal.record_equity(day_cash, cash=90_000, market_value=10_000)
+    # 上午持仓不符、收盘恢复一致：不得洗白
+    journal.record_reconciliation(
+        day_pos, "intraday", mode="live", is_consistent=False, cash_diff=0.0,
+        n_mismatches=2, detail="reconcile: INCONSISTENT", at=NOW - timedelta(days=2, hours=3),
+    )
+    journal.record_reconciliation(
+        day_pos, "eod", mode="live", is_consistent=True, cash_diff=0.0,
+        n_mismatches=0, detail="reconcile: consistent", at=NOW - timedelta(days=2),
+    )
+    # 上午仅资金不符、收盘恢复一致：资金不得洗白
+    journal.record_reconciliation(
+        day_cash, "intraday", mode="live", is_consistent=False, cash_diff=50.0,
+        n_mismatches=0, detail="reconcile: INCONSISTENT (cash diff 50.00)",
+        at=NOW - timedelta(days=1, hours=3),
+    )
+    journal.record_reconciliation(
+        day_cash, "eod", mode="live", is_consistent=True, cash_diff=0.0,
+        n_mismatches=0, detail="reconcile: consistent", at=NOW - timedelta(days=1),
+    )
+    r_pos = q.reconciliation(day_pos)
+    pos_layers = {c.layer: c for c in r_pos.selected_layers}
+    assert pos_layers["positions"].state == "inconsistent"
+    assert pos_layers["positions"].mismatch_count == 2
+    assert "恢复" in (pos_layers["positions"].reason or "")
+    assert pos_layers["cash"].state == "unknown"
+    hm_pos = {c.layer: c.state for c in r_pos.heatmap if c.day == day_pos}
+    assert hm_pos == {k: v.state for k, v in pos_layers.items()}
+
+    r_cash = q.reconciliation(day_cash)
+    cash_layers = {c.layer: c for c in r_cash.selected_layers}
+    assert cash_layers["cash"].state == "inconsistent"
+    assert "恢复" in (cash_layers["cash"].reason or "")
+    assert cash_layers["positions"].state == "unknown"
+
+
+def test_reconciliation_eod_open_orders_failure_does_not_misattribute_layers(warehouse, tmp_path):
+    q, _, journal = query(warehouse, tmp_path)
+    day_eod = DAY - timedelta(days=1)
+    journal.record_reconciliation(
+        day_eod, "eod", mode="live", is_consistent=False, cash_diff=0.0, n_mismatches=0,
+        detail="reconcile: consistent; 1 orders still non-terminal after cancel request",
+        at=NOW - timedelta(days=1),
+    )
+    report = q.reconciliation(day_eod)
+    by_layer = {c.layer: c for c in report.selected_layers}
+    assert {k: v.state for k, v in by_layer.items()} == {
+        "cash": "unknown", "positions": "unknown", "orders": "unknown",
+    }
+    assert "未终结委托" in (by_layer["cash"].reason or "")
+    assert report.records[0].consistent is False
+
+
+def test_reconciliation_dirty_rows_and_unknown_layers_fail_closed(warehouse, tmp_path, monkeypatch):
+    q, _, journal = query(warehouse, tmp_path)
+
+    class _FakeFrame:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def iter_rows(self, named=True):
+            return list(self._rows)
+
+    dirty_cases = [
+        [{"at": NOW.isoformat(), "layer": "sim_vs_live", "mode": "live", "is_consistent": True,
+          "cash_diff": 0.0, "n_mismatches": 0, "detail": "sim"}],
+        [{"at": None, "layer": "intraday", "mode": "live", "is_consistent": "false",
+          "cash_diff": float("nan"), "n_mismatches": -1, "detail": "corrupt"}],
+        [{"at": NOW.isoformat(), "layer": "eod", "mode": None, "is_consistent": True,
+          "cash_diff": 0.0, "n_mismatches": 0, "detail": "no-mode"}],
+        # 内部矛盾脏行（联合标记一致但持仓不符 > 0）：资金层必须 fail-closed
+        [{"at": NOW.isoformat(), "layer": "eod", "mode": "live", "is_consistent": True,
+          "cash_diff": 0.0, "n_mismatches": 2, "detail": "contradictory"}],
+    ]
+    for rows in dirty_cases:
+        monkeypatch.setattr(journal, "reconciliations", lambda _d, r=rows: _FakeFrame(r))
+        report = q.reconciliation(DAY)
+        states = {c.layer: c.state for c in report.selected_layers}
+        assert states["cash"] == "unknown"
+        assert states["orders"] == "unknown"
+        if rows[0]["detail"] == "corrupt":
+            assert states["positions"] == "unknown"
+            assert report.records[0].consistent is None
+            assert report.records[0].mismatches is None
+        elif rows[0]["detail"] == "contradictory":
+            assert states["positions"] == "inconsistent"
+            assert "矛盾" in (next(c.reason for c in report.selected_layers if c.layer == "cash") or "")
+        elif rows[0]["layer"] != "eod":
+            assert states["positions"] == "unknown"
+        else:
+            assert states["positions"] == "consistent"
+
+
+def test_reconciliation_recovery_time_formats_in_shanghai_tz():
+    day_utc = DAY - timedelta(days=3)
+    rows = [
+        {"at": "2026-11-16T02:00:00+00:00", "layer": "intraday", "mode": "live",
+         "is_consistent": False, "cash_diff": 50.0, "n_mismatches": 0, "detail": "cash diff"},
+        # 07:30 UTC == 15:30 Asia/Shanghai
+        {"at": "2026-11-16T07:30:00+00:00", "layer": "eod", "mode": "live",
+         "is_consistent": True, "cash_diff": 0.0, "n_mismatches": 0, "detail": "ok"},
+    ]
+    cells = TradingQuery._recon_layer_cells(day_utc, rows)
+    cash_cell = next(c for c in cells if c.layer == "cash")
+    assert cash_cell.state == "inconsistent"
+    assert "15:30" in (cash_cell.reason or "")
+
+
+def test_reconciliation_day_scope_and_outside_heatmap_share_derivation(warehouse, tmp_path, monkeypatch):
+    q, _, journal = query(warehouse, tmp_path)
+    past = DAY - timedelta(days=40)
+    future = DAY + timedelta(days=2)
+    journal.record_reconciliation(
+        past, "eod", mode="shadow", is_consistent=True, cash_diff=10.0, n_mismatches=0,
+        detail="reconcile: consistent", at=NOW - timedelta(days=40),
+    )
+    newer = [DAY - timedelta(days=i) for i in range(30, 0, -1)]
+    monkeypatch.setattr(journal, "sessions", lambda: [past, *newer, DAY])
+
+    r_past = q.reconciliation(past)
+    assert r_past.day_scope == "historical"
+    assert {c.layer: c.state for c in r_past.selected_layers} == {
+        "cash": "not_applicable", "positions": "consistent", "orders": "unknown",
+    }
+    assert past not in {c.day for c in r_past.heatmap}
+
+    assert q.reconciliation(DAY).day_scope == "today"
+    assert q.reconciliation(future).day_scope == "future"
+
+
+def test_paper_detail_cost_assumption_is_fail_closed_and_reads_source_backtest(warehouse, tmp_path):
+    from types import SimpleNamespace
+
+    class StubPaper:
+        def __init__(self, config):
+            self._acc = SimpleNamespace(
+                id="a1b2c3d4e5f60001", name="主力模拟", strategy_name="Structural V1.2",
+                version_id="ver123456789", status="running", activation_date="2026-11-10",
+                error="", backtest_id="bt-1", strategy_id="strat-1",
+                initial_cash=100_000.0, cash=100_000.0, config=config,
+            )
+
+        def account(self, ident):
+            return self._acc if ident == self._acc.id else None
+
+        def summary(self, ident):
+            return {"total_value": 102_000.0, "return_pct": 2.0, "max_drawdown_pct": 0.5, "position_count": 1}
+
+        def equity_daily(self, ident):
+            return [{"session": "2026-11-18", "total_value": 101_000.0}, {"session": "2026-11-19", "total_value": 102_000.0}]
+
+        def run_sessions(self, ident):
+            return [DAY]
+
+        def rows(self, ident, kind, limit=200):
+            return []
+
+        def strategy_runs(self, ident, day):
+            return []
+
+    class StubBacktests:
+        def __init__(self, cost_label):
+            self._cost = cost_label
+
+        def run(self, name):
+            return SimpleNamespace(initial_value=100_000.0, cost_model=self._cost)
+
+        def nav(self, name):
+            return [("2026-11-18", 101_500.0), ("2026-11-19", 102_500.0)]
+
+    q, _, _ = query(warehouse, tmp_path)
+    q.backtests = StubBacktests("qsys 实盘档位（佣金万0.75最低5元 / 滑点 0.05% / 印花税 0.05% / 含过户费）")
+
+    # 显式布尔 False / True 返回对应费用档位
+    q.paper = StubPaper({"jq_compat": False})
+    d_qsys = q.paper_detail("a1b2c3d4e5f60001", DAY)
+    assert d_qsys.cost_assumption and "qsys 实盘档位" in d_qsys.cost_assumption
+    assert d_qsys.source_cost_assumption == d_qsys.cost_assumption
+
+    q.paper = StubPaper({"jq_compat": True})
+    d_jq = q.paper_detail("a1b2c3d4e5f60001", DAY)
+    assert d_jq.cost_assumption and "聚宽默认" in d_jq.cost_assumption
+
+    # 缺失或非布尔字符串 "false" 必须 fail-closed 返回 None，禁止默认猜实盘档位或误判 True
+    for bad_cfg in ({}, {"jq_compat": "false"}, {"jq_compat": None}, {"jq_compat": 0}):
+        q.paper = StubPaper(bad_cfg)
+        q.backtests = StubBacktests("  ")
+        d_bad = q.paper_detail("a1b2c3d4e5f60001", DAY)
+        assert d_bad.cost_assumption is None
+        assert d_bad.source_cost_assumption is None

@@ -39,7 +39,11 @@ function arenaFixture(overrides: Partial<ArenaBoard> = {}): ArenaBoard {
           expected_net_return: 0.021, q10_return: -0.032,
           selected: true, gate_passed: true, filter_reason: '',
         }],
-        checklist: ['核对晚间公告'],
+        checklist: ['复核晚间公告'],
+        comparable_window_start: null,
+        comparable_window_end: null,
+        comparable_sessions: 0,
+        active_model_count: 1,
       },
       {
         slot_key: 'first_board:auction_limit_gate:next_open',
@@ -61,14 +65,20 @@ function arenaFixture(overrides: Partial<ArenaBoard> = {}): ArenaBoard {
           expected_net_return: 0.018, q10_return: -0.028,
           selected: true, gate_passed: true, filter_reason: '',
         }],
-        checklist: ['核对晚间公告'],
+        checklist: ['复核晚间公告'],
+        comparable_window_start: null,
+        comparable_window_end: null,
+        comparable_sessions: 0,
+        active_model_count: 1,
       },
     ],
     standings: [{
       slot_key: 'continuation:overnight_limit_queue:two_stage_limit_hold',
       model_id: 'cont_h120', role: 'champion', pool: 'continuation', entry_mode: 'overnight_limit_queue',
       exit_policy: 'two_stage_limit_hold', settled_sessions: 0, min_sessions_required: 60,
-      settled_fills: 0, min_fills_required: 30, cum_return: null, max_drawdown: null,
+      settled_fills: 0, min_fills_required: 30,
+      settled_start: null, settled_end: null, comparable_sessions_vs_champion: null,
+      cum_return: null, max_drawdown: null,
       sharpe: null, brier_fill: null, brier_close: null, latest_drift_psi: 0.084, proposal_status: null,
     }],
     equity_series: [],
@@ -135,6 +145,7 @@ test('multi-slot standings show Route B models with Chinese labels and no false 
       model_id: 'cont_overnight_no_vsc', role: 'challenger' as const, pool: 'continuation' as const,
       entry_mode: 'overnight_limit_queue' as const, exit_policy: 'two_stage_limit_hold' as const,
       settled_sessions: 0, min_sessions_required: 60, settled_fills: 0, min_fills_required: 30,
+      settled_start: null, settled_end: null, comparable_sessions_vs_champion: 0,
       cum_return: null, max_drawdown: null, sharpe: null, brier_fill: null, brier_close: null,
       latest_drift_psi: null, proposal_status: null,
     },
@@ -143,6 +154,7 @@ test('multi-slot standings show Route B models with Chinese labels and no false 
       model_id: 'cont_route_b_m95_top5', role: 'challenger' as const, pool: 'continuation' as const,
       entry_mode: 'intraday_broken_reseal_0925' as const, exit_policy: 'two_stage_limit_hold_next_min' as const,
       settled_sessions: 0, min_sessions_required: 60, settled_fills: 0, min_fills_required: 30,
+      settled_start: null, settled_end: null, comparable_sessions_vs_champion: 0,
       cum_return: null, max_drawdown: null, sharpe: null, brier_fill: null, brier_close: null,
       latest_drift_psi: null, proposal_status: null,
     },
@@ -151,6 +163,7 @@ test('multi-slot standings show Route B models with Chinese labels and no false 
       model_id: 'cont_route_b_m95_top3', role: 'champion' as const, pool: 'continuation' as const,
       entry_mode: 'intraday_broken_reseal_0925' as const, exit_policy: 'two_stage_limit_hold_next_min' as const,
       settled_sessions: 0, min_sessions_required: 60, settled_fills: 0, min_fills_required: 30,
+      settled_start: null, settled_end: null, comparable_sessions_vs_champion: null,
       cum_return: null, max_drawdown: null, sharpe: null, brier_fill: null, brier_close: null,
       latest_drift_psi: null, proposal_status: null,
     },
@@ -182,4 +195,86 @@ test('multi-slot standings show Route B models with Chinese labels and no false 
   render(<AiluPage />)
   expect(await screen.findByText('cont_route_b_m95_top3')).toBeInTheDocument()
   expect(screen.queryByText('当前日暂无简报')).not.toBeInTheDocument()
+})
+
+test('ailu unifies shadow simulation wording, scale factor, sample insufficiency, comparable window and replay marker', async () => {
+  // NO_TRADE + 多模型槽位含 0 日新 Challenger + 事后重评 + 历史回看
+  const noTradePool = {
+    ...arenaFixture().champion_pools[0],
+    action: 'NO_TRADE' as const,
+    suggested_position_scale: 0,
+    selected_cards: [],
+    comparable_window_start: null,
+    comparable_window_end: null,
+    comparable_sessions: 0,
+    active_model_count: 2,
+  }
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(arenaFixture({
+      historical: true,
+      overall_action: 'NO_TRADE',
+      replayed_at: '2026-12-04T07:30:00+00:00',
+      champion_pools: [noTradePool],
+      standings: [
+        {
+          ...arenaFixture().standings[0],
+          settled_sessions: 5,
+          settled_start: '2026-11-27',
+          settled_end: '2026-12-03',
+          comparable_sessions_vs_champion: null,
+        },
+        {
+          ...arenaFixture().standings[0],
+          model_id: 'cont_challenger_new',
+          role: 'challenger' as const,
+          settled_sessions: 0,
+          settled_start: null,
+          settled_end: null,
+          comparable_sessions_vs_champion: 0,
+        },
+      ],
+    })), { status: 200 }),
+  ))
+  const { unmount } = render(<AiluPage />)
+  expect(await screen.findByText(/NO_TRADE · 影子仿真未入选/)).toBeInTheDocument()
+  const text = document.body.textContent ?? ''
+  expect(text).toContain('仿真仓位缩放系数')
+  expect(text).toContain('0.00×')
+  expect(text).toContain('非账户绝对仓位')
+  expect(text).toContain('样本不足，尚无法评价模型表现')
+  expect(text).toContain('同槽位全员共同可比 0 日（含未结算新模型或区间无重叠，共 2 个活跃模型）')
+  expect(text).toContain('事后重评快照')
+  expect(text).toContain('15:30')
+  expect(text).toContain('非 2026-12-03 历史当日 PIT')
+  // 负例：绝不能出现实盘指令或建议空仓/建议仓位措辞
+  for (const forbidden of ['建议空仓', '建议仓位', '允许按门控参与', '控制单主线总仓位', '触发介入']) {
+    expect(text).not.toContain(forbidden)
+  }
+  unmount()
+
+  // 历史退役槽位（active_model_count === 0）不得误标为单模型槽位
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(arenaFixture({
+      historical: true,
+      champion_pools: [{ ...noTradePool, active_model_count: 0, comparable_sessions: 0 }],
+      standings: [],
+    })), { status: 200 }),
+  ))
+  const retiredView = render(<AiluPage />)
+  expect(await screen.findByText(/当前槽位无活跃模型/)).toBeInTheDocument()
+  expect(document.body.textContent ?? '').not.toContain('单模型槽位')
+  retiredView.unmount()
+
+  // TRADE 态也不呈现为实盘指令，且无重评时标明原始盘后快照
+  vi.stubGlobal('fetch', vi.fn(async () =>
+    new Response(JSON.stringify(arenaFixture()), { status: 200 }),
+  ))
+  render(<AiluPage />)
+  expect(await screen.findByText(/TRADE · 影子仿真入选/)).toBeInTheDocument()
+  const tradeText = document.body.textContent ?? ''
+  expect(tradeText).toContain('0.50×')
+  expect(tradeText).toContain('原始盘后快照（当前无事后重评记录）')
+  for (const forbidden of ['建议空仓', '建议仓位', '允许按门控参与', '控制单主线总仓位']) {
+    expect(tradeText).not.toContain(forbidden)
+  }
 })

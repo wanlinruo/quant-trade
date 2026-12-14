@@ -104,6 +104,89 @@ test('hero reason comes from the failing step of the run, not invented', async (
   expect(screen.getAllByTitle('常驻进程不按次运行，不适用')).toHaveLength(2)
 })
 
+test('services separates completion rate, no-warning rate, coverage, resident four-state and links batch runs with first failure (#856)', async () => {
+  const warnedCells = novDays.map((day, idx) => ({
+    day,
+    state: !novCalendar[day] ? 'not_due' : idx === 28 ? 'warning' : idx === 27 ? 'fixed' : idx === 26 ? 'unknown' : 'ok',
+    run_id: idx === 28 ? 'r-sync-2' : null,
+    detail: null,
+  }))
+  payload = {
+    schema_version: 2, enabled: true, selected_day: '2026-11-20', days: novDays, trading_days: novCalendar,
+    services: [
+      svc({ id: 'tushare-sync', name: 'Tushare 收盘同步', cells: warnedCells }),
+      svc({ id: 'paper', name: '模拟交易', kind: 'resident', schedule: '常驻', latest_state: 'warning', cells: [] }),
+      svc({ id: 'watchdog', name: '看门狗', kind: 'supervisor', schedule: '每 5 分钟', latest_state: 'unknown', cells: [] }),
+    ],
+    runs: [
+      { ...run('r-sync-1', 'tushare-sync', '2026-11-20', 17), state: 'failed', error: '首次网络超时' },
+      { ...run('r-sync-2', 'tushare-sync', '2026-11-20', 19), state: 'succeeded', note: '补跑成功' },
+      { ...run('r-cat-1', 'catalog-verify', '2026-11-20', 19), state: 'warning', note: '历史字段警告' },
+    ],
+    missing: {},
+  }
+  wrap(<ServicesPage />)
+  const kpis = (await screen.findAllByTestId('hero-kpi')).map((x) => x.textContent)
+  expect(kpis[1]).toContain('近 30 日执行完成率')
+  expect(kpis[1]).toContain('含警告 1')
+  expect(kpis[1]).toContain('无告警')
+  expect(kpis[1]).toContain('监测覆盖')
+  expect(kpis[2]).toContain('1 项警告')
+  expect(kpis[2]).toContain('1 项未知（无可信观测，不标离线）')
+  // 切到当日时间线并打开运行抽屉：应串联同批次采集与质检，保留首次失败并展示补跑修复与告警链接
+  fireEvent.click(screen.getByText('当日时间线'))
+  fireEvent.click(screen.getByTestId('echart'))
+  expect(await screen.findByText('同批次运行链路（2026-11-20）')).toBeInTheDocument()
+  expect(screen.getByText('首次失败已保留')).toBeInTheDocument()
+  expect(screen.getByText('补跑修复')).toBeInTheDocument()
+  expect(screen.getByText('数据质检')).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: '查看截至 2026-11-20 的告警记录（14 日窗口，只读）' })).toHaveAttribute('href', '/app/alerts?day=2026-11-20')
+})
+
+test('services batch drawer distinguishes first vs subsequent failure, avoids false rerun, isolates null session and validates ?day (#856)', async () => {
+  const seenUrls: string[] = []
+  payload = {
+    schema_version: 2, enabled: true, selected_day: '2026-11-20', days: novDays, trading_days: novCalendar,
+    services: [svc({ id: 'tushare-sync', name: 'Tushare 收盘同步' })],
+    runs: [
+      // 先成功后两次失败：成功在失败之前，不能标“补跑修复”；第二次失败应标“后续失败已保留”
+      { ...run('r-ok-early', 'tushare-sync', '2026-11-20', 16), state: 'succeeded', note: '首次成功' },
+      { ...run('r-fail-1', 'tushare-sync', '2026-11-20', 17), state: 'failed', error: '第一次失败' },
+      { ...run('r-fail-2', 'tushare-sync', '2026-11-20', 18), state: 'failed', error: '第二次失败' },
+    ],
+    missing: {},
+  }
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    seenUrls.push(String(url))
+    return new Response(JSON.stringify(payload), { status: 200 })
+  }))
+  window.history.pushState({}, '', '/app/services?day=2026-11-18')
+  try {
+    wrap(<ServicesPage />)
+    expect(await screen.findByText('当日时间线')).toBeInTheDocument()
+    expect(seenUrls.some((u) => u.includes('day=2026-11-18'))).toBe(true)
+    fireEvent.click(screen.getByText('当日时间线'))
+    fireEvent.click(screen.getByTestId('echart'))
+    expect(await screen.findByText('同批次运行链路（2026-11-20）')).toBeInTheDocument()
+    expect(screen.getAllByText('首次失败已保留')).toHaveLength(1)
+    expect(screen.getAllByText('后续失败已保留')).toHaveLength(1)
+    expect(screen.queryByText('补跑修复')).toBeNull()
+  } finally {
+    window.history.pushState({}, '', '/app/services')
+  }
+
+  // 非法日历日期 ?day=2026-02-31 应被过滤（不发给后端）
+  seenUrls.length = 0
+  window.history.pushState({}, '', '/app/services?day=2026-02-31')
+  try {
+    wrap(<ServicesPage />)
+    await screen.findAllByTestId('hero-kpi')
+    expect(seenUrls.every((u) => !u.includes('day='))).toBe(true)
+  } finally {
+    window.history.pushState({}, '', '/app/services')
+  }
+})
+
 const CAP = '2026-11-19T14:00:00+08:00'
 const pts = (n: number, v: number) => Array.from({ length: n }, (_, i) => ({ at: new Date(Date.parse(CAP) - (n - 1 - i) * 60_000).toISOString(), value: v }))
 const disk = (id: string, label: string, free: number, state = 'ok') => ({ id, label, mount: id === 'system' ? '/' : '/data', free_bytes: free, total_bytes: 100 * 2 ** 30, used_bytes: 100 * 2 ** 30 - free, fail_below_bytes: 10 * 2 ** 30, state })
@@ -117,18 +200,24 @@ const nodesPayload = (over: Record<string, unknown> = {}) => ({ schema_version: 
     last_log: 'heartbeat ok', memory_bytes: 400 * 2 ** 20, started_at: '2026-11-14T10:00:00+08:00', source: 'systemd show' }],
   security: [], missing: { windows_metrics: 'Windows 节点的 CPU / 内存 / 磁盘未采集（快照不 SSH）', security: '安全核验尚未接入运维快照' }, ...over })
 
-test('nodes hero counts warnings and names them; windows without series shows the reason', async () => {
+test('nodes hero groups warnings and unobserved separately, shows headroom, sample time and #126 link', async () => {
   payload = nodesPayload()
   wrap(<NodesPage />)
-  expect((await screen.findByTestId('hero-title')).textContent).toBe('2 个节点在线 · 2 项警告')
+  expect((await screen.findByTestId('hero-title')).textContent).toBe('2 个节点在线 · 1 项警告 · 3 项无观测')
   expect(screen.getByRole('img', { name: '警告' })).toBeInTheDocument()
   const sub = screen.getByTestId('hero-subtitle').textContent!
-  expect(sub).toContain('Linux 主节点 数据盘'); expect(sub).toContain('执行网关心跳（未知）')
+  expect(sub).toContain('警告：Linux 主节点 数据盘')
+  expect(sub).toContain('无观测：执行网关心跳、Windows 资源指标、安全核验')
   const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
   expect(kpis).toHaveLength(4)
-  expect(kpis[0]).toContain('20.0 GiB'); expect(kpis[0]).toContain('失败线 10.0 GiB')
+  expect(kpis[0]).toContain('20.0 GiB'); expect(kpis[0]).toContain('距失败线余 +10.0 GiB'); expect(kpis[0]).toContain('失败线 10.0 GiB'); expect(kpis[0]).toContain('采样 14:00')
+  expect(kpis[1]).toContain('距失败线余 +5.0 GiB')
   expect(kpis[2]).toContain('缺失'); expect(kpis[3]).toContain('58%')
   expect(screen.queryByText(/时钟偏差/)).toBeNull()
+  // 容量条：不预测耗尽日期 + #126 外链
+  const strip = document.querySelector('[data-region="nodes-capacity-strip"]')!
+  expect(strip.textContent).toContain('不预测耗尽日期')
+  expect(screen.getByRole('link', { name: /#126/ })).toHaveAttribute('href', 'https://github.com/wanlinruo/quant-trade/issues/126')
   // Linux 三张小图（百分比、0–100、交易时段灰底），Windows 不画空图
   expect(charts).toHaveLength(3)
   const s0 = (charts[0].series as { data: [number, number][]; markArea: { data: unknown[] } }[])[0]
@@ -142,6 +231,81 @@ test('nodes hero counts warnings and names them; windows without series shows th
   // 进程：内存与运行时长（快照时刻 − 启动时刻）
   expect(screen.getByText('400 MiB')).toBeInTheDocument(); expect(screen.getByText('5 天')).toBeInTheDocument()
   expect(screen.getByText('1200 ms')).toBeInTheDocument()
+})
+
+test('nodes headroom handles negative, zero, sub-GiB MiB, unknown Windows disk and active disk alerts (#855)', async () => {
+  const GIB = 2 ** 30
+  const MIB = 2 ** 20
+  const nodesData = nodesPayload({
+    nodes: [
+      {
+        id: 'linux', label: 'Linux 主节点', platform: 'linux', state: 'failed',
+        cpu: pts(5, 0.2), memory: pts(5, 0.5), io: pts(5, 0.05),
+        disks: [
+          // 低于失败线 512 MiB（负裕量不能出现双负号）
+          disk('system', '系统盘', 10 * GIB - 512 * MIB, 'failed'),
+          // 距失败线余 200 MiB（< 1 GiB 按 MiB 显示）
+          disk('data', '数据盘', 10 * GIB + 200 * MIB, 'warning'),
+          // 恰好在失败线上（0 MiB）
+          disk('extra', '扩展盘', 10 * GIB, 'warning'),
+        ],
+      },
+      {
+        id: 'windows', label: 'Windows 交易节点', platform: 'windows', state: 'unknown',
+        cpu: [{ at: '2026-11-19T13:45:00+08:00', value: 0.3 }], memory: [], io: [],
+        // 心跳过期残留旧读数：必须标观测未知，不能冒用 Linux 14:00 采样时刻
+        disks: [{ id: 'c', label: 'C:', mount: 'C:', free_bytes: 25 * GIB, total_bytes: 100 * GIB, used_bytes: 75 * GIB, fail_below_bytes: 10 * GIB, state: 'unknown' }],
+      },
+    ],
+    missing: {},
+  })
+  const alertsData = {
+    schema_version: 1, enabled: true, state: 'warning', day: '2026-11-19', window_start: '2026-11-19', window_end: '2026-11-19',
+    unhandled: 1, unhandled_critical: 0, acknowledged: 0, trend: [], missing: {},
+    items: [{
+      key: 'infra.disk.free', subject: '/data/qsys', source: 'health-observer', kind: 'incident',
+      severity: 'WARNING', status: 'unhandled', first_at: '2026-11-19T13:50:00+08:00', last_at: '2026-11-19T13:50:00+08:00',
+      resolved_at: null, count: 1, title: '数据盘余量警告', detail: '剩余 11.3 GiB', description: null, ack: null,
+    }],
+  }
+  vi.stubGlobal('fetch', vi.fn(async (url: string) =>
+    new Response(JSON.stringify(String(url).includes('/alerts') ? alertsData : nodesData), { status: 200 }),
+  ))
+  wrap(<NodesPage />)
+  const kpis = (await screen.findAllByTestId('hero-kpi')).map((x) => x.textContent)
+  expect(kpis[0]).toContain('低于失败线 512 MiB')
+  expect(kpis[0]).not.toContain('-512')
+  expect(kpis[1]).toContain('距失败线余 +200 MiB')
+  expect(kpis[2]).toContain('观测未知')
+  expect(kpis[2]).toContain('采样 13:45')
+  expect(document.body.textContent).toContain('恰好在失败线上（0 MiB）')
+  const strip = document.querySelector('[data-region="nodes-capacity-strip"]')!
+  expect(strip.textContent).toContain('来源 health-observer')
+  expect(strip.textContent).toContain('数据盘余量警告')
+  expect(screen.queryByRole('button', { name: /清理|扩容|重启/ })).toBeNull()
+})
+
+test('nodes alert fetch failure shows missing instead of no-alert and failed node is not masked by warning disk', async () => {
+  const nodesData = nodesPayload({
+    nodes: [{
+      id: 'linux', label: 'Linux 主节点', platform: 'linux', state: 'failed',
+      cpu: pts(3, 0.2), memory: pts(3, 0.5), io: pts(3, 0.1),
+      disks: [disk('data', '数据盘', 15 * 2 ** 30, 'warning')],
+    }],
+    links: [],
+    missing: {},
+  })
+  vi.stubGlobal('fetch', vi.fn(async (url: string) =>
+    String(url).includes('/alerts')
+      ? new Response('', { status: 503 })
+      : new Response(JSON.stringify(nodesData), { status: 200 }),
+  ))
+  wrap(<NodesPage />)
+  expect((await screen.findByTestId('hero-title')).textContent).toContain('1 项故障')
+  expect(screen.getByTestId('hero-subtitle').textContent).toContain('故障：Linux 主节点')
+  const strip = document.querySelector('[data-region="nodes-capacity-strip"]')!
+  expect(strip.textContent).not.toContain('当前无未处理磁盘告警')
+  expect(strip.textContent).toContain('缺失')
 })
 
 test('nodes series gaps longer than 3 minutes break the line', async () => {

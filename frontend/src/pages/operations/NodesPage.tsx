@@ -1,5 +1,6 @@
-import { Descriptions, Drawer, Result, Table, Timeline } from 'antd'
+import { Descriptions, Drawer, Result, Table, Tag, Timeline } from 'antd'
 import { memo, useMemo, useState, type ReactNode } from 'react'
+import { fetchAlerts, type AlertItem } from '../../api/alerts'
 import { fetchNodes, type LinkInfo, type NodeInfo, type NodesView, type ProcessInfo } from '../../api/operations'
 import type { DiskInfo, MetricPoint } from '../../api/contracts.gen'
 import { clickableRowProps } from '../../page/a11y'
@@ -9,6 +10,7 @@ import { pct } from '../../page/format'
 import { Hero, type Kpi } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
+import { Link } from '../../shell/router'
 import { axisHm, dateTime, marketParts } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import type { Palette } from '../../theme/palette'
@@ -83,21 +85,61 @@ function smallChart(p: Palette, title: string, points: MetricPoint[], warnAt: nu
   }
 }
 
-function DiskBar({ d, p }: { d: DiskInfo; p: Palette }) {
+const ISSUE_126_URL = 'https://github.com/wanlinruo/quant-trade/issues/126'
+
+function formatAbsBytes(abs: number): string {
+  if (abs >= 2 ** 30) return `${(abs / 2 ** 30).toFixed(1)} GiB`
+  if (abs === 0) return '0 MiB'
+  const mib = Math.round(abs / 2 ** 20)
+  return mib === 0 ? '< 1 MiB' : `${mib} MiB`
+}
+
+function formatHeadroom(free: number, failBelow: number): { text: string; below: boolean; zero: boolean } {
+  const delta = free - failBelow
+  if (delta === 0) return { text: '恰好在失败线上（0 MiB）', below: false, zero: true }
+  if (delta > 0) return { text: `距失败线余 +${formatAbsBytes(delta)}`, below: false, zero: false }
+  return { text: `低于失败线 ${formatAbsBytes(-delta)}`, below: true, zero: false }
+}
+
+/** Linux 磁盘由本轮 ops-snapshot 直采；Windows 磁盘取自最新 host 心跳采样时刻，不冒用 captured_at。 */
+function diskSampleAt(node: NodeInfo | undefined, capturedAt: string): string | null {
+  if (!node) return null
+  if (node.platform === 'linux') return capturedAt
+  return node.cpu.at(-1)?.at ?? node.memory.at(-1)?.at ?? null
+}
+
+function isDiskAlert(item: AlertItem): boolean {
+  if (item.status !== 'unhandled') return false
+  const key = item.key.trim().toLowerCase()
+  const subj = item.subject.trim().toLowerCase()
+  return key.startsWith('infra.disk.') || key.includes('disk') || key.includes('storage')
+    || subj === '/data' || subj.startsWith('/data/') || subj === '/' || /^c:/i.test(subj)
+}
+
+function DiskBar({ d, p, sampledAt, source }: { d: DiskInfo; p: Palette; sampledAt: string | null; source: string }) {
   const used = d.used_bytes ?? (d.total_bytes != null && d.free_bytes != null ? d.total_bytes - d.free_bytes : null)
-  const tone = d.state === 'failed' ? p.bad : d.state === 'warning' ? p.warn : p.info
+  const isUnknown = d.state === 'unknown'
+  const hr = !isUnknown && d.free_bytes != null && d.fail_below_bytes != null ? formatHeadroom(d.free_bytes, d.fail_below_bytes) : null
+  const tone = d.state === 'failed' || hr?.below ? p.bad : d.state === 'warning' || hr?.zero ? p.warn : isUnknown ? p.muted : p.info
   return <div data-testid="disk-bar" style={{ marginBottom: 12 }}>
-    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12 }}>
+    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12, flexWrap: 'wrap' }}>
       <span>{d.label} <span style={{ color: p.muted }}>{d.mount}</span></span>
-      <span>{d.free_bytes == null ? <Missing why="快照没有可用空间" /> : <Num color={d.state === 'ok' ? p.text : tone}>余 {bytes(d.free_bytes)}</Num>}
-        <span style={{ color: p.muted }}> / {d.total_bytes == null ? '总量未知' : bytes(d.total_bytes)}</span></span>
+      <span>
+        {isUnknown ? <span style={{ color: p.muted }}>观测已过期/状态未知{d.free_bytes != null ? `（旧值 ${bytes(d.free_bytes)}）` : ''}</span>
+          : d.free_bytes == null ? <Missing why="快照没有可用空间" />
+          : <Num color={d.state === 'ok' && !hr?.below && !hr?.zero ? p.text : tone}>{hr ? `${hr.text} · ` : ''}余 {bytes(d.free_bytes)}</Num>}
+        <span style={{ color: p.muted }}> / {d.total_bytes == null ? '总量未知' : bytes(d.total_bytes)}</span>
+      </span>
     </div>
     {d.total_bytes != null && used != null ? <div style={{ position: 'relative', height: 8, background: p.idle, borderRadius: 2, marginTop: 4 }}
       title={`${d.used_bytes != null ? `已用 ${bytes(used)}（df 口径）` : `总量 − 可用 ${bytes(used)}（纯派生，不是 df 已用口径）`} / 总量 ${bytes(d.total_bytes)}${d.fail_below_bytes != null ? ` · 失败线：余量低于 ${bytes(d.fail_below_bytes)}` : ''}`}>
       <div style={{ width: `${Math.min(100, used / d.total_bytes * 100)}%`, height: '100%', background: tone, borderRadius: 2 }} />
       {d.fail_below_bytes != null && <div data-testid="fail-line" style={{ position: 'absolute', left: `${Math.max(0, (d.total_bytes - d.fail_below_bytes) / d.total_bytes * 100)}%`, top: -3, bottom: -3, width: 2, background: p.bad }} />}
     </div> : <div style={{ marginTop: 4 }}><Missing why="快照没有总量或已用量" /></div>}
-    <div style={{ fontSize: 11, color: p.muted, marginTop: 2 }}>失败线 {d.fail_below_bytes == null ? <Missing why="快照没有失败线" /> : bytes(d.fail_below_bytes)}</div>
+    <div style={{ fontSize: 11, color: p.muted, marginTop: 2 }}>
+      失败线 {d.fail_below_bytes == null ? <Missing why="快照没有失败线" /> : bytes(d.fail_below_bytes)}
+      {' · '}采样 {sampledAt ? dateTime(sampledAt) : '采样时刻未知'}（{source}）
+    </div>
   </div>
 }
 
@@ -110,8 +152,13 @@ const NodePanel = memo(function NodePanel({ n, data, p }: { n: NodeInfo; data: N
   const chart = (title: string, opt: EChartsOption | null) => <div style={{ flex: '1 1 200px', minWidth: 0 }}>{opt
     ? <EChart height={130} option={opt} />
     : <MissingBlock height={130} why={`${title}：${why}`} />}</div>
+  const sampledAt = diskSampleAt(n, data.captured_at)
+  const diskSource = n.platform === 'linux' ? 'ops-snapshot' : '网关 host 心跳'
   const disks = n.disks.length
-    ? <div><div style={{ color: p.muted, fontSize: 11, marginBottom: 6 }}>磁盘余量（红线＝失败线）</div>{n.disks.map((d) => <DiskBar key={d.id} d={d} p={p} />)}</div>
+    ? <div>
+      <div style={{ color: p.muted, fontSize: 11, marginBottom: 6 }}>磁盘距失败线裕量（红线＝失败线 · 不预测耗尽日期）</div>
+      {n.disks.map((d) => <DiskBar key={d.id} d={d} p={p} sampledAt={sampledAt} source={diskSource} />)}
+    </div>
     : null
   return <Panel title={`${n.label} 的资源够用吗？`} extra={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>{stateTag(n.state)}<span style={{ color: p.muted, fontSize: 12 }}>{n.platform}</span></span>}
     info="USE 方法：使用率（曲线，采样为 0–1 比例 ×100）、饱和度（虚线＝提醒线 CPU 85% / 内存 85% / 磁盘 IO 70%）。灰底＝交易时段（按钟点，不含节假日判断）；相邻采样超过 3 分钟断开，不插值。">
@@ -124,23 +171,42 @@ const NodePanel = memo(function NodePanel({ n, data, p }: { n: NodeInfo; data: N
   </Panel>
 })
 
-type Issue = { level: 'failed' | 'warning'; text: string }
+type IssueGroups = { failed: string[]; warning: string[]; unobserved: string[] }
 
-function collectIssues(d: NodesView): Issue[] {
-  const out: Issue[] = []
+function collectIssues(d: NodesView): IssueGroups {
+  const out: IssueGroups = { failed: [], warning: [], unobserved: [] }
+  const seenUnobserved = new Set<string>()
   const push = (s: OpsState, text: string) => {
-    if (s === 'failed') out.push({ level: 'failed', text })
-    else if (s === 'warning' || s === 'unknown') out.push({ level: 'warning', text: s === 'unknown' ? `${text}（未知）` : text })
+    if (s === 'failed') out.failed.push(text)
+    else if (s === 'warning') out.warning.push(text)
+    else if (s === 'unknown' && !seenUnobserved.has(text)) {
+      seenUnobserved.add(text)
+      out.unobserved.push(text)
+    }
   }
+  const issueSeverity = (s: OpsState) => (s === 'failed' ? 3 : s === 'warning' ? 2 : s === 'unknown' ? 1 : 0)
   for (const n of d.nodes) {
     const diskIssues = n.disks.filter((x) => x.state !== 'ok')
     diskIssues.forEach((x) => push(x.state, `${n.label} ${x.label}`))
-    // 节点状态通常由磁盘等子项汇总而来；子项已列出时不重复计数
-    if (!diskIssues.length) push(n.state, n.label)
+    // 仅当磁盘子项已覆盖同等或更严重状态时才省略节点汇总，避免低级别磁盘状态遮蔽节点 failed 故障
+    const maxDiskSev = diskIssues.reduce((m, x) => Math.max(m, issueSeverity(x.state)), 0)
+    if (issueSeverity(n.state) > maxDiskSev) push(n.state, n.label)
   }
   d.links.forEach((x) => push(x.state, x.label))
   d.processes.forEach((x) => push(x.state, x.label))
   d.security.forEach((x) => push(x.state, `安全核验 ${x.label}`))
+
+  // 纳入 data.missing 中的无观测项（避免漏计安全核验/Windows 资源等空数组缺失，同时防重复）
+  for (const [k] of Object.entries(d.missing)) {
+    if (k === 'snapshot') continue
+    if (k === 'security' && d.security.length === 0) push('unknown', '安全核验')
+    else if (k === 'windows_metrics' && !out.unobserved.some((x) => /Windows/i.test(x))) push('unknown', 'Windows 资源指标')
+    else if (k === 'linux_metrics' && !out.unobserved.some((x) => /Linux/i.test(x))) push('unknown', 'Linux 资源指标')
+    else if (k === 'disks' && d.nodes.every((n) => n.disks.length === 0)) push('unknown', '节点磁盘')
+    else if (k === 'links' && d.links.length === 0) push('unknown', '节点链路')
+    else if (k === 'processes' && d.processes.length === 0) push('unknown', '常驻进程')
+    else if (k === 'nodes' && d.nodes.length === 0) push('unknown', '节点列表')
+  }
   return out
 }
 
@@ -154,38 +220,79 @@ type Sel = { kind: 'link'; id: string } | { kind: 'proc'; id: string }
 export function NodesPage() {
   const p = usePalette()
   const { data, error } = useFetch(fetchNodes, [])
+  const { data: alertsData, error: alertsError } = useFetch((s) => fetchAlerts(null, s), [])
   const [sel, setSel] = useState<Sel | null>(null)
-  const issues = useMemo(() => data?.enabled ? collectIssues(data) : [], [data])
+  const issues = useMemo(() => data?.enabled ? collectIssues(data) : { failed: [], warning: [], unobserved: [] }, [data])
   const links = data?.enabled ? data.links : []
   const linkSparks = useMemo(() => new Map(links.map((r) => [r.id, withGaps(r.latency_ms, linkGap(r.latency_ms)).map((x) => x[1])])), [links])
+  const diskAlerts = useMemo(
+    () => (alertsData && alertsData.enabled && Array.isArray(alertsData.items) ? alertsData.items.filter(isDiskAlert) : []),
+    [alertsData],
+  )
   if (!data) return <Hero s={error ? 'bad' : 'running'} title={error ?? '加载中'} />
   if (!data.enabled) return <Result status="info" title="节点与链路快照未配置" subTitle="Web 不回退现场探测。" />
 
-  const failed = issues.filter((x) => x.level === 'failed'); const warned = issues.filter((x) => x.level === 'warning')
+  const { failed, warning: warned, unobserved } = issues
   const online = data.nodes.filter((n) => ['ok', 'warning', 'fixed', 'running'].includes(n.state)).length
-  const s: Status = data.stale || failed.length ? 'bad' : warned.length ? 'warn' : 'ok'
-  const summary = [`${online} 个节点在线`, failed.length ? `${failed.length} 项失败` : null, warned.length ? `${warned.length} 项警告` : null,
-    !failed.length && !warned.length ? '无警告' : null].filter(Boolean).join(' · ')
-  const detail = [failed.length ? `失败：${failed.map((x) => x.text).join('、')}` : null, warned.length ? `警告：${warned.map((x) => x.text).join('、')}` : null].filter(Boolean).join(' · ')
+  const s: Status = data.stale || failed.length ? 'bad' : warned.length ? 'warn' : unobserved.length ? 'idle' : 'ok'
+  const summary = [
+    `${online} 个节点在线`,
+    failed.length ? `${failed.length} 项故障` : null,
+    warned.length ? `${warned.length} 项警告` : null,
+    unobserved.length ? `${unobserved.length} 项无观测` : null,
+    !failed.length && !warned.length && !unobserved.length ? '无异常' : null,
+  ].filter(Boolean).join(' · ')
+  const detail = [
+    failed.length ? `故障：${failed.join('、')}` : null,
+    warned.length ? `警告：${warned.join('、')}` : null,
+    unobserved.length ? `无观测：${unobserved.join('、')}` : null,
+  ].filter(Boolean).join(' · ')
   const title = data.stale ? `快照已过期（采集于 ${dateTime(data.captured_at)}）` : summary
-  const subtitle = [data.stale ? summary : null, detail || null, `快照 ${dateTime(data.captured_at)}`].filter(Boolean).join(' · ')
+  const subtitle = [data.stale ? summary : null, detail || null, `采样 ${dateTime(data.captured_at)}（ops-snapshot）`].filter(Boolean).join(' · ')
 
   const linux = data.nodes.find((n) => n.platform === 'linux')
   const windows = data.nodes.find((n) => n.platform === 'windows')
   const linuxWhy = data.missing.linux_metrics ?? '快照没有 Linux 节点'
   const winWhy = data.missing.windows_metrics ?? '快照没有 Windows 节点磁盘'
-  const diskKpi = (k: string, disk: DiskInfo | undefined, why: string): Kpi => disk && disk.free_bytes != null
-    ? { k, v: bytes(disk.free_bytes), sub: `失败线 ${disk.fail_below_bytes == null ? '未知' : bytes(disk.fail_below_bytes)}`,
-      color: disk.state === 'failed' ? p.bad : disk.state === 'warning' ? p.warn : undefined }
-    : { k, v: <Missing why={why} /> }
+  const linuxSampledAt = diskSampleAt(linux, data.captured_at)
+  const winSampledAt = diskSampleAt(windows, data.captured_at)
+  const diskKpi = (k: string, disk: DiskInfo | undefined, why: string, sampledAt: string | null): Kpi => {
+    if (!disk || disk.free_bytes == null) return { k, v: <Missing why={why} /> }
+    if (disk.state === 'unknown') {
+      return {
+        k,
+        v: '观测未知',
+        sub: `旧值 ${bytes(disk.free_bytes)} · ${sampledAt ? `采样 ${dateTime(sampledAt).slice(11, 16)}` : '采样时刻未知'}`,
+        color: p.muted,
+      }
+    }
+    const hr = disk.fail_below_bytes != null ? formatHeadroom(disk.free_bytes, disk.fail_below_bytes) : null
+    const timeText = sampledAt ? `采样 ${dateTime(sampledAt).slice(11, 16)}` : '采样时刻未知'
+    const subParts = [
+      hr ? hr.text : null,
+      `失败线 ${disk.fail_below_bytes == null ? '未知' : bytes(disk.fail_below_bytes)}`,
+      timeText,
+    ].filter(Boolean)
+    return {
+      k,
+      v: bytes(disk.free_bytes),
+      sub: subParts.join(' · '),
+      color: disk.state === 'failed' || hr?.below ? p.bad : disk.state === 'warning' || hr?.zero ? p.warn : undefined,
+    }
+  }
   const mem = linux ? lastValue(linux.memory) : null
   const kpis: Kpi[] = [
-    diskKpi('Linux 系统盘余量', linux?.disks.find((x) => x.id === 'system'), linuxWhy),
-    diskKpi('Linux 数据盘余量', linux?.disks.find((x) => x.id === 'data'), linuxWhy),
-    diskKpi('Windows C: 余量', windows?.disks.find((x) => /^c:?$/i.test(x.id) || /^C:/i.test(x.mount)), winWhy),
+    diskKpi('Linux 系统盘余量', linux?.disks.find((x) => x.id === 'system'), linuxWhy, linuxSampledAt),
+    diskKpi('Linux 数据盘余量', linux?.disks.find((x) => x.id === 'data'), linuxWhy, linuxSampledAt),
+    diskKpi('Windows C: 余量', windows?.disks.find((x) => /^c:?$/i.test(x.id) || /^C:/i.test(x.mount)), winWhy, winSampledAt),
     mem ? { k: 'Linux 内存', v: pct(mem.value, 0)!, sub: `采样 ${dateTime(mem.at).slice(11, 16)}`, color: mem.value! >= 0.85 ? p.warn : undefined }
       : { k: 'Linux 内存', v: <Missing why={linuxWhy} /> },
   ]
+  const linuxValidDisks = (linux?.disks ?? []).filter((d) => d.state !== 'unknown' && d.free_bytes != null && d.fail_below_bytes != null)
+  const tightestDisk = linuxValidDisks.length
+    ? linuxValidDisks.reduce((a, b) => ((a.free_bytes! - a.fail_below_bytes!) <= (b.free_bytes! - b.fail_below_bytes!) ? a : b))
+    : null
+  const tightestHr = tightestDisk ? formatHeadroom(tightestDisk.free_bytes!, tightestDisk.fail_below_bytes!) : null
 
   const nodeLabel = new Map(data.nodes.map((n) => [n.id, n.label]))
   const sharedLabel = [...new Set(data.links.map((x) => x.series_label).filter(Boolean))]
@@ -226,6 +333,50 @@ export function NodesPage() {
   const navRows: Sel[] = sel?.kind === 'link' ? data.links.map((x) => ({ kind: 'link', id: x.id })) : data.processes.map((x) => ({ kind: 'proc', id: x.id }))
   return <>
     <Hero s={s} title={title} subtitle={subtitle} kpis={kpis} />
+    <div
+      data-region="nodes-capacity-strip"
+      style={{
+        background: p.panel,
+        border: `1px solid ${p.border}`,
+        borderRadius: 4,
+        padding: '8px 12px',
+        marginBottom: 10,
+        fontSize: 12,
+        display: 'flex',
+        flexWrap: 'wrap',
+        gap: '6px 16px',
+        alignItems: 'center',
+      }}
+    >
+      <span>
+        <span style={{ color: p.muted }}>采样来源：</span>
+        <b style={{ color: data.stale ? p.bad : p.head }}>ops-snapshot</b>（{dateTime(data.captured_at)}{data.stale ? ' · 快照已过期' : ''}）
+      </span>
+      {!data.stale && tightestDisk && tightestHr && (
+        <span>
+          <span style={{ color: p.muted }}>Linux 最紧磁盘裕量：</span>
+          <b style={{ color: tightestHr.below ? p.bad : tightestDisk.state === 'warning' || tightestHr.zero ? p.warn : p.head }}>
+            {tightestDisk.label} {tightestHr.text}
+          </b>
+        </span>
+      )}
+      <span>
+        <span style={{ color: p.muted }}>活跃磁盘告警：</span>
+        {alertsError ? <Missing why="告警中心读取失败，无法确认当前是否有活跃磁盘告警" />
+          : !alertsData ? <span style={{ color: p.muted }}>告警加载中…</span>
+          : !alertsData.enabled || !Array.isArray(alertsData.items) ? <span style={{ color: p.muted }}>告警中心未启用</span>
+          : diskAlerts.length > 0 ? diskAlerts.map((a) => (
+            <Tag key={`${a.key}-${a.subject}`} color={a.severity === 'CRITICAL' ? 'error' : 'warning'} style={{ marginInlineEnd: 6 }}>
+              来源 {a.source} · {dateTime(a.last_at).slice(5, 16)} · {a.title}{a.detail ? `（${a.detail}）` : ''}
+            </Tag>
+          )) : <span style={{ color: p.muted }}>当前无未处理磁盘告警</span>}
+        <Link to="alerts" style={{ marginLeft: 4 }}>查看告警中心</Link>
+      </span>
+      <span style={{ color: p.muted }}>
+        无足够同口径历史不预测耗尽日期 · 页面只读，不执行清理/扩容/重启 ·{' '}
+        <a href={ISSUE_126_URL} target="_blank" rel="noopener noreferrer">容量观察与处置记录 #126</a>
+      </span>
+    </div>
     {data.nodes.map((n) => <NodePanel key={n.id} n={n} data={data} p={p} />)}
     {!data.nodes.length && <Panel title="节点的资源够用吗？"><MissingBlock height={130} why={data.missing.nodes ?? '快照没有节点记录'} /></Panel>}
     <div className="qs-grid-32">

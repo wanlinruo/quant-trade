@@ -51,6 +51,7 @@ export const BASELINE: Record<string, PageBaseline> = {
   recon: {
     path: '/app/recon', hero: 6,
     rows: [
+      [{ title: /^所选日分层对账覆盖/, span: 1, el: ['table:层级|结论|原因与覆盖说明|核对时刻'] }],
       [{ title: '最近 30 个交易日每一层都对上了吗？', span: 1, el: ['chart'] }],
       [{ title: '风控门禁都在吗？', span: F3, el: ['table:规则|上限|当前|状态'] }, { title: '急停记录', span: F2, el: ['region:kill-log'] }],
       [{ title: '不一致记录', span: 1, el: ['table:交易日|层级|差异条数|结论|说明'] }],
@@ -102,19 +103,19 @@ export const BASELINE: Record<string, PageBaseline> = {
     ],
   },
   ailu: {
-    path: '/app/ailu', hero: 4, strips: ['ailu-notice'],
+    path: '/app/ailu', hero: 4, strips: ['ailu-notice', 'ailu-meta-strip'],
     rows: [
       [
         { title: 'Champion vs Challengers 累计净值与水下回撤', span: F3, el: ['chart'] },
         { title: '今日候选池 · 风险收益门控象限', span: F2, el: ['chart'] },
       ],
       [
-        { title: /精选标的/, span: F3, el: ['table'] },
+        { title: /影子仿真入选标的/, span: F3, el: ['table'] },
         { title: '特征归因解释与盘后人工排雷', span: F2, el: ['chart'] },
       ],
       [
         { title: '影子赛马场排行榜（Champion vs Challengers）', span: F3, el: ['table'] },
-        { title: '情绪仓位系数 & p_close 分布 PSI 监控', span: F2, el: ['chart'] },
+        { title: '仿真仓位缩放系数 & p_close 分布 PSI 监控', span: F2, el: ['chart'] },
       ],
       [
         { title: /近 20 日误差复盘账本/, span: 1, el: [] },
@@ -131,7 +132,7 @@ export const BASELINE: Record<string, PageBaseline> = {
   tables: {
     path: '/app/tables', hero: null,
     rows: [
-      [{ title: '数据表', span: 1, el: ['seg:全部', 'table:表|域|层|粒度|行数|覆盖|最近更新|五维|角色'] }],
+      [{ title: '数据表', span: 1, el: ['seg:全部', 'table:表|域|层|粒度|行数|覆盖起点|覆盖截止|统计时间|五维|角色'] }],
       [{ title: /.+/, span: 1, el: ['tabs:概览/字段/质量/血缘/样本'] }],
     ],
   },
@@ -154,7 +155,7 @@ export const BASELINE: Record<string, PageBaseline> = {
     ],
   },
   nodes: {
-    path: '/app/nodes', hero: 4,
+    path: '/app/nodes', hero: 4, strips: ['nodes-capacity-strip'],
     rows: [
       // 每个节点一个面板；Windows 资源未采集时整块显示缺失 + 原因（MissingBlock）
       [{ title: /^Linux.* 的资源够用吗？$/, span: 1, el: ['chart'] }],

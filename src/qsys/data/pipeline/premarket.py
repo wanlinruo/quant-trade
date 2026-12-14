@@ -32,6 +32,17 @@ def publish_key(streams: StreamConfig, day: date) -> str:
     return f"{streams.price_limits}:{day:%Y%m%d}"
 
 
+def sanitize_pre_close_expr(column: str = "pre_close", *, alias: str = "pre_close") -> pl.Expr:
+    """将 pre_close 规范化为正有限 Float64；null/NaN/inf/<=0 统一清洗为 null (#867)。"""
+    raw_pc = pl.col(column).cast(pl.Float64, strict=False)
+    return (
+        pl.when(raw_pc.is_not_null() & raw_pc.is_finite() & (raw_pc > 0.0))
+        .then(raw_pc)
+        .otherwise(pl.lit(None, dtype=pl.Float64))
+        .alias(alias)
+    )
+
+
 def sync_premarket_limits(
     provider, warehouse: Warehouse, transport: Transport, streams: StreamConfig, day: date,
 ) -> bool:
@@ -40,23 +51,72 @@ def sync_premarket_limits(
     if raw.height == 0:
         log.info("premarket_limits.not_published", day=str(day))
         return False
+    if "pre_close" in raw.columns:
+        pre_close_expr = sanitize_pre_close_expr("pre_close", alias="pre_close")
+    else:
+        log.warning("premarket_limits.pre_close_missing", day=str(day), rows=raw.height)
+        pre_close_expr = pl.lit(None, dtype=pl.Float64).alias("pre_close")
+
+    frame = raw.select(
+        pl.col("ts_code").cast(pl.Utf8).alias("symbol"),
+        pl.col("trade_date").cast(pl.Utf8).str.strptime(pl.Date, "%Y%m%d", strict=False).alias("dt"),
+        # 优先写入 stk_limit 直取 pre_close；缺失或非法行保留 null，绝不阻断涨跌停价发布 (#867)
+        pre_close_expr,
+        pl.col("up_limit").cast(pl.Float64).alias("limit_up"),
+        pl.col("down_limit").cast(pl.Float64).alias("limit_down"),
+    ).filter(pl.col("dt") == day)
+
+    if frame.height == 0:
+        log.warning("premarket_limits.empty_for_day", day=str(day), raw_rows=raw.height)
+        return False
+
+    if frame["symbol"].n_unique() != frame.height:
+        dup_syms = (
+            frame.group_by("symbol").len().filter(pl.col("len") > 1)["symbol"].to_list()[:5]
+        )
+        log.warning(
+            "premarket_limits.duplicate_symbols",
+            day=str(day),
+            rows=frame.height,
+            unique_symbols=frame["symbol"].n_unique(),
+            sample=dup_syms,
+        )
+        return False
+
     query = WarehouseQuery(warehouse)
     previous = query.price_limits(None, day - timedelta(days=30), day - timedelta(days=1))
     expected = (previous.filter(pl.col("dt") == previous["dt"].max()).height
                 if previous.height else 0)
-    if raw.height < expected * COMPLETE_RATIO:
-        log.warning("premarket_limits.incomplete", day=str(day), rows=raw.height,
+    if frame.height < expected * COMPLETE_RATIO:
+        log.warning("premarket_limits.incomplete", day=str(day), rows=frame.height,
                     previous_rows=expected)
         return False
 
-    frame = raw.select(
-        pl.col("ts_code").alias("symbol"),
-        pl.col("trade_date").cast(pl.Utf8).str.strptime(pl.Date, "%Y%m%d").alias("dt"),
-        # 盘前没有当日日线，pre_close 如实记 null；17:00 同步按 (symbol, dt) 覆盖
-        pl.lit(None, dtype=pl.Float64).alias("pre_close"),
-        pl.col("up_limit").cast(pl.Float64).alias("limit_up"),
-        pl.col("down_limit").cast(pl.Float64).alias("limit_down"),
-    ).filter(pl.col("dt") == day)
+    invalid_limits = frame.filter(
+        pl.col("limit_up").is_null()
+        | ~pl.col("limit_up").is_finite()
+        | pl.col("limit_down").is_null()
+        | ~pl.col("limit_down").is_finite()
+        | (pl.col("limit_down") <= 0.0)
+        | (pl.col("limit_down") >= pl.col("limit_up"))
+    )
+    if invalid_limits.height > 0:
+        log.warning(
+            "premarket_limits.invalid_limit_bands",
+            day=str(day),
+            invalid_rows=invalid_limits.height,
+            sample=invalid_limits["symbol"].to_list()[:5],
+        )
+        return False
+
+    pc_nulls = frame["pre_close"].null_count()
+    if "pre_close" in raw.columns and pc_nulls > 0:
+        log.warning(
+            "premarket_limits.pre_close_incomplete",
+            day=str(day),
+            null_rows=pc_nulls,
+            total_rows=frame.height,
+        )
     existing = query.price_limits(None, date(day.year, 1, 1), date(day.year, 12, 31))
     merged = (
         pl.concat([existing.filter(pl.col("dt") != day), frame], how="vertical_relaxed")

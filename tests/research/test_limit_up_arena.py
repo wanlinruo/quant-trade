@@ -506,7 +506,7 @@ def test_promotion_gate_requires_human_approval_and_briefing_preserves_history(t
     assert brief_trade["overall_action"] == "TRADE"
     assert brief_trade["champion_pools"][0]["model_id"] == "champ-v1"
     md = render_briefing_markdown(brief_trade)
-    assert "隔夜挂单决策简报" in md and "600001.SH" in md and "fd_to_amount" in md
+    assert "隔夜影子仿真研究简报" in md and "600001.SH" in md and "fd_to_amount" in md
 
     brief_freeze = build_overnight_briefing(reader, days[62])
     assert brief_freeze["overall_action"] == "NO_TRADE"

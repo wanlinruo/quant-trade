@@ -92,6 +92,11 @@ class ArenaPoolBriefing(Contract):
     selected_cards: list[ArenaPickCard]
     candidate_points: list[ArenaCandidatePoint]
     checklist: list[str]
+    # 同槽位全部活跃模型（champion + challenger）已结算预测日集合交集（截至当前累计，中间可能存在缺口）
+    comparable_window_start: date | None = None
+    comparable_window_end: date | None = None
+    comparable_sessions: int = 0
+    active_model_count: int = 0
 
 
 class ArenaModelStanding(Contract):
@@ -105,6 +110,11 @@ class ArenaModelStanding(Contract):
     min_sessions_required: int
     settled_fills: int
     min_fills_required: int
+    # 首个与最末已结算预测日边界（截至当前累计，中间可能存在未结算缺口，实际样本数以 settled_sessions 为准）
+    settled_start: date | None = None
+    settled_end: date | None = None
+    # Challenger 与同槽位 Champion 已结算预测日集合的交集日数（Champion 自身为 None）
+    comparable_sessions_vs_champion: int | None = None
     cum_return: float | None
     max_drawdown: float | None
     sharpe: float | None

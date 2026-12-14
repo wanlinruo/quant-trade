@@ -183,6 +183,9 @@ export interface ArenaModelStanding {
   min_sessions_required: number
   settled_fills: number
   min_fills_required: number
+  settled_start: string | null
+  settled_end: string | null
+  comparable_sessions_vs_champion: number | null
   cum_return: number | null
   max_drawdown: number | null
   sharpe: number | null
@@ -248,6 +251,10 @@ export interface ArenaPoolBriefing {
   selected_cards: ArenaPickCard[]
   candidate_points: ArenaCandidatePoint[]
   checklist: string[]
+  comparable_window_start: string | null
+  comparable_window_end: string | null
+  comparable_sessions: number
+  active_model_count: number
 }
 
 export interface ArenaSectorOverlap {
@@ -625,6 +632,7 @@ export interface DataTableRow {
   grain: string
   coverage: Coverage | null
   coverage_state: "ready" | "pending" | "failed" | "none"
+  has_time_column: boolean | null
 }
 
 export interface DatasetContract {
@@ -1175,6 +1183,8 @@ export interface PaperAccountDetail {
   source_backtest: PaperBacktestPoint[]
   day: TradingDayInfo
   missing: Record<string, string>
+  cost_assumption: string | null
+  source_cost_assumption: string | null
 }
 
 export interface PaperAccountRow {
@@ -1279,18 +1289,20 @@ export interface QualitySummary {
 export interface ReconCell {
   day: string
   layer: "cash" | "positions" | "orders"
-  state: "consistent" | "inconsistent" | "unknown" | "not_started"
+  state: "consistent" | "inconsistent" | "unknown" | "not_applicable" | "not_started"
   at: string | null
   detail: string | null
+  reason: string | null
+  mismatch_count: number | null
 }
 
 export interface ReconciliationRecord {
-  at: string
+  at: string | null
   layer: string
   mode: string
-  consistent: boolean
+  consistent: boolean | null
   cash_diff: number | null
-  mismatches: number
+  mismatches: number | null
   detail: string
 }
 
@@ -1487,6 +1499,8 @@ export interface RunBinding {
   paper_account_name: string | null
   release_sha: string | null
   released_at: string | null
+  strategy_id: string | null
+  strategy_name: string | null
 }
 
 export interface RunFileInfo {
@@ -1732,6 +1746,10 @@ export interface TodayConcern {
   label: string
   detail: string | null
   page: string
+  at: string | null
+  source: string | null
+  snapshot_at: string | null
+  snapshot_note: string | null
 }
 
 export interface TodayDisabled {
@@ -1895,7 +1913,9 @@ export interface TradingPosition {
 export interface TradingReconciliation {
   schema_version: 1
   enabled: true
+  day_scope: "historical" | "today" | "future"
   day: TradingDayInfo
+  selected_layers: ReconCell[]
   heatmap: ReconCell[]
   records: ReconciliationRecord[]
   risks: RiskLimit[]

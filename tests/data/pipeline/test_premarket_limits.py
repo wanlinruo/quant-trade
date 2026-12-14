@@ -24,11 +24,14 @@ DAY = date(2026, 9, 17)
 PREV = date(2026, 9, 16)
 
 
-def _limits(codes, day=DAY):
-    return pl.DataFrame({
+def _limits(codes, day=DAY, *, pre_close=None):
+    data = {
         "trade_date": [day.strftime("%Y%m%d")] * len(codes), "ts_code": codes,
         "up_limit": [10.01] * len(codes), "down_limit": [8.19] * len(codes),
-    })
+    }
+    if pre_close is not None:
+        data["pre_close"] = pre_close
+    return pl.DataFrame(data)
 
 
 class Provider:
@@ -62,16 +65,95 @@ def test_complete_response_is_written_and_published(warehouse):
     _seed_previous(warehouse, 4)
     transport, streams = MemoryTransport(), StreamConfig()
     codes = ["000001.SZ", "000002.SZ", "000003.SZ", "000010.SZ"]
-    assert sync_premarket_limits(Provider(_limits(codes)), warehouse, transport, streams, DAY)
+    assert sync_premarket_limits(
+        Provider(_limits(codes, pre_close=[9.10, 9.10, 9.10, 9.10])),
+        warehouse, transport, streams, DAY,
+    )
 
     got = WarehouseQuery(warehouse).price_limits(None, DAY, DAY).sort("symbol")
     assert got["symbol"].to_list() == codes
     assert got["limit_up"].to_list() == [10.01] * 4
-    # 盘前还没有当日日线，pre_close 如实记 null，17:00 同步时由 stk_limit+daily 覆盖
-    assert got["pre_close"].null_count() == 4
+    assert got["pre_close"].to_list() == [9.10] * 4
 
     published = json.loads(transport.get_key(publish_key(streams, DAY)))
     assert published["000010.SZ"] == [10.01, 8.19]
+
+
+def test_missing_pre_close_column_does_not_block_limit_band_publish(warehouse):
+    """pre_close 缺列时保留 null，不阻断涨跌停价落库与 Redis 发布 (#867)。"""
+    _seed_previous(warehouse, 4)
+    transport, streams = MemoryTransport(), StreamConfig()
+    codes = ["000001.SZ", "000002.SZ", "000003.SZ", "000010.SZ"]
+    assert sync_premarket_limits(Provider(_limits(codes)), warehouse, transport, streams, DAY)
+
+    got = WarehouseQuery(warehouse).price_limits(None, DAY, DAY).sort("symbol")
+    assert got["pre_close"].null_count() == 4
+    published = json.loads(transport.get_key(publish_key(streams, DAY)))
+    assert published["000010.SZ"] == [10.01, 8.19]
+
+
+def test_partial_or_invalid_pre_close_sanitizes_to_null_without_blocking_limits(warehouse):
+    """部分 null / NaN / inf / <=0 的 pre_close 清洗为 null，绝不猜值也不阻断限价发布 (#867)。"""
+    _seed_previous(warehouse, 4)
+    transport, streams = MemoryTransport(), StreamConfig()
+    codes = ["000001.SZ", "000002.SZ", "000003.SZ", "000010.SZ"]
+    raw = _limits(codes, pre_close=[9.10, None, float("nan"), -1.0])
+    assert sync_premarket_limits(Provider(raw), warehouse, transport, streams, DAY)
+
+    got = WarehouseQuery(warehouse).price_limits(None, DAY, DAY).sort("symbol")
+    assert got["pre_close"].to_list() == [9.10, None, None, None]
+    assert json.loads(transport.get_key(publish_key(streams, DAY)))["000001.SZ"] == [10.01, 8.19]
+
+
+def test_invalid_limit_bands_fail_closed_and_do_not_publish(warehouse):
+    """limit_up / limit_down 缺失或非法时必须 fail-closed 拒写拒发 (#867)。"""
+    _seed_previous(warehouse, 2)
+    transport, streams = MemoryTransport(), StreamConfig()
+    bad_raw = pl.DataFrame({
+        "trade_date": [DAY.strftime("%Y%m%d")] * 2,
+        "ts_code": ["000001.SZ", "000002.SZ"],
+        "pre_close": [9.10, 9.10],
+        "up_limit": [10.01, 8.00],
+        "down_limit": [8.19, 9.00],  # down_limit >= up_limit
+    })
+    assert not sync_premarket_limits(Provider(bad_raw), warehouse, transport, streams, DAY)
+    assert WarehouseQuery(warehouse).price_limits(None, DAY, DAY).height == 0
+    assert transport.get_key(publish_key(streams, DAY)) is None
+
+
+def test_wrong_date_or_mixed_date_response_fails_closed_without_clobbering(warehouse):
+    """过滤 dt == day 后空帧或行数不足时必须 fail-closed，不得清空当日已有记录或发空 Redis (#867)。"""
+    _seed_previous(warehouse, 4)
+    transport, streams = MemoryTransport(), StreamConfig()
+    codes = ["000001.SZ", "000002.SZ", "000003.SZ", "000010.SZ"]
+    assert sync_premarket_limits(
+        Provider(_limits(codes, pre_close=[9.10] * 4)), warehouse, transport, streams, DAY
+    )
+
+    # 全错日期：raw.height == 4 >= 4 * 0.9，但过滤 dt == DAY 后为空帧
+    wrong_day_raw = _limits(codes, day=PREV, pre_close=[9.10] * 4)
+    assert not sync_premarket_limits(Provider(wrong_day_raw), warehouse, transport, streams, DAY)
+    # 混日期：仅 1 行属于 DAY，低于 COMPLETE_RATIO
+    mixed_raw = pl.concat([
+        _limits(codes[:1], day=DAY, pre_close=[9.10]),
+        _limits(codes[1:], day=PREV, pre_close=[9.10] * 3),
+    ])
+    assert not sync_premarket_limits(Provider(mixed_raw), warehouse, transport, streams, DAY)
+
+    # 原有当日数据与 Redis 均完好未受污染
+    got = WarehouseQuery(warehouse).price_limits(None, DAY, DAY).sort("symbol")
+    assert got["symbol"].to_list() == codes
+    assert len(json.loads(transport.get_key(publish_key(streams, DAY)))) == 4
+
+
+def test_duplicate_symbols_in_premarket_response_fail_closed(warehouse):
+    """盘前响应含重复 symbol 时必须 fail-closed 拒写拒发 (#867)。"""
+    _seed_previous(warehouse, 2)
+    transport, streams = MemoryTransport(), StreamConfig()
+    dup_raw = _limits(["000001.SZ", "000001.SZ"], pre_close=[9.10, 9.20])
+    assert not sync_premarket_limits(Provider(dup_raw), warehouse, transport, streams, DAY)
+    assert WarehouseQuery(warehouse).price_limits(None, DAY, DAY).height == 0
+    assert transport.get_key(publish_key(streams, DAY)) is None
 
 
 def test_an_incomplete_response_is_neither_written_nor_published(warehouse):

@@ -160,18 +160,20 @@ class TradingOrders(Contract):
 class ReconCell(Contract):
     day: date
     layer: Literal["cash", "positions", "orders"]
-    state: Literal["consistent", "inconsistent", "unknown", "not_started"]
+    state: Literal["consistent", "inconsistent", "unknown", "not_applicable", "not_started"]
     at: Timestamp | None
     detail: str | None
+    reason: str | None = None
+    mismatch_count: int | None = None
 
 
 class ReconciliationRecord(Contract):
-    at: Timestamp
+    at: Timestamp | None
     layer: str
     mode: str
-    consistent: bool
+    consistent: bool | None
     cash_diff: float | None
-    mismatches: int
+    mismatches: int | None
     detail: str
 
 
@@ -204,7 +206,9 @@ class KillEventInfo(Contract):
 class TradingReconciliation(Contract):
     schema_version: Literal[1] = 1
     enabled: Literal[True] = True
+    day_scope: Literal["historical", "today", "future"] = "today"
     day: TradingDayInfo
+    selected_layers: list[ReconCell] = []
     heatmap: list[ReconCell]
     records: list[ReconciliationRecord]
     risks: list[RiskLimit]
@@ -243,6 +247,8 @@ class RunBinding(Contract):
     paper_account_name: str | None    # 承袭的模拟账户
     release_sha: str | None           # live-core 当前发布的 source_sha（节点 release.json 直取）
     released_at: Timestamp | None     # current 指针切换时刻（文件系统 mtime）
+    strategy_id: str | None = None    # 承袭模拟账户对应的策略 ID（当前绑定，非历史运行快照）
+    strategy_name: str | None = None  # 承袭模拟账户对应的策略名称（当前绑定，非历史运行快照）
 
 
 class TradingRuns(Contract):
@@ -310,6 +316,9 @@ class PaperAccountDetail(PaperAccountRow):
     source_backtest: list[PaperBacktestPoint]
     day: TradingDayInfo
     missing: dict[str, str]
+    # 模拟账户与来源回测的费用假设（无法确认时为 None，不以默认值猜测，#858）
+    cost_assumption: str | None = None
+    source_cost_assumption: str | None = None
 
 
 class _Request(BaseModel):

@@ -13,6 +13,7 @@ import polars as pl
 import structlog
 
 from qsys.data import schema
+from qsys.data.pipeline.premarket import sanitize_pre_close_expr
 from qsys.data.storage import Warehouse
 from qsys.data.pipeline.suspension_audit import (
     SuspensionAudit, apply_observed_suspensions,
@@ -61,7 +62,12 @@ def _replace_days(warehouse: Warehouse, dataset: str, frame: pl.DataFrame,
 
 
 def _date_expr(column: str) -> pl.Expr:
-    return pl.col(column).cast(pl.Utf8).str.strptime(pl.Date, "%Y%m%d", strict=False)
+    return (
+        pl.col(column)
+        .cast(pl.Utf8)
+        .str.replace_all("-", "")
+        .str.strptime(pl.Date, "%Y%m%d", strict=False)
+    )
 
 
 def ingest_price_limits(provider, warehouse: Warehouse, days: Sequence[date]) -> int:
@@ -71,21 +77,76 @@ def ingest_price_limits(provider, warehouse: Warehouse, days: Sequence[date]) ->
     for day in days:
         raw = provider.stk_limit(day)
         if raw.height:
-            # stk_limit 实际只给 up_limit/down_limit；pre_close 同样是 Tushare
-            # daily 的直接字段。真实 provider 会缓存 sync 已取得的当日日线，
-            # 因而这里不会多耗一次接口调用。
-            if "pre_close" not in raw.columns:
-                daily = provider.daily(day)
-                raw = raw.join(
-                    daily.select("ts_code", "trade_date", "pre_close"),
-                    on=["ts_code", "trade_date"], how="left",
-                )
-            frames.append(raw.select(
-                pl.col("ts_code").alias("symbol"),
+            # 优先取 stk_limit 直取 pre_close；若响应缺该列或含部分空/非法行，按规范化
+            # (symbol, dt) 逐行回退 tushare.daily.pre_close，且绝不覆盖已有非空源值 (#867)。
+            pre_close_expr = (
+                sanitize_pre_close_expr("pre_close", alias="pre_close")
+                if "pre_close" in raw.columns
+                else pl.lit(None, dtype=pl.Float64).alias("pre_close")
+            )
+            norm = raw.select(
+                pl.col("ts_code").cast(pl.Utf8).alias("symbol"),
                 _date_expr("trade_date").alias("dt"),
-                pl.col("pre_close"), pl.col("up_limit").alias("limit_up"),
-                pl.col("down_limit").alias("limit_down"),
-            ))
+                pre_close_expr,
+                pl.col("up_limit").cast(pl.Float64).alias("limit_up"),
+                pl.col("down_limit").cast(pl.Float64).alias("limit_down"),
+            )
+            if norm.unique(subset=["symbol", "dt"]).height != norm.height:
+                exact_dedup = norm.unique(maintain_order=True)
+                if exact_dedup.unique(subset=["symbol", "dt"]).height != exact_dedup.height:
+                    conflict_syms = (
+                        exact_dedup.group_by(["symbol", "dt"])
+                        .len()
+                        .filter(pl.col("len") > 1)["symbol"]
+                        .to_list()[:5]
+                    )
+                    raise ValueError(
+                        f"stk_limit has conflicting duplicate (symbol, dt) rows on {day}: "
+                        f"{conflict_syms}"
+                    )
+                log.warning(
+                    "price_limits.duplicate_stk_limit_rows",
+                    day=str(day),
+                    rows=norm.height,
+                    unique_rows=exact_dedup.height,
+                )
+                norm = exact_dedup
+
+            if norm["pre_close"].null_count() > 0:
+                daily = provider.daily(day)
+                if daily.height and {"ts_code", "trade_date", "pre_close"}.issubset(daily.columns):
+                    daily_norm = daily.select(
+                        pl.col("ts_code").cast(pl.Utf8).alias("symbol"),
+                        _date_expr("trade_date").alias("dt"),
+                        sanitize_pre_close_expr("pre_close", alias="_daily_pre_close"),
+                    )
+                    if daily_norm.unique(subset=["symbol", "dt"]).height != daily_norm.height:
+                        log.warning(
+                            "price_limits.duplicate_daily_keys",
+                            day=str(day),
+                            rows=daily_norm.height,
+                            unique_keys=daily_norm.unique(subset=["symbol", "dt"]).height,
+                        )
+                        daily_norm = daily_norm.unique(
+                            subset=["symbol", "dt"], keep="last", maintain_order=True
+                        )
+                    joined = norm.join(daily_norm, on=["symbol", "dt"], how="left")
+                    mismatched = joined.filter(
+                        pl.col("pre_close").is_not_null()
+                        & pl.col("_daily_pre_close").is_not_null()
+                        & ((pl.col("pre_close") - pl.col("_daily_pre_close")).abs() > 1e-6)
+                    )
+                    if mismatched.height > 0:
+                        log.warning(
+                            "price_limits.pre_close_mismatch",
+                            day=str(day),
+                            mismatched_rows=mismatched.height,
+                            sample=mismatched["symbol"].to_list()[:5],
+                        )
+                    norm = joined.with_columns(
+                        pl.coalesce(pl.col("pre_close"), pl.col("_daily_pre_close")).alias("pre_close")
+                    ).drop("_daily_pre_close")
+            frames.append(norm)
     if not frames:
         return 0
     query = WarehouseQuery(warehouse)

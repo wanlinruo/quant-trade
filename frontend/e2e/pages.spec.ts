@@ -43,7 +43,7 @@ for (const width of [390, 1280, 1600]) {
   test(`alerts page has no horizontal overflow at ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/app/alerts')
-    await expect(page.getByTestId('hero-title')).toContainText('2 条未处理')
+    await expect(page.getByTestId('hero-title')).toContainText('近 14 日窗口未处理：严重 2')
     await expect(page.getByRole('heading', { name: '告警', exact: true })).toBeVisible()
     await noOverflow(page)
   })

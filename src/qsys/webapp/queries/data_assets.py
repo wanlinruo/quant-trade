@@ -244,7 +244,8 @@ class DataAssets:
             purpose=ds.purpose, grain=ds.grain,
             coverage=None if c is None else Coverage(rows=c.rows, symbols=c.symbols, first_dt=c.first_dt,
                                                      last_dt=c.last_dt, measured_at=c.measured_at),
-            coverage_state=state)
+            coverage_state=state,
+            has_time_column=any(col in {"dt", "ts"} for col in ds.time_columns))
 
     # ---- 对外 ----
     def tables(self, include_raw: bool) -> DataTableList:

@@ -1,7 +1,7 @@
 import trading from '../../../e2e/fixtures/trading.json'
 import { refreshPage } from '../../shell/refresh'
 import { setSearch } from '../../shell/router'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../shell/ThemeProvider'
 import { LivePage } from './LivePage'
@@ -57,16 +57,16 @@ test('unknown order says no retry and missing broker acceptance stays missing', 
 })
 
 test('reconciliation page has managed checklist but no release control', async () => {
-  payload = { schema_version: 1, enabled: true, day, heatmap: [
-    { day: '2026-11-19', layer: 'cash', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '' },
-    { day: '2026-11-19', layer: 'positions', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '' },
-    { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null }], records: [], risks: [],
+  payload = { schema_version: 1, enabled: true, day_scope: 'today', day, heatmap: [
+    { day: '2026-11-19', layer: 'cash', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '', reason: '实盘资金对账一致', mismatch_count: null },
+    { day: '2026-11-19', layer: 'positions', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '', reason: '持仓一致', mismatch_count: 0 },
+    { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '未接入委托对账', mismatch_count: null }], records: [], risks: [],
     // 原型：停机闸触发时才展开解除前核对清单
     kill: { ...kill, state: 'stopped', label: '停机闸已触发' },
     review: { reviewed_at: '2026-11-19T16:00:00+08:00', overall: 'needs_confirmation', engaged: true, stale: false,
       items: [{ id: 'maintainer.confirmation', label: '维护者确认', state: 'confirm', detail: '尚未确认', observed: {} }] }, missing: {} }
   wrap(<ReconciliationPage />)
-  expect(await screen.findByText('解除停机闸前还差什么？')).toBeInTheDocument()
+  expect(await screen.findByText(/解除停机闸前还差什么？/)).toBeInTheDocument()
   expect(screen.getByText(/本页没有解除按钮/)).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: /解除/ })).toBeNull()
 })
@@ -101,6 +101,110 @@ test('paper page only displays masked webhook', async () => {
   // 账户操作在行尾菜单里，有确认框
   await userEvent.click(screen.getByRole('button', { name: '模拟一号 操作' }))
   expect(await screen.findByText('暂停账户…')).toBeInTheDocument()
+})
+
+test('paper distinguishes duplicate names in first column and confirm dialogs, translates rejects and scopes comparison (#858)', async () => {
+  // 同名两行，且前 8 位 ID 碰撞，测试短 ID 自动延长与不同启用日不可直比提示
+  const acc1 = {
+    id: 'abcdef1200011111', name: '主力结构', strategy_name: 'Structural V1.2', version_id: 'v11111111aaa',
+    status: 'running', activation_date: '2026-10-10', error: null, total_value: 112000, return_ratio: 0.12,
+    max_drawdown_ratio: 0.03, position_count: 2, recent_nav: [100000, 112000],
+  }
+  const acc2 = {
+    id: 'abcdef1299992222', name: '主力结构', strategy_name: 'Structural V1.2', version_id: 'v22222222bbb',
+    status: 'paused', activation_date: '2026-11-15', error: null, total_value: 101000, return_ratio: 0.01,
+    max_drawdown_ratio: 0.01, position_count: 0, recent_nav: [100000, 101000],
+  }
+  const list = { schema_version: 1, enabled: true, accounts: [acc1, acc2] }
+  const detail1 = {
+    ...acc1, schema_version: 1, enabled: true, backtest_id: 'bt1', strategy_id: 's1', initial_cash: 100000, cash: 50000,
+    notify_mask: null, positions: [], orders: [], fills: [], events: [], logs: [], runs: [], day,
+    cost_assumption: 'qsys 实盘档位（佣金万0.75最低5元 / 滑点 0.05% / 印花税 0.05% / 含过户费）',
+    source_cost_assumption: '聚宽默认（滑点 0.123% / 印花税 0.1% / 无过户费）',
+    rejects: [
+      { at: '2026-11-18T15:00:00+08:00', symbol: '600000.SH', qty: 100, reason: 'PAPER ACCOUNT PAUSED' },
+      { at: '2026-11-18T09:30:00+08:00', symbol: '000001.SZ', qty: 100, reason: 'cash: insufficient cash: 500.00 cannot buy one share' },
+      { at: '2026-11-18T09:31:00+08:00', symbol: '000002.SZ', qty: 100, reason: 'limit up at 12.34: buy cannot fill' },
+      { at: '2026-11-18T09:32:00+08:00', symbol: '000003.SZ', qty: 100, reason: 'custom broker error XYZ' },
+      { at: '2026-11-18T09:33:00+08:00', symbol: '000004.SZ', qty: 100, reason: '' },
+    ],
+    equity: [
+      { at: '2026-11-18T15:00:00+08:00', day: '2026-11-18', total_value: 110000, strategy_ratio: 0.10, benchmark_ratio: 0.01 },
+      { at: '2026-11-19T15:00:00+08:00', day: '2026-11-19', total_value: 112000, strategy_ratio: 0.12, benchmark_ratio: 0.02 },
+    ],
+    source_backtest: [
+      { day: '2026-11-18', total_value: 120000, return_ratio: 0.20 },
+      { day: '2026-11-19', total_value: 121200, return_ratio: 0.212 },
+    ],
+    missing: { fill_reference: '模拟成交尚未记录独立参考价' },
+  }
+  const detail2 = {
+    ...acc2, schema_version: 1, enabled: true, backtest_id: 'bt2', strategy_id: 's1', initial_cash: 100000, cash: 101000,
+    notify_mask: null, positions: [], orders: [], fills: [], rejects: [], events: [], logs: [], runs: [], day,
+    cost_assumption: null, source_cost_assumption: null,
+    equity: [{ at: '2026-11-19T15:00:00+08:00', day: '2026-11-19', total_value: 101000, strategy_ratio: 0.01, benchmark_ratio: 0.0 }],
+    source_backtest: [{ day: '2026-11-19', total_value: 105000, return_ratio: 0.05 }],
+    missing: { fill_reference: '模拟成交尚未记录独立参考价' },
+  }
+  vi.stubGlobal('fetch', vi.fn(async (u: string) => {
+    const url = String(u)
+    if (url.endsWith('/paper')) return new Response(JSON.stringify(list), { status: 200 })
+    if (url.includes(acc2.id)) return new Response(JSON.stringify(detail2), { status: 200 })
+    return new Response(JSON.stringify(detail1), { status: 200 })
+  }))
+
+  const user = userEvent.setup()
+  wrap(<PaperPage />)
+  // 1) Hero 明确提示不同启用日不可直比策略优劣
+  expect((await screen.findByTestId('hero-subtitle')).textContent).toContain('不同启用日收益不可直接作为策略优劣比较')
+  const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
+  expect(kpis[3]).toContain('不同启用日不可直比策略优劣')
+
+  // 2) 第一列内聚模拟标识、延长后的短 ID、启用日与版本，窄屏即可区分同名两行
+  const c1 = screen.getByTestId(`paper-account-cell-${acc1.id}`)
+  const c2 = screen.getByTestId(`paper-account-cell-${acc2.id}`)
+  expect(c1).toHaveTextContent('模拟')
+  expect(c1).toHaveTextContent('#abcdef1200')
+  expect(c1).toHaveTextContent('启用 2026-10-10')
+  expect(c2).toHaveTextContent('#abcdef1299')
+  expect(c2).toHaveTextContent('启用 2026-11-15')
+
+  // 3) 对比卡显示共同可比区间与双侧费用口径不一致警示（≥2 日时绘制归一化偏离图）
+  const meta = await screen.findByTestId('paper-compare-meta')
+  expect(meta).toHaveTextContent('共同可比区间：2026-11-18 ~ 2026-11-19（当前窗口 2 日）')
+  expect(meta).toHaveTextContent('模拟费用假设：qsys 实盘档位')
+  expect(meta).toHaveTextContent('来源回测费用假设：聚宽默认')
+  expect(meta).toHaveTextContent('费用口径不一致')
+
+  // 4) 拒单 Tab：先展示可验证中文原因，再展示原文；未知原因不乱猜；空串标原因缺失
+  await user.click(screen.getByRole('tab', { name: /拒单/ }))
+  const reasons = await screen.findAllByTestId('paper-reject-reason')
+  expect(reasons[0]).toHaveTextContent('模拟账户已暂停，未成交委托撤单')
+  expect(reasons[0]).toHaveTextContent('PAPER ACCOUNT PAUSED')
+  expect(reasons[1]).toHaveTextContent('可用资金不足（剩余 500.00，不足买入 1 股）')
+  expect(reasons[1]).toHaveTextContent('cash: insufficient cash: 500.00 cannot buy one share')
+  expect(reasons[2]).toHaveTextContent('触及涨停价（12.34），买单无法成交')
+  expect(reasons[3]).toHaveTextContent('未映射原因（见原文）')
+  expect(reasons[3]).toHaveTextContent('custom broker error XYZ')
+  expect(reasons[4]).toHaveTextContent('原因缺失')
+
+  // 5) 恢复操作确认框包含同名账户的完整身份与启用日更新说明（仅取消，不触发写入）
+  await user.click(screen.getByRole('button', { name: '主力结构 #abcdef1299（启用 2026-11-15）操作' }))
+  await user.click(await screen.findByText('恢复账户…'))
+  const modal = await screen.findByRole('dialog')
+  expect(modal).toHaveTextContent('主力结构')
+  expect(modal).toHaveTextContent('#abcdef1299')
+  expect(modal).toHaveTextContent('恢复后启用日将更新为下一生效日')
+  await user.click(within(modal).getByRole('button', { name: /取\s*消/ }))
+  // 清理 jsdom 中 Antd Modal.confirm 的离场残留容器，避免影响后续测试
+  document.querySelectorAll('.ant-modal-root').forEach((el) => el.remove())
+
+  // 6) 切换到仅单日重合且费用缺失的账户：不绘制误导性偏离柱，并提示费用不可确认
+  await user.click(c2)
+  expect(await screen.findByTestId('paper-diff-omitted')).toHaveTextContent('不足 2 日，不绘制偏离柱')
+  const meta2 = screen.getByTestId('paper-compare-meta')
+  expect(meta2).toHaveTextContent('当前窗口仅单日重合（2026-11-19），不足构成可比区间')
+  expect(meta2).toHaveTextContent('模拟费用假设：未记录（不可确认）')
 })
 
 test('orders map live_orders terminal/pending to labels and summarise in hero KPIs', async () => {
@@ -142,18 +246,19 @@ test('orders and risk rejects are presented in chronological order with semantic
 })
 
 test('reconciliation hero shows each layer of the selected day and never counts unknown as consistent', async () => {
-  payload = { schema_version: 1, enabled: true, day: { selected: '2026-11-19', available: ['2026-11-18', '2026-11-19'] }, heatmap: [
-    { day: '2026-11-18', layer: 'cash', state: 'inconsistent', at: null, detail: '现金差' },
-    { day: '2026-11-19', layer: 'cash', state: 'consistent', at: null, detail: '' },
-    { day: '2026-11-19', layer: 'positions', state: 'consistent', at: null, detail: '' },
-    { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null }], records: [], risks: [], kill, review: null, missing: {} }
+  payload = { schema_version: 1, enabled: true, day_scope: 'today', day: { selected: '2026-11-19', available: ['2026-11-18', '2026-11-19'] }, heatmap: [
+    { day: '2026-11-18', layer: 'cash', state: 'inconsistent', at: null, detail: '现金差', reason: '盘中资金不一致', mismatch_count: null },
+    { day: '2026-11-19', layer: 'cash', state: 'consistent', at: null, detail: '', reason: '实盘资金对账一致', mismatch_count: null },
+    { day: '2026-11-19', layer: 'positions', state: 'consistent', at: null, detail: '', reason: '持仓一致', mismatch_count: 0 },
+    { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '尚未接入委托对账', mismatch_count: null }], records: [], risks: [], kill, review: null, missing: {} }
   wrap(<ReconciliationPage />)
-  expect((await screen.findByTestId('hero-title')).textContent).toBe('11-19 资金、持仓对账一致，委托 / 成交未对账')
+  expect((await screen.findByTestId('hero-title')).textContent).toBe('11-19 仅资金、持仓已核对一致；委托 / 成交未核对')
   const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
-  expect(kpis[0]).toContain('✓ 一致')
-  expect(kpis[2]).toContain('○ 未对账')
+  expect(kpis[0]).toContain('✓ 已核对一致')
+  expect(kpis[2]).toContain('○ 未核对')
   expect(kpis[3]).toContain('1 天')
   expect(kpis[4]).toContain('下一次对账')
+  expect(kpis[5]).toContain('当前停机闸')
   expect(kpis[5]).toContain('停机闸已解除')
 })
 
@@ -347,7 +452,174 @@ test('runs drawer shows four funnel paths, supports filtering, and flags missing
   // 切到历史无逐标的记录的运行，必须明确提示“逐标的证据未记录”
   await user.click(screen.getByText('11:25:00'))
   expect(await screen.findByTestId('details-missing-notice')).toHaveTextContent('逐标的证据未记录')
-  expect(screen.getByText('入档前·不在低开/高开价格带')).toBeInTheDocument()
+  expect(within(screen.getByRole('dialog')).getByRole('cell', { name: '入档前·不在低开/高开价格带' })).toBeInTheDocument()
+})
+
+test('runs expandable funnel explains zero-order stops, dual reasons, missing reasons and links without guessing active empty (#857)', async () => {
+  payload = {
+    schema_version: 1, enabled: true, day,
+    binding: {
+      version_id: 'v12345678',
+      paper_account_name: '结构模拟',
+      release_sha: '1faf2df',
+      released_at: '2026-11-19T08:00:00+08:00',
+      strategy_id: 'strat-v12',
+      strategy_name: 'Structural V1.2',
+    },
+    report_text: null, missing: { report: '尚未生成' },
+    runs: [
+      // 1) 43 候选、0 入档、0 发单，同时有 details 和 reasons，两类来源均保留
+      {
+        event_key: '2026-11-19:auction:09:25:00', phase: 'auction',
+        scheduled_at: '2026-11-19T09:25:00+08:00', started_at: '2026-11-19T09:25:01+08:00', finished_at: '2026-11-19T09:25:03+08:00',
+        duration_ms: 2000, status: 'completed', candidates: 43, routed: 0, passed: 0, orders: 0, rejects: 0,
+        summary: '竞价完成', reasons: { '全局情绪未达标': 43 }, note: '', error: '', event_status: 'completed', event_detail: null,
+        details: [
+          { symbol: '000001.SZ', name: '平安银行', step: 'route', reason: '不在低开/高开价格带' },
+        ],
+      },
+      // 2) 候选=0 且无任何排除原因（仅 summary 非空）：summary 不得消除原因缺失提示，不推定为主动空仓
+      {
+        event_key: '2026-11-19:checkpoint:10:30:00', phase: 'checkpoint',
+        scheduled_at: '2026-11-19T10:30:00+08:00', started_at: '2026-11-19T10:30:01+08:00', finished_at: '2026-11-19T10:30:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 0, routed: 0, passed: 0, orders: 0, rejects: 0,
+        summary: '检查点完成', reasons: {}, note: '例行完成', error: '', event_status: 'completed', event_detail: null,
+        details: [],
+      },
+      // 3) 部分计数为 null（candidates=5, routed=null）：不得把 null 当 0 或穿透下游
+      {
+        event_key: '2026-11-19:checkpoint:11:25:00', phase: 'checkpoint',
+        scheduled_at: '2026-11-19T11:25:00+08:00', started_at: '2026-11-19T11:25:01+08:00', finished_at: '2026-11-19T11:25:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 5, routed: null, passed: 0, orders: 0, rejects: 0,
+        summary: '', reasons: {}, note: '', error: '', event_status: 'completed', event_detail: null,
+        details: [],
+      },
+      // 4) 过闸 2 但发单 0、风控拦截 2 且无逐标的/聚合原因：计数与原因解耦
+      {
+        event_key: '2026-11-19:checkpoint:14:50:00', phase: 'checkpoint',
+        scheduled_at: '2026-11-19T14:50:00+08:00', started_at: '2026-11-19T14:50:01+08:00', finished_at: '2026-11-19T14:50:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 2, routed: 2, passed: 2, orders: 0, rejects: 2,
+        summary: '', reasons: {}, note: '', error: '', event_status: 'completed', event_detail: null,
+        details: [],
+      },
+    ],
+  }
+  const user = userEvent.setup()
+  wrap(<RunsPage />)
+  // Hero 副标题聚合多条零发单停止环节，且声明技术完成不代表业务已解释、不推定主动空仓
+  const sub = (await screen.findByTestId('hero-subtitle')).textContent!
+  expect(sub).toContain('当日零发单（技术完成不代表业务已解释）')
+  expect(sub).toContain('候选 → 入档（全部未入档）')
+  expect(sub).toContain('不推定为主动空仓')
+
+  // 点击展开第一行（43 候选、0 入档）：不应触发抽屉，且同时展示逐标的与聚合两类原因与正确入口
+  const expandBtns = screen.getAllByRole('button', { name: '展开漏斗说明' })
+  await user.click(expandBtns[0])
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  expect(screen.getByTestId('zero-order-stop')).toHaveTextContent('零发单停止环节：候选 → 入档（全部未入档）')
+  expect(screen.getByTestId('detail-reasons')).toHaveTextContent('入档前过滤 · 不在低开/高开价格带（1）')
+  expect(screen.getByTestId('aggregate-reasons')).toHaveTextContent('全局情绪未达标（43）')
+  expect(screen.getByRole('link', { name: '查看当日委托' })).toHaveAttribute('href', '/app/orders?day=2026-11-19')
+  expect(screen.getByRole('link', { name: /查看当前绑定策略.*v1234567.*非历史运行快照/ })).toHaveAttribute('href', '/app/strategies?id=strat-v12')
+
+  // 展开第二行（candidates=0 无原因）：仍提示原因缺失且不推定主动空仓
+  await user.click(expandBtns[1])
+  expect(screen.getByText(/候选数为 0，但未记录无候选原因（保持未知），不推定为主动空仓/)).toBeInTheDocument()
+
+  // 展开第三行（routed=null）：明确显示入档计数未记录，流失未记录，不把 null 当 0
+  await user.click(expandBtns[2])
+  expect(screen.getByText('零发单停止环节：入档计数未记录（无法定位停止环节）')).toBeInTheDocument()
+  expect(screen.getAllByText(/流失未记录/).length).toBeGreaterThan(0)
+
+  // 展开第四行（orders=0, rejects=2 但无原因记录）：定位到风控拦截并提示未留存具体原因，提供风控拦截直达链接
+  await user.click(expandBtns[3])
+  expect(screen.getByText(/过闸 → 发单（记录到 2 笔风控拦截）/)).toBeInTheDocument()
+  expect(screen.getByText(/已记录 2 笔风控拦截，但本条运行未留存具体拦截原因/)).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: '查看当日风控拦截' })).toHaveAttribute('href', '/app/orders?day=2026-11-19&focus=rejects')
+
+  // 点击行主体仍可正常打开抽屉
+  await user.click(screen.getByText('09:25:00'))
+  expect(await screen.findByRole('dialog')).toBeInTheDocument()
+})
+
+test('runs omits fake strategy link when binding.strategy_id is null (#857)', async () => {
+  payload = {
+    schema_version: 1, enabled: true, day,
+    binding: { version_id: null, paper_account_name: null, release_sha: null, released_at: null, strategy_id: null, strategy_name: null },
+    report_text: null, missing: {},
+    runs: [{
+      event_key: '2026-11-19:auction:09:25:00', phase: 'auction',
+      scheduled_at: '2026-11-19T09:25:00+08:00', started_at: '2026-11-19T09:25:01+08:00', finished_at: '2026-11-19T09:25:02+08:00',
+      duration_ms: 1000, status: 'completed', candidates: 10, routed: 0, passed: 0, orders: 0, rejects: 0,
+      summary: '', reasons: {}, note: '', error: '', event_status: 'completed', event_detail: null, details: [],
+    }],
+  }
+  const user = userEvent.setup()
+  wrap(<RunsPage />)
+  await user.click(await screen.findByRole('button', { name: '展开漏斗说明' }))
+  expect(screen.getByText('当前绑定策略 ID 未记录')).toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: /查看当前绑定策略/ })).toBeNull()
+})
+
+test('runs funnel handles keyboard expand, drawer stage filters, invalid counts and partial orders (#857)', async () => {
+  payload = {
+    schema_version: 1, enabled: true, day,
+    binding: { version_id: 'v12345678', paper_account_name: '结构模拟', release_sha: '1faf2df', released_at: '2026-11-19T08:00:00+08:00', strategy_id: 'strat-v12', strategy_name: 'Structural V1.2' },
+    report_text: null, missing: {},
+    runs: [
+      // 1) 计数倒挂（candidates=2, routed=3）：必须显示“计数异常”而不是 -0
+      {
+        event_key: '2026-11-19:auction:09:25:00', phase: 'auction',
+        scheduled_at: '2026-11-19T09:25:00+08:00', started_at: '2026-11-19T09:25:01+08:00', finished_at: '2026-11-19T09:25:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 2, routed: 3, passed: 0, orders: 0, rejects: 0,
+        summary: '', reasons: {}, note: '', error: '', event_status: 'completed', event_detail: null, details: [],
+      },
+      // 2) 有发单也有拒单（orders=1, rejects=1）：非零发单，不误标零发单停止环节，且抽屉漏斗点击精确联动对应 filter
+      {
+        event_key: '2026-11-19:checkpoint:10:30:00', phase: 'checkpoint',
+        scheduled_at: '2026-11-19T10:30:00+08:00', started_at: '2026-11-19T10:30:01+08:00', finished_at: '2026-11-19T10:30:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 4, routed: 3, passed: 2, orders: 1, rejects: 1,
+        summary: '', reasons: {}, note: '', error: '', event_status: 'completed', event_detail: null,
+        details: [
+          { symbol: '000001.SZ', name: '平安银行', step: 'route', reason: '价格带过滤' },
+          { symbol: '000002.SZ', name: '万科A', step: 'gate', reason: '情绪闸门拦截' },
+          { symbol: '600000.SH', name: '浦发银行', step: 'allowed', reason: '闸门通过', order_id: 'ord-9', order_side: 'buy', qty: 100, limit_price: 10, order_status: 'terminal' },
+          { symbol: '600519.SH', name: '贵州茅台', step: 'allowed', reason: '闸门通过', reject_order_id: 'rej-9', reject_reason: '单笔超限', order_side: 'buy', qty: 100, order_status: 'rejected' },
+        ],
+      },
+    ],
+  }
+  const user = userEvent.setup()
+  wrap(<RunsPage />)
+  const expandBtns = await screen.findAllByRole('button', { name: '展开漏斗说明' })
+  // 键盘 Space 展开第一行，不应误触发抽屉，且点击展开区内容也不打开抽屉
+  expandBtns[0].focus()
+  await user.keyboard(' ')
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  const invalidExp = screen.getByTestId('funnel-explanation')
+  expect(invalidExp).toHaveTextContent('候选 2→（计数异常）→入档 3')
+  expect(invalidExp).toHaveTextContent('零发单停止环节：计数异常（无法定位停止环节）')
+  await user.click(invalidExp)
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+  // 打开第二行（orders=1, rejects=1）抽屉：不出现零发单停止环节，且点击漏斗按钮精确联动对应桶
+  await user.click(screen.getByText('10:30:00'))
+  const dialog = await screen.findByRole('dialog')
+  expect(within(dialog).queryByTestId('zero-order-stop')).toBeNull()
+  // 点击“过闸” -> 筛出闸门通过（600000.SH + 600519.SH），不含入档前/闸门拦截
+  await user.click(within(dialog).getByRole('button', { name: '筛选闸门通过' }))
+  expect(within(dialog).getByText('600000.SH')).toBeInTheDocument()
+  expect(within(dialog).getByText('600519.SH')).toBeInTheDocument()
+  expect(within(dialog).queryByText('000001.SZ')).toBeNull()
+  expect(within(dialog).queryByText('000002.SZ')).toBeNull()
+  // 点击入档前流失 -> 只剩 000001.SZ
+  await user.click(within(dialog).getByRole('button', { name: '筛选入档前过滤' }))
+  expect(within(dialog).getByText('000001.SZ')).toBeInTheDocument()
+  expect(within(dialog).queryByText('600000.SH')).toBeNull()
+  // 点击闸门拦截流失 -> 只剩 000002.SZ
+  await user.click(within(dialog).getByRole('button', { name: '筛选闸门拦截' }))
+  expect(within(dialog).getByText('000002.SZ')).toBeInTheDocument()
+  expect(within(dialog).queryByText('000001.SZ')).toBeNull()
 })
 
 test('orders page opens matching order drawer from ?order query parameter', async () => {
@@ -492,15 +764,119 @@ test('partial transitions keep the unknown warning and never claim a complete ti
   expect(screen.getByText(/按交易契约不自动重发/)).toBeVisible()
 })
 
-test('selected reconciliation outside heatmap uses actual records without extending the matrix', async () => {
-  payload = { ...trading.reconciliation, day, heatmap: [], records: [
-    { consistent: true, mode: 'shadow', cash_diff: 123, at: '2026-11-19T15:30:00+08:00' },
-  ] }
+test('selected reconciliation outside heatmap uses selected_layers without extending the matrix', async () => {
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'historical',
+    day,
+    selected_layers: [
+      { day: '2026-11-19', layer: 'cash', state: 'not_applicable', at: '2026-11-19T15:30:00+08:00', detail: '', reason: '影子模式账户非核心独占，资金差仅作观测留痕、不参与一致性判定', mismatch_count: null },
+      { day: '2026-11-19', layer: 'positions', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '', reason: '持仓数量与券商快照一致', mismatch_count: 0 },
+      { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '尚未接入券商委托/成交逐笔对账；无本地委托不自动免核；#804 执行归因不替代本层对账', mismatch_count: null },
+    ],
+    heatmap: [],
+    records: [
+      { consistent: true, layer: 'eod', mode: 'shadow', cash_diff: 123, mismatches: 0, detail: 'reconcile: consistent', at: '2026-11-19T15:30:00+08:00' },
+    ],
+  }
   wrap(<ReconciliationPage />)
-  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 联合对账记录一致，分项状态未知')
-  expect(document.body.textContent).not.toContain('资金、持仓对账一致')
-  expect(screen.getAllByText('分项未知')).toHaveLength(3)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 仅持仓已核对一致；委托 / 成交未核对；资金不适用')
+  const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
+  expect(kpis[0]).toContain('⊘ 不适用')
+  expect(kpis[1]).toContain('✓ 已核对一致')
+  expect(kpis[2]).toContain('○ 未核对')
   expect(document.body.textContent).toContain('共 0 个有记录交易日')
+  expect(document.body.textContent).toContain('影子模式账户非核心独占')
+})
+
+test('reconciliation distinguishes historical inconsistency from current live kill switch and states #804 boundary', async () => {
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'historical',
+    day: { selected: '2026-11-18', available: ['2026-11-19', '2026-11-18'] },
+    selected_layers: [
+      { day: '2026-11-18', layer: 'cash', state: 'inconsistent', at: '2026-11-18T10:00:00+08:00', detail: 'cash diff', reason: '盘中资金对账不一致', mismatch_count: null },
+      { day: '2026-11-18', layer: 'positions', state: 'unknown', at: '2026-11-18T10:00:00+08:00', detail: 'cash diff', reason: '联合失败未拆分持仓', mismatch_count: null },
+      { day: '2026-11-18', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '无本地委托不自动免核', mismatch_count: null },
+    ],
+    records: [
+      { consistent: false, layer: 'intraday', mode: 'live', cash_diff: 50, mismatches: 0, detail: 'cash diff', at: '2026-11-18T10:00:00+08:00' },
+    ],
+    kill: { ...kill, state: 'stopped', label: '停机闸已触发' },
+    review: { reviewed_at: '2026-11-19T16:00:00+08:00', overall: 'ready', engaged: true, stale: false, items: [] },
+  }
+  wrap(<ReconciliationPage />)
+  expect(await screen.findByRole('alert')).toHaveTextContent('当前实时停机闸已触发')
+  expect(screen.getByRole('note')).toHaveTextContent('历史对账记录（2026-11-18）')
+  expect(screen.getByTestId('recon-coverage-note')).toHaveTextContent('无本地委托不自动免核')
+  expect(screen.getByTestId('recon-coverage-note')).toHaveTextContent('#804')
+  expect(document.body.textContent).toContain('当前实时状态，非所选日历史')
+  expect(screen.queryByRole('button', { name: /解除/ })).toBeNull()
+})
+
+test('reconciliation never claims full consistency when orders layer is unverified even if review is ready', async () => {
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'today',
+    review: { reviewed_at: '2026-11-19T16:00:00+08:00', overall: 'ready', engaged: false, stale: false, items: [] },
+  }
+  wrap(<ReconciliationPage />)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 仅资金、持仓已核对一致；委托 / 成交未核对')
+  expect(document.body.textContent).toContain('已核对层 0 天不一致 · 1/1 个有记录交易日存在未核对层')
+  expect(document.body.textContent).toContain('近 30 日已核对层未发现不一致（委托 / 成交等未核对层不计入一致）')
+})
+
+test('reconciliation dirty records do not trigger false inconsistency and eod joint failure states unattributed', async () => {
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'today',
+    selected_layers: [
+      { day: '2026-11-19', layer: 'cash', state: 'unknown', at: null, detail: null, reason: '关键字段无效', mismatch_count: null },
+      { day: '2026-11-19', layer: 'positions', state: 'unknown', at: null, detail: null, reason: '关键字段无效', mismatch_count: null },
+      { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '未接入委托对账', mismatch_count: null },
+    ],
+    records: [
+      { at: null, layer: 'intraday', mode: 'live', consistent: null, cash_diff: null, mismatches: null, detail: 'corrupt' },
+    ],
+  }
+  const { unmount } = wrap(<ReconciliationPage />)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 尚无已核对一致层；资金、持仓、委托 / 成交未核对')
+  expect(screen.queryByRole('alert')).toBeNull()
+  unmount()
+
+  // 缺失 mode 的台账失败记录按无效字段处理，不误报确定联合失败
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'today',
+    selected_layers: [
+      { day: '2026-11-19', layer: 'cash', state: 'unknown', at: null, detail: null, reason: '缺少有效运行模式', mismatch_count: null },
+      { day: '2026-11-19', layer: 'positions', state: 'unknown', at: null, detail: null, reason: '联合失败未拆分持仓', mismatch_count: null },
+      { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '未接入委托对账', mismatch_count: null },
+    ],
+    records: [
+      { at: '2026-11-19T15:30:00+08:00', layer: 'eod', mode: '', consistent: false, cash_diff: 0, mismatches: 0, detail: 'missing mode' },
+    ],
+  }
+  const missingModeView = wrap(<ReconciliationPage />)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 尚无已核对一致层；资金、持仓、委托 / 成交未核对')
+  expect(screen.queryByRole('alert')).toBeNull()
+  missingModeView.unmount()
+
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'today',
+    selected_layers: [
+      { day: '2026-11-19', layer: 'cash', state: 'unknown', at: '2026-11-19T15:30:00+08:00', detail: '1 orders still non-terminal', reason: '收盘联合对账失败未拆分', mismatch_count: null },
+      { day: '2026-11-19', layer: 'positions', state: 'unknown', at: '2026-11-19T15:30:00+08:00', detail: '1 orders still non-terminal', reason: '联合失败未拆分持仓', mismatch_count: null },
+      { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '未接入委托对账', mismatch_count: null },
+    ],
+    records: [
+      { at: '2026-11-19T15:30:00+08:00', layer: 'eod', mode: 'live', consistent: false, cash_diff: 0, mismatches: 0, detail: '1 orders still non-terminal' },
+    ],
+  }
+  wrap(<ReconciliationPage />)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 存在 1 次联合对账未通过（未拆分至单层）')
+  expect(screen.getByRole('alert')).toHaveTextContent('联合对账未通过（未拆分至单层')
 })
 
 test('position drawer links to orders on the explicitly selected day only', async () => {

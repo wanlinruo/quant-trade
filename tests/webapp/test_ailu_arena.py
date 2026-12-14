@@ -320,3 +320,64 @@ def test_arena_reader_tolerates_partial_v3_columns_and_v2_readonly(tmp_path: Pat
     body = r.json()
     assert body["state"] == "ready"
     assert len(body["champion_pools"]) == 2
+
+
+def test_arena_comparable_window_and_no_live_order_wording(tmp_path: Path):
+    from qsys.research.limit_up_v2.briefing import render_briefing_markdown
+
+    db_path = tmp_path / "comp.sqlite3"
+    reader = _seed_arena_db(db_path)
+    # 同槽位加入 0 日新 Challenger，验证全员共同可比区间不静默排除 0 日模型，也不掩盖 Champion 已有样本
+    writer = ArenaWriter(db_path)
+    writer.register_model(ArenaModelRecord(
+        model_id="cont_challenger_new",
+        role="challenger",
+        pool="continuation",
+        entry_mode="overnight_limit_queue",
+        exit_policy="two_stage_limit_hold",
+        artifact_path="/secret/internal/cont_challenger_new.joblib",
+        artifact_sha="c" * 64,
+        registered_at=datetime(2026, 12, 2, 18, 0, tzinfo=SHANGHAI),
+        metadata={},
+    ))
+
+    client = _make_client(arena=reader)
+    r = client.get("/api/app/ailu/arena/briefing")
+    assert r.status_code == 200
+    assert ("c" * 64) not in r.text
+    assert "/secret/internal" not in r.text
+    body = r.json()
+
+    cont_pool = next(p for p in body["champion_pools"] if p["pool"] == "continuation")
+    assert cont_pool["active_model_count"] == 2
+    assert cont_pool["comparable_sessions"] == 0
+    assert cont_pool["comparable_window_start"] is None
+    assert cont_pool["comparable_window_end"] is None
+
+    fb_pool = next(p for p in body["champion_pools"] if p["pool"] == "first_board")
+    assert fb_pool["active_model_count"] == 1
+    assert fb_pool["comparable_sessions"] == 1
+    assert fb_pool["comparable_window_start"] == "2026-12-01"
+    assert fb_pool["comparable_window_end"] == "2026-12-01"
+
+    standings = {s["model_id"]: s for s in body["standings"]}
+    assert standings["cont_h120"]["settled_sessions"] == 1
+    assert standings["cont_h120"]["settled_start"] == "2026-12-01"
+    assert standings["cont_h120"]["settled_end"] == "2026-12-01"
+    assert standings["cont_h120"]["comparable_sessions_vs_champion"] is None
+    assert standings["cont_challenger_new"]["settled_sessions"] == 0
+    assert standings["cont_challenger_new"]["settled_start"] is None
+    assert standings["cont_challenger_new"]["comparable_sessions_vs_champion"] == 0
+
+    # checklist 与 Markdown 简报不得含实盘指令或账户仓位上限措辞
+    all_checklist = "\n".join(item for p in body["champion_pools"] for item in p["checklist"])
+    md = render_briefing_markdown({
+        "prediction_date": "2026-12-01",
+        "overall_action": "NO_TRADE",
+        "sentiment_regime": "weak",
+        "champion_pools": [{**cont_pool, "action": "NO_TRADE", "selected_cards": []}],
+        "post_close_checklist": cont_pool["checklist"],
+    })
+    for forbidden in ("建议空仓", "建议仓位", "放弃跟风排板", "触发介入", "综合行动建议"):
+        assert forbidden not in all_checklist
+        assert forbidden not in md

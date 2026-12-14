@@ -333,3 +333,34 @@ def test_retired_limit_up_shadow_excluded_from_active_services_but_history_reada
     view = OperationsQuery(tmp_path / "runs", now=lambda: NOW).services(NOW.date())
     assert all(row.id != "limit-up-shadow" for row in view.services)
     assert any(r.service_id == "limit-up-shadow" and r.run_id == "legacy-shadow-run" for r in view.runs)
+
+
+def test_service_completion_ratio_unifies_run_and_health_and_excludes_running_unknown(tmp_path: Path):
+    """#856：running 与 unknown 不污染分母；health degraded 与 ServiceRun warning 统一计入完成分子。"""
+    class _StubHealth:
+        def daily_latest(self, start, end):
+            return [
+                {"service_id": "paper", "observed_at_utc": NOW - timedelta(days=2), "state": "degraded", "reason_code": "lag"},
+                {"service_id": "paper", "observed_at_utc": NOW - timedelta(days=1), "state": "weird_unknown", "reason_code": ""},
+                {"service_id": "paper", "observed_at_utc": NOW, "state": "down", "reason_code": "stopped"},
+            ]
+
+    # tushare-sync：1 次 warning（11-18）+ 1 次 running（11-19，running 不计入分母 -> 1/1 = 1.0）
+    for day_str, status, run_id, finished in [
+        ("2026-11-18", "warning", "r-warn", "2026-11-18T17:01:00"),
+        ("2026-11-19", "running", "r-running", None),
+    ]:
+        y, m, d = day_str.split("-")
+        folder = tmp_path / "runs" / y / m / d
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{run_id}.json").write_text(json.dumps({
+            "run_id": run_id, "service": "tushare-sync", "session": day_str,
+            "started_at": f"{day_str}T13:55:00", "finished_at": finished,
+            "status": status, "note": "", "error": "", "steps": [],
+        }), encoding="utf-8")
+    view = OperationsQuery(tmp_path / "runs", health_store=_StubHealth(), now=lambda: NOW).services(date(2026, 11, 19))
+    sync = next(r for r in view.services if r.id == "tushare-sync")
+    assert sync.completion_ratio_30d == 1.0
+    paper = next(r for r in view.services if r.id == "paper")
+    # degraded(warning) 计入完成分子，down(failed) 计入分母，weird_unknown(unknown) 不计入分母 -> 1/2 = 0.5
+    assert paper.completion_ratio_30d == 0.5

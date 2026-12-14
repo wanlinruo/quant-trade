@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import json
+import math
 import os
 
 import structlog
@@ -39,6 +40,14 @@ UNKNOWN_NO_RETRY = frozenset({"unknown", "dispatch:unknown"})
 PAPER_NAV_DAYS = 40
 ORDER_WINDOW = 1000
 ORDER_TABLES = {"orders": "委托", "transitions": "委托阶段", "fills": "成交", "rejects": "风控拦截"}
+_RECON_LEDGER_LAYERS = frozenset({"intraday", "eod"})
+_RECON_LAYER_SORT = {"intraday": 0, "eod": 1}
+_RECON_STATE_PRIORITY = {"consistent": 0, "not_applicable": 1, "unknown": 2, "inconsistent": 3}
+_RECON_STATE_LABEL = {"consistent": "一致", "not_applicable": "不适用", "unknown": "未核对", "inconsistent": "不一致"}
+_ORDERS_RECON_REASON = (
+    "尚未接入券商委托/成交逐笔对账；委托/成交为必需对账层，无本地委托不自动免核"
+    "（本地无单不能证明券商无单）；#804 执行归因为离线滑点与费用分析，不替代本层对账"
+)
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -111,7 +120,7 @@ class TradingQuery:
 
     def _days(self, selected: date | None, missing: dict[str, str] | None = None) -> TradingDayInfo:
         available = self._sessions(missing)
-        return TradingDayInfo(selected=selected or (available[-1] if available else self.clock().date()),
+        return TradingDayInfo(selected=selected or (available[-1] if available else _local_day(self.clock())),
                               available=list(reversed(available[-60:])))
 
     def _kill(self) -> KillStatus:
@@ -507,13 +516,183 @@ class TradingQuery:
         return TradingOrders(day=days, orders=orders, fills=fills, rejects=rejects, missing=missing)
 
     @staticmethod
-    def _recon_state(rows: list[dict[str, Any]], layer: str) -> tuple[str, datetime | None, str | None]:
-        # 当前账本的每次对账同时覆盖资金与持仓；委托/成交没有独立层级记录，保持未知。
-        if layer == "orders" or not rows:
-            return "unknown", None, None
-        latest = rows[-1]
-        return ("consistent" if latest["is_consistent"] else "inconsistent",
-                _parse_time(latest["at"]), str(latest.get("detail") or "") or None)
+    def _valid_recon_bool(value: Any) -> bool | None:
+        return value if isinstance(value, bool) else None
+
+    @staticmethod
+    def _valid_recon_mismatches(value: Any) -> int | None:
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+    @staticmethod
+    def _valid_recon_cash_diff(value: Any) -> tuple[bool, float | None]:
+        if value is None:
+            return True, None
+        if isinstance(value, bool):
+            return False, None
+        try:
+            diff = float(value)
+        except (TypeError, ValueError):
+            return False, None
+        if not math.isfinite(diff):
+            return False, None
+        return True, diff
+
+    @staticmethod
+    def _valid_recon_mode(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        mode = value.strip().lower()
+        return mode if mode in ("live", "shadow") else None
+
+    @staticmethod
+    def _valid_recon_ledger_layer(value: Any) -> str | None:
+        if not isinstance(value, str):
+            return None
+        layer = value.strip().lower()
+        return layer if layer in _RECON_LEDGER_LAYERS else None
+
+    @classmethod
+    def _sort_recon_rows(cls, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        def _key(pair: tuple[int, dict[str, Any]]) -> tuple[int, float, int, int]:
+            idx, row = pair
+            at = _parse_time(row.get("at"))
+            layer_raw = row.get("layer")
+            layer = layer_raw.strip().lower() if isinstance(layer_raw, str) else ""
+            ts = at.timestamp() if at is not None else float("-inf")
+            return (0 if at is None else 1, ts, _RECON_LAYER_SORT.get(layer, 2), idx)
+
+        return [row for _, row in sorted(enumerate(rows), key=_key)]
+
+    @classmethod
+    def _eval_recon_row(
+        cls, row: dict[str, Any], ledger_layer: str, target_layer: str
+    ) -> tuple[str, datetime | None, str | None, str, int | None]:
+        at = _parse_time(row.get("at"))
+        detail = str(row.get("detail") or "") or None
+        consistent = cls._valid_recon_bool(row.get("is_consistent"))
+        mismatches = cls._valid_recon_mismatches(row.get("n_mismatches"))
+        cash_valid, cash_diff = cls._valid_recon_cash_diff(row.get("cash_diff"))
+        mode = cls._valid_recon_mode(row.get("mode"))
+
+        if target_layer == "positions":
+            if consistent is None or mismatches is None:
+                return ("unknown", at, detail, "对账记录关键字段缺失或格式无效，无法判定持仓层", None)
+            if mismatches > 0:
+                return ("inconsistent", at, detail, f"持仓数量不符 {mismatches} 项", mismatches)
+            if consistent is True:
+                return ("consistent", at, detail, "持仓数量与券商快照一致", 0)
+            return ("unknown", at, detail, "联合对账失败且既有台账未单独拆分持仓分项通过，请核对原始明细", None)
+
+        # target_layer == "cash"
+        if mode is None:
+            return ("unknown", at, detail, "对账记录缺少有效运行模式（live/shadow），无法确认资金是否参与判定", None)
+        if mode == "shadow":
+            if not cash_valid:
+                return ("not_applicable", at, detail,
+                        "影子模式账户非核心独占，资金差仅作观测留痕、不参与一致性判定（现金差字段无效）", None)
+            if cash_diff is None:
+                return ("not_applicable", at, detail,
+                        "影子模式账户非核心独占，资金差仅作观测留痕、不参与一致性判定（且存在现金等价物缺市值，现金差无法计算）", None)
+            return ("not_applicable", at, detail,
+                    f"影子模式账户非核心独占，资金差仅作观测留痕、不参与一致性判定（记录差额 ¥{cash_diff:,.2f}）", None)
+
+        # mode == "live"
+        if consistent is None or mismatches is None or not cash_valid:
+            return ("unknown", at, detail, "对账记录关键字段缺失或格式无效，无法判定资金层", None)
+        if consistent is True:
+            if mismatches > 0:
+                return ("unknown", at, detail,
+                        f"对账记录内部字段矛盾（联合标记一致但持仓不符 {mismatches} 项），按保守口径保持未核对", None)
+            if cash_diff is None:
+                return ("unknown", at, detail, "联合对账标记一致但现金差缺失，按保守口径保持未核对", None)
+            return ("consistent", at, detail, f"实盘资金对账一致（差额 ¥{cash_diff:,.2f}）", None)
+        if cash_diff is None:
+            return ("inconsistent", at, detail, "现金等价物缺市值，资金差无法判定，实盘按不一致阻断", None)
+        if ledger_layer == "intraday" and mismatches == 0:
+            return ("inconsistent", at, detail, f"盘中资金对账不一致（差额 ¥{cash_diff:,.2f}）", None)
+        if ledger_layer == "eod":
+            return ("unknown", at, detail,
+                    "收盘联合对账失败可能源于资金差、持仓不符或未终结委托，既有台账未独立拆分资金分项结论", None)
+        return ("unknown", at, detail,
+                "盘中联合对账失败且存在持仓不符，既有台账未单独拆分资金分项结论", None)
+
+    @classmethod
+    def _recon_layer_cells(
+        cls, day: date, rows: list[dict[str, Any]], *, read_error: str | None = None
+    ) -> list[ReconCell]:
+        """同一套 fail-closed 分层推导逻辑，热图与所选日共用。"""
+        if read_error:
+            return [
+                ReconCell(day=day, layer="cash", state="unknown", at=None, detail=None, reason=read_error),
+                ReconCell(day=day, layer="positions", state="unknown", at=None, detail=None, reason=read_error),
+                ReconCell(day=day, layer="orders", state="unknown", at=None, detail=None, reason=_ORDERS_RECON_REASON),
+            ]
+        ordered = cls._sort_recon_rows(rows)
+        ledger_rows: list[tuple[str, dict[str, Any]]] = []
+        for r in ordered:
+            ll = cls._valid_recon_ledger_layer(r.get("layer"))
+            if ll is not None:
+                ledger_rows.append((ll, r))
+
+        cells: list[ReconCell] = []
+        for target_layer in ("cash", "positions"):
+            if not ordered:
+                cells.append(ReconCell(day=day, layer=target_layer, state="unknown",
+                                       at=None, detail=None, reason="当日没有对账记录"))
+                continue
+            if not ledger_rows:
+                cells.append(ReconCell(day=day, layer=target_layer, state="unknown",
+                                       at=None, detail=None, reason="当日仅存在非盘中/收盘对账记录，缺少资金/持仓分层证据"))
+                continue
+            evals = [cls._eval_recon_row(r, ll, target_layer) for ll, r in ledger_rows]
+            # 严格优先级聚合（sticky failure）：inconsistent > unknown > not_applicable > consistent
+            top_prio = max(_RECON_STATE_PRIORITY[e[0]] for e in evals)
+            chosen = [e for e in evals if _RECON_STATE_PRIORITY[e[0]] == top_prio][-1]
+            latest = evals[-1]
+            state, at, detail, reason, mismatch_count = chosen
+            if target_layer == "positions" and state == "inconsistent":
+                counts = [e[4] for e in evals if e[0] == "inconsistent" and e[4] is not None]
+                mismatch_count = max(counts) if counts else mismatch_count
+            if latest[0] != state:
+                if latest[1] is not None:
+                    dt_local = latest[1]
+                    if dt_local.tzinfo is not None:
+                        from zoneinfo import ZoneInfo
+                        dt_local = dt_local.astimezone(ZoneInfo("Asia/Shanghai"))
+                    latest_at = dt_local.strftime("%H:%M")
+                else:
+                    latest_at = "后续记录"
+                latest_label = _RECON_STATE_LABEL[latest[0]]
+                if state == "inconsistent":
+                    reason = f"{reason}（最新一次于 {latest_at} 恢复为{latest_label}，当日仍记不一致）"
+                elif state == "unknown":
+                    reason = f"{reason}（最新一次于 {latest_at} 为{latest_label}，但当日存在无法拆分的异常/缺证记录，按保守口径保持未核对）"
+                elif state == "not_applicable":
+                    reason = f"{reason}（当日另含实盘记录，但曾处于影子模式未全程核对资金）"
+            cells.append(ReconCell(
+                day=day, layer=target_layer, state=state, at=at, detail=detail,
+                reason=reason, mismatch_count=mismatch_count,
+            ))
+        cells.append(ReconCell(
+            day=day, layer="orders", state="unknown", at=None, detail=None,
+            reason=_ORDERS_RECON_REASON,
+        ))
+        return cells
+
+    @classmethod
+    def _recon_record(cls, row: dict[str, Any]) -> ReconciliationRecord:
+        consistent = cls._valid_recon_bool(row.get("is_consistent"))
+        mismatches = cls._valid_recon_mismatches(row.get("n_mismatches"))
+        cash_valid, cash_diff = cls._valid_recon_cash_diff(row.get("cash_diff"))
+        return ReconciliationRecord(
+            at=_parse_time(row.get("at")),
+            layer=str(row.get("layer") or ""),
+            mode=str(row.get("mode") or ""),
+            consistent=consistent,
+            cash_diff=cash_diff if cash_valid else None,
+            mismatches=mismatches,
+            detail=str(row.get("detail") or ""),
+        )
 
     def _review(self) -> tuple[KillReviewInfo | None, str | None]:
         if self.review_path is None:
@@ -534,18 +713,23 @@ class TradingQuery:
     def reconciliation(self, selected: date | None) -> TradingReconciliation | TradingDisabled:
         if not self.live_mode or self.journal is None:
             return TradingDisabled()
-        missing = {"orders_reconciliation": "现有对账记录未拆出独立委托/成交层"}
+        missing = {"orders_reconciliation": _ORDERS_RECON_REASON}
         days = self._days(selected, missing)
+        today = _local_day(self.clock())
+        target = days.selected or today
+        day_scope = "historical" if target < today else "future" if target > today else "today"
         sessions = list(reversed(list(reversed(days.available))[-30:]))
         heatmap: list[ReconCell] = []
         selected_rows: list[dict[str, Any]] = []
         # 选定日独立于近 30 个会话，不挤掉热图中的任一天。
         extra = [days.selected] if days.selected and days.selected not in sessions else []
         for d in sessions + extra:
+            read_error: str | None = None
             try:
                 rows = list(self.journal.reconciliations(d).iter_rows(named=True))
             except Exception:  # noqa: BLE001
                 rows = []
+                read_error = "对账记录读取失败"
                 if d == days.selected:
                     missing["reconciliation"] = "所选日对账记录读取失败"
                 if d in sessions:
@@ -554,19 +738,18 @@ class TradingQuery:
                 selected_rows = rows
             if d not in sessions:
                 continue
-            for layer in ("cash", "positions", "orders"):
-                state, at, detail = self._recon_state(rows, layer)
-                heatmap.append(ReconCell(day=d, layer=layer, state=state, at=at, detail=detail))
-        records = [ReconciliationRecord(at=_parse_time(r["at"]), layer=str(r["layer"]),
-                                        mode=str(r.get("mode") or ""), consistent=bool(r["is_consistent"]),
-                                        cash_diff=r.get("cash_diff"), mismatches=int(r["n_mismatches"]),
-                                        detail=str(r.get("detail") or "")) for r in selected_rows]
+            heatmap.extend(self._recon_layer_cells(d, rows, read_error=read_error))
+        selected_layers = self._recon_layer_cells(
+            target, selected_rows, read_error=missing.get("reconciliation"),
+        )
+        records = [self._recon_record(r) for r in self._sort_recon_rows(selected_rows)]
         review, review_error = self._review()
         if review_error:
             missing["kill_review"] = review_error
         live = self.live(days.selected)
         risks = live.risks if isinstance(live, LiveTradingOverview) else []
-        return TradingReconciliation(day=days, heatmap=heatmap, records=records, risks=risks,
+        return TradingReconciliation(day_scope=day_scope, day=days, selected_layers=selected_layers,
+                                     heatmap=heatmap, records=records, risks=risks,
                                      kill=self._kill(), review=review,
                                      kill_events=self._kill_events(missing), missing=missing)
 
@@ -696,8 +879,10 @@ class TradingQuery:
                 lin = self.lineage()
             except Exception as exc:  # noqa: BLE001
                 log.info("webapp.trading.lineage_unavailable", error_type=type(exc).__name__)
-        version = (getattr(lin, "version_id", "") or None) if lin is not None else None
-        account = (getattr(lin, "paper_account_name", "") or None) if lin is not None else None
+        version = (str(getattr(lin, "version_id", "") or "").strip() or None) if lin is not None else None
+        account = (str(getattr(lin, "paper_account_name", "") or "").strip() or None) if lin is not None else None
+        strategy_id = (str(getattr(lin, "strategy_id", "") or "").strip() or None) if lin is not None else None
+        strategy_name = (str(getattr(lin, "strategy_name", "") or "").strip() or None) if lin is not None else None
         if version is None:
             missing["binding_version"] = "未读到实盘核心承袭的模拟账户版本"
         sha = released = None
@@ -716,7 +901,7 @@ class TradingQuery:
         if sha is None:
             missing["binding_release"] = "live-core 发布记录不可读"
         return RunBinding(version_id=version, paper_account_name=account, release_sha=sha,
-                          released_at=released)
+                          released_at=released, strategy_id=strategy_id, strategy_name=strategy_name)
 
     def paper_accounts(self) -> PaperAccounts | TradingDisabled:
         if self.paper is None:
@@ -761,15 +946,23 @@ class TradingQuery:
         run_days = self.paper.run_sessions(ident)
         run_day = selected or (run_days[0] if run_days else None)
         source_backtest: list[PaperBacktestPoint] = []
+        source_cost_assumption: str | None = None
         if self.backtests is not None:
             job = self.workbench.job(account.backtest_id) if self.workbench is not None else None
             run_name = (job.run_name or job.id) if job is not None else account.backtest_id
             run = self.backtests.run(run_name)
             initial = run.initial_value if run is not None else None
+            if run is not None:
+                source_cost_assumption = str(getattr(run, "cost_model", "") or "").strip() or None
             source_backtest = [PaperBacktestPoint(
                 day=date.fromisoformat(d), total_value=v,
                 return_ratio=(v / initial - 1 if v is not None and initial else None))
                 for d, v in self.backtests.nav(run_name)]
+        cost_assumption: str | None = None
+        raw_jq = account.config.get("jq_compat") if isinstance(account.config, dict) else None
+        if isinstance(raw_jq, bool):
+            from qsys.backtest.runner import cost_model
+            cost_assumption = cost_model(raw_jq)[2]
         paper_events = self.paper.rows(ident, "events", limit=200)
         events_by_key = {str(e.get("event_key")): e for e in paper_events}
         return PaperAccountDetail(
@@ -783,6 +976,8 @@ class TradingQuery:
                   for r in self.paper.strategy_runs(ident, run_day)] if run_day else [],
             equity=points, source_backtest=source_backtest,
             day=TradingDayInfo(selected=run_day, available=run_days),
+            cost_assumption=cost_assumption,
+            source_cost_assumption=source_cost_assumption,
             missing=({"recovery": "出错账户恢复须走备份回读与精确状态转换，页面不直接改库"}
                      if account.status == "error" else {}) |
                     ({"source_backtest": "来源回测曲线不可读"} if not source_backtest else {}) |
