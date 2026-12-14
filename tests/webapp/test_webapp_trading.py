@@ -622,3 +622,65 @@ def test_reconciliation_day_scope_and_outside_heatmap_share_derivation(warehouse
 
     assert q.reconciliation(DAY).day_scope == "today"
     assert q.reconciliation(future).day_scope == "future"
+
+
+def test_paper_detail_cost_assumption_is_fail_closed_and_reads_source_backtest(warehouse, tmp_path):
+    from types import SimpleNamespace
+
+    class StubPaper:
+        def __init__(self, config):
+            self._acc = SimpleNamespace(
+                id="a1b2c3d4e5f60001", name="主力模拟", strategy_name="Structural V1.2",
+                version_id="ver123456789", status="running", activation_date="2026-11-10",
+                error="", backtest_id="bt-1", strategy_id="strat-1",
+                initial_cash=100_000.0, cash=100_000.0, config=config,
+            )
+
+        def account(self, ident):
+            return self._acc if ident == self._acc.id else None
+
+        def summary(self, ident):
+            return {"total_value": 102_000.0, "return_pct": 2.0, "max_drawdown_pct": 0.5, "position_count": 1}
+
+        def equity_daily(self, ident):
+            return [{"session": "2026-11-18", "total_value": 101_000.0}, {"session": "2026-11-19", "total_value": 102_000.0}]
+
+        def run_sessions(self, ident):
+            return [DAY]
+
+        def rows(self, ident, kind, limit=200):
+            return []
+
+        def strategy_runs(self, ident, day):
+            return []
+
+    class StubBacktests:
+        def __init__(self, cost_label):
+            self._cost = cost_label
+
+        def run(self, name):
+            return SimpleNamespace(initial_value=100_000.0, cost_model=self._cost)
+
+        def nav(self, name):
+            return [("2026-11-18", 101_500.0), ("2026-11-19", 102_500.0)]
+
+    q, _, _ = query(warehouse, tmp_path)
+    q.backtests = StubBacktests("qsys 实盘档位（佣金万0.75最低5元 / 滑点 0.05% / 印花税 0.05% / 含过户费）")
+
+    # 显式布尔 False / True 返回对应费用档位
+    q.paper = StubPaper({"jq_compat": False})
+    d_qsys = q.paper_detail("a1b2c3d4e5f60001", DAY)
+    assert d_qsys.cost_assumption and "qsys 实盘档位" in d_qsys.cost_assumption
+    assert d_qsys.source_cost_assumption == d_qsys.cost_assumption
+
+    q.paper = StubPaper({"jq_compat": True})
+    d_jq = q.paper_detail("a1b2c3d4e5f60001", DAY)
+    assert d_jq.cost_assumption and "聚宽默认" in d_jq.cost_assumption
+
+    # 缺失或非布尔字符串 "false" 必须 fail-closed 返回 None，禁止默认猜实盘档位或误判 True
+    for bad_cfg in ({}, {"jq_compat": "false"}, {"jq_compat": None}, {"jq_compat": 0}):
+        q.paper = StubPaper(bad_cfg)
+        q.backtests = StubBacktests("  ")
+        d_bad = q.paper_detail("a1b2c3d4e5f60001", DAY)
+        assert d_bad.cost_assumption is None
+        assert d_bad.source_cost_assumption is None

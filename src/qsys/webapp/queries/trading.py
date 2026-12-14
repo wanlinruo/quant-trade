@@ -946,15 +946,23 @@ class TradingQuery:
         run_days = self.paper.run_sessions(ident)
         run_day = selected or (run_days[0] if run_days else None)
         source_backtest: list[PaperBacktestPoint] = []
+        source_cost_assumption: str | None = None
         if self.backtests is not None:
             job = self.workbench.job(account.backtest_id) if self.workbench is not None else None
             run_name = (job.run_name or job.id) if job is not None else account.backtest_id
             run = self.backtests.run(run_name)
             initial = run.initial_value if run is not None else None
+            if run is not None:
+                source_cost_assumption = str(getattr(run, "cost_model", "") or "").strip() or None
             source_backtest = [PaperBacktestPoint(
                 day=date.fromisoformat(d), total_value=v,
                 return_ratio=(v / initial - 1 if v is not None and initial else None))
                 for d, v in self.backtests.nav(run_name)]
+        cost_assumption: str | None = None
+        raw_jq = account.config.get("jq_compat") if isinstance(account.config, dict) else None
+        if isinstance(raw_jq, bool):
+            from qsys.backtest.runner import cost_model
+            cost_assumption = cost_model(raw_jq)[2]
         paper_events = self.paper.rows(ident, "events", limit=200)
         events_by_key = {str(e.get("event_key")): e for e in paper_events}
         return PaperAccountDetail(
@@ -968,6 +976,8 @@ class TradingQuery:
                   for r in self.paper.strategy_runs(ident, run_day)] if run_day else [],
             equity=points, source_backtest=source_backtest,
             day=TradingDayInfo(selected=run_day, available=run_days),
+            cost_assumption=cost_assumption,
+            source_cost_assumption=source_cost_assumption,
             missing=({"recovery": "出错账户恢复须走备份回读与精确状态转换，页面不直接改库"}
                      if account.status == "error" else {}) |
                     ({"source_backtest": "来源回测曲线不可读"} if not source_backtest else {}) |

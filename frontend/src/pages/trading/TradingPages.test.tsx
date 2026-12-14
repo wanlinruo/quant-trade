@@ -103,6 +103,110 @@ test('paper page only displays masked webhook', async () => {
   expect(await screen.findByText('暂停账户…')).toBeInTheDocument()
 })
 
+test('paper distinguishes duplicate names in first column and confirm dialogs, translates rejects and scopes comparison (#858)', async () => {
+  // 同名两行，且前 8 位 ID 碰撞，测试短 ID 自动延长与不同启用日不可直比提示
+  const acc1 = {
+    id: 'abcdef1200011111', name: '主力结构', strategy_name: 'Structural V1.2', version_id: 'v11111111aaa',
+    status: 'running', activation_date: '2026-10-10', error: null, total_value: 112000, return_ratio: 0.12,
+    max_drawdown_ratio: 0.03, position_count: 2, recent_nav: [100000, 112000],
+  }
+  const acc2 = {
+    id: 'abcdef1299992222', name: '主力结构', strategy_name: 'Structural V1.2', version_id: 'v22222222bbb',
+    status: 'paused', activation_date: '2026-11-15', error: null, total_value: 101000, return_ratio: 0.01,
+    max_drawdown_ratio: 0.01, position_count: 0, recent_nav: [100000, 101000],
+  }
+  const list = { schema_version: 1, enabled: true, accounts: [acc1, acc2] }
+  const detail1 = {
+    ...acc1, schema_version: 1, enabled: true, backtest_id: 'bt1', strategy_id: 's1', initial_cash: 100000, cash: 50000,
+    notify_mask: null, positions: [], orders: [], fills: [], events: [], logs: [], runs: [], day,
+    cost_assumption: 'qsys 实盘档位（佣金万0.75最低5元 / 滑点 0.05% / 印花税 0.05% / 含过户费）',
+    source_cost_assumption: '聚宽默认（滑点 0.123% / 印花税 0.1% / 无过户费）',
+    rejects: [
+      { at: '2026-11-18T15:00:00+08:00', symbol: '600000.SH', qty: 100, reason: 'PAPER ACCOUNT PAUSED' },
+      { at: '2026-11-18T09:30:00+08:00', symbol: '000001.SZ', qty: 100, reason: 'cash: insufficient cash: 500.00 cannot buy one share' },
+      { at: '2026-11-18T09:31:00+08:00', symbol: '000002.SZ', qty: 100, reason: 'limit up at 12.34: buy cannot fill' },
+      { at: '2026-11-18T09:32:00+08:00', symbol: '000003.SZ', qty: 100, reason: 'custom broker error XYZ' },
+      { at: '2026-11-18T09:33:00+08:00', symbol: '000004.SZ', qty: 100, reason: '' },
+    ],
+    equity: [
+      { at: '2026-11-18T15:00:00+08:00', day: '2026-11-18', total_value: 110000, strategy_ratio: 0.10, benchmark_ratio: 0.01 },
+      { at: '2026-11-19T15:00:00+08:00', day: '2026-11-19', total_value: 112000, strategy_ratio: 0.12, benchmark_ratio: 0.02 },
+    ],
+    source_backtest: [
+      { day: '2026-11-18', total_value: 120000, return_ratio: 0.20 },
+      { day: '2026-11-19', total_value: 121200, return_ratio: 0.212 },
+    ],
+    missing: { fill_reference: '模拟成交尚未记录独立参考价' },
+  }
+  const detail2 = {
+    ...acc2, schema_version: 1, enabled: true, backtest_id: 'bt2', strategy_id: 's1', initial_cash: 100000, cash: 101000,
+    notify_mask: null, positions: [], orders: [], fills: [], rejects: [], events: [], logs: [], runs: [], day,
+    cost_assumption: null, source_cost_assumption: null,
+    equity: [{ at: '2026-11-19T15:00:00+08:00', day: '2026-11-19', total_value: 101000, strategy_ratio: 0.01, benchmark_ratio: 0.0 }],
+    source_backtest: [{ day: '2026-11-19', total_value: 105000, return_ratio: 0.05 }],
+    missing: { fill_reference: '模拟成交尚未记录独立参考价' },
+  }
+  vi.stubGlobal('fetch', vi.fn(async (u: string) => {
+    const url = String(u)
+    if (url.endsWith('/paper')) return new Response(JSON.stringify(list), { status: 200 })
+    if (url.includes(acc2.id)) return new Response(JSON.stringify(detail2), { status: 200 })
+    return new Response(JSON.stringify(detail1), { status: 200 })
+  }))
+
+  const user = userEvent.setup()
+  wrap(<PaperPage />)
+  // 1) Hero 明确提示不同启用日不可直比策略优劣
+  expect((await screen.findByTestId('hero-subtitle')).textContent).toContain('不同启用日收益不可直接作为策略优劣比较')
+  const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
+  expect(kpis[3]).toContain('不同启用日不可直比策略优劣')
+
+  // 2) 第一列内聚模拟标识、延长后的短 ID、启用日与版本，窄屏即可区分同名两行
+  const c1 = screen.getByTestId(`paper-account-cell-${acc1.id}`)
+  const c2 = screen.getByTestId(`paper-account-cell-${acc2.id}`)
+  expect(c1).toHaveTextContent('模拟')
+  expect(c1).toHaveTextContent('#abcdef1200')
+  expect(c1).toHaveTextContent('启用 2026-10-10')
+  expect(c2).toHaveTextContent('#abcdef1299')
+  expect(c2).toHaveTextContent('启用 2026-11-15')
+
+  // 3) 对比卡显示共同可比区间与双侧费用口径不一致警示（≥2 日时绘制归一化偏离图）
+  const meta = await screen.findByTestId('paper-compare-meta')
+  expect(meta).toHaveTextContent('共同可比区间：2026-11-18 ~ 2026-11-19（当前窗口 2 日）')
+  expect(meta).toHaveTextContent('模拟费用假设：qsys 实盘档位')
+  expect(meta).toHaveTextContent('来源回测费用假设：聚宽默认')
+  expect(meta).toHaveTextContent('费用口径不一致')
+
+  // 4) 拒单 Tab：先展示可验证中文原因，再展示原文；未知原因不乱猜；空串标原因缺失
+  await user.click(screen.getByRole('tab', { name: /拒单/ }))
+  const reasons = await screen.findAllByTestId('paper-reject-reason')
+  expect(reasons[0]).toHaveTextContent('模拟账户已暂停，未成交委托撤单')
+  expect(reasons[0]).toHaveTextContent('PAPER ACCOUNT PAUSED')
+  expect(reasons[1]).toHaveTextContent('可用资金不足（剩余 500.00，不足买入 1 股）')
+  expect(reasons[1]).toHaveTextContent('cash: insufficient cash: 500.00 cannot buy one share')
+  expect(reasons[2]).toHaveTextContent('触及涨停价（12.34），买单无法成交')
+  expect(reasons[3]).toHaveTextContent('未映射原因（见原文）')
+  expect(reasons[3]).toHaveTextContent('custom broker error XYZ')
+  expect(reasons[4]).toHaveTextContent('原因缺失')
+
+  // 5) 恢复操作确认框包含同名账户的完整身份与启用日更新说明（仅取消，不触发写入）
+  await user.click(screen.getByRole('button', { name: '主力结构 #abcdef1299（启用 2026-11-15）操作' }))
+  await user.click(await screen.findByText('恢复账户…'))
+  const modal = await screen.findByRole('dialog')
+  expect(modal).toHaveTextContent('主力结构')
+  expect(modal).toHaveTextContent('#abcdef1299')
+  expect(modal).toHaveTextContent('恢复后启用日将更新为下一生效日')
+  await user.click(within(modal).getByRole('button', { name: /取\s*消/ }))
+  // 清理 jsdom 中 Antd Modal.confirm 的离场残留容器，避免影响后续测试
+  document.querySelectorAll('.ant-modal-root').forEach((el) => el.remove())
+
+  // 6) 切换到仅单日重合且费用缺失的账户：不绘制误导性偏离柱，并提示费用不可确认
+  await user.click(c2)
+  expect(await screen.findByTestId('paper-diff-omitted')).toHaveTextContent('不足 2 日，不绘制偏离柱')
+  const meta2 = screen.getByTestId('paper-compare-meta')
+  expect(meta2).toHaveTextContent('当前窗口仅单日重合（2026-11-19），不足构成可比区间')
+  expect(meta2).toHaveTextContent('模拟费用假设：未记录（不可确认）')
+})
+
 test('orders map live_orders terminal/pending to labels and summarise in hero KPIs', async () => {
   const order = (id: string, status: string, remaining: number) => ({ id, event_key: 'auction', symbol: '600000.SH', side: 'buy', qty: 100, remaining_qty: remaining,
     order_type: 'limit', limit_price: 10, status, created_at: '2026-11-19T09:25:00+08:00', updated_at: null,

@@ -316,6 +316,9 @@ class PaperAccountDetail(PaperAccountRow):
     source_backtest: list[PaperBacktestPoint]
     day: TradingDayInfo
     missing: dict[str, str]
+    # 模拟账户与来源回测的费用假设（无法确认时为 None，不以默认值猜测，#858）
+    cost_assumption: str | None = None
+    source_cost_assumption: str | None = None
 
 
 class _Request(BaseModel):

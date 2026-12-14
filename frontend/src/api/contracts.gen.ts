@@ -1182,6 +1182,8 @@ export interface PaperAccountDetail {
   source_backtest: PaperBacktestPoint[]
   day: TradingDayInfo
   missing: Record<string, string>
+  cost_assumption: string | null
+  source_cost_assumption: string | null
 }
 
 export interface PaperAccountRow {
