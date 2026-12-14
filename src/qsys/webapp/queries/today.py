@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timedelta
 from qsys.ops.health import SHANGHAI
 from qsys.ops.services import SERVICE_BY_ID
 from qsys.paper.quotes import build_market_schedule
-from qsys.webapp.contracts.operations import ServicesView
+from qsys.webapp.contracts.operations import NodesView, ServicesView
 from qsys.webapp.contracts.today import (
     TodayConcern, TodayDisabled, TodayEvent, TodayKpis, TodayLink, TodayLinkPoint,
     TodayPhase, TodaySentimentPoint, TodayView,
@@ -42,6 +42,7 @@ class TodayQuery:
         market = self._call(self.market, "overview")
         alerts = self._call(self.alerts, "center", day)
         services = self._call(self.operations, "services", day)
+        nodes = self._call(self.operations, "nodes") if day == now.date() else None
         links = self._links(day)
         from qsys.webapp.queries.index_intraday import index_intraday
         missing: dict[str, str] = {}
@@ -95,7 +96,7 @@ class TodayQuery:
             now.replace(tzinfo=None), [day]).is_open
         state, title = self._state(day, now, kill, schedule, trading_day, monitoring)
         stale = monitoring and (same_day is None or market.live.stale)
-        concerns = self._concerns(alerts, orders, events, links, monitoring, stale)
+        concerns = self._concerns(alerts, orders, events, links, monitoring, stale, nodes)
         available = runs.day.available if isinstance(runs, TradingRuns) else [day]
         if day not in available: available = [day, *available]
         return TodayView(day=day, days=available, state=state, title=title, kill=kill, concerns=concerns,
@@ -225,11 +226,79 @@ class TodayQuery:
             link_total=len(latest) if latest else None)
 
     @staticmethod
-    def _concerns(alerts, orders, events, links, monitoring, stale):
+    def _fmt_bytes(value: int) -> str:
+        gib = value / 2**30
+        if gib >= 1:
+            return f"{gib:.1f} GiB"
+        mib = round(value / 2**20)
+        return "< 1 MiB" if value > 0 and mib == 0 else f"{mib} MiB"
+
+    @classmethod
+    def _disk_snapshot_align(cls, nodes: NodesView | None, key: str, subject: str) -> tuple[datetime | None, str | None]:
+        """为当日 Linux 磁盘告警精确对齐同一份 ops-snapshot 采样；无法精确匹配、过期或 Windows 盘 fail-closed 返回 None。"""
+        if not isinstance(nodes, NodesView) or nodes.stale:
+            return None, None
+        key_low = key.strip().lower()
+        subj_low = subject.strip().lower()
+        combined = f"{key_low} {subj_low}"
+        # Windows 磁盘告警不与 Linux ops-snapshot captured_at 对齐，防止张冠李戴
+        if any(tok in combined for tok in ("windows", "c:", ":\\")):
+            return None, None
+        if not ("disk" in key_low or "storage" in key_low):
+            return None, None
+        linux = next((n for n in nodes.nodes if n.platform == "linux"), None)
+        if linux is None or not linux.disks:
+            return None, None
+
+        # 1) 优先按生产受管告警键精确识别（infra.disk.system / infra.disk.data 的 subject 通常为空）
+        target_id: str | None = None
+        if key_low == "infra.disk.system" or key_low.endswith(".disk.system"):
+            target_id = "system"
+        elif key_low == "infra.disk.data" or key_low.endswith(".disk.data"):
+            target_id = "data"
+
+        chosen = None
+        if target_id is not None:
+            chosen = next((d for d in linux.disks if d.id.lower() == target_id), None)
+        elif subj_low:
+            if subj_low in ("/", "root", "system"):
+                chosen = next((d for d in linux.disks if d.id.lower() == "system" or d.mount == "/"), None)
+            else:
+                for d in linux.disks:
+                    mount_low = (d.mount or "").lower()
+                    if subj_low == d.id.lower() or (mount_low and mount_low != "/" and (subj_low == mount_low or subj_low.startswith(mount_low + "/") or mount_low.startswith(subj_low + "/"))):
+                        chosen = d
+                        break
+
+        # 无法精确匹配到具体磁盘时 fail-closed，绝不盲目兜底到其他磁盘
+        if chosen is None or chosen.free_bytes is None or chosen.state == "unknown":
+            return None, None
+        free_str = cls._fmt_bytes(chosen.free_bytes)
+        if chosen.fail_below_bytes is not None:
+            delta = chosen.free_bytes - chosen.fail_below_bytes
+            if delta == 0:
+                hr = "恰好在失败线上（0 MiB）"
+            elif delta > 0:
+                hr = f"距失败线余 +{cls._fmt_bytes(delta)}"
+            else:
+                hr = f"低于失败线 {cls._fmt_bytes(-delta)}"
+            return nodes.captured_at, f"ops-snapshot 同源：{chosen.label}余 {free_str}（{hr}）"
+        return nodes.captured_at, f"ops-snapshot 同源：{chosen.label}余 {free_str}"
+
+    @classmethod
+    def _concerns(cls, alerts, orders, events, links, monitoring, stale, nodes=None):
         out = []
         if alerts is not None:
             for i in alerts.items:
-                if i.status == "unhandled": out.append(TodayConcern(id=f"alert:{i.key}:{i.subject}", severity=i.severity.lower() if i.severity.lower() in ("critical", "warning", "info") else "unknown", label=i.title, detail=i.detail, page="alerts"))
+                if i.status == "unhandled":
+                    snap_at, snap_note = cls._disk_snapshot_align(nodes, i.key, i.subject)
+                    out.append(TodayConcern(
+                        id=f"alert:{i.key}:{i.subject}",
+                        severity=i.severity.lower() if i.severity.lower() in ("critical", "warning", "info") else "unknown",
+                        label=i.title, detail=i.detail, page="alerts",
+                        at=i.last_at, source=i.source,
+                        snapshot_at=snap_at, snapshot_note=snap_note,
+                    ))
         if isinstance(orders, TradingOrders):
             unknown = sum(o.unknown_no_retry for o in orders.orders)
             if unknown: out.append(TodayConcern(id="orders:unknown", severity="warning", label=f"{unknown} 笔委托状态未知", detail="按交易契约不自动重发", page="orders"))
@@ -242,8 +311,13 @@ class TodayQuery:
         # 仍按真实采样判断。不能让正常收盘把整页染红。
         latest = [l.points[-1] for l in links
                   if l.points and (monitoring or l.source != "market")]
-        bad = sum(p.fresh is False for p in latest)
-        if bad: out.append(TodayConcern(id="links:stale", severity="critical", label=f"{bad} 个链路采样过期", detail=None, page="nodes"))
+        bad_pts = [p for p in latest if p.fresh is False]
+        if bad_pts:
+            out.append(TodayConcern(
+                id="links:stale", severity="critical", label=f"{len(bad_pts)} 个链路采样过期",
+                detail=None, page="nodes",
+                at=max(p.sampled_at for p in bad_pts), source="health-observer",
+            ))
         return out
 
     @staticmethod

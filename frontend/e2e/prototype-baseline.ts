@@ -154,7 +154,7 @@ export const BASELINE: Record<string, PageBaseline> = {
     ],
   },
   nodes: {
-    path: '/app/nodes', hero: 4,
+    path: '/app/nodes', hero: 4, strips: ['nodes-capacity-strip'],
     rows: [
       // 每个节点一个面板；Windows 资源未采集时整块显示缺失 + 原因（MissingBlock）
       [{ title: /^Linux.* 的资源够用吗？$/, span: 1, el: ['chart'] }],

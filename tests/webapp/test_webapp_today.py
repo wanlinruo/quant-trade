@@ -380,3 +380,78 @@ def test_today_and_market_share_same_seal_rate_definition_and_zero_denominator()
         else:
             assert today_view.kpis.seal_ratio == pytest.approx(exp_seal)
             assert today_view.kpis.broken_board_ratio == pytest.approx(exp_broken)
+
+
+def test_today_disk_concern_carries_source_time_and_aligns_ops_snapshot():
+    """#855：当日磁盘告警携带来源与时刻并对齐 ops-snapshot；历史日与过期快照不伪造对齐。"""
+    from types import SimpleNamespace
+    from qsys.webapp.contracts.alerts import AlertCenter, AlertItem
+    from qsys.webapp.contracts.operations import DiskInfo, NodeInfo, NodesView
+
+    alert_at = NOW - timedelta(minutes=10)
+    snap_at = NOW - timedelta(minutes=1)
+
+    class _Alerts:
+        def __init__(self, items):
+            self._items = items
+
+        def center(self, day):
+            return AlertCenter(
+                state="warning", day=day, window_start=day, window_end=day,
+                unhandled=len(self._items), unhandled_critical=0, acknowledged=0, notices=0,
+                items=self._items,
+                trend=[], missing={},
+            )
+
+    def _item(key: str, subject: str, title: str = "磁盘警告") -> AlertItem:
+        return AlertItem(
+            key=key, subject=subject, source="health-observer",
+            kind="incident", severity="WARNING", status="unhandled",
+            first_at=alert_at, last_at=alert_at, resolved_at=None, count=1,
+            title=title, detail="剩余 11.3 GiB", description=None, ack=None,
+        )
+
+    def _ops(stale: bool):
+        nv = NodesView(
+            captured_at=snap_at, ttl_seconds=300, stale=stale,
+            nodes=[NodeInfo(
+                id="linux", label="Linux 主节点", platform="linux", state="warning",
+                cpu=[], memory=[], io=[],
+                disks=[
+                    DiskInfo(id="system", label="系统盘", mount="/", free_bytes=20 * 2**30,
+                             total_bytes=100 * 2**30, fail_below_bytes=10 * 2**30, state="ok"),
+                    DiskInfo(id="data", label="数据盘", mount="/data/qsys", free_bytes=int(11.1 * 2**30),
+                             total_bytes=100 * 2**30, fail_below_bytes=10 * 2**30, state="warning"),
+                ],
+            )],
+            links=[], processes=[], security=[], missing={},
+        )
+        return SimpleNamespace(nodes=lambda: nv, services=lambda _d: None)
+
+    # 生产受管键（空 subject）精确匹配各自磁盘，不落入兜底张冠李戴
+    got = TodayQuery(
+        alerts=_Alerts([
+            _item("infra.disk.system", "", "系统盘警告"),
+            _item("infra.disk.data", "", "数据盘警告"),
+            _item("infra.disk.free", "C:", "Windows C 盘警告"),
+            _item("infra.disk.free", "/mnt/unknown", "未知盘警告"),
+        ]),
+        operations=_ops(stale=False),
+        clock=lambda: NOW,
+    ).overview()
+    c_sys, c_data, c_win, c_unk = got.concerns
+    assert c_sys.source == "health-observer" and c_sys.at == alert_at and c_sys.snapshot_at == snap_at
+    assert "系统盘余 20.0 GiB" in (c_sys.snapshot_note or "") and "距失败线余 +10.0 GiB" in (c_sys.snapshot_note or "")
+    assert c_data.snapshot_at == snap_at
+    assert "数据盘余 11.1 GiB" in (c_data.snapshot_note or "") and "距失败线余 +1.1 GiB" in (c_data.snapshot_note or "")
+    # Windows C: 与未知挂载点必须 fail-closed，绝不误对齐到 Linux 磁盘
+    assert c_win.snapshot_at is None and c_win.snapshot_note is None
+    assert c_unk.snapshot_at is None and c_unk.snapshot_note is None
+
+    # 过期快照不伪造对齐
+    stale_got = TodayQuery(alerts=_Alerts([_item("infra.disk.data", "")]), operations=_ops(stale=True), clock=lambda: NOW).overview()
+    assert stale_got.concerns[0].snapshot_at is None and stale_got.concerns[0].snapshot_note is None
+
+    # 历史日不拿当前快照冒充
+    hist_got = TodayQuery(alerts=_Alerts([_item("infra.disk.data", "")]), operations=_ops(stale=False), clock=lambda: NOW).overview(DAY - timedelta(days=1))
+    assert hist_got.concerns[0].snapshot_at is None and hist_got.concerns[0].snapshot_note is None

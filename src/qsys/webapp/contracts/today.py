@@ -21,6 +21,10 @@ class TodayConcern(Contract):
     label: str
     detail: str | None
     page: str
+    at: Timestamp | None = None
+    source: str | None = None
+    snapshot_at: Timestamp | None = None
+    snapshot_note: str | None = None
 
 
 class TodayKpis(Contract):

@@ -1741,6 +1741,10 @@ export interface TodayConcern {
   label: string
   detail: string | null
   page: string
+  at: string | null
+  source: string | null
+  snapshot_at: string | null
+  snapshot_note: string | null
 }
 
 export interface TodayDisabled {

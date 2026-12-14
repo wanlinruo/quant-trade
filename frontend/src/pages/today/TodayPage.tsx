@@ -132,8 +132,12 @@ function TodaySession({ day }: { day: string | null }) {
   const target = (page: string) => day && ['alerts', 'orders', 'runs', 'live', 'board'].includes(page)
     ? `${page}?day=${day}` : page
   const concerns = d.concerns.length ? <span data-testid="hero-concerns" style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '2px 14px', marginTop: 2 }}>
-    {d.concerns.map((x) => <Link key={x.id} to={target(x.page)} style={{ color: x.severity === 'critical' ? p.bad : x.severity === 'warning' ? p.warn : p.muted }}>
-      {x.severity === 'critical' ? '✕' : x.severity === 'warning' ? '▲' : '○'} {x.label}{x.detail ? ` · ${x.detail}` : ''}</Link>)}
+    {d.concerns.map((x) => {
+      const meta = [x.source ? `来源 ${x.source}` : null, x.at ? hhmm(x.at) : null].filter(Boolean).join(' ')
+      const snap = x.snapshot_note ? `${x.snapshot_note}${x.snapshot_at ? ` @ ${hhmm(x.snapshot_at)}` : ''}` : null
+      return <Link key={x.id} to={target(x.page)} style={{ color: x.severity === 'critical' ? p.bad : x.severity === 'warning' ? p.warn : p.muted }}>
+        {x.severity === 'critical' ? '✕' : x.severity === 'warning' ? '▲' : '○'} {x.label}{x.detail ? ` · ${x.detail}` : ''}{meta ? `（${meta}）` : ''}{snap ? ` · ${snap}` : ''}</Link>
+    })}
   </span> : null
   const sentimentRows = [
     { k: '涨停家数', v: last?.limit_up, prev: prev?.limit_up, series: s.map((x) => x.limit_up), color: p.up, fmt: (v: number) => String(v) },
