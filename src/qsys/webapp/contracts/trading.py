@@ -160,18 +160,20 @@ class TradingOrders(Contract):
 class ReconCell(Contract):
     day: date
     layer: Literal["cash", "positions", "orders"]
-    state: Literal["consistent", "inconsistent", "unknown", "not_started"]
+    state: Literal["consistent", "inconsistent", "unknown", "not_applicable", "not_started"]
     at: Timestamp | None
     detail: str | None
+    reason: str | None = None
+    mismatch_count: int | None = None
 
 
 class ReconciliationRecord(Contract):
-    at: Timestamp
+    at: Timestamp | None
     layer: str
     mode: str
-    consistent: bool
+    consistent: bool | None
     cash_diff: float | None
-    mismatches: int
+    mismatches: int | None
     detail: str
 
 
@@ -204,7 +206,9 @@ class KillEventInfo(Contract):
 class TradingReconciliation(Contract):
     schema_version: Literal[1] = 1
     enabled: Literal[True] = True
+    day_scope: Literal["historical", "today", "future"] = "today"
     day: TradingDayInfo
+    selected_layers: list[ReconCell] = []
     heatmap: list[ReconCell]
     records: list[ReconciliationRecord]
     risks: list[RiskLimit]

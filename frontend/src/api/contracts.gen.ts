@@ -1279,18 +1279,20 @@ export interface QualitySummary {
 export interface ReconCell {
   day: string
   layer: "cash" | "positions" | "orders"
-  state: "consistent" | "inconsistent" | "unknown" | "not_started"
+  state: "consistent" | "inconsistent" | "unknown" | "not_applicable" | "not_started"
   at: string | null
   detail: string | null
+  reason: string | null
+  mismatch_count: number | null
 }
 
 export interface ReconciliationRecord {
-  at: string
+  at: string | null
   layer: string
   mode: string
-  consistent: boolean
+  consistent: boolean | null
   cash_diff: number | null
-  mismatches: number
+  mismatches: number | null
   detail: string
 }
 
@@ -1895,7 +1897,9 @@ export interface TradingPosition {
 export interface TradingReconciliation {
   schema_version: 1
   enabled: true
+  day_scope: "historical" | "today" | "future"
   day: TradingDayInfo
+  selected_layers: ReconCell[]
   heatmap: ReconCell[]
   records: ReconciliationRecord[]
   risks: RiskLimit[]

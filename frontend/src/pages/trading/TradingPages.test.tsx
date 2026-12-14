@@ -57,16 +57,16 @@ test('unknown order says no retry and missing broker acceptance stays missing', 
 })
 
 test('reconciliation page has managed checklist but no release control', async () => {
-  payload = { schema_version: 1, enabled: true, day, heatmap: [
-    { day: '2026-11-19', layer: 'cash', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '' },
-    { day: '2026-11-19', layer: 'positions', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '' },
-    { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null }], records: [], risks: [],
+  payload = { schema_version: 1, enabled: true, day_scope: 'today', day, heatmap: [
+    { day: '2026-11-19', layer: 'cash', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '', reason: '实盘资金对账一致', mismatch_count: null },
+    { day: '2026-11-19', layer: 'positions', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '', reason: '持仓一致', mismatch_count: 0 },
+    { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '未接入委托对账', mismatch_count: null }], records: [], risks: [],
     // 原型：停机闸触发时才展开解除前核对清单
     kill: { ...kill, state: 'stopped', label: '停机闸已触发' },
     review: { reviewed_at: '2026-11-19T16:00:00+08:00', overall: 'needs_confirmation', engaged: true, stale: false,
       items: [{ id: 'maintainer.confirmation', label: '维护者确认', state: 'confirm', detail: '尚未确认', observed: {} }] }, missing: {} }
   wrap(<ReconciliationPage />)
-  expect(await screen.findByText('解除停机闸前还差什么？')).toBeInTheDocument()
+  expect(await screen.findByText(/解除停机闸前还差什么？/)).toBeInTheDocument()
   expect(screen.getByText(/本页没有解除按钮/)).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: /解除/ })).toBeNull()
 })
@@ -142,18 +142,19 @@ test('orders and risk rejects are presented in chronological order with semantic
 })
 
 test('reconciliation hero shows each layer of the selected day and never counts unknown as consistent', async () => {
-  payload = { schema_version: 1, enabled: true, day: { selected: '2026-11-19', available: ['2026-11-18', '2026-11-19'] }, heatmap: [
-    { day: '2026-11-18', layer: 'cash', state: 'inconsistent', at: null, detail: '现金差' },
-    { day: '2026-11-19', layer: 'cash', state: 'consistent', at: null, detail: '' },
-    { day: '2026-11-19', layer: 'positions', state: 'consistent', at: null, detail: '' },
-    { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null }], records: [], risks: [], kill, review: null, missing: {} }
+  payload = { schema_version: 1, enabled: true, day_scope: 'today', day: { selected: '2026-11-19', available: ['2026-11-18', '2026-11-19'] }, heatmap: [
+    { day: '2026-11-18', layer: 'cash', state: 'inconsistent', at: null, detail: '现金差', reason: '盘中资金不一致', mismatch_count: null },
+    { day: '2026-11-19', layer: 'cash', state: 'consistent', at: null, detail: '', reason: '实盘资金对账一致', mismatch_count: null },
+    { day: '2026-11-19', layer: 'positions', state: 'consistent', at: null, detail: '', reason: '持仓一致', mismatch_count: 0 },
+    { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '尚未接入委托对账', mismatch_count: null }], records: [], risks: [], kill, review: null, missing: {} }
   wrap(<ReconciliationPage />)
-  expect((await screen.findByTestId('hero-title')).textContent).toBe('11-19 资金、持仓对账一致，委托 / 成交未对账')
+  expect((await screen.findByTestId('hero-title')).textContent).toBe('11-19 仅资金、持仓已核对一致；委托 / 成交未核对')
   const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
-  expect(kpis[0]).toContain('✓ 一致')
-  expect(kpis[2]).toContain('○ 未对账')
+  expect(kpis[0]).toContain('✓ 已核对一致')
+  expect(kpis[2]).toContain('○ 未核对')
   expect(kpis[3]).toContain('1 天')
   expect(kpis[4]).toContain('下一次对账')
+  expect(kpis[5]).toContain('当前停机闸')
   expect(kpis[5]).toContain('停机闸已解除')
 })
 
@@ -492,15 +493,119 @@ test('partial transitions keep the unknown warning and never claim a complete ti
   expect(screen.getByText(/按交易契约不自动重发/)).toBeVisible()
 })
 
-test('selected reconciliation outside heatmap uses actual records without extending the matrix', async () => {
-  payload = { ...trading.reconciliation, day, heatmap: [], records: [
-    { consistent: true, mode: 'shadow', cash_diff: 123, at: '2026-11-19T15:30:00+08:00' },
-  ] }
+test('selected reconciliation outside heatmap uses selected_layers without extending the matrix', async () => {
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'historical',
+    day,
+    selected_layers: [
+      { day: '2026-11-19', layer: 'cash', state: 'not_applicable', at: '2026-11-19T15:30:00+08:00', detail: '', reason: '影子模式账户非核心独占，资金差仅作观测留痕、不参与一致性判定', mismatch_count: null },
+      { day: '2026-11-19', layer: 'positions', state: 'consistent', at: '2026-11-19T15:30:00+08:00', detail: '', reason: '持仓数量与券商快照一致', mismatch_count: 0 },
+      { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '尚未接入券商委托/成交逐笔对账；无本地委托不自动免核；#804 执行归因不替代本层对账', mismatch_count: null },
+    ],
+    heatmap: [],
+    records: [
+      { consistent: true, layer: 'eod', mode: 'shadow', cash_diff: 123, mismatches: 0, detail: 'reconcile: consistent', at: '2026-11-19T15:30:00+08:00' },
+    ],
+  }
   wrap(<ReconciliationPage />)
-  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 联合对账记录一致，分项状态未知')
-  expect(document.body.textContent).not.toContain('资金、持仓对账一致')
-  expect(screen.getAllByText('分项未知')).toHaveLength(3)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 仅持仓已核对一致；委托 / 成交未核对；资金不适用')
+  const kpis = screen.getAllByTestId('hero-kpi').map((x) => x.textContent)
+  expect(kpis[0]).toContain('⊘ 不适用')
+  expect(kpis[1]).toContain('✓ 已核对一致')
+  expect(kpis[2]).toContain('○ 未核对')
   expect(document.body.textContent).toContain('共 0 个有记录交易日')
+  expect(document.body.textContent).toContain('影子模式账户非核心独占')
+})
+
+test('reconciliation distinguishes historical inconsistency from current live kill switch and states #804 boundary', async () => {
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'historical',
+    day: { selected: '2026-11-18', available: ['2026-11-19', '2026-11-18'] },
+    selected_layers: [
+      { day: '2026-11-18', layer: 'cash', state: 'inconsistent', at: '2026-11-18T10:00:00+08:00', detail: 'cash diff', reason: '盘中资金对账不一致', mismatch_count: null },
+      { day: '2026-11-18', layer: 'positions', state: 'unknown', at: '2026-11-18T10:00:00+08:00', detail: 'cash diff', reason: '联合失败未拆分持仓', mismatch_count: null },
+      { day: '2026-11-18', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '无本地委托不自动免核', mismatch_count: null },
+    ],
+    records: [
+      { consistent: false, layer: 'intraday', mode: 'live', cash_diff: 50, mismatches: 0, detail: 'cash diff', at: '2026-11-18T10:00:00+08:00' },
+    ],
+    kill: { ...kill, state: 'stopped', label: '停机闸已触发' },
+    review: { reviewed_at: '2026-11-19T16:00:00+08:00', overall: 'ready', engaged: true, stale: false, items: [] },
+  }
+  wrap(<ReconciliationPage />)
+  expect(await screen.findByRole('alert')).toHaveTextContent('当前实时停机闸已触发')
+  expect(screen.getByRole('note')).toHaveTextContent('历史对账记录（2026-11-18）')
+  expect(screen.getByTestId('recon-coverage-note')).toHaveTextContent('无本地委托不自动免核')
+  expect(screen.getByTestId('recon-coverage-note')).toHaveTextContent('#804')
+  expect(document.body.textContent).toContain('当前实时状态，非所选日历史')
+  expect(screen.queryByRole('button', { name: /解除/ })).toBeNull()
+})
+
+test('reconciliation never claims full consistency when orders layer is unverified even if review is ready', async () => {
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'today',
+    review: { reviewed_at: '2026-11-19T16:00:00+08:00', overall: 'ready', engaged: false, stale: false, items: [] },
+  }
+  wrap(<ReconciliationPage />)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 仅资金、持仓已核对一致；委托 / 成交未核对')
+  expect(document.body.textContent).toContain('已核对层 0 天不一致 · 1/1 个有记录交易日存在未核对层')
+  expect(document.body.textContent).toContain('近 30 日已核对层未发现不一致（委托 / 成交等未核对层不计入一致）')
+})
+
+test('reconciliation dirty records do not trigger false inconsistency and eod joint failure states unattributed', async () => {
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'today',
+    selected_layers: [
+      { day: '2026-11-19', layer: 'cash', state: 'unknown', at: null, detail: null, reason: '关键字段无效', mismatch_count: null },
+      { day: '2026-11-19', layer: 'positions', state: 'unknown', at: null, detail: null, reason: '关键字段无效', mismatch_count: null },
+      { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '未接入委托对账', mismatch_count: null },
+    ],
+    records: [
+      { at: null, layer: 'intraday', mode: 'live', consistent: null, cash_diff: null, mismatches: null, detail: 'corrupt' },
+    ],
+  }
+  const { unmount } = wrap(<ReconciliationPage />)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 尚无已核对一致层；资金、持仓、委托 / 成交未核对')
+  expect(screen.queryByRole('alert')).toBeNull()
+  unmount()
+
+  // 缺失 mode 的台账失败记录按无效字段处理，不误报确定联合失败
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'today',
+    selected_layers: [
+      { day: '2026-11-19', layer: 'cash', state: 'unknown', at: null, detail: null, reason: '缺少有效运行模式', mismatch_count: null },
+      { day: '2026-11-19', layer: 'positions', state: 'unknown', at: null, detail: null, reason: '联合失败未拆分持仓', mismatch_count: null },
+      { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '未接入委托对账', mismatch_count: null },
+    ],
+    records: [
+      { at: '2026-11-19T15:30:00+08:00', layer: 'eod', mode: '', consistent: false, cash_diff: 0, mismatches: 0, detail: 'missing mode' },
+    ],
+  }
+  const missingModeView = wrap(<ReconciliationPage />)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 尚无已核对一致层；资金、持仓、委托 / 成交未核对')
+  expect(screen.queryByRole('alert')).toBeNull()
+  missingModeView.unmount()
+
+  payload = {
+    ...trading.reconciliation,
+    day_scope: 'today',
+    selected_layers: [
+      { day: '2026-11-19', layer: 'cash', state: 'unknown', at: '2026-11-19T15:30:00+08:00', detail: '1 orders still non-terminal', reason: '收盘联合对账失败未拆分', mismatch_count: null },
+      { day: '2026-11-19', layer: 'positions', state: 'unknown', at: '2026-11-19T15:30:00+08:00', detail: '1 orders still non-terminal', reason: '联合失败未拆分持仓', mismatch_count: null },
+      { day: '2026-11-19', layer: 'orders', state: 'unknown', at: null, detail: null, reason: '未接入委托对账', mismatch_count: null },
+    ],
+    records: [
+      { at: '2026-11-19T15:30:00+08:00', layer: 'eod', mode: 'live', consistent: false, cash_diff: 0, mismatches: 0, detail: '1 orders still non-terminal' },
+    ],
+  }
+  wrap(<ReconciliationPage />)
+  expect(await screen.findByTestId('hero-title')).toHaveTextContent('11-19 存在 1 次联合对账未通过（未拆分至单层）')
+  expect(screen.getByRole('alert')).toHaveTextContent('联合对账未通过（未拆分至单层')
 })
 
 test('position drawer links to orders on the explicitly selected day only', async () => {
