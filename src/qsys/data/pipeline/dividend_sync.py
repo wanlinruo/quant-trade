@@ -103,6 +103,78 @@ _CASH_FIELDS = (
 )
 _REGULAR_WINDOW_MAX_DAYS = 31
 _DEFERRED_WINDOW_HARD_MAX_DAYS = 90
+_RUN_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,100}")
+_DIVIDEND_JOB_RE = re.compile(r"dividend_[0-9]{8}_[A-Za-z0-9_-]{1,100}")
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_json_exclusive(path: Path, payload: dict, *, fsync_parent: bool = False) -> None:
+    with path.open("x", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    if fsync_parent:
+        _fsync_dir(path.parent)
+
+
+def _validate_dividend_run_identity(run_id: str, end: date) -> tuple[str, str]:
+    """前置校验 run_id 与派生 job 均满足 Windows data_gateway 契约。"""
+    if type(run_id) is not str or not _RUN_ID_RE.fullmatch(run_id):
+        raise ValueError("invalid dividend run identity")
+    job = f"dividend_{end:%Y%m%d}_{run_id}"
+    if not _DIVIDEND_JOB_RE.fullmatch(job):
+        raise ValueError("invalid dividend job identity")
+    return run_id, job
+
+
+def _validate_dividend_segments(
+    segments: list[tuple[date, date]],
+    *,
+    start: date,
+    end: date,
+    max_span_days: int = _REGULAR_WINDOW_MAX_DAYS,
+) -> None:
+    """消费侧显式断言分段闭区间连续、无重叠、无缺口且单段不超过网关上限。"""
+    if not segments or segments[0][0] != start or segments[-1][1] != end:
+        raise ValueError("dividend segments do not cover requested window")
+    for idx, (seg_start, seg_end) in enumerate(segments):
+        if seg_start > seg_end or (seg_end - seg_start).days > max_span_days:
+            raise ValueError("dividend segment exceeds allowed span")
+        if idx > 0 and seg_start != segments[idx - 1][1] + timedelta(days=1):
+            raise ValueError("dividend segments must be contiguous and non-overlapping")
+
+
+def split_dividend_windows(
+    start: date,
+    end: date,
+    *,
+    max_span_days: int = _REGULAR_WINDOW_MAX_DAYS,
+) -> list[tuple[date, date]]:
+    """将 [start, end] 切分为连续、无重叠、单段跨度 <= max_span_days 的闭区间列表（#871）。"""
+    if (not isinstance(start, date) or isinstance(start, datetime)
+            or not isinstance(end, date) or isinstance(end, datetime)):
+        raise ValueError("dividend window bounds must be date instances")
+    if start > end:
+        raise ValueError("dividend window start must not exceed end")
+    if type(max_span_days) is not int or max_span_days < 1 or max_span_days > _REGULAR_WINDOW_MAX_DAYS:
+        raise ValueError(
+            f"max_span_days must be an int in [1, {_REGULAR_WINDOW_MAX_DAYS}]"
+        )
+    segments: list[tuple[date, date]] = []
+    cur = start
+    while cur <= end:
+        seg_end = min(end, cur + timedelta(days=max_span_days))
+        segments.append((cur, seg_end))
+        cur = seg_end + timedelta(days=1)
+    _validate_dividend_segments(segments, start=start, end=end, max_span_days=max_span_days)
+    return segments
 
 
 def validate_max_deferred_gap_days(days: int) -> int:
@@ -217,16 +289,13 @@ def prepare_cash_source(work_root: Path, *, cash_source: str,
             handle.flush()
             os.fsync(handle.fileno())
         for directory in (root, root.parent):
-            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            _fsync_dir(directory)
 
 
 def select_tushare_cash(fresh: pl.DataFrame, *, client: TushareClient,
                         audit_dir: Path, run_id: str,
-                        qmt_sha256: str) -> tuple[pl.DataFrame, list[dict]]:
+                        qmt_sha256: str,
+                        source_segments: list[dict] | None = None) -> tuple[pl.DataFrame, list[dict]]:
     """独立保存现金直取收据；返回（可入库事件，暂缓事件）。
 
     Tushare 上游缺值、重复、非实施或请求失败只暂缓对应事件（#636）：审计候选保留
@@ -245,9 +314,12 @@ def select_tushare_cash(fresh: pl.DataFrame, *, client: TushareClient,
             handle.flush()
             os.fsync(handle.fileno())
 
-        record({"protocol": "qsys-dividend-cash-v1", "run_id": run_id,
-                "source": "tushare.dividend.cash_div_tax", "qmt_sha256": qmt_sha256,
-                "validation_scope": "cash_selection_only"})
+        header = {"protocol": "qsys-dividend-cash-v1", "run_id": run_id,
+                  "source": "tushare.dividend.cash_div_tax", "qmt_sha256": qmt_sha256,
+                  "validation_scope": "cash_selection_only"}
+        if source_segments:
+            header["source_segments"] = source_segments
+        record(header)
         deadline = monotonic() + 120
         for index, row in enumerate(rows):
             symbol, stamp = row["symbol"], row["ex_date"].strftime("%Y%m%d")
@@ -365,6 +437,68 @@ def dividend_universe(instruments: pl.DataFrame, actions: pl.DataFrame,
     return sorted(symbols), sorted(excluded, key=lambda row: row["symbol"])
 
 
+def _write_manifest(path: Path, symbols: list[str], end: date) -> str:
+    with path.open("x", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["symbol", "dt"])
+        writer.writerows((symbol, end.isoformat()) for symbol in symbols)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return _sha(path)
+
+
+def _fetch_and_validate_segment(
+    *,
+    transport: WindowsDataTransport,
+    script: Path,
+    symbols: list[str],
+    seg_start: date,
+    seg_end: date,
+    seg_run_id: str,
+    seg_job: str,
+    seg_manifest: Path,
+    seg_requested_path: Path,
+    seg_requested_payload: dict,
+    seg_bundle_dir: Path,
+) -> tuple[pl.DataFrame, str]:
+    """单段与多段共用抓取链：prepare -> 落盘 requested.json -> run_snapshot -> receive -> validate_snapshot。"""
+    transport.prepare(seg_job, seg_manifest)
+    # Persist intent before any download RPC. A timeout/connection error exits;
+    # only the strictly identified preauthentication reset may be retried.
+    _write_json_exclusive(seg_requested_path, seg_requested_payload, fsync_parent=True)
+    transport.run_snapshot(seg_job, script, seg_run_id, seg_start, seg_end, timeout=900)
+    transport.receive(seg_job, seg_bundle_dir)
+    frame = validate_snapshot(
+        seg_bundle_dir, symbols=symbols, start=seg_start, end=seg_end, run_id=seg_run_id,
+    )
+    return frame, _sha(seg_bundle_dir / "events.parquet")
+
+
+def _merge_and_persist_segments(
+    frames: list[pl.DataFrame], merged_parquet: Path,
+) -> tuple[pl.DataFrame, str]:
+    """多段合并为 6 列 CORPORATE_ACTIONS，独占落盘并回读验证 schema、行数与摘要。"""
+    non_empty = [frame for frame in frames if frame.height > 0]
+    if not non_empty:
+        fresh = pl.from_arrow(schema.CORPORATE_ACTIONS.empty_table())
+    else:
+        fresh = pl.concat(non_empty, how="vertical")
+        if fresh.select("symbol", "ex_date").is_duplicated().any():
+            raise ValueError("duplicate incoming dividend event")
+        fresh = fresh.sort(["symbol", "ex_date"])
+    merged_parquet.parent.mkdir(parents=True, exist_ok=False)
+    table = fresh.to_arrow().cast(schema.CORPORATE_ACTIONS)
+    with merged_parquet.open("xb") as output:
+        pq.write_table(table, output)
+        output.flush()
+        os.fsync(output.fileno())
+    _fsync_dir(merged_parquet.parent)
+    read_back = pq.read_table(merged_parquet)
+    if not read_back.schema.equals(schema.CORPORATE_ACTIONS) or read_back.num_rows != fresh.height:
+        raise ValueError("merged dividend snapshot verification failed")
+    return fresh, _sha(merged_parquet)
+
+
 def sync_dividends(warehouse: Warehouse, day: date, *, initial_start: date,
                    work_root: Path, transport: WindowsDataTransport,
                    script: Path, run_id: str, cash_source: str = "qmt",
@@ -374,67 +508,183 @@ def sync_dividends(warehouse: Warehouse, day: date, *, initial_start: date,
     """调用方持实际warehouse写锁；不重发run，不自动恢复未知送达请求。
 
     Tushare 现金暂缓的事件不入库，记入检查点并通过 ``warn`` 报告（#636）。
+    当显式放宽 ``max_deferred_gap_days > 31`` 且实际区间跨度超过 31 天时，
+    客户端按 <= 31 天连续子窗口分段请求 Windows data_gateway 并逐段校验合并（#871）。
     """
     validate_max_deferred_gap_days(max_deferred_gap_days)
+    _, job = _validate_dividend_run_identity(run_id, day)
     root = work_root / "dividends"
     checkpoint = root / "last-imported.json"
-    prepare_cash_source(work_root, cash_source=cash_source, cash_client=cash_client, run_id=run_id)
     start = import_window(day, initial_start, checkpoint, max_deferred_gap_days=max_deferred_gap_days)
+    segments = split_dividend_windows(start, day)
+    _validate_dividend_segments(segments, start=start, end=day)
+    segmented = len(segments) > 1
+    segment_specs: list[dict] = []
+    if segmented:
+        for idx, (seg_start, seg_end) in enumerate(segments, start=1):
+            seg_run_id, seg_job = _validate_dividend_run_identity(f"{run_id}_s{idx}", seg_end)
+            segment_specs.append({
+                "index": idx,
+                "start": seg_start,
+                "end": seg_end,
+                "run_id": seg_run_id,
+                "job": seg_job,
+            })
+    prepare_cash_source(work_root, cash_source=cash_source, cash_client=cash_client, run_id=run_id)
     query = WarehouseQuery(warehouse)
     symbols, excluded = dividend_universe(query.instruments(), query.corporate_actions(), start)
     digest = _sha(script)
     probe = transport.probe()
     if probe.get("scripts", {}).get("dividend") != digest:
         raise ValueError("dividend downloader is not approved")
-    job = f"dividend_{day:%Y%m%d}_{run_id}"
     work = root / job
     work.mkdir(parents=True, exist_ok=False)
+    scope_payload = {
+        "start": start.isoformat(),
+        "end": day.isoformat(),
+        "symbols": symbols,
+        "excluded_retired_catalog_identities": excluded,
+    }
+    if segmented:
+        scope_payload["segments"] = [
+            {
+                "index": spec["index"],
+                "start": spec["start"].isoformat(),
+                "end": spec["end"].isoformat(),
+                "run_id": spec["run_id"],
+                "job": spec["job"],
+            }
+            for spec in segment_specs
+        ]
     scope = work / "scope.json"
-    with scope.open("x", encoding="utf-8") as handle:
-        json.dump({"start": start.isoformat(), "end": day.isoformat(),
-                   "symbols": symbols, "excluded_retired_catalog_identities": excluded}, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    manifest = work / "manifest.csv"
-    with manifest.open("x", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["symbol", "dt"])
-        writer.writerows((symbol, day.isoformat()) for symbol in symbols)
-    transport.prepare(job, manifest)
-    # Persist intent before any download RPC. A timeout/connection error exits;
-    # only the strictly identified preauthentication reset may be retried.
-    intent = {"run_id": run_id, "job": job, "start": start.isoformat(),
-              "end": day.isoformat(), "script_sha256": digest,
-              "cash_source": cash_source,
-              "manifest_sha256": _sha(manifest)}
-    intent["scope_sha256"] = _sha(scope)
-    with (work / "requested.json").open("x", encoding="utf-8") as handle:
-        json.dump(intent, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    transport.run_snapshot(job, script, run_id, start, day, timeout=900)
-    destination = work / "bundle"
-    transport.receive(job, destination)
-    fresh = validate_snapshot(destination, symbols=symbols, start=start, end=day, run_id=run_id)
+    _write_json_exclusive(scope, scope_payload, fsync_parent=True)
+    scope_sha256 = _sha(scope)
+
+    segment_records: list[dict] = []
+    if not segmented:
+        manifest = work / "manifest.csv"
+        manifest_sha256 = _write_manifest(manifest, symbols, day)
+        intent = {
+            "run_id": run_id,
+            "job": job,
+            "start": start.isoformat(),
+            "end": day.isoformat(),
+            "script_sha256": digest,
+            "cash_source": cash_source,
+            "manifest_sha256": manifest_sha256,
+            "scope_sha256": scope_sha256,
+        }
+        destination = work / "bundle"
+        fresh, bundle_sha256 = _fetch_and_validate_segment(
+            transport=transport,
+            script=script,
+            symbols=symbols,
+            seg_start=start,
+            seg_end=day,
+            seg_run_id=run_id,
+            seg_job=job,
+            seg_manifest=manifest,
+            seg_requested_path=work / "requested.json",
+            seg_requested_payload=intent,
+            seg_bundle_dir=destination,
+        )
+    else:
+        prepared_specs: list[dict] = []
+        for spec in segment_specs:
+            seg_dir = work / f"segment_{spec['index']:02d}"
+            seg_dir.mkdir(parents=True, exist_ok=False)
+            seg_manifest = seg_dir / "manifest.csv"
+            seg_manifest_sha256 = _write_manifest(seg_manifest, symbols, spec["end"])
+            prepared_specs.append({
+                **spec,
+                "dir": seg_dir,
+                "manifest": seg_manifest,
+                "manifest_sha256": seg_manifest_sha256,
+            })
+        intent = {
+            "run_id": run_id,
+            "job": job,
+            "start": start.isoformat(),
+            "end": day.isoformat(),
+            "script_sha256": digest,
+            "cash_source": cash_source,
+            "scope_sha256": scope_sha256,
+            "segments": [
+                {
+                    "index": spec["index"],
+                    "start": spec["start"].isoformat(),
+                    "end": spec["end"].isoformat(),
+                    "run_id": spec["run_id"],
+                    "job": spec["job"],
+                    "manifest_sha256": spec["manifest_sha256"],
+                }
+                for spec in prepared_specs
+            ],
+        }
+        _write_json_exclusive(work / "requested.json", intent, fsync_parent=True)
+        seg_frames: list[pl.DataFrame] = []
+        for spec in prepared_specs:
+            seg_intent = {
+                "run_id": spec["run_id"],
+                "parent_run_id": run_id,
+                "job": spec["job"],
+                "segment_index": spec["index"],
+                "start": spec["start"].isoformat(),
+                "end": spec["end"].isoformat(),
+                "script_sha256": digest,
+                "cash_source": cash_source,
+                "manifest_sha256": spec["manifest_sha256"],
+                "scope_sha256": scope_sha256,
+            }
+            seg_frame, seg_source_sha256 = _fetch_and_validate_segment(
+                transport=transport,
+                script=script,
+                symbols=symbols,
+                seg_start=spec["start"],
+                seg_end=spec["end"],
+                seg_run_id=spec["run_id"],
+                seg_job=spec["job"],
+                seg_manifest=spec["manifest"],
+                seg_requested_path=spec["dir"] / "requested.json",
+                seg_requested_payload=seg_intent,
+                seg_bundle_dir=spec["dir"] / "bundle",
+            )
+            seg_frames.append(seg_frame)
+            segment_records.append({
+                "index": spec["index"],
+                "start": spec["start"].isoformat(),
+                "end": spec["end"].isoformat(),
+                "run_id": spec["run_id"],
+                "job": spec["job"],
+                "manifest_sha256": spec["manifest_sha256"],
+                "rows": seg_frame.height,
+                "source_bundle_sha256": seg_source_sha256,
+            })
+        destination = work / "bundle"
+        fresh, bundle_sha256 = _merge_and_persist_segments(
+            seg_frames, destination / "events.parquet",
+        )
+
     cash_evidence = {}
     deferred: list[dict] = []
     if cash_source == "tushare":
         fresh, deferred = select_tushare_cash(
             fresh, client=cash_client, audit_dir=work,
-            run_id=run_id, qmt_sha256=_sha(destination / "events.parquet"))
+            run_id=run_id, qmt_sha256=bundle_sha256,
+            source_segments=segment_records if segmented else None)
         cash_evidence = {"cash_receipts_sha256": _sha(work / "cash-source.jsonl"),
                          "cash_selected_sha256": _sha(work / "cash-selected.parquet")}
     rows = append_events(warehouse, fresh)
     record = {**intent, "protocol": "qsys-dividend-import-v1",
               "initial_start": initial_start.isoformat(), "added": rows,
               "cash_source": cash_source, **cash_evidence, "deferred_cash": deferred,
-              "bundle_sha256": _sha(destination / "events.parquet")}
+              "bundle_sha256": bundle_sha256}
+    if segmented:
+        record["segments"] = segment_records
     temporary = root / f".last-imported-{run_id}.tmp"
-    with temporary.open("x", encoding="utf-8") as handle:
-        json.dump(record, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
+    _write_json_exclusive(temporary, record)
     os.replace(temporary, checkpoint)
+    _fsync_dir(root)
     if deferred and warn is not None:
         shown = "、".join(f"{d['symbol']} {d['ex_date']} {d['issue']}" for d in deferred[:10])
         more = f" 等 {len(deferred)} 条" if len(deferred) > 10 else ""
