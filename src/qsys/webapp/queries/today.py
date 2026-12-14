@@ -12,13 +12,16 @@ from qsys.webapp.contracts.today import (
     TodayConcern, TodayDisabled, TodayEvent, TodayKpis, TodayLink, TodayLinkPoint,
     TodayPhase, TodaySentimentPoint, TodayView,
 )
-from qsys.webapp.contracts.trading import LiveTradingOverview, TradingOrders, TradingRuns
+from qsys.webapp.contracts.trading import LiveTradingOverview, TradingDisabled, TradingOrders, TradingRuns
 from qsys.webapp.queries.market import compute_limit_up_rates
 
 
 TODAY_LINKS = ("agent", "market", "executor", "redis_rtt")
 TODAY_SERVICE_LINKS = ("live-core", "watchdog")
 LINK_POINT_MIN_INTERVAL = timedelta(minutes=2)
+# 明确与委托列表及未决状态判定无关的 missing 键；其余键一律保守传播，防止新缺证键静默漏报（#865）。
+_ORDER_NON_SCOPE_MISSING_KEYS = frozenset({"broker_accepted_at", "fills", "rejects"})
+_ORDER_PRIMARY_MISSING_KEYS = ("live_store", "orders", "transitions")
 
 
 class TodayQuery:
@@ -96,7 +99,8 @@ class TodayQuery:
             now.replace(tzinfo=None), [day]).is_open
         state, title = self._state(day, now, kill, schedule, trading_day, monitoring)
         stale = monitoring and (same_day is None or market.live.stale)
-        concerns = self._concerns(alerts, orders, events, links, monitoring, stale, nodes)
+        order_concerns = self._orders_scope(self.trading, orders, day, missing)
+        concerns = self._concerns(alerts, orders, events, links, monitoring, stale, nodes, order_concerns=order_concerns)
         available = runs.day.available if isinstance(runs, TradingRuns) else [day]
         if day not in available: available = [day, *available]
         return TodayView(day=day, days=available, state=state, title=title, kill=kill, concerns=concerns,
@@ -285,8 +289,64 @@ class TodayQuery:
             return nodes.captured_at, f"ops-snapshot 同源：{chosen.label}余 {free_str}（{hr}）"
         return nodes.captured_at, f"ops-snapshot 同源：{chosen.label}余 {free_str}"
 
+    @staticmethod
+    def _orders_scope(trading, orders, day: date, missing: dict[str, str]) -> list[TodayConcern]:
+        """独立解析委托查询缺证与未决统计范围；未启用/不可读/截断均显式提示并保留已读未知委托（#865）。"""
+        if trading is None:
+            missing["orders"] = "委托查询未启用"
+            return []
+        if isinstance(orders, TradingDisabled):
+            missing["orders"] = "委托查询未启用"
+            return [TodayConcern(
+                id="orders:disabled", severity="info", label="委托查询未启用",
+                detail="未核查未知委托，按交易契约遇到未知状态不自动重发", page="orders",
+            )]
+        if not isinstance(orders, TradingOrders):
+            missing["orders"] = "查看日委托记录不可读"
+            return [TodayConcern(
+                id="orders:unavailable", severity="warning", label="委托记录不可读",
+                detail="未决与未知委托统计缺失，按交易契约遇到未知状态不自动重发", page="orders",
+            )]
+        if orders.day.selected != day:
+            missing["orders"] = "委托记录与查看日不一致"
+            return [TodayConcern(
+                id="orders:unavailable", severity="warning", label="委托记录与查看日不一致",
+                detail="未决与未知委托统计缺失，按交易契约遇到未知状态不自动重发", page="orders",
+            )]
+
+        reasons: list[str] = []
+        seen_reasons: set[str] = set()
+        raw_missing = orders.missing or {}
+        ordered_keys = [
+            *(k for k in _ORDER_PRIMARY_MISSING_KEYS if k in raw_missing),
+            *sorted(k for k in raw_missing if k not in _ORDER_PRIMARY_MISSING_KEYS and k not in _ORDER_NON_SCOPE_MISSING_KEYS),
+        ]
+        for key in ordered_keys:
+            text = str(raw_missing.get(key) or "").strip()
+            if text and text not in seen_reasons:
+                seen_reasons.add(text)
+                reasons.append(text)
+        order_gap = "；".join(reasons)
+
+        out: list[TodayConcern] = []
+        unknown = sum(o.unknown_no_retry for o in orders.orders)
+        if unknown:
+            out.append(TodayConcern(
+                id="orders:unknown", severity="warning",
+                label=f"{unknown} 笔委托状态未知（仅已读范围）" if order_gap else f"{unknown} 笔委托状态未知",
+                detail="按交易契约不自动重发", page="orders",
+            ))
+        if order_gap:
+            missing["orders"] = order_gap
+            out.append(TodayConcern(
+                id="orders:incomplete", severity="warning",
+                label="委托与未决统计不完整（仅已读范围）",
+                detail=f"{order_gap}；按交易契约未知状态不自动重发", page="orders",
+            ))
+        return out
+
     @classmethod
-    def _concerns(cls, alerts, orders, events, links, monitoring, stale, nodes=None):
+    def _concerns(cls, alerts, orders, events, links, monitoring, stale, nodes=None, order_concerns=None):
         out = []
         if alerts is not None:
             for i in alerts.items:
@@ -299,7 +359,9 @@ class TodayQuery:
                         at=i.last_at, source=i.source,
                         snapshot_at=snap_at, snapshot_note=snap_note,
                     ))
-        if isinstance(orders, TradingOrders):
+        if order_concerns is not None:
+            out.extend(order_concerns)
+        elif isinstance(orders, TradingOrders):
             unknown = sum(o.unknown_no_retry for o in orders.orders)
             if unknown: out.append(TodayConcern(id="orders:unknown", severity="warning", label=f"{unknown} 笔委托状态未知", detail="按交易契约不自动重发", page="orders"))
         failed = sum(e.state == "failed" for e in events)

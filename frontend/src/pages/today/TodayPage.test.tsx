@@ -169,3 +169,31 @@ test('today concerns display alert source, timestamp and aligned ops-snapshot no
   expect(concerns).toHaveTextContent('来源 health-observer 13:50')
   expect(concerns).toHaveTextContent('ops-snapshot 同源：数据盘余 11.1 GiB（距失败线余 +1.1 GiB） @ 14:00')
 })
+
+test('today shows order scope fallback note without warning tint when disabled, and avoids duplicate subtitle note when order concerns exist (#865)', async () => {
+  // 1) 仅 missing.orders（trading 未装配）：显示轻量提示，不染黄休市 Hero
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    ...today, state: 'closed', title: '休市', is_trading_day: false,
+    concerns: [], missing: { ...today.missing, orders: '委托查询未启用' },
+  })))
+  const v1 = render(<ThemeProvider><TodayPage /></ThemeProvider>)
+  expect(await screen.findByTestId('hero-subtitle')).toHaveTextContent('委托查询未启用（未核查未知委托）')
+  expect(screen.queryByTestId('hero-concerns')).toBeNull()
+  v1.unmount()
+
+  // 2) 已有 orders:unknown 与 orders:incomplete 并存：concerns 展示两条，subtitle 不重复追加轻量提示
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    ...today,
+    missing: { ...today.missing, orders: '阶段记录只读取最近 500 条，所选日可能不完整' },
+    concerns: [
+      { id: 'orders:unknown', severity: 'warning', label: '1 笔委托状态未知（仅已读范围）', detail: '按交易契约不自动重发', page: 'orders' },
+      { id: 'orders:incomplete', severity: 'warning', label: '委托与未决统计不完整（仅已读范围）', detail: '阶段记录只读取最近 500 条，所选日可能不完整；按交易契约未知状态不自动重发', page: 'orders' },
+    ],
+  })))
+  const v2 = render(<ThemeProvider><TodayPage /></ThemeProvider>)
+  const concerns = await screen.findByTestId('hero-concerns')
+  expect(concerns).toHaveTextContent('1 笔委托状态未知（仅已读范围）')
+  expect(concerns).toHaveTextContent('委托与未决统计不完整（仅已读范围）')
+  expect(screen.getByTestId('hero-subtitle').textContent).not.toContain('（未核查未知委托）')
+  v2.unmount()
+})

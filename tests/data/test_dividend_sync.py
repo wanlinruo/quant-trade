@@ -656,3 +656,326 @@ def test_cli_max_deferred_gap_days_requires_dividend_sync_and_valid_bounds(monke
     with pytest.raises(SystemExit) as exc2:
         tushare_sync_cli.main()
     assert exc2.value.code == 2
+
+
+def test_split_dividend_windows_bounds_and_validation():
+    """#871：窗口切分覆盖单日、31 天、32 天、34 天、90 天边界，并拒绝非法输入。"""
+    from datetime import datetime
+    from qsys.data.pipeline.dividend_sync import split_dividend_windows
+
+    assert split_dividend_windows(date(2026, 11, 10), date(2026, 11, 10)) == [
+        (date(2026, 11, 10), date(2026, 11, 10)),
+    ]
+    assert split_dividend_windows(date(2026, 11, 10), date(2026, 12, 11)) == [
+        (date(2026, 11, 10), date(2026, 12, 11)),
+    ]
+    assert split_dividend_windows(date(2026, 11, 10), date(2026, 12, 12)) == [
+        (date(2026, 11, 10), date(2026, 12, 11)),
+        (date(2026, 12, 12), date(2026, 12, 12)),
+    ]
+    # #869/#871 真实 34 天复现窗口
+    assert split_dividend_windows(date(2026, 11, 10), date(2026, 12, 14)) == [
+        (date(2026, 11, 10), date(2026, 12, 11)),
+        (date(2026, 12, 12), date(2026, 12, 14)),
+    ]
+    # 90 天窗口拆为 3 段，且每段 <= 31 天
+    segs_90 = split_dividend_windows(date(2026, 9, 15), date(2026, 12, 14))
+    assert segs_90 == [
+        (date(2026, 9, 15), date(2026, 10, 16)),
+        (date(2026, 10, 17), date(2026, 11, 17)),
+        (date(2026, 11, 18), date(2026, 12, 14)),
+    ]
+    assert all((e - s).days <= 31 for s, e in segs_90)
+
+    with pytest.raises(ValueError, match="not exceed"):
+        split_dividend_windows(date(2026, 12, 14), date(2026, 12, 13))
+    with pytest.raises(ValueError, match="date instances"):
+        split_dividend_windows(datetime(2026, 11, 10), date(2026, 12, 14))
+    for bad_span in (0, -1, 32, True, False, "31", 31.0):
+        with pytest.raises(ValueError, match="max_span_days"):
+            split_dividend_windows(date(2026, 11, 10), date(2026, 12, 14), max_span_days=bad_span)
+
+
+def _seed_instruments(warehouse):
+    instruments = pl.from_arrow(schema.INSTRUMENTS.empty_table())
+    instruments = pl.DataFrame({"symbol": SYMBOLS}).join(instruments, on="symbol", how="left")
+    warehouse.write("instruments", instruments.to_arrow().cast(schema.INSTRUMENTS))
+
+
+def _make_gateway_enforcing_transport(tmp_path, script, fetch_fn, *, fail_on_segment=None, fail_stage=None):
+    """复刻并直接调用 deploy/windows/data_gateway.py 的真实校验逻辑。"""
+    import base64
+    import hashlib
+    import importlib.util
+
+    from pathlib import Path
+    repo_gw = Path(__file__).resolve().parents[2] / "deploy" / "windows" / "data_gateway.py"
+    spec = importlib.util.spec_from_file_location("data_gateway_under_test", repo_gw)
+    gw = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gw)
+
+    script_sha = hashlib.sha256(script.read_bytes()).hexdigest()
+    calls: list[tuple] = []
+    manifests: dict[str, bytes] = {}
+    bundles: dict[str, Path] = {}
+
+    def _encode_cmd(op: str, **fields) -> str:
+        payload = json.dumps({"op": op, **fields}, separators=(",", ":"), ensure_ascii=True)
+        return "qsys-data " + base64.urlsafe_b64encode(payload.encode()).decode()
+
+    class GatewayTransport:
+        probe_count = 0
+
+        def probe(self):
+            self.probe_count += 1
+            gw.request(_encode_cmd("probe"))
+            return {"scripts": {"dividend": script_sha}}
+
+        def prepare(self, job, manifest):
+            seg_idx = len([c for c in calls if c[0] == "prepare"]) + 1
+            calls.append(("prepare", job))
+            gw.request(_encode_cmd("prepare", job=job))
+            if job in manifests:
+                raise ValueError("duplicate immutable dividend job")
+            data = manifest.read_bytes()
+            gw.request(_encode_cmd("put", job=job, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
+            gw.validate_manifest(data)
+            if fail_on_segment == seg_idx and fail_stage == "prepare":
+                raise RuntimeError("injected prepare failure")
+            manifests[job] = data
+
+        def run_snapshot(self, job, script_path, run_id, start, end, *, timeout):
+            seg_idx = len([c for c in calls if c[0] == "run"]) + 1
+            calls.append(("run", job, run_id, start, end))
+            assert timeout == 900
+            req = gw.request(_encode_cmd(
+                "run", job=job, sha256=script_sha, run_id=run_id,
+                start=start.isoformat(), end=end.isoformat(),
+            ))
+            # 严格执行 data_gateway.py:204-217 窗口与 manifest 校验
+            assert req["job"] == f"dividend_{end:%Y%m%d}_{run_id}"
+            assert start <= end and (end - start).days <= 31, f"gateway rejects >31d: {start}..{end}"
+            gw.validate_manifest(manifests[job], start=start, end=end)
+            lines = manifests[job].decode("utf-8").splitlines()[1:]
+            assert lines == [f"{s},{end.isoformat()}" for s in SYMBOLS]
+            if fail_on_segment == seg_idx and fail_stage == "run":
+                raise TimeoutError("injected run failure")
+            out = tmp_path / f"win_{run_id}"
+            export(SYMBOLS, out / "snapshot", start, end, fetch_fn)
+            bundle_dir = out / "bundle"
+            bundle_snapshot(out / "snapshot", bundle_dir, SYMBOLS, start, end, run_id)
+            if fail_on_segment == seg_idx and fail_stage == "validate":
+                (bundle_dir / "events.parquet").write_bytes(b"corrupted")
+            bundles[job] = bundle_dir
+
+        def receive(self, job, destination):
+            seg_idx = len([c for c in calls if c[0] == "receive"]) + 1
+            calls.append(("receive", job))
+            if fail_on_segment == seg_idx and fail_stage == "receive":
+                raise OSError("injected receive failure")
+            shutil.copytree(bundles[job], destination)
+
+    return GatewayTransport(), calls
+
+
+def test_segmented_sync_34d_and_90d_with_tushare_cash_and_real_gateway_contract(warehouse, tmp_path):
+    """#871：34 天（2 段）含 Tushare 现金选源与 90 天（3 段）全空事件均通过真实网关契约校验。"""
+    import hashlib
+    _seed_instruments(warehouse)
+    script = tmp_path / "approved.py"
+    script.write_text("# approved test script")
+
+    # 34 天场景：previous=2026-12-11，deferred=2026-11-10，day=2026-12-14
+    work = tmp_path / "work34"
+    (work / "dividends").mkdir(parents=True)
+    checkpoint = work / "dividends" / "last-imported.json"
+    checkpoint.write_text(json.dumps({
+        "protocol": "qsys-dividend-import-v1",
+        "initial_start": "2026-10-28",
+        "end": "2026-12-11",
+        "cash_source": "tushare",
+        "deferred_cash": [{"symbol": "600017.SH", "ex_date": "2026-11-10", "issue": "cash_value_missing"}],
+    }))
+
+    def multi_seg_source(symbol, start_time="", end_time="", **_):
+        if symbol == "600017.SH" and start_time <= "20261110" <= end_time:
+            return pd.DataFrame([dict(interest=0.05, stockBonus=0.1, stockGift=0.0,
+                                      allotNum=0.0, allotPrice=0.0, dr=1.02)], index=["20261110"])
+        if symbol == "000001.SZ" and start_time <= "20261214" <= end_time:
+            return pd.DataFrame([dict(interest=0.12, stockBonus=0.0, stockGift=0.0,
+                                      allotNum=0.0, allotPrice=0.0, dr=1.01)], index=["20261214"])
+        return pd.DataFrame()
+
+    transport, calls = _make_gateway_enforcing_transport(tmp_path / "gw34", script, multi_seg_source)
+    added = sync_dividends(
+        warehouse, date(2026, 12, 14), initial_start=date(2026, 10, 28),
+        work_root=work, transport=transport, script=script, run_id="rec-34d",
+        cash_source="tushare", cash_client=cash_client(0.08),
+        max_deferred_gap_days=45,
+    )
+    assert added == 2
+    assert transport.probe_count == 1
+    run_calls = [c for c in calls if c[0] == "run"]
+    assert [(c[2], c[3], c[4]) for c in run_calls] == [
+        ("rec-34d_s1", date(2026, 11, 10), date(2026, 12, 11)),
+        ("rec-34d_s2", date(2026, 12, 12), date(2026, 12, 14)),
+    ]
+
+    # 核对合并 6 列 parquet、checkpoint 审计与每段原始 7 列 source_bundle_sha256
+    work_dir = work / "dividends" / "dividend_20261214_rec-34d"
+    merged_path = work_dir / "bundle" / "events.parquet"
+    merged_table = pq.read_table(merged_path)
+    assert merged_table.schema.equals(schema.CORPORATE_ACTIONS)
+    assert merged_table.num_rows == 2
+    merged_sha = hashlib.sha256(merged_path.read_bytes()).hexdigest()
+
+    cp = json.loads(checkpoint.read_text())
+    assert cp["bundle_sha256"] == merged_sha
+    assert cp["deferred_cash"] == []
+    assert cp["added"] == 2
+    assert len(cp["segments"]) == 2
+    for idx, seg in enumerate(cp["segments"], start=1):
+        seg_raw = work_dir / f"segment_{idx:02d}" / "bundle" / "events.parquet"
+        assert seg["source_bundle_sha256"] == hashlib.sha256(seg_raw.read_bytes()).hexdigest()
+        assert seg["rows"] == 1
+    cash_header = json.loads((work_dir / "cash-source.jsonl").read_text().splitlines()[0])
+    assert cash_header["qmt_sha256"] == merged_sha
+    assert cash_header["source_segments"] == cp["segments"]
+
+    stored = WarehouseQuery(warehouse).corporate_actions().sort(["symbol", "ex_date"])
+    assert stored["symbol"].to_list() == ["000001.SZ", "600017.SH"]
+    assert stored["cash_per_share"].to_list() == [0.08, 0.08]
+
+    # 90 天（3 段）全空事件场景：0 行合并表保留 6 列 schema 且正常推进 checkpoint
+    work90 = tmp_path / "work90"
+    (work90 / "dividends").mkdir(parents=True)
+    cp90 = work90 / "dividends" / "last-imported.json"
+    cp90.write_text(json.dumps({
+        "protocol": "qsys-dividend-import-v1",
+        "initial_start": "2026-09-01",
+        "end": "2026-12-11",
+        "deferred_cash": [{"symbol": "600017.SH", "ex_date": "2026-09-15", "issue": "cash_value_missing"}],
+    }))
+    t90, calls90 = _make_gateway_enforcing_transport(
+        tmp_path / "gw90", script, lambda *_a, **_kw: pd.DataFrame(),
+    )
+    assert sync_dividends(
+        warehouse, date(2026, 12, 14), initial_start=date(2026, 9, 1),
+        work_root=work90, transport=t90, script=script, run_id="rec-90d",
+        max_deferred_gap_days=90,
+    ) == 0
+    assert len([c for c in calls90 if c[0] == "run"]) == 3
+    merged90 = pq.read_table(work90 / "dividends" / "dividend_20261214_rec-90d" / "bundle" / "events.parquet")
+    assert merged90.schema.equals(schema.CORPORATE_ACTIONS)
+    assert merged90.num_rows == 0
+    cp90_after = json.loads(cp90.read_text())
+    assert cp90_after["end"] == "2026-12-14"
+    assert [s["rows"] for s in cp90_after["segments"]] == [0, 0, 0]
+
+
+@pytest.mark.parametrize("fail_stage,exc_type", [
+    ("prepare", RuntimeError),
+    ("run", TimeoutError),
+    ("receive", OSError),
+    ("validate", ValueError),
+])
+def test_segmented_sync_partial_failure_does_not_write_corporate_actions_or_advance_checkpoint(
+    warehouse, tmp_path, fail_stage, exc_type,
+):
+    """#871：第 1 段成功、第 2 段在 prepare/run/validate 失败时，绝不写 corporate_actions 或推进 checkpoint。"""
+    _seed_instruments(warehouse)
+    script = tmp_path / "approved.py"
+    script.write_text("# approved test script")
+    work = tmp_path / f"work_{fail_stage}"
+    (work / "dividends").mkdir(parents=True)
+    checkpoint = work / "dividends" / "last-imported.json"
+    checkpoint.write_text(json.dumps({
+        "protocol": "qsys-dividend-import-v1",
+        "initial_start": "2026-10-28",
+        "end": "2026-12-11",
+        "deferred_cash": [{"symbol": "600017.SH", "ex_date": "2026-11-10", "issue": "cash_value_missing"}],
+    }))
+    cp_before = checkpoint.read_bytes()
+    actions_before = WarehouseQuery(warehouse).corporate_actions()
+
+    def seg1_has_event(symbol, start_time="", end_time="", **_):
+        if symbol == "600017.SH" and start_time <= "20261110" <= end_time:
+            return pd.DataFrame([dict(interest=0.05, stockBonus=0.0, stockGift=0.0,
+                                      allotNum=0.0, allotPrice=0.0, dr=1.01)], index=["20261110"])
+        return pd.DataFrame()
+
+    transport, calls = _make_gateway_enforcing_transport(
+        tmp_path / f"gw_{fail_stage}", script, seg1_has_event,
+        fail_on_segment=2, fail_stage=fail_stage,
+    )
+    with pytest.raises(exc_type):
+        sync_dividends(
+            warehouse, date(2026, 12, 14), initial_start=date(2026, 10, 28),
+            work_root=work, transport=transport, script=script, run_id=f"fail-{fail_stage}",
+            max_deferred_gap_days=45,
+        )
+
+    assert checkpoint.read_bytes() == cp_before
+    assert WarehouseQuery(warehouse).corporate_actions().equals(actions_before)
+    work_dir = work / "dividends" / f"dividend_20261214_fail-{fail_stage}"
+    assert (work_dir / "requested.json").exists()
+    assert (work_dir / "segment_01" / "requested.json").exists()
+    # 同 run_id 禁止重放
+    with pytest.raises(FileExistsError):
+        sync_dividends(
+            warehouse, date(2026, 12, 14), initial_start=date(2026, 10, 28),
+            work_root=work, transport=transport, script=script, run_id=f"fail-{fail_stage}",
+            max_deferred_gap_days=45,
+        )
+
+
+@pytest.mark.parametrize("cash_source", ["qmt", "tushare"])
+@pytest.mark.parametrize("bad_run_id", ["a" * 98, "bad/id", "bad id", ""])
+def test_segmented_sync_rejects_invalid_or_overlong_run_id_before_any_rpc_or_mkdir(
+    warehouse, tmp_path, bad_run_id, cash_source,
+):
+    """#871：派生 seg_run_id 超 100 字符或含非法字符时，在任何 policy 落盘/probe/RPC/mkdir 前 fail-closed 拒绝。"""
+    _seed_instruments(warehouse)
+    script = tmp_path / "approved.py"
+    script.write_text("# approved test script")
+    work = tmp_path / "work"
+    (work / "dividends").mkdir(parents=True)
+    (work / "dividends" / "last-imported.json").write_text(json.dumps({
+        "protocol": "qsys-dividend-import-v1",
+        "initial_start": "2026-10-28",
+        "end": "2026-12-11",
+        "deferred_cash": [{"symbol": "600017.SH", "ex_date": "2026-11-10", "issue": "cash_value_missing"}],
+    }))
+
+    class MustNotCallTransport:
+        def probe(self):
+            raise AssertionError("probe must not be called for invalid run_id")
+
+    with pytest.raises(ValueError, match="identity"):
+        sync_dividends(
+            warehouse, date(2026, 12, 14), initial_start=date(2026, 10, 28),
+            work_root=work, transport=MustNotCallTransport(), script=script,
+            run_id=bad_run_id, cash_source=cash_source,
+            cash_client=cash_client(0.08) if cash_source == "tushare" else None,
+            max_deferred_gap_days=45,
+        )
+    # 除了预设的 last-imported.json 外，不得创建 cash-source-policy.json 或任何 job 目录
+    assert [p.name for p in (work / "dividends").iterdir()] == ["last-imported.json"]
+
+
+def test_merge_and_persist_segments_rejects_cross_segment_duplicate_keys(tmp_path):
+    """#871：跨段出现重复 (symbol, ex_date) 时 fail-closed 拒绝且不落盘合并文件。"""
+    from qsys.data.pipeline.dividend_sync import _merge_and_persist_segments
+
+    row = pl.DataFrame({
+        "symbol": ["600017.SH"],
+        "ex_date": [date(2026, 11, 10)],
+        "cash_per_share": [0.05],
+        "stock_per_share": [0.1],
+        "rights_per_share": [0.0],
+        "rights_price": [0.0],
+    })
+    out = tmp_path / "bundle" / "events.parquet"
+    with pytest.raises(ValueError, match="duplicate incoming dividend event"):
+        _merge_and_persist_segments([row, row], out)
+    assert not out.exists()
