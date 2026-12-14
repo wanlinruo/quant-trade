@@ -102,6 +102,45 @@ function LifecycleLanes({ rows, onPick }: { rows: TradingOrder[]; onPick(row: Tr
 
 const isOpen = (o: TradingOrder) => o.unknown_no_retry || (o.status !== 'terminal' && o.status !== 'cancelled' && o.status !== 'rejected' && o.remaining_qty > 0)
 
+export type OrderFillSummary = {
+  totalOrders: number
+  ordersWithFills: number
+  fullyFilled: number
+  matchedFillRecords: number
+}
+
+/** 按可核验的正向成交记录去重统计：区分“有成交的委托”与“完全成交”，分子分母共用去重委托集合（#864）。 */
+export function summarizeOrderFills(
+  orders: TradingOrder[],
+  fillsByOrder: Map<string, TradingOrders['fills']>,
+): OrderFillSummary {
+  const seen = new Set<string>()
+  const uniqueOrders: TradingOrder[] = []
+  for (const o of orders) {
+    if (seen.has(o.id)) continue
+    seen.add(o.id)
+    uniqueOrders.push(o)
+  }
+  let ordersWithFills = 0
+  let fullyFilled = 0
+  let matchedFillRecords = 0
+  for (const o of uniqueOrders) {
+    const validFills = (fillsByOrder.get(o.id) ?? []).filter((f) => Number.isFinite(f.qty) && f.qty > 0)
+    if (!validFills.length) continue
+    ordersWithFills += 1
+    matchedFillRecords += validFills.length
+    const filledQty = validFills.reduce((sum, f) => sum + f.qty, 0)
+    if ((o.status === 'terminal' || o.status === 'filled')
+        && !o.unknown_no_retry
+        && o.remaining_qty === 0
+        && o.qty > 0
+        && filledQty === o.qty) {
+      fullyFilled += 1
+    }
+  }
+  return { totalOrders: uniqueOrders.length, ordersWithFills, fullyFilled, matchedFillRecords }
+}
+
 export function OrdersPage() {
   const day = useTradingDay()
   return <OrderSession key={day} day={day} />
@@ -149,9 +188,18 @@ function OrderSession({ day }: { day: string | null }) {
   const unknown = chronologicalOrders.filter((o) => o.unknown_no_retry).length
   const pending = chronologicalOrders.filter((o) => !o.unknown_no_retry && isOpen(o)).length
   const fillsOf = (id: string) => fillsByOrder.get(id) ?? []
-  const filled = chronologicalOrders.filter((o) => o.status === 'terminal' && o.remaining_qty === 0 && fillsOf(o.id).length > 0).length
+  const fillSummary = summarizeOrderFills(chronologicalOrders, fillsByOrder)
   const orderGap = d.missing.orders ?? d.missing.live_store
   const statusGap = orderGap ?? d.missing.transitions
+  const fillGap = orderGap ?? d.missing.fills
+  const fillRecordsSub = fillSummary.matchedFillRecords !== d.fills.length
+    ? `关联成交 ${fillSummary.matchedFillRecords} 笔（当日记录共 ${d.fills.length} 笔）`
+    : `成交记录 ${d.fills.length} 笔`
+  const fillKpiSub = fillGap
+    ? `已读成交记录 ${d.fills.length} 笔`
+    : statusGap
+      ? `完全成交待核实（阶段记录不完整） · ${fillRecordsSub}`
+      : `完全成交 ${fillSummary.fullyFilled} 笔 · ${fillRecordsSub}`
   const gaps = [orderGap, d.missing.transitions, d.missing.fills, d.missing.rejects].filter(Boolean)
   const title = statusGap ? `委托资料不完整 · 已读 ${d.orders.length} 笔`
     : !chronologicalOrders.length ? '当日没有委托'
@@ -164,8 +212,8 @@ function OrderSession({ day }: { day: string | null }) {
     <Hero s={unknown ? 'bad' : gaps.length ? 'warn' : pending ? 'running' : d.orders.length ? 'ok' : 'idle'} title={title}
       subtitle={`${dayNote(d.day)} · ${gaps.length ? gaps.join('；') + '。' : ''} ${unknown ? `${unknown} 笔状态未知，均不自动重发` : '生命周期只画真实记录节点；未记录的券商事实保持缺失。'}`}
       kpis={[
-        { k: '有成交的委托', v: orderGap || d.missing.fills ? <Missing why={orderGap ?? d.missing.fills} /> : `${filled} / ${d.orders.length}`,
-          sub: `${d.missing.fills ? '已读' : ''}成交记录 ${d.fills.length} 笔`, onClick: () => setScope('all') },
+        { k: '有成交的委托', v: fillGap ? <Missing why={fillGap} /> : `${fillSummary.ordersWithFills} / ${fillSummary.totalOrders}`,
+          sub: fillKpiSub, onClick: () => setScope('all') },
         { k: '未终结', v: statusGap ? <Missing why={statusGap} /> : pending, color: pending ? p.running : undefined, onClick: () => setScope('open') },
         { k: '状态未知', v: statusGap ? <Missing why={statusGap} /> : unknown, color: unknown ? p.bad : undefined, sub: '不自动重发', onClick: () => setScope('open') },
         { k: '风控拦截', v: d.missing.rejects ? <Missing why={d.missing.rejects} /> : d.rejects.length, color: d.rejects.length ? p.warn : undefined, sub: '不计入委托',
@@ -180,7 +228,7 @@ function OrderSession({ day }: { day: string | null }) {
       {orderGap && !chronologicalOrders.length ? <Missing why={orderGap} />
         : <LifecycleLanes rows={chronologicalOrders} onPick={(row) => setPicked(d.orders.find((o) => o.id === row.id) ?? null)} />}
     </Panel>
-    <Panel title="委托" flush info="展开行看该笔的成交事实（价格、费用、券商成交号）；点击行看完整生命周期。券商单号缺失时显示缺失，不编造。"
+    <Panel title="委托" flush info="展开行看该笔的逐笔成交事实（价格、费用、券商成交号）；表格“已成”列取委托账本（数量−剩余量）；点击行看完整生命周期。券商单号缺失时显示缺失，不编造。"
       extra={<Segmented size="small" value={scope} onChange={(v) => setScope(v as 'all' | 'open')} options={[{ label: '全部', value: 'all' }, { label: statusGap ? '只看未决（仅已读）' : `只看未决（${pending + unknown}）`, value: 'open' }]} />}>
       <Table size="small" rowKey="id" dataSource={rows} scroll={{ x: 'max-content' }} pagination={{ pageSize: 30, hideOnSinglePage: true }}
         locale={{ emptyText: orderGap ?? (scope === 'open' ? d.missing.transitions ?? '没有未决委托' : '当日没有委托') }}

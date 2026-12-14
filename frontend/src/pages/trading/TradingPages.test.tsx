@@ -5,7 +5,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../shell/ThemeProvider'
 import { LivePage } from './LivePage'
-import { laneOf, OrdersPage } from './OrdersPage'
+import { laneOf, OrdersPage, summarizeOrderFills } from './OrdersPage'
 import { ReconciliationPage } from './ReconciliationPage'
 import { RunsPage } from './RunsPage'
 import { PaperPage } from './PaperPage'
@@ -920,4 +920,88 @@ test('refreshing an undated live page cannot reopen the previous session positio
   act(() => refreshPage())
   expect(await screen.findByText('当前没有持仓')).toBeInTheDocument()
   expect(screen.queryByText(/在委托与成交中查看/)).not.toBeInTheDocument()
+})
+
+test('orders distinguishes orders-with-fills from fully-filled across partial, partial-cancelled, multi-fill, empty, orphan and missing gaps (#864)', async () => {
+  const mkOrder = (id: string, status: string, qty: number, remaining_qty: number, unknown_no_retry = false) => ({
+    id, event_key: 'auction', symbol: '600000.SH', side: 'buy', qty, remaining_qty,
+    order_type: 'limit', limit_price: 10, status, created_at: '2026-11-19T09:25:00+08:00', updated_at: null,
+    broker_order_id: 'b1', broker_accepted_at: null, unknown_no_retry, stages: [],
+  })
+  const mkFill = (order_id: string, qty: number, tradeId: string) => ({
+    order_id, symbol: '600000.SH', side: 'buy', qty, price: 10, fee: 5,
+    filled_at: '2026-11-19T09:30:00+08:00', broker_order_id: 'b1', broker_trade_id: tradeId,
+  })
+
+  // 1) 混合场景：完全成交(多笔合计=qty)、部分成交(pending)、部分成交后撤单(cancelled)、剩余为0但可见成交量不足、未成交、孤儿fill
+  payload = {
+    schema_version: 1, enabled: true, day, missing: {},
+    orders: [
+      mkOrder('o-full', 'terminal', 200, 0),
+      mkOrder('o-part-open', 'pending', 200, 100),
+      mkOrder('o-part-cancel', 'cancelled', 200, 100),
+      mkOrder('o-short-fill', 'terminal', 200, 0), // remaining_qty=0 但正向成交仅 100 != 200，不计完全成交
+      mkOrder('o-unfilled', 'cancelled', 100, 100),
+    ],
+    fills: [
+      mkFill('o-full', 100, 't1'),
+      mkFill('o-full', 100, 't2'),
+      mkFill('o-part-open', 100, 't3'),
+      mkFill('o-part-cancel', 100, 't4'),
+      mkFill('o-short-fill', 100, 't5'),
+      mkFill('o-unfilled', 0, 't-zero'), // 非正向成交不计入
+      mkFill('o-orphan', 100, 't-orphan'), // 跨日/孤儿 fill 不抬高分子
+    ],
+    rejects: [],
+  }
+  // 重复 order.id 时分子与分母均去重一致
+  const dupSummary = summarizeOrderFills(
+    [mkOrder('o-full', 'terminal', 200, 0), mkOrder('o-full', 'terminal', 200, 0)],
+    new Map([['o-full', [mkFill('o-full', 100, 't1'), mkFill('o-full', 100, 't2')]]]),
+  )
+  expect(dupSummary).toEqual({ totalOrders: 1, ordersWithFills: 1, fullyFilled: 1, matchedFillRecords: 2 })
+  const v1 = wrap(<OrdersPage />)
+  const kpi1 = (await screen.findAllByTestId('hero-kpi'))[0]
+  expect(kpi1).toHaveTextContent('4 / 5')
+  expect(kpi1).toHaveTextContent('完全成交 1 笔')
+  expect(kpi1).toHaveTextContent('关联成交 5 笔（当日记录共 7 笔）')
+  v1.unmount()
+
+  // 2) 空单场景
+  payload = { schema_version: 1, enabled: true, day, missing: {}, orders: [], fills: [], rejects: [] }
+  const v2 = wrap(<OrdersPage />)
+  const kpi2 = (await screen.findAllByTestId('hero-kpi'))[0]
+  expect(kpi2).toHaveTextContent('0 / 0')
+  expect(kpi2).toHaveTextContent('完全成交 0 笔 · 成交记录 0 笔')
+  v2.unmount()
+
+  // 3) 仅阶段记录缺证（transitions）：保留有成交计数，但拒绝断言完全成交数
+  payload = {
+    schema_version: 1, enabled: true, day,
+    missing: { transitions: '阶段记录只读取最近 500 条，所选日可能不完整' },
+    orders: [mkOrder('o-full', 'terminal', 100, 0)],
+    fills: [mkFill('o-full', 100, 't1')],
+    rejects: [],
+  }
+  const v3 = wrap(<OrdersPage />)
+  const kpi3 = (await screen.findAllByTestId('hero-kpi'))[0]
+  expect(kpi3).toHaveTextContent('1 / 1')
+  expect(kpi3).toHaveTextContent('完全成交待核实（阶段记录不完整）')
+  expect(kpi3.textContent).not.toContain('完全成交 1 笔')
+  v3.unmount()
+
+  // 4) 成交缺证（fills）：主值降级为 Missing，副标题仅提示已读成交记录
+  payload = {
+    schema_version: 1, enabled: true, day,
+    missing: { fills: '成交记录读取失败' },
+    orders: [mkOrder('o-full', 'terminal', 100, 0)],
+    fills: [mkFill('o-full', 100, 't1')],
+    rejects: [],
+  }
+  const v4 = wrap(<OrdersPage />)
+  const kpi4 = (await screen.findAllByTestId('hero-kpi'))[0]
+  expect(kpi4).toHaveTextContent('已读成交记录 1 笔')
+  expect(kpi4.textContent).not.toContain('1 / 1')
+  expect(kpi4.textContent).not.toContain('完全成交')
+  v4.unmount()
 })

@@ -163,12 +163,13 @@ function TodaySession({ day }: { day: string | null }) {
           ].filter(Boolean).join(' · ')
           : undefined
 
+  const hasOrderConcern = d.concerns.some((x) => x.id.startsWith('orders:'))
   return <>
     <PageHead>{fresh}</PageHead>
     <Hero s={hero} title={`${d.title}${d.concerns.length ? ` · ${d.concerns.length} 项需要留意` : ''}`}
       subtitle={<>查看日 {d.day} · {calendar}{d.missing.calendar && `（${d.missing.calendar}）`}<br />
         {d.market_session ? `行情快照日 ${d.market_session} · 发布 ${dateTime(d.market_published_at)} · 指数源行情事实日未知` : '快照日及行情事实日未知'}
-        {!sameSession && ` · ${marketGap}`}{day && ' · 顶栏风险为当前状态'}{concerns && <br />}{concerns}</>}
+        {!sameSession && ` · ${marketGap}`}{d.missing.orders && !hasOrderConcern && ` · ${d.missing.orders}（未核查未知委托）`}{day && ' · 顶栏风险为当前状态'}{concerns && <br />}{concerns}</>}
       kpis={[{ k: '账户总资产', v: !sameAccountDay || d.kpis.account_total == null ? <Missing why={d.missing.live ?? '缺少查看日的账户观测'} /> : yuan(d.kpis.account_total), sub: `观测 ${accountAt}`, onClick: () => navigate(target('live')) },
         { k: (sameSession && d.kpis.index_name) || '上证指数', v: sameSession && d.kpis.index_price != null ? d.kpis.index_price : <Missing why={marketGap} />, sub: !sameSession || d.kpis.index_change_ratio == null ? undefined : pct(d.kpis.index_change_ratio), onClick: () => navigate('market') },
         { k: '涨停 / 跌停', v: !sameSession || d.kpis.limit_up == null || d.kpis.limit_down == null ? <Missing why={marketGap} /> : `${d.kpis.limit_up} / ${d.kpis.limit_down}`, sub: sealSub, onClick: () => navigate(target('board')),

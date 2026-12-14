@@ -455,3 +455,90 @@ def test_today_disk_concern_carries_source_time_and_aligns_ops_snapshot():
     # 历史日不拿当前快照冒充
     hist_got = TodayQuery(alerts=_Alerts([_item("infra.disk.data", "")]), operations=_ops(stale=False), clock=lambda: NOW).overview(DAY - timedelta(days=1))
     assert hist_got.concerns[0].snapshot_at is None and hist_got.concerns[0].snapshot_note is None
+
+
+def test_today_propagates_order_query_scope_gaps_and_coexists_with_unknown_orders():
+    """#865：独立提示未启用、不可读、错日、权限不足、阶段截断与未知缺证键，并保留已读未知委托及不重发提醒。"""
+    from qsys.webapp.contracts.trading import TradingDisabled, TradingOrder
+
+    def _unknown_order(oid: str = "u1") -> TradingOrder:
+        return TradingOrder(
+            id=oid, event_key="auction", symbol="600000.SH", side="buy", qty=100, remaining_qty=100,
+            order_type="limit", limit_price=10.0, status="unknown", created_at=NOW, updated_at=None,
+            broker_order_id=None, broker_accepted_at=None, unknown_no_retry=True, stages=[],
+        )
+
+    # 1) 完整空单（含常量 broker_accepted_at 说明及无关 fills 缺证）：无 orders:* concern 且不写 missing["orders"]
+    class CleanEmptyOrders(Trading):
+        def orders(self, day):
+            return TradingOrders(
+                day={"selected": day, "available": [day]}, orders=[], fills=[], rejects=[],
+                missing={"broker_accepted_at": "券商受理时刻未记录时保持缺失", "fills": "成交日志读取失败"},
+            )
+
+    clean = TodayQuery(trading=CleanEmptyOrders(), market=Market(), health=Health(), clock=lambda: NOW).overview(DAY)
+    assert "orders" not in clean.missing
+    assert not [c for c in clean.concerns if c.id.startswith("orders:")]
+
+    # 2) trading=None（未装配）：写入 missing["orders"] 但不污染 concerns
+    no_trading = TodayQuery(market=Market(), health=Health(), clock=lambda: NOW).overview(DAY)
+    assert no_trading.missing["orders"] == "委托查询未启用"
+    assert not [c for c in no_trading.concerns if c.id.startswith("orders:")]
+
+    # 3) TradingDisabled（已装配但未启用）：写 missing["orders"] + info 级 orders:disabled
+    class DisabledOrders(Trading):
+        def orders(self, day):
+            return TradingDisabled()
+
+    disabled = TodayQuery(trading=DisabledOrders(), market=Market(), health=Health(), clock=lambda: NOW).overview(DAY)
+    assert disabled.missing["orders"] == "委托查询未启用"
+    c_dis = next(c for c in disabled.concerns if c.id == "orders:disabled")
+    assert c_dis.severity == "info" and "不自动重发" in (c_dis.detail or "")
+
+    # 4) 读取异常与日期不一致（即使错日带 unknown_no_retry 也绝不误报 orders:unknown）
+    class BrokenOrders(Trading):
+        def orders(self, day):
+            raise PermissionError("denied")
+
+    broken = TodayQuery(trading=BrokenOrders(), market=Market(), health=Health(), clock=lambda: NOW).overview(DAY)
+    assert broken.missing["orders"] == "查看日委托记录不可读"
+    c_brk = next(c for c in broken.concerns if c.id == "orders:unavailable")
+    assert c_brk.severity == "warning" and "不自动重发" in (c_brk.detail or "")
+
+    class WrongDayOrders(Trading):
+        def orders(self, day):
+            other = day - timedelta(days=1)
+            return TradingOrders(day={"selected": other, "available": [other]}, orders=[_unknown_order()], fills=[], rejects=[], missing={})
+
+    wrong = TodayQuery(trading=WrongDayOrders(), market=Market(), health=Health(), clock=lambda: NOW).overview(DAY)
+    assert wrong.missing["orders"] == "委托记录与查看日不一致"
+    assert {c.id for c in wrong.concerns if c.id.startswith("orders:")} == {"orders:unavailable"}
+
+    # 5) 权限不足（空单）+ 未知缺证键（保守传播）
+    class PermissionGapOrders(Trading):
+        def orders(self, day):
+            return TradingOrders(
+                day={"selected": day, "available": [day]}, orders=[], fills=[], rejects=[],
+                missing={"orders": "委托记录读取权限不足", "future_shard": "分片索引缺失"},
+            )
+
+    perm = TodayQuery(trading=PermissionGapOrders(), market=Market(), health=Health(), clock=lambda: NOW).overview(DAY)
+    assert "委托记录读取权限不足" in perm.missing["orders"] and "分片索引缺失" in perm.missing["orders"]
+    c_perm = next(c for c in perm.concerns if c.id == "orders:incomplete")
+    assert c_perm.severity == "warning" and "仅已读范围" in c_perm.label and "不自动重发" in (c_perm.detail or "")
+
+    # 6) 阶段截断与实际未知委托并存：orders:unknown 与 orders:incomplete 独立并存
+    class TruncatedWithUnknownOrders(Trading):
+        def orders(self, day):
+            return TradingOrders(
+                day={"selected": day, "available": [day]}, orders=[_unknown_order()], fills=[], rejects=[],
+                missing={"transitions": "阶段记录只读取最近 500 条，所选日可能不完整"},
+            )
+
+    both = TodayQuery(trading=TruncatedWithUnknownOrders(), market=Market(), health=Health(), clock=lambda: NOW).overview(DAY)
+    assert "阶段记录只读取最近 500 条" in both.missing["orders"]
+    by_id = {c.id: c for c in both.concerns if c.id.startswith("orders:")}
+    assert set(by_id) == {"orders:unknown", "orders:incomplete"}
+    assert "1 笔委托状态未知（仅已读范围）" == by_id["orders:unknown"].label
+    assert "不自动重发" in (by_id["orders:unknown"].detail or "")
+    assert "阶段记录只读取最近 500 条" in (by_id["orders:incomplete"].detail or "")
