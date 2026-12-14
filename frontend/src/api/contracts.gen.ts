@@ -90,6 +90,10 @@ export interface ArenaBoard {
   historical: boolean
   prediction_date: string | null
   replayed_at: string | null
+  selected_model_id: string | null
+  selected_model_role: "champion" | "challenger" | "retired" | null
+  selected_model_slot_key: string | null
+  selected_model_missing_reason: string | null
   overall_action: "TRADE" | "NO_TRADE" | null
   sentiment_regime: string | null
   champion_pools: ArenaPoolBriefing[]
@@ -198,6 +202,7 @@ export interface ArenaModelStanding {
 export interface ArenaMonitorPoint {
   prediction_date: string
   slot_key: string
+  model_id: string | null
   sentiment_regime: string
   action: "TRADE" | "NO_TRADE"
   suggested_position_scale: number
@@ -236,6 +241,7 @@ export interface ArenaPickCard {
 export interface ArenaPoolBriefing {
   slot_key: string
   model_id: string
+  model_role: "champion" | "challenger" | "retired"
   pool: "continuation" | "first_board"
   entry_mode: "overnight_limit_queue" | "auction_limit_gate" | "intraday_broken_reseal_0925"
   exit_policy: "next_open" | "two_stage_limit_hold" | "two_stage_limit_hold_next_min"

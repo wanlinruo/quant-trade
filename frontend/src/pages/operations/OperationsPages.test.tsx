@@ -394,3 +394,90 @@ test('release scatter marks failed with triangles, outlines current and opens st
   fireEvent.click(screen.getAllByText('web')[0])
   expect(await screen.findByText('target SHA')).toBeInTheDocument()
 })
+
+test('releases lists separate three-way and rollback gap components, supports one-click filtering, and exposes no rollback action', async () => {
+  payload = relPayload({
+    main_sha: SHA,
+    consistent_components: 1,
+    component_count: 2,
+    components: [
+      comp({
+        id: 'paper', label: 'paper', state: 'ok',
+        three_way_consistent: false, workflow_id: null, deployment_id: 'dep-1', record_id: 'paper-r2',
+        rollback_sha: '9999999888',
+      }),
+      comp({
+        id: 'web', label: 'web', state: 'ok',
+        three_way_consistent: true, workflow_id: 'wf-2', deployment_id: 'dep-2', record_id: 'web-r9',
+        rollback_sha: '   ',
+      }),
+    ],
+  })
+  wrap(<ReleasesPage />)
+
+  // 1) 标题分别列出三方缺口组件与无回退目标组件（绝不凭 1/2 推定同一组件）
+  const titleText = (await screen.findByTestId('hero-title')).textContent ?? ''
+  expect(titleText).toContain('三方缺口：paper')
+  expect(titleText).toContain('无回退目标：web')
+  // 副标题区分当前在用版本与近 30 日历史失败
+  const subText = screen.getByTestId('hero-subtitle').textContent ?? ''
+  expect(subText).toContain('当前在用版本无失败')
+  expect(subText).toContain('近 30 日历史失败 1 次')
+  expect(subText).toContain('不由页面触发回滚')
+
+  // 2) 一键定位条分别展示两组例外（发布记录、回退目标、采集时间）
+  const twBtn = screen.getByRole('button', { name: '查看 paper 三方证据缺口详情' })
+  const rbBtn = screen.getByRole('button', { name: '查看 web 回退目标缺口详情' })
+  expect(twBtn.textContent).toContain('paper-r2')
+  expect(twBtn.textContent).toContain('三方不一致')
+  expect(rbBtn.textContent).toContain('web-r9')
+  expect(rbBtn.textContent).toContain('无回退目标')
+
+  // 3) 点击定位芯片直接打开对应组件只读抽屉，含采集时间与缺口说明
+  fireEvent.click(twBtn)
+  expect(await screen.findByText('快照采集时间')).toBeInTheDocument()
+  expect(screen.getByText('缺口说明')).toBeInTheDocument()
+  expect(screen.getByText('paper-r2')).toBeInTheDocument()
+
+  // 4) 一键筛选切换至「无回退目标 (1)」：自动关闭旧抽屉并只展示 web
+  fireEvent.click(screen.getByRole('button', { name: '无回退目标 (1)' }))
+  expect(screen.getByRole('button', { name: '无回退目标 (1)' })).toHaveAttribute('aria-pressed', 'true')
+  const tableRows = document.querySelectorAll('tbody tr.ant-table-row')
+  expect(tableRows).toHaveLength(1)
+  expect(tableRows[0].textContent).toContain('web')
+  expect(tableRows[0].textContent).not.toContain('paper')
+
+  // 5) 负例：页面绝不提供回滚/重启/删除/清理写操作按钮
+  expect(screen.queryByRole('button', { name: /回滚|重启|删除|清理/ })).toBeNull()
+})
+
+test('releases rejects non-hex rollback_sha, flags count mismatch, and surfaces missing three-way IDs in drawer', async () => {
+  payload = relPayload({
+    main_sha: SHA,
+    consistent_components: 2, // 故意与实际明细（1 个一致）冲突
+    component_count: 2,
+    components: [
+      comp({
+        id: 'alpha', label: 'alpha', state: 'warning',
+        three_way_consistent: true, workflow_id: null, deployment_id: 'dep-a', record_id: 'alpha-r1',
+        rollback_sha: 'none',
+      }),
+      comp({
+        id: 'beta', label: 'beta', state: 'failed',
+        three_way_consistent: null, workflow_id: 'wf-b', deployment_id: null, record_id: 'beta-r1',
+        rollback_sha: 'invalid-sha',
+      }),
+    ],
+  })
+  wrap(<ReleasesPage />)
+  const titleText = (await screen.findByTestId('hero-title')).textContent ?? ''
+  expect(titleText).toContain('当前失败：beta')
+  expect(titleText).toContain('汇总计数与明细不一致')
+  expect(screen.getByRole('button', { name: '无回退目标 (2)' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '当前异常 (2)' })).toBeInTheDocument()
+
+  // 打开 alpha 抽屉：即使 three_way_consistent=true，缺失的 workflow 凭据与无效回退值也明确展示
+  fireEvent.click(screen.getByRole('button', { name: '查看 alpha 回退目标缺口详情' }))
+  expect(await screen.findByText(/三方凭据不完整（缺 workflow）/)).toBeInTheDocument()
+  expect(screen.getByText(/无效值\(none\)/)).toBeInTheDocument()
+})

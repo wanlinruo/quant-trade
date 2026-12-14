@@ -4,6 +4,7 @@ import { DesktopOutlined, MoonOutlined, SearchOutlined, SunOutlined } from '@ant
 import dayjs from 'dayjs'
 import type { ShellStatus } from '../api/shell'
 import { usePalette } from '../theme/context'
+import { statusColor, statusSymbol, type Status } from '../theme/status'
 import { Missing } from '../ui/Missing'
 import { Num } from '../ui/Num'
 import { Link } from './router'
@@ -45,19 +46,32 @@ function Heartbeat({ at }: { at: string | null }) {
   const d = parseLocal(at)
   if (!d) return <Missing why="Windows 实盘 agent 心跳不可用、已过期或未上报" />
   const age = Math.max(0, Math.round((now.getTime() - d.getTime()) / 1000))
-  return <Num size={12} color={age < 10 ? p.ok : p.warn}>{age}s</Num>
+  const s: Status = age < 10 ? 'ok' : 'warn'
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, color: statusColor(p, s) }}>
+      <span aria-hidden="true">{statusSymbol[s]}</span>
+      <Num size={12} color={statusColor(p, s)}>{age}s</Num>
+    </span>
+  )
 }
 
 function Clock() {
   const p = usePalette()
   const now = useNow()
   return (
-    <span style={{ display: 'inline-flex', gap: 8, alignItems: 'baseline' }}>
-      <span style={{ color: p.muted, fontSize: 12 }}>{dayLabel(now)}</span>
+    <span className="qs-h-clock" style={{ display: 'inline-flex', gap: 8, alignItems: 'baseline' }}>
+      <span className="qs-h-clock-day" style={{ color: p.muted, fontSize: 12 }}>{dayLabel(now)}</span>
       <span className="qs-h-long" style={{ color: p.muted, fontSize: 12 }}>{phaseOf(now)}</span>
       <Num color={p.head}>{hms(now)}</Num>
     </span>
   )
+}
+
+function qmtStatusOf(state: string): Status {
+  if (state === 'ok') return 'ok'
+  if (state === 'warning') return 'warn'
+  if (state === 'failed') return 'bad'
+  return 'closed'
 }
 
 const KILL = {
@@ -90,14 +104,23 @@ export function TopBar({ status, error, collapsed = false, onOpenSearch, onOpenH
   ]
   return (
     <div className="qs-topbar" style={{ display: 'flex', alignItems: 'center', gap: 14, height: '100%' }}>
-      <Link to="today" style={{ color: p.head, fontWeight: 700, fontSize: 15, width: collapsed ? 40 : 176, transition: 'width .2s' }}>qsys</Link>
+      <Link to="today" className="qs-brand" style={{ color: p.head, fontWeight: 700, fontSize: 15, width: collapsed ? 40 : 176, transition: 'width .2s' }}>qsys</Link>
       <Pill testId="live-pill" ok={liveState === 'trading'} text={liveText} to="live"
         tip={status ? (liveState === 'reduce_only' ? '停机闸已触发：禁止自动开仓' : liveState === 'trading' ? '三处停机闸均未生效 · 点击打开实盘总览' : status.kill.message) : unavailable} />
       <Pill testId="kill-pill" ok={kill.ok} text={kill.text} to="recon" tip={status ? status.kill.message : unavailable} />
       <Stat testId="stat-qmt" k="QMT" to="nodes" always
         tip={qmtTip(status?.qmt ?? null)}>
         {status?.qmt
-          ? <span style={{ color: status.qmt.state === 'ok' ? p.ok : status.qmt.state === 'unknown' ? p.muted : status.qmt.state === 'warning' ? p.warn : p.bad, fontSize: 12 }}>{status.qmt.label}</span>
+          ? (() => {
+            const qs = qmtStatusOf(status.qmt.state)
+            const fg = qs === 'closed' ? p.muted : statusColor(p, qs)
+            return (
+              <span style={{ color: fg, fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <span aria-hidden="true">{statusSymbol[qs]}</span>
+                <span>{status.qmt.label}</span>
+              </span>
+            )
+          })()
           : <Missing why={status?.missing.qmt ?? unavailable} />}
       </Stat>
       <Stat testId="stat-heartbeat" k="心跳" to="live" tip="Windows 实盘 agent 最近一次心跳距今">
@@ -105,7 +128,15 @@ export function TopBar({ status, error, collapsed = false, onOpenSearch, onOpenH
       </Stat>
       <Stat testId="stat-alerts" k="告警" to="alerts" tip="未处理告警数">
         {status && status.alerts_open !== null
-          ? <Num size={12} color={status.alerts_open ? p.warn : p.ok}>{status.alerts_open}</Num>
+          ? (() => {
+            const as: Status = status.alerts_open ? 'warn' : 'ok'
+            return (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, color: statusColor(p, as) }}>
+                <span aria-hidden="true">{statusSymbol[as]}</span>
+                <Num size={12} color={statusColor(p, as)}>{status.alerts_open}</Num>
+              </span>
+            )
+          })()
           : <Missing why={status?.missing.alerts_open ?? unavailable} />}
       </Stat>
       <span style={{ flex: 1 }} />
@@ -121,7 +152,7 @@ export function TopBar({ status, error, collapsed = false, onOpenSearch, onOpenH
           <Button size="small" aria-label="明暗主题" icon={theme.mode === 'dark' ? <MoonOutlined /> : <SunOutlined />} />
         </Tooltip>
       </Dropdown>
-      <Tooltip title="快捷键（?）" placement="bottomRight"><Button size="small" onClick={onOpenHelp} aria-label="快捷键">?</Button></Tooltip>
+      <Tooltip title="快捷键（?）" placement="bottomRight"><Button size="small" className="qs-h-help" onClick={onOpenHelp} aria-label="快捷键">?</Button></Tooltip>
     </div>
   )
 }

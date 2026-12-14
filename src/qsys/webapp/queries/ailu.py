@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
@@ -66,12 +67,37 @@ def _lookup_name_pit(name_lookup: Any | None, symbol: str, day: date) -> tuple[s
         return "", False
 
 
-def _empty_arena_board(state: str, message: str, *, historical: bool) -> ArenaBoard:
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+
+
+def _normalize_model_id(value: str | None) -> tuple[str | None, str | None]:
+    """Return (clean_model_id, format_error). None/empty -> (None, None); padded whitespace fails closed."""
+    if value is None or value == "":
+        return None, None
+    if value != value.strip() or not _MODEL_ID_RE.fullmatch(value):
+        return None, "模型标识格式非法"
+    return value, None
+
+
+def _empty_arena_board(
+    state: str,
+    message: str,
+    *,
+    historical: bool,
+    selected_model_id: str | None = None,
+    selected_model_role: str | None = None,
+    selected_model_slot_key: str | None = None,
+    selected_model_missing_reason: str | None = None,
+) -> ArenaBoard:
     return ArenaBoard(
         state=state,  # type: ignore[arg-type]
         message=message,
         historical=historical,
         prediction_date=None,
+        selected_model_id=selected_model_id,
+        selected_model_role=selected_model_role,  # type: ignore[arg-type]
+        selected_model_slot_key=selected_model_slot_key,
+        selected_model_missing_reason=selected_model_missing_reason,
         overall_action=None,
         sentiment_regime=None,
         champion_pools=[],
@@ -96,8 +122,20 @@ def _finite_opt(val: Any) -> float | None:
     return _finite(val)
 
 
-def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
+def arena_board(
+    reader,
+    day: date | None,
+    *,
+    model_id: str | None = None,
+    name_lookup=None,
+) -> ArenaBoard:
     """Strictly read-only Arena briefing + standings projection in a single SQLite read tx."""
+    req_model_id, model_err = _normalize_model_id(model_id)
+    if model_err is not None:
+        return _empty_arena_board(
+            "empty", model_err, historical=day is not None,
+            selected_model_missing_reason=model_err,
+        )
     if reader is None:
         return _empty_arena_board("unavailable", "影子赛马场未配置（--limit-up-arena-state 未启用）", historical=day is not None)
 
@@ -122,8 +160,23 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
         with reader.read_session() as con:
             models = reader.list_models(con=con)
             models_by_id = {m.model_id: m for m in models}
+            selected_model = None
+            selected_slot_key: str | None = None
+            if req_model_id is not None:
+                selected_model = models_by_id.get(req_model_id)
+                if selected_model is None:
+                    msg = f"未找到已登记模型：{req_model_id}"
+                    return _empty_arena_board(
+                        "empty", msg, historical=day is not None,
+                        selected_model_id=req_model_id,
+                        selected_model_missing_reason=msg,
+                    )
+                selected_slot_key = _slot_key(
+                    selected_model.pool, selected_model.entry_mode, selected_model.exit_policy,
+                )
+
             champ_snaps = reader.list_snapshots(model_role="champion", con=con)
-            if not champ_snaps:
+            if selected_model is None and not champ_snaps:
                 # #835 H-4: Graceful fallback if all legacy champions were retired before new slot
                 # publishes its first champion snapshot.
                 active_challengers = [m for m in models if m.role == "challenger"]
@@ -135,25 +188,62 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                     historical=day is not None,
                 )
 
+            target_snaps = (
+                reader.list_snapshots(model_id=selected_model.model_id, con=con)
+                if selected_model is not None
+                else champ_snaps
+            )
             by_day: dict[str, list[dict[str, Any]]] = {}
-            for s in champ_snaps:
+            for s in target_snaps:
                 by_day.setdefault(str(s["prediction_date"]), []).append(s)
 
             all_days_desc = sorted(by_day.keys(), reverse=True)
-            latest_day = date.fromisoformat(all_days_desc[0])
-            selected_day = day if day is not None else latest_day
-            if selected_day.isoformat() not in by_day:
-                return _empty_arena_board(
-                    "empty", f"预测日 {selected_day.isoformat()} 暂无 Champion 快照", historical=day is not None,
+            selected_model_missing_reason: str | None = None
+            has_day_snapshot = True
+            latest_day: date | None
+            selected_day: date | None
+
+            if selected_model is None:
+                latest_day = date.fromisoformat(all_days_desc[0])
+                selected_day = day if day is not None else latest_day
+                if selected_day.isoformat() not in by_day:
+                    return _empty_arena_board(
+                        "empty", f"预测日 {selected_day.isoformat()} 暂无 Champion 快照", historical=day is not None,
+                    )
+            elif all_days_desc:
+                latest_day = date.fromisoformat(all_days_desc[0])
+                selected_day = day if day is not None else latest_day
+                if selected_day.isoformat() not in by_day:
+                    has_day_snapshot = False
+                    selected_model_missing_reason = (
+                        f"模型 {selected_model.model_id} 在预测日 {selected_day.isoformat()} 暂无快照"
+                    )
+            else:
+                champ_days = sorted({str(s["prediction_date"]) for s in champ_snaps}, reverse=True)
+                latest_day = date.fromisoformat(champ_days[0]) if champ_days else None
+                selected_day = day if day is not None else latest_day
+                has_day_snapshot = False
+                selected_model_missing_reason = (
+                    f"模型 {selected_model.model_id} 尚未产生首份预测快照"
                 )
 
-            selected_counts = reader.count_selected_by_day(model_role="champion", con=con)
+            if selected_model is not None and all_days_desc:
+                history_by_day = by_day
+                history_days_desc = all_days_desc
+                selected_counts = reader.count_selected_by_day(model_id=selected_model.model_id, con=con)
+            else:
+                history_by_day = {}
+                for s in champ_snaps:
+                    history_by_day.setdefault(str(s["prediction_date"]), []).append(s)
+                history_days_desc = sorted(history_by_day.keys(), reverse=True)
+                selected_counts = reader.count_selected_by_day(model_role="champion", con=con)
+
             history_rows: list[ArenaHistoryDay] = []
-            for d_str in all_days_desc[:60]:
+            for d_str in history_days_desc[:60]:
                 # #835 H-4: Prefer active non-retired champion snapshots first so multi-slot
                 # coexistence never picks a retired slot arbitrarily for day metadata.
                 day_snaps = sorted(
-                    by_day[d_str],
+                    history_by_day[d_str],
                     key=lambda x: (
                         0 if (m := models_by_id.get(str(x["model_id"]))) is not None and m.role == "champion" else 1,
                         str(x["model_id"]),
@@ -172,27 +262,40 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                 ))
 
             replayed_at = None
-            replay_path = arena_replay_path(Path(path), selected_day)
-            if replay_path.exists():
-                replay = ArenaReader(replay_path)
-                with replay.read_session() as replay_con:
-                    replay_rows = replay.list_snapshots(
-                        start_date=selected_day, end_date=selected_day, con=replay_con,
+            target_model_id = selected_model.model_id if selected_model is not None else None
+            if has_day_snapshot and selected_day is not None:
+                replay_path = arena_replay_path(Path(path), selected_day)
+                if replay_path.exists():
+                    replay = ArenaReader(replay_path)
+                    with replay.read_session() as replay_con:
+                        replay_rows = replay.list_snapshots(
+                            start_date=selected_day, end_date=selected_day, con=replay_con,
+                        )
+                        if replay_rows:
+                            original_rows = reader.list_snapshots(
+                                start_date=selected_day, end_date=selected_day, con=con,
+                            )
+                            if {(r["model_id"], r["target_session"], r["model_role"]) for r in replay_rows} != {
+                                (r["model_id"], r["target_session"], r["model_role"]) for r in original_rows
+                            }:
+                                raise ValueError("replay does not match the original Arena cohort")
+                            replayed_at = _parse_time(replay_rows[0]["generated_at"])
+                            raw_brief = build_overnight_briefing(
+                                replay, selected_day, con=replay_con,
+                                history_reader=reader, history_con=con,
+                                model_id=target_model_id,
+                            )
+                if replayed_at is None:
+                    raw_brief = build_overnight_briefing(
+                        reader, selected_day, con=con, model_id=target_model_id,
                     )
-                    if replay_rows:
-                        original_rows = reader.list_snapshots(
-                            start_date=selected_day, end_date=selected_day, con=con,
-                        )
-                        if {(r["model_id"], r["target_session"], r["model_role"]) for r in replay_rows} != {
-                            (r["model_id"], r["target_session"], r["model_role"]) for r in original_rows
-                        }:
-                            raise ValueError("replay does not match the original Arena cohort")
-                        replayed_at = _parse_time(replay_rows[0]["generated_at"])
-                        raw_brief = build_overnight_briefing(
-                            replay, selected_day, con=replay_con, history_reader=reader, history_con=con,
-                        )
-            if replayed_at is None:
-                raw_brief = build_overnight_briefing(reader, selected_day, con=con)
+            else:
+                raw_brief = {
+                    "overall_action": None,
+                    "sentiment_regime": None,
+                    "champion_pools": [],
+                    "sector_overlaps": [],
+                }
             # Standings + shared slot-constrained equity curves + independent monitor series.
             # 先计算活跃模型已结算序列与同槽位共同可比区间（截至当前累计，非历史当日 PIT）。
             proposals = reader.list_proposals(con=con)
@@ -277,6 +380,7 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                 champion_pools.append(ArenaPoolBriefing(
                     slot_key=skey,
                     model_id=str(pool_dict["model_id"]),
+                    model_role=pool_dict.get("model_role", "champion"),
                     pool=pool_dict["pool"],
                     entry_mode=pool_dict["entry_mode"],
                     exit_policy=pool_dict["exit_policy"],
@@ -354,9 +458,26 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                         action=ep["action"],
                     ))
 
-            # Independent monitor series (latest 60 champion snapshots per slot, including unsettled).
+            if selected_model is not None and selected_model.role == "retired":
+                ret_skey = _slot_key(
+                    selected_model.pool, selected_model.entry_mode, selected_model.exit_policy,
+                )
+                ret_sim = simulate_slot_equity_curve(reader, selected_model.model_id, con=con)
+                for ep in ret_sim["points"]:
+                    equity_series.append(ArenaEquityPoint(
+                        prediction_date=ep["prediction_date"],
+                        target_session=ep["target_session"],
+                        slot_key=ret_skey,
+                        model_id=selected_model.model_id,
+                        cum_return=float(ep["cum_return"]),
+                        drawdown=float(ep["drawdown"]),
+                        action=ep["action"],
+                    ))
+
+            # Independent monitor series (latest 120 snapshots for selected model or champions, including unsettled).
+            monitor_source = target_snaps[-120:] if selected_model is not None else champ_snaps[-120:]
             monitor_series: list[ArenaMonitorPoint] = []
-            for snap in champ_snaps[-120:]:
+            for snap in monitor_source:
                 mrec = models_by_id.get(str(snap["model_id"]))
                 if mrec is None:
                     continue
@@ -367,6 +488,7 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                 monitor_series.append(ArenaMonitorPoint(
                     prediction_date=date.fromisoformat(str(snap["prediction_date"])),
                     slot_key=skey,
+                    model_id=mrec.model_id,
                     sentiment_regime=reg,
                     action=eff_act,  # type: ignore[arg-type]
                     suggested_position_scale=pos_scale,
@@ -382,12 +504,25 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                 for ov in raw_brief.get("sector_overlaps", [])
             ]
 
+            msg = (
+                selected_model_missing_reason
+                if selected_model_missing_reason is not None
+                else (
+                    f"已加载 {selected_day.isoformat()} 模型 {selected_model.model_id} 简报与赛马场只读视图"
+                    if selected_model is not None and selected_day is not None
+                    else f"已加载 {selected_day.isoformat()} 隔夜简报与赛马场只读视图"
+                )
+            )
             return ArenaBoard(
                 state="ready",
-                message=f"已加载 {selected_day.isoformat()} 隔夜简报与赛马场只读视图",
-                historical=selected_day != latest_day,
+                message=msg,
+                historical=(selected_day != latest_day) if (selected_day is not None and latest_day is not None) else (day is not None),
                 prediction_date=selected_day,
                 replayed_at=replayed_at,
+                selected_model_id=selected_model.model_id if selected_model is not None else None,
+                selected_model_role=selected_model.role if selected_model is not None else None,
+                selected_model_slot_key=selected_slot_key,
+                selected_model_missing_reason=selected_model_missing_reason,
                 overall_action=raw_brief["overall_action"],
                 sentiment_regime=raw_brief["sentiment_regime"],
                 champion_pools=champion_pools,
@@ -426,6 +561,9 @@ def arena_error_ledger(
     name_lookup=None,
 ) -> ArenaErrorLedger:
     """Strictly read-only weekly error ledger projection."""
+    req_model_id, model_err = _normalize_model_id(model_id)
+    if model_err is not None:
+        return _empty_error_ledger("empty", model_err)
     if reader is None:
         return _empty_error_ledger("unavailable", "影子赛马场未配置")
 
@@ -437,9 +575,17 @@ def arena_error_ledger(
         from qsys.research.limit_up_v2.briefing import build_weekly_error_ledger
 
         with reader.read_session() as con:
+            if req_model_id is not None:
+                registered = {m.model_id for m in reader.list_models(con=con)}
+                if req_model_id not in registered:
+                    return _empty_error_ledger("empty", f"未找到已登记模型：{req_model_id}")
             end_day = day
             if end_day is None:
-                latest = reader.list_snapshots(model_role="champion", limit=1, descending=True, con=con)
+                latest = (
+                    reader.list_snapshots(model_id=req_model_id, limit=1, descending=True, con=con)
+                    if req_model_id is not None
+                    else reader.list_snapshots(model_role="champion", limit=1, descending=True, con=con)
+                )
                 if not latest:
                     return _empty_error_ledger("empty", "尚无历史快照")
                 end_day = date.fromisoformat(str(latest[0]["prediction_date"]))
@@ -447,8 +593,8 @@ def arena_error_ledger(
                 reader,
                 end_day,
                 lookback_days=max(1, min(int(lookback), 120)),
-                model_id=model_id,
-                slot_key=slot_key,
+                model_id=req_model_id,
+                slot_key=slot_key if req_model_id is None else None,
                 con=con,
             )
 

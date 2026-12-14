@@ -14,6 +14,7 @@
       "entry_mode": "overnight_limit_queue",
       "exit_policy": "two_stage_limit_hold",
       "model_id": "cont_h120",
+      "model_role": "champion",
       "target_session": "2026-12-04",
       "sentiment_regime": "neutral",
       "action": "TRADE",

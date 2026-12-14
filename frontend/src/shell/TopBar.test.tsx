@@ -77,3 +77,35 @@ test('KillBanner appears only when kill.state is stopped and cannot be dismissed
   expect(within(banner).queryByRole('button')).toBeNull()
   expect(within(banner).getByRole('link')).toHaveAttribute('href', '/app/recon')
 })
+
+test('TopBar renders explicit status symbols with aria-hidden and keeps unknown QMT state non-failing', () => {
+  const { unmount } = bar(shellStatus('clear', {
+    alerts_open: 3,
+    qmt: {
+      state: 'failed',
+      label: '离线',
+      captured_at: '2026-11-23T09:30:00+08:00',
+      links: [],
+    },
+  }))
+  const qmt = screen.getByTestId('stat-qmt')
+  expect(qmt.querySelector('[aria-hidden="true"]')?.textContent).toBe('✕')
+  expect(within(qmt).getByText('离线')).toBeInTheDocument()
+  const alerts = screen.getByTestId('stat-alerts')
+  expect(alerts.querySelector('[aria-hidden="true"]')?.textContent).toBe('▲')
+  expect(within(alerts).getByText('3')).toBeInTheDocument()
+  unmount()
+
+  // 未知状态不误标为故障符号 ✕
+  bar(shellStatus('clear', {
+    qmt: {
+      state: 'unknown',
+      label: '未知',
+      captured_at: '2026-11-23T09:30:00+08:00',
+      links: [],
+    },
+  }))
+  const qmtUnknown = screen.getByTestId('stat-qmt')
+  expect(qmtUnknown.querySelector('[aria-hidden="true"]')?.textContent).toBe('—')
+  expect(qmtUnknown.textContent).not.toContain('✕')
+})

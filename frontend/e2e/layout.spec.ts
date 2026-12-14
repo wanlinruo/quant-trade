@@ -71,7 +71,7 @@ test('invalid history day is ignored by global controls', async ({ page }) => {
 test('global search opens a business object with its query params', async ({ page }) => {
   await page.goto('/app/today')
   await page.getByRole('button', { name: '搜索' }).click()
-  await page.getByPlaceholder('搜索页面…').fill('daily.close')
+  await page.getByRole('combobox', { name: '全局搜索输入框' }).fill('daily.close')
   await page.getByRole('option').filter({ hasText: 'daily.close' }).click()
   await expect(page).toHaveURL('/app/catalog?id=daily.close')
 })

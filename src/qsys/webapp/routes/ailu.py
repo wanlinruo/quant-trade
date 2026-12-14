@@ -14,8 +14,8 @@ def ailu_router(arena=None, name_lookup=None) -> APIRouter:
     router = APIRouter()
 
     @router.get("/api/app/ailu/arena/briefing", response_model=ArenaBoard)
-    def ailu_arena_briefing(day: date | None = None):
-        return no_store(arena_board(arena, day, name_lookup=name_lookup))
+    def ailu_arena_briefing(day: date | None = None, model_id: str | None = None):
+        return no_store(arena_board(arena, day, model_id=model_id, name_lookup=name_lookup))
 
     @router.get("/api/app/ailu/arena/error-ledger", response_model=ArenaErrorLedger)
     def ailu_arena_error_ledger(

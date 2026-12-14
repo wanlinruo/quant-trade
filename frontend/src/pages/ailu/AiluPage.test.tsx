@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { ArenaBoard } from '../../api/ailu'
@@ -18,11 +18,15 @@ function arenaFixture(overrides: Partial<ArenaBoard> = {}): ArenaBoard {
     overall_action: 'TRADE',
     sentiment_regime: 'neutral',
     replayed_at: null,
+    selected_model_id: null,
+    selected_model_role: null,
+    selected_model_slot_key: null,
+    selected_model_missing_reason: null,
     champion_pools: [
       {
         slot_key: 'continuation:overnight_limit_queue:two_stage_limit_hold',
         pool: 'continuation', entry_mode: 'overnight_limit_queue', exit_policy: 'two_stage_limit_hold',
-        model_id: 'cont_h120', target_session: '2026-12-04',
+        model_id: 'cont_h120', model_role: 'champion', target_session: '2026-12-04',
         sentiment_regime: 'neutral', action: 'TRADE', suggested_position_scale: 0.5,
         recent_20d_drawdown: null, drift_psi: 0.084, eligible_count: 48, frontier_count: 1,
         gate_thresholds: { min_fill_prob: 0.2, min_utility: 0.002, max_tail_loss: 0.06, max_picks_per_day: 3 },
@@ -48,7 +52,7 @@ function arenaFixture(overrides: Partial<ArenaBoard> = {}): ArenaBoard {
       {
         slot_key: 'first_board:auction_limit_gate:next_open',
         pool: 'first_board', entry_mode: 'auction_limit_gate', exit_policy: 'next_open',
-        model_id: 'fb_h120', target_session: '2026-12-04',
+        model_id: 'fb_h120', model_role: 'champion', target_session: '2026-12-04',
         sentiment_regime: 'neutral', action: 'TRADE', suggested_position_scale: 0.5,
         recent_20d_drawdown: null, drift_psi: 0.062, eligible_count: 30, frontier_count: 1,
         gate_thresholds: { min_fill_prob: 0.2, min_utility: 0.002, max_tail_loss: 0.06, max_picks_per_day: 3 },
@@ -84,6 +88,7 @@ function arenaFixture(overrides: Partial<ArenaBoard> = {}): ArenaBoard {
     equity_series: [],
     monitor_series: [{
       prediction_date: '2026-12-03', slot_key: 'continuation:overnight_limit_queue:two_stage_limit_hold',
+      model_id: 'cont_h120',
       sentiment_regime: 'neutral', action: 'TRADE', suggested_position_scale: 0.5, drift_psi: 0.084,
     }],
     sector_overlaps: [{ sw_l1_name: '半导体', slots: ['continuation:...', 'first_board:...'], symbols: ['002156.SZ', '002371.SZ'] }],
@@ -277,4 +282,74 @@ test('ailu unifies shadow simulation wording, scale factor, sample insufficiency
   for (const forbidden of ['建议空仓', '建议仓位', '允许按门控参与', '控制单主线总仓位']) {
     expect(tradeText).not.toContain(forbidden)
   }
+})
+
+test('ailu allows clicking leaderboard model to switch view, shows retired tag, and preserves leaderboard on missing snapshot', async () => {
+  const urls: string[] = []
+  const base = arenaFixture({
+    champion_pools: [{
+      ...arenaFixture().champion_pools[0],
+      model_id: 'cont_legacy_retired',
+      model_role: 'retired',
+    }],
+    standings: [
+      { ...arenaFixture().standings[0], model_id: 'cont_route_b_top3', role: 'champion' },
+      { ...arenaFixture().standings[0], model_id: 'cont_challenger_1', role: 'challenger' },
+    ],
+  })
+  const challengerBoard = arenaFixture({
+    prediction_date: '2026-12-14',
+    selected_model_id: 'cont_challenger_1',
+    selected_model_role: 'challenger',
+    selected_model_slot_key: base.champion_pools[0].slot_key,
+    champion_pools: [{
+      ...arenaFixture().champion_pools[0],
+      model_id: 'cont_challenger_1',
+      model_role: 'challenger',
+    }],
+    standings: base.standings,
+  })
+  const missingBoard = arenaFixture({
+    selected_model_id: 'cont_route_b_top3',
+    selected_model_role: 'champion',
+    selected_model_slot_key: base.champion_pools[0].slot_key,
+    selected_model_missing_reason: '模型 cont_route_b_top3 尚未产生首份预测快照',
+    champion_pools: [],
+    standings: base.standings,
+  })
+
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    urls.push(url)
+    if (url.includes('model_id=cont_challenger_1')) {
+      return new Response(JSON.stringify(challengerBoard), { status: 200 })
+    }
+    if (url.includes('model_id=cont_route_b_top3')) {
+      return new Response(JSON.stringify(missingBoard), { status: 200 })
+    }
+    return new Response(JSON.stringify(base), { status: 200 })
+  }))
+
+  window.history.replaceState(null, '', '/app/ailu')
+  const { unmount } = render(<AiluPage />)
+
+  // 1) 默认视图展示已退役模型标签
+  expect((await screen.findAllByText('已退役')).length).toBeGreaterThanOrEqual(1)
+
+  // 2) 点击排行榜里的 Challenger 行切换视图
+  fireEvent.click(await screen.findByText('cont_challenger_1'))
+  expect((await screen.findAllByText(/Challenger 视角/)).length).toBeGreaterThanOrEqual(1)
+  expect(urls.some((u) => u.includes('/api/app/ailu/arena/briefing?model_id=cont_challenger_1'))).toBe(true)
+
+  // 3) 点击尚无快照的 Champion 行：展示明确空状态，且排行榜依然保留可继续点击
+  fireEvent.click(screen.getByText('cont_route_b_top3'))
+  expect(await screen.findByText('模型 cont_route_b_top3 尚未产生首份预测快照')).toBeInTheDocument()
+  expect(screen.getByText('cont_challenger_1')).toBeInTheDocument()
+
+  // 4) 点击「切回现役主模型」清除 model_id
+  const backBtns = screen.getAllByRole('button', { name: '切回现役主模型' })
+  fireEvent.click(backBtns[0])
+  expect((await screen.findAllByText('已退役')).length).toBeGreaterThanOrEqual(1)
+  expect(window.location.search).not.toContain('model_id=')
+  unmount()
 })
