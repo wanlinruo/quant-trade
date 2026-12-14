@@ -130,7 +130,13 @@ export function AppShell() {
       const mark = count != null && count > 0
         ? <Badge count={count} size="small" overflowCount={99}><span>{x.label}</span></Badge>
         : bad || unknown
-          ? <Tooltip title={bad ? '停机闸已触发' : status.data?.missing.qmt ?? `QMT ${status.data?.qmt?.label ?? ''}`}><span>{x.label} <Badge status={bad ? 'error' : 'warning'} /></span></Tooltip>
+          ? (
+            <Tooltip title={bad ? '停机闸已触发' : status.data?.missing.qmt ?? `QMT ${status.data?.qmt?.label ?? ''}`}>
+              <span aria-label={`${x.label}（${bad ? '停机闸已触发' : '状态异常'}）`}>
+                {x.label} <span aria-hidden="true" style={{ color: bad ? p.bad : p.warn, fontSize: 11 }}>{bad ? '✕' : '▲'} <Badge status={bad ? 'error' : 'warning'} /></span>
+              </span>
+            </Tooltip>
+          )
           : x.label
       return { key: x.key, icon: NAV_ICON[x.key], label: mark }
     }),
@@ -147,9 +153,10 @@ export function AppShell() {
           <b>生产数据只读预览</b>
           <span style={{ color: p.muted, marginLeft: 8 }}>候选版本 {preview.candidate_sha?.slice(0, 7) ?? '未知'} · 页面读取生产实时数据，所有写操作由网关拒绝。</span>
         </div>}
-        {day && <div role="status" className="qs-history-banner" style={{ background: `${p.warn}20`, borderBottom: `1px solid ${p.warn}66`, color: p.warn, padding: '6px 16px', fontSize: 12 }}>
-        <b>正在回看 {day} · 只读</b><span style={{ color: p.muted, marginLeft: 8 }}>页面不改变任何实时或交易状态。</span>
-          <button type="button" onClick={() => setQuery({ day: null })} style={{ marginLeft: 12, color: p.warn, background: 'transparent', border: `1px solid ${p.warn}66`, cursor: 'pointer' }}>回到今天</button>
+        {day && <div role="status" className="qs-history-banner" style={{ background: `${p.warn}20`, borderBottom: `1px solid ${p.warn}66`, color: p.warn, padding: '6px 16px', fontSize: 12, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 10px' }}>
+          <b><span aria-hidden="true">▲ </span>正在回看 {day} · 只读</b>
+          <span style={{ color: p.muted }}>页面不改变任何实时或交易状态。</span>
+          <button type="button" onClick={() => setQuery({ day: null })} style={{ color: p.warn, background: 'transparent', border: `1px solid ${p.warn}66`, borderRadius: 3, padding: '1px 8px', cursor: 'pointer' }}>回到今天</button>
         </div>}
       </div>
       <Layout>
@@ -159,7 +166,7 @@ export function AppShell() {
           <Menu mode="inline" selectedKeys={[page.key]} items={items} onClick={(e) => navigate(e.key)} style={{ borderInlineEnd: 'none', paddingTop: 4, paddingBottom: 56 }} />{/* 底部留出折叠按钮的高度，滚到底时最后一项（发布与版本）不被挡住 */}
         </Layout.Sider>
         {/* isolation：页面内的 sticky / 固定列 z-index 只在内容区内比较，不能画到顶栏上（11-23 服务看板固定列盖住停机闸标签） */}
-        <Layout.Content className="qs-content" style={{ padding: '12px 16px 32px', minWidth: 0, isolation: 'isolate' }}>
+        <Layout.Content id="qs-main-content" role="main" className="qs-content" tabIndex={-1} style={{ padding: '12px 16px 32px', minWidth: 0, isolation: 'isolate', outline: 'none' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10, minHeight: 28 }}>
             <span style={{ color: p.muted, fontSize: 12 }}>{page.group} /</span>
             <h1 style={{ color: p.head, fontSize: 18, fontWeight: 600, margin: 0 }}>{page.label}</h1>

@@ -25,7 +25,24 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 2px s
 .qs-h-date { width: 126px; }
 @media (max-width: 1560px) { .qs-h-opt { display: none !important; } }
 @media (max-width: 1400px) { .qs-h-search { width: auto; } .qs-h-long { display: none; } }
-@media (max-width: 760px) { .qs-h-date { width: 40px; overflow: hidden; } }
+@media (max-width: 760px) {
+  .ant-layout-header { padding-inline: 10px !important; }
+  .qs-topbar { gap: 8px !important; }
+  .qs-h-date { width: 40px; overflow: hidden; }
+  .qs-h-clock-day { display: none; }
+}
+@media (max-width: 480px) {
+  .ant-layout-header { padding-inline: 6px !important; }
+  .qs-topbar { gap: 5px !important; }
+  .qs-brand { width: auto !important; font-size: 13px !important; }
+  .qs-pill { padding: 1px 5px !important; font-size: 11px !important; }
+  .qs-h-clock, .qs-h-date { display: none !important; }
+  .qs-content { padding: 8px 8px 24px !important; }
+  .qs-history-banner { padding: 6px 8px !important; }
+}
+@media (max-width: 360px) {
+  .qs-brand, .qs-h-help { display: none !important; }
+}
 
 /* 页面主体 2:1 两栏（原型：主图 + 侧栏）；窄屏改单栏 */
 .qs-grid-21 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px; }
