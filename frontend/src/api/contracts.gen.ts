@@ -632,6 +632,7 @@ export interface DataTableRow {
   grain: string
   coverage: Coverage | null
   coverage_state: "ready" | "pending" | "failed" | "none"
+  has_time_column: boolean | null
 }
 
 export interface DatasetContract {

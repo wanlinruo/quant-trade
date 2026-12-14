@@ -131,7 +131,7 @@ export const BASELINE: Record<string, PageBaseline> = {
   tables: {
     path: '/app/tables', hero: null,
     rows: [
-      [{ title: '数据表', span: 1, el: ['seg:全部', 'table:表|域|层|粒度|行数|覆盖|最近更新|五维|角色'] }],
+      [{ title: '数据表', span: 1, el: ['seg:全部', 'table:表|域|层|粒度|行数|覆盖起点|覆盖截止|统计时间|五维|角色'] }],
       [{ title: /.+/, span: 1, el: ['tabs:概览/字段/质量/血缘/样本'] }],
     ],
   },

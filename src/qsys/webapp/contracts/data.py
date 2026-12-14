@@ -55,6 +55,8 @@ class DataTableRow(Contract):
     coverage: Coverage | None
     # pending/failed 时 coverage 可能是上次的结果；none 表示没有统计且不在刷新中
     coverage_state: Literal["ready", "pending", "failed", "none"]
+    # 契约元数据是否声明了时间列（静态/映射表为 False，避免把无日期列误判为缺端，#859）
+    has_time_column: bool | None = None
 
 
 class DataTableList(Contract):

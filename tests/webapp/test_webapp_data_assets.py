@@ -179,3 +179,13 @@ def test_latest_rows_handles_null_checked_at_without_type_error():
     got = {(r["dimension"], r["check_id"]): r["tag"] for r in _latest_rows(rows)}
     assert got[("validity", "T1")] == "t2"
     assert got[("freshness", "T3")] == "both-null-1"
+
+
+def test_tables_expose_has_time_column_from_dataset_contract(warehouse):
+    """#859：DataTableRow.has_time_column 对齐覆盖统计器实际识别的 dt/ts 日期列，非 dt/ts（如 as_of）为 False。"""
+    rows = {r.id: r for r in DataAssets(warehouse).tables(True).rows}
+    assert rows["daily_bars"].has_time_column is True
+    no_cov_time = [ds.id for ds in mod.DATASETS.values() if not any(c in {"dt", "ts"} for c in ds.time_columns)]
+    assert no_cov_time, "仓库应包含无 dt/ts 覆盖日期列的表"
+    for tid in no_cov_time:
+        assert rows[tid].has_time_column is False

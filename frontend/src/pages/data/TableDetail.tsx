@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
-import { Descriptions, Table, Tabs } from 'antd'
+import { useEffect, useRef, useState } from 'react'
+import { Button, Descriptions, Table, Tabs } from 'antd'
+import { ArrowLeftOutlined } from '@ant-design/icons'
 import { fetchTable, type DependencyInfo as Dependency, type Dim, type Health, type TableDetail as Detail } from '../../api/data'
 import { Panel } from '../../page/Panel'
 import { goTo, setSearch } from '../../shell/router'
@@ -18,19 +19,61 @@ const TABS = ['overview', 'fields', 'quality', 'lineage', 'sample'] as const
 type TabKey = (typeof TABS)[number]
 const list = (v: string[]) => (v.length ? v.join('、') : '—')
 
+function hasOpenOverlay(): boolean {
+  return Boolean(document.querySelector(
+    '.ant-modal-wrap:not([style*="display: none"]), .ant-drawer-open, .ant-select-dropdown:not(.ant-select-dropdown-hidden), .ant-dropdown:not(.ant-dropdown-hidden), .ant-popover:not(.ant-popover-hidden), .ant-tooltip:not(.ant-tooltip-hidden)',
+  ))
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+}
+
 /** 数据表详情：概览、字段、质量、血缘、样本（§8.13）。子标签写进 ?tab=。 */
-export function TableDetail({ id, tab }: { id: string; tab: string | null }) {
+export function TableDetail({
+  id,
+  tab,
+  onBackToList,
+  focusBackToken = 0,
+  outsideFilter = false,
+}: {
+  id: string
+  tab: string | null
+  onBackToList?: () => void
+  focusBackToken?: number
+  outsideFilter?: boolean
+}) {
   const p = usePalette()
   const [d, setD] = useState<Detail | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const backBtnRef = useRef<HTMLButtonElement | null>(null)
+  const sectionRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     const c = new AbortController()
     setD(null); setError(null)
     fetchTable(id, c.signal).then(setD, (e: Error) => { if (e.name !== 'AbortError') setError(e.message) })
     return () => c.abort()
   }, [id])
-  if (error) return <Panel title="数据表详情"><div style={{ color: p.bad }}>{error}</div></Panel>
-  if (!d) return <Panel title="数据表详情"><div style={{ color: p.muted }}>加载中</div></Panel>
+  useEffect(() => {
+    if (focusBackToken > 0 && d?.enabled) {
+      backBtnRef.current?.focus()
+    }
+  }, [focusBackToken, d?.enabled, id])
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Escape' || !onBackToList || e.defaultPrevented) return
+    if (isEditableTarget(e.target) || hasOpenOverlay()) return
+    e.preventDefault()
+    onBackToList()
+  }
+  const backBtn = onBackToList ? (
+    <Button ref={backBtnRef} size="small" icon={<ArrowLeftOutlined />} onClick={onBackToList}>
+      返回列表
+    </Button>
+  ) : null
+  if (error) return <div ref={sectionRef} onKeyDown={onKeyDown}><Panel title="数据表详情" extra={backBtn}><div style={{ color: p.bad }}>{error}</div></Panel></div>
+  if (!d) return <div ref={sectionRef} onKeyDown={onKeyDown}><Panel title="数据表详情" extra={backBtn}><div style={{ color: p.muted }}>加载中</div></Panel></div>
   if (!d.enabled) return null
   const ds = d.contract
   const active: TabKey = (TABS as readonly string[]).includes(tab ?? '') ? (tab as TabKey) : 'overview'
@@ -88,14 +131,19 @@ export function TableDetail({ id, tab }: { id: string; tab: string | null }) {
   )
   const content: Record<TabKey, React.ReactNode> = { overview, fields, quality, lineage, sample: <TableSample id={ds.id} /> }
   return (
-    <>
+    <div ref={sectionRef} data-testid="table-detail-section" onKeyDown={onKeyDown}>
       <Panel title={<span><span style={{ fontFamily: MONO }}>{ds.id}</span> <span style={{ color: p.muted, fontWeight: 400, fontSize: 12 }}>{ds.name} · {domainLabel(ds.domain)} · {ds.layer} · {ds.status}</span></span>}
-        extra={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>{health(d.row.status)}<Dots dims={d.dimensions as unknown as Record<string, Health>} /></span>}>
+        extra={<span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>{backBtn}{health(d.row.status)}<Dots dims={d.dimensions as unknown as Record<string, Health>} /></span>}>
+        {outsideFilter && (
+          <div role="status" style={{ fontSize: 12, color: p.warn, marginBottom: 8 }}>
+            当前列表筛选条件未包含此表，点击“返回列表”可回到当前筛选视图。
+          </div>
+        )}
         <Tabs size="small" activeKey={active} onChange={(k) => setSearch({ tab: k === 'overview' ? null : k })}
           items={[['overview', '概览'], ['fields', '字段'], ['quality', '质量'], ['lineage', '血缘'], ['sample', '样本']].map(([k, label]) => ({
             key: k, label, children: active === k ? content[k as TabKey] : null,
           }))} />
       </Panel>
-    </>
+    </div>
   )
 }
