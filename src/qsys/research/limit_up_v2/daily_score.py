@@ -297,7 +297,11 @@ def score_auction_daily(
                 if limits_df is None:
                     try:
                         with shared_warehouse_lock(warehouse_lock, timeout_s=max(0.5, min(5.0, rem))):
-                            limits_df = load_warehouse_premarket_limits(warehouse, target_day)
+                            limits_df = load_warehouse_premarket_limits(
+                                warehouse,
+                                target_day,
+                                min_pre_close_coverage=min_market_coverage,
+                            )
                     except (ArenaInputsNotReady, TimeoutError):
                         limits_df = None
                 if quotes_df is None:

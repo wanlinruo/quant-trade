@@ -1051,3 +1051,158 @@ def test_pr1b_score_auction_daily_end_to_end_idempotent_holiday_and_deadline(tmp
         )
     assert ArenaReader(db_mp).get_snapshot(p_day, "rb_cont_ok") is None
     assert ArenaReader(db_mp).get_snapshot(p_day, "rb_fb_bad_fp") is None
+
+
+def test_issue_867_premarket_limits_pre_close_invariants(tmp_path: Path) -> None:
+    """#867: Route B pre_close health checks handle suspensions, coverage, bands, and bad candidates."""
+    t_day = date(2026, 12, 14)
+    n = 60
+    syms = [f"{i:06d}.SZ" for i in range(1, n + 1)]
+    wh_dir = tmp_path / "warehouse"
+
+    # Full-day suspension on syms[29] (null timing)
+    _write_wh_year_parquet(
+        wh_dir,
+        "suspend_daily",
+        2026,
+        pl.DataFrame(
+            {
+                "symbol": [syms[-1]],
+                "dt": [t_day],
+                "suspend_type": ["S"],
+                "suspend_timing": [None],
+            },
+            schema={
+                "symbol": pl.String,
+                "dt": pl.Date,
+                "suspend_type": pl.String,
+                "suspend_timing": pl.String,
+            },
+        ),
+    )
+
+    # 1. All pre_close null (exact 2026-12-14 production failure) -> must fail closed
+    _write_wh_year_parquet(
+        wh_dir,
+        "price_limits_daily",
+        2026,
+        pl.DataFrame(
+            {
+                "symbol": syms,
+                "dt": [t_day] * n,
+                "pre_close": [None] * n,
+                "limit_up": [11.0] * n,
+                "limit_down": [9.0] * n,
+            },
+            schema={
+                "symbol": pl.String,
+                "dt": pl.Date,
+                "pre_close": pl.Float64,
+                "limit_up": pl.Float64,
+                "limit_down": pl.Float64,
+            },
+        ),
+    )
+    with pytest.raises(ValueError, match="insufficient active pre_close coverage"):
+        load_warehouse_premarket_limits(wh_dir, t_day)
+
+    # 2. Suspended stock with pre_close=null + 1 active non-candidate with pre_close=null
+    #    + 1 unlimited-band IPO (down=0.01, up=1_000_000, pre_close=25.0) -> coverage 28/29 >= 0.95 -> pass
+    pre_closes: list[float | None] = [10.0] * n
+    limit_ups = [11.0] * n
+    limit_downs = [9.0] * n
+    pre_closes[-1] = None   # full-day suspended
+    pre_closes[-2] = None   # single active non-candidate null
+    pre_closes[-3] = 25.0   # unlimited-band IPO
+    limit_ups[-3] = 1_000_000.0
+    limit_downs[-3] = 0.01
+    _write_wh_year_parquet(
+        wh_dir,
+        "price_limits_daily",
+        2026,
+        pl.DataFrame({
+            "symbol": syms,
+            "dt": [t_day] * n,
+            "pre_close": pre_closes,
+            "limit_up": limit_ups,
+            "limit_down": limit_downs,
+        }),
+    )
+    lim_df = load_warehouse_premarket_limits(wh_dir, t_day)
+    assert lim_df.height == n
+    assert lim_df.filter(pl.col("symbol") == syms[-1])["is_suspended"].item() is True
+
+    # Assemble 95d features: non-candidate null passes, but active candidate null must fail closed
+    ctx = pl.DataFrame({
+        "symbol": syms,
+        "prev_is_limit_up": [i < 5 for i in range(n)],
+        "prev_limit_times": [1 if i < 5 else 0 for i in range(n)],
+        "l2_code": ["801010"] * n,
+    })
+    quotes = pl.DataFrame({
+        "symbol": syms,
+        "open": [25.5 if i == n - 3 else 10.2 for i in range(n)],
+    })
+    good_cands = pl.DataFrame({"symbol": syms[:3]})
+    joined, meta = build_live_auction_95d_frame(good_cands, ctx, quotes, lim_df)
+    assert joined.height == 3
+    assert meta["valid_active_pre_close"] == 58
+    assert meta["pre_close_coverage_ratio"] == round(58 / 59, 6)
+
+    # 2b. Dropping active pre_close below 0.98 (57/59 = 0.9661) fails closed
+    low_cov_pc = list(pre_closes)
+    low_cov_pc[-4] = None
+    _write_wh_year_parquet(
+        wh_dir,
+        "price_limits_daily",
+        2026,
+        pl.DataFrame({
+            "symbol": syms,
+            "dt": [t_day] * n,
+            "pre_close": low_cov_pc,
+            "limit_up": limit_ups,
+            "limit_down": limit_downs,
+        }),
+    )
+    with pytest.raises(ValueError, match="insufficient active pre_close coverage"):
+        load_warehouse_premarket_limits(wh_dir, t_day)
+
+    bad_cands = pl.DataFrame({"symbol": [syms[0], syms[-2]]})  # syms[-2] has null pre_close
+    with pytest.raises(ValueError, match="active continuation candidates missing/out-of-band"):
+        build_live_auction_95d_frame(bad_cands, ctx, quotes, lim_df)
+
+    # 3. Invalid limit band (down >= up) -> fail closed immediately
+    bad_band_ups = list(limit_ups)
+    bad_band_ups[0] = 8.5
+    _write_wh_year_parquet(
+        wh_dir,
+        "price_limits_daily",
+        2026,
+        pl.DataFrame({
+            "symbol": syms,
+            "dt": [t_day] * n,
+            "pre_close": pre_closes,
+            "limit_up": bad_band_ups,
+            "limit_down": limit_downs,
+        }),
+    )
+    with pytest.raises(ValueError, match="invalid limit band rows"):
+        load_warehouse_premarket_limits(wh_dir, t_day)
+
+    # 4. Out-of-band non-null pre_close (pre_close > limit_up) -> fail closed immediately
+    oob_pre_closes = list(pre_closes)
+    oob_pre_closes[0] = 12.0  # > limit_up (11.0)
+    _write_wh_year_parquet(
+        wh_dir,
+        "price_limits_daily",
+        2026,
+        pl.DataFrame({
+            "symbol": syms,
+            "dt": [t_day] * n,
+            "pre_close": oob_pre_closes,
+            "limit_up": limit_ups,
+            "limit_down": limit_downs,
+        }),
+    )
+    with pytest.raises(ValueError, match="invalid non-null pre_close rows"):
+        load_warehouse_premarket_limits(wh_dir, t_day)

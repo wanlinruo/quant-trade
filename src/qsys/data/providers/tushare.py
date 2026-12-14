@@ -57,7 +57,9 @@ class TushareProvider:
 
     def stk_limit(self, trade_date: date) -> pl.DataFrame:
         rows = self._client.call(
-            "stk_limit", {"trade_date": trade_date.strftime("%Y%m%d")}
+            "stk_limit",
+            {"trade_date": trade_date.strftime("%Y%m%d")},
+            "trade_date,ts_code,pre_close,up_limit,down_limit",
         )
         return _rows_to_frame(rows, ("pre_close", "up_limit", "down_limit"))
 

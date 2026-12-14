@@ -76,12 +76,24 @@ def test_reference_daily_interfaces_use_compact_dates():
     provider.stock_st(day)
     provider.limit_list_d(day, "U")
     assert client.calls == [
-        ("stk_limit", {"trade_date": "20260911"}, ""),
+        ("stk_limit", {"trade_date": "20260911"},
+         "trade_date,ts_code,pre_close,up_limit,down_limit"),
         ("suspend_d", {"trade_date": "20260911"}, ""),
         ("stock_st", {"trade_date": "20260911"},
          "ts_code,name,trade_date,type,type_name"),
         ("limit_list_d", {"trade_date": "20260911", "limit_type": "U"}, ""),
     ]
+
+
+def test_stk_limit_normalizes_pre_close_and_limit_floats():
+    client = FakeClient([
+        {"trade_date": "20261214", "ts_code": "000001.SZ", "pre_close": "12.1",
+         "up_limit": "13.31", "down_limit": "10.89"},
+    ])
+    got = TushareProvider(client).stk_limit(date(2026, 12, 14))
+    assert got["pre_close"].to_list() == [12.1]
+    assert got["up_limit"].to_list() == [13.31]
+    assert got["down_limit"].to_list() == [10.89]
 
 
 def test_index_daily_passes_code_and_range():

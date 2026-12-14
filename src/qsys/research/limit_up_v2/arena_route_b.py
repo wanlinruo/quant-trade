@@ -339,11 +339,88 @@ def verify_quotes_provenance(
     return meta
 
 
+def _valid_limit_band_expr() -> pl.Expr:
+    """Canonical limit_up / limit_down validity predicate shared across Route B (#867)."""
+    return (
+        pl.col("limit_up").is_not_null()
+        & pl.col("limit_up").is_finite()
+        & pl.col("limit_down").is_not_null()
+        & pl.col("limit_down").is_finite()
+        & (pl.col("limit_down") > 0.0)
+        & (pl.col("limit_down") < pl.col("limit_up"))
+    )
+
+
+def _valid_pre_close_expr() -> pl.Expr:
+    """Canonical pre_close validity predicate shared across Route B (#867)."""
+    return (
+        pl.col("pre_close").is_not_null()
+        & pl.col("pre_close").is_finite()
+        & (pl.col("pre_close") > 0.0)
+        & (pl.col("pre_close") >= pl.col("limit_down") - 1e-9)
+        & (pl.col("pre_close") <= pl.col("limit_up") + 1e-9)
+    )
+
+
+def _validate_premarket_limits_health(
+    limits_df: pl.DataFrame,
+    *,
+    target_label: str,
+    min_pre_close_coverage: float,
+    missing_from_universe: int = 0,
+) -> dict[str, float | int]:
+    """Enforce shared Route B fail-closed invariants on premarket limits (#867).
+
+    Invariants:
+    1. Every row must have valid finite ``0 < limit_down < limit_up``.
+    2. Non-suspended rows with non-null ``pre_close`` must be finite, > 0, and within
+       ``[limit_down - 1e-9, limit_up + 1e-9]``.
+    3. Independent non-suspended ``pre_close`` coverage must be >= ``min_pre_close_coverage``
+       (and > 0); full-day suspended rows with null ``pre_close`` never fail the whole day.
+    """
+    if not (0.0 < min_pre_close_coverage <= 1.0):
+        raise ValueError(
+            f"min_pre_close_coverage must be in (0, 1] (got {min_pre_close_coverage})"
+        )
+    invalid_bands = limits_df.filter(~_valid_limit_band_expr())
+    if not invalid_bands.is_empty():
+        raise ValueError(
+            f"price_limits_daily has {invalid_bands.height} invalid limit band rows on "
+            f"{target_label} (e.g. {invalid_bands['symbol'].to_list()[:5]})"
+        )
+    active = limits_df.filter(~pl.col("is_suspended").cast(pl.Boolean).fill_null(False))
+    if active.is_empty():
+        raise ValueError(f"zero active (non-suspended) symbols in premarket_limits_df on {target_label}")
+
+    malformed_pc = active.filter(pl.col("pre_close").is_not_null() & ~_valid_pre_close_expr())
+    if not malformed_pc.is_empty():
+        raise ValueError(
+            f"price_limits_daily has {malformed_pc.height} invalid non-null pre_close rows on "
+            f"{target_label} (e.g. {malformed_pc['symbol'].to_list()[:5]})"
+        )
+
+    valid_pc = active.filter(_valid_pre_close_expr()).height
+    denom = active.height + max(0, int(missing_from_universe))
+    pc_cov = valid_pc / float(denom)
+    if valid_pc == 0 or pc_cov < min_pre_close_coverage:
+        raise ValueError(
+            f"insufficient active pre_close coverage on {target_label}: "
+            f"{valid_pc}/{denom} ({pc_cov:.4f} < {min_pre_close_coverage:.4f})"
+        )
+    return {
+        "valid_active_pre_close": valid_pc,
+        "pre_close_denominator": denom,
+        "pre_close_coverage_ratio": round(pc_cov, 6),
+    }
+
+
 def load_warehouse_premarket_limits(
     warehouse: Path,
     target_session: date,
+    *,
+    min_pre_close_coverage: float = DEFAULT_MIN_MARKET_COVERAGE,
 ) -> pl.DataFrame:
-    """Load T-day authoritative price limits and full-day suspensions from warehouse (#835 PR 1B).
+    """Load T-day authoritative price limits and full-day suspensions from warehouse (#835 PR 1B, #867).
 
     Reuses ``qsys.data.suspensions.full_day_suspensions()`` so intraday temporary halts
     (``suspend_timing IS NOT NULL``) and same-day resumptions (``R``) are never misclassified
@@ -362,22 +439,6 @@ def load_warehouse_premarket_limits(
         raise ValueError(
             f"price_limits_daily contains duplicate symbols on {target_session.isoformat()}"
         )
-    invalid_price = limits_df.filter(
-        pl.col("pre_close").is_null()
-        | ~pl.col("pre_close").is_finite()
-        | (pl.col("pre_close") <= 0.0)
-        | pl.col("limit_up").is_null()
-        | ~pl.col("limit_up").is_finite()
-        | pl.col("limit_down").is_null()
-        | ~pl.col("limit_down").is_finite()
-        | (pl.col("limit_down") <= 0.0)
-        | (pl.col("limit_down") >= pl.col("limit_up"))
-    )
-    if not invalid_price.is_empty():
-        raise ValueError(
-            f"price_limits_daily has {invalid_price.height} invalid price rows on "
-            f"{target_session.isoformat()} (e.g. {invalid_price['symbol'].to_list()[:5]})"
-        )
 
     susp_part = Path(warehouse) / "suspend_daily" / f"year={target_session.year}" / "part.parquet"
     if not susp_part.exists():
@@ -387,7 +448,8 @@ def load_warehouse_premarket_limits(
     susp_events = q.suspensions(None, target_session, target_session)
     full_susp = full_day_suspensions(susp_events)
     susp_syms = set(full_susp["symbol"].cast(pl.String).to_list()) if not full_susp.is_empty() else set()
-    return limits_df.select(
+
+    result = limits_df.select(
         pl.col("symbol").cast(pl.String),
         pl.col("pre_close").cast(pl.Float64),
         pl.col("limit_up").cast(pl.Float64),
@@ -395,6 +457,12 @@ def load_warehouse_premarket_limits(
     ).with_columns(
         pl.col("symbol").is_in(sorted(susp_syms)).cast(pl.Boolean).alias("is_suspended"),
     )
+    _validate_premarket_limits_health(
+        result,
+        target_label=target_session.isoformat(),
+        min_pre_close_coverage=min_pre_close_coverage,
+    )
+    return result
 
 
 def _parse_board_published_at(raw_ts: str) -> datetime:
@@ -722,21 +790,22 @@ def build_live_auction_95d_frame(
         .with_columns(pl.col("prev_is_limit_up").fill_null(False))
     )
 
+    pre_close_health = _validate_premarket_limits_health(
+        day_frame,
+        target_label="build_live_auction_95d_frame",
+        min_pre_close_coverage=min_market_coverage,
+        missing_from_universe=missing_from_limits,
+    )
+
     active_df = day_frame.filter(~pl.col("is_suspended"))
     total_active = active_df.height
-    if total_active == 0:
-        raise ValueError("zero active (non-suspended) symbols in premarket_limits_df")
 
     valid_open_expr = (
         pl.col("open").is_not_null()
         & pl.col("open").is_finite()
         & (pl.col("open") > 0.0)
-        & pl.col("pre_close").is_not_null()
-        & pl.col("pre_close").is_finite()
-        & (pl.col("pre_close") > 0.0)
-        & pl.col("limit_up").is_not_null()
-        & pl.col("limit_down").is_not_null()
-        & (pl.col("limit_down") < pl.col("limit_up"))
+        & _valid_limit_band_expr()
+        & _valid_pre_close_expr()
         & (pl.col("open") >= pl.col("limit_down") - 1e-9)
         & (pl.col("open") <= pl.col("limit_up") + 1e-9)
     )
@@ -778,6 +847,8 @@ def build_live_auction_95d_frame(
         "t1_universe_total": len(t1_universe_syms),
         "limits_universe_coverage": round(limits_universe_cov, 6),
         "total_active_market": denominator_active,
+        "valid_active_pre_close": pre_close_health["valid_active_pre_close"],
+        "pre_close_coverage_ratio": pre_close_health["pre_close_coverage_ratio"],
         "valid_active_market": valid_active,
         "market_coverage_ratio": round(coverage_ratio, 6),
         "candidates_total": len(set(cand_syms)),
