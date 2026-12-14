@@ -1408,10 +1408,13 @@ class ArenaReader:
         self,
         *,
         model_role: ModelRole = "champion",
+        model_id: str | None = None,
         con: sqlite3.Connection | None = None,
     ) -> dict[str, int]:
         """Fast SQL count of selected picks per prediction_date without decoding attribution JSON."""
-        sql = """
+        where_clause = "WHERE s.model_id = ?" if model_id is not None else "WHERE s.model_role = ?"
+        param = model_id if model_id is not None else model_role
+        sql = f"""
             SELECT s.prediction_date,
                    SUM(
                      CASE
@@ -1423,11 +1426,11 @@ class ArenaReader:
             FROM arena_snapshots s
             LEFT JOIN arena_picks p
               ON p.prediction_date = s.prediction_date AND p.model_id = s.model_id
-            WHERE s.model_role = ?
+            {where_clause}
             GROUP BY s.prediction_date
         """
         with self._use_con(con) as c:
-            rows = c.execute(sql, (model_role,)).fetchall()
+            rows = c.execute(sql, (param,)).fetchall()
         return {str(r["prediction_date"]): int(r["selected_count"] or 0) for r in rows}
 
     def list_proposals(

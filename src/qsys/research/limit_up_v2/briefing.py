@@ -82,12 +82,18 @@ def build_overnight_briefing(
     history_reader: ArenaReader | None = None,
     history_con: Any | None = None,
     entry_mode: str | None = None,
+    model_id: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble a point-in-time read-only briefing using champion snapshots (multi-slot safe; #835 H-4)."""
+    """Assemble a point-in-time read-only briefing using champion snapshots or a specific registered model (#835, #839)."""
     models_by_id = {m.model_id: m for m in reader.list_models(con=con)}
-    day_champ_snaps = reader.list_snapshots(
-        model_role="champion", start_date=prediction_date, end_date=prediction_date, con=con,
-    )
+    if model_id is not None:
+        day_champ_snaps = reader.list_snapshots(
+            model_id=model_id, start_date=prediction_date, end_date=prediction_date, con=con,
+        )
+    else:
+        day_champ_snaps = reader.list_snapshots(
+            model_role="champion", start_date=prediction_date, end_date=prediction_date, con=con,
+        )
     if entry_mode is not None:
         day_champ_snaps = [
             s for s in day_champ_snaps
@@ -186,6 +192,7 @@ def build_overnight_briefing(
         pools.append({
             "slot_key": slot_key,
             "model_id": model_rec.model_id,
+            "model_role": model_rec.role,
             "pool": model_rec.pool,
             "entry_mode": model_rec.entry_mode,
             "exit_policy": model_rec.exit_policy,

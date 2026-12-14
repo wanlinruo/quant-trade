@@ -99,10 +99,12 @@ const fmtNum = (v: number | null | undefined, digits = 3): string =>
 const EquityChart = memo(function EquityChart({
   series,
   standings,
+  focusModelId = null,
   onPickDay,
 }: {
   series: ArenaEquityPoint[]
   standings: ArenaModelStanding[]
+  focusModelId?: string | null
   onPickDay(d: string): void
 }) {
   const p = usePalette()
@@ -114,13 +116,24 @@ const EquityChart = memo(function EquityChart({
       if (!m) { m = new Map(); byModel.set(pt.model_id, m) }
       m.set(pt.prediction_date, pt)
     }
-    const champId = standings.find((s) => s.role === 'champion')?.model_id ?? standings[0]?.model_id
+    const standingIds = new Set(standings.map((s) => s.model_id))
+    const chartModels: { model_id: string; role: 'champion' | 'challenger' | 'retired' }[] = [
+      ...standings.map((s) => ({ model_id: s.model_id, role: s.role })),
+      ...Array.from(byModel.keys())
+        .filter((id) => !standingIds.has(id))
+        .sort()
+        .map((model_id) => ({ model_id, role: 'retired' as const })),
+    ]
+    const primaryId = focusModelId
+      ?? standings.find((s) => s.role === 'champion')?.model_id
+      ?? chartModels[0]?.model_id
     const colors = [p.info, p.accent, p.ok, p.warn]
-    const lineSeries = standings.map((st, idx) => {
+    const lineSeries = chartModels.map((st, idx) => {
       const m = byModel.get(st.model_id)
-      const isChamp = st.model_id === champId
+      const isPrimary = st.model_id === primaryId
+      const roleTag = st.role === 'champion' ? '主' : st.role === 'retired' ? '已退役' : '挑'
       return {
-        name: `${st.model_id} (${st.role === 'champion' ? '主' : '挑'})`,
+        name: `${st.model_id} (${roleTag})`,
         type: 'line' as const,
         xAxisIndex: 0,
         yAxisIndex: 0,
@@ -130,14 +143,14 @@ const EquityChart = memo(function EquityChart({
         }),
         connectNulls: false,
         showSymbol: days.length <= 30,
-        symbolSize: isChamp ? 5 : 3,
-        lineStyle: { color: colors[idx % colors.length], width: isChamp ? 2.2 : 1.4, type: isChamp ? 'solid' as const : 'dashed' as const },
+        symbolSize: isPrimary ? 5 : 3,
+        lineStyle: { color: colors[idx % colors.length], width: isPrimary ? 2.2 : 1.4, type: isPrimary ? 'solid' as const : 'dashed' as const },
         itemStyle: { color: colors[idx % colors.length] },
       }
     })
-    const champMap = champId ? byModel.get(champId) : undefined
+    const primaryMap = primaryId ? byModel.get(primaryId) : undefined
     const ddData = days.map((d) => {
-      const pt = champMap?.get(d)
+      const pt = primaryMap?.get(d)
       return pt ? Number((pt.drawdown * 100).toFixed(2)) : null
     })
     return {
@@ -159,7 +172,7 @@ const EquityChart = memo(function EquityChart({
       series: [
         ...lineSeries,
         {
-          name: '主模型水下回撤',
+          name: focusModelId ? '当前模型水下回撤' : '主模型水下回撤',
           type: 'line',
           xAxisIndex: 1,
           yAxisIndex: 1,
@@ -170,7 +183,7 @@ const EquityChart = memo(function EquityChart({
         },
       ],
     }
-  }, [series, standings, p])
+  }, [series, standings, focusModelId, p])
 
   if (series.length === 0) {
     return <MissingBlock why="尚无已结算的前瞻交易日（首发 1–2 日结算后自动绘出净值与回撤曲线）" height={240} />
@@ -424,9 +437,19 @@ const AuditBarChart = memo(function AuditBarChart({ ledger }: { ledger: ArenaErr
   return <EChart option={option} height={135} />
 })
 
-export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d: string | null): void }) {
+export function ArenaView({
+  day,
+  modelId = null,
+  onPickDay,
+  onPickModel,
+}: {
+  day: string | null
+  modelId?: string | null
+  onPickDay(d: string | null): void
+  onPickModel?(m: string | null): void
+}) {
   const p = usePalette()
-  const fetcher = useCallback((signal: AbortSignal) => fetchArenaBriefing(day, signal), [day])
+  const fetcher = useCallback((signal: AbortSignal) => fetchArenaBriefing(day, modelId, signal), [day, modelId])
   const poll = usePolling(fetcher, { intervalMs: 60_000 })
   const v: ArenaBoard | null = poll.data
 
@@ -439,6 +462,9 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
 
   const activePool = useMemo<ArenaPoolBriefing | null>(() => {
     if (!v || v.champion_pools.length === 0) return null
+    if (v.selected_model_id) {
+      return v.champion_pools.find((x) => x.model_id === v.selected_model_id) ?? v.champion_pools[0]
+    }
     return v.champion_pools.find((x) => x.slot_key === selectedSlot) ?? v.champion_pools[0]
   }, [v, selectedSlot])
 
@@ -453,17 +479,19 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
     return activePool.selected_cards.find((c) => c.symbol === selectedSym) ?? activePool.selected_cards[0]
   }, [activePool, selectedSym])
 
+  const activeModelId = v?.selected_model_id ?? modelId ?? null
+
   useEffect(() => {
     setLedger(null)
     if (!ledgerOpen || !v || v.state !== 'ready') return
     const ctrl = new AbortController()
     setLedgerLoading(true)
-    fetchArenaErrorLedger(v.prediction_date, 20, activePool?.slot_key ?? null, ctrl.signal)
+    fetchArenaErrorLedger(v.prediction_date, 20, activePool?.slot_key ?? v.selected_model_slot_key ?? null, activeModelId, ctrl.signal)
       .then((res) => { if (!ctrl.signal.aborted) setLedger(res) })
       .catch(() => { if (!ctrl.signal.aborted) setLedger(null) })
       .finally(() => { if (!ctrl.signal.aborted) setLedgerLoading(false) })
     return () => ctrl.abort()
-  }, [ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key])
+  }, [ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key, v?.selected_model_slot_key, activeModelId])
 
   const fresh = (
     <Freshness
@@ -495,11 +523,26 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
           {fresh}
         </Space>
       </PageHead>
-      {day && (
+      {(day || activeModelId) && (
         <div style={{ marginBottom: 8 }}>
           <Space size={8} wrap>
-            <span style={{ color: p.warn }}>▲ 正在回看 {day} 的历史 PIT 隔夜简报</span>
-            <Button size="small" onClick={() => onPickDay(null)}>回到最新</Button>
+            {day && (
+              <>
+                <span style={{ color: p.warn }}>▲ 正在回看 {day} 的历史 PIT 隔夜简报</span>
+                <Button size="small" onClick={() => onPickDay(null)}>回到最新</Button>
+              </>
+            )}
+            {activeModelId && (
+              <>
+                <span style={{ color: p.info }}>
+                  ● 当前查看模型：<b style={{ color: p.head }}>{activeModelId}</b>
+                </span>
+                {v?.selected_model_role === 'retired' && <Tag color="red" style={{ marginInlineEnd: 0 }}>已退役</Tag>}
+                {v?.selected_model_role === 'challenger' && <Tag color="blue" style={{ marginInlineEnd: 0 }}>Challenger 视角</Tag>}
+                {v?.selected_model_role === 'champion' && <Tag color="green" style={{ marginInlineEnd: 0 }}>Champion</Tag>}
+                {onPickModel && <Button size="small" onClick={() => onPickModel(null)}>切回现役主模型</Button>}
+              </>
+            )}
           </Space>
         </div>
       )}
@@ -518,7 +561,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
   }
 
   const st = STATE[v.state]
-  if (v.state !== 'ready' || !activePool) {
+  if (v.state !== 'ready') {
     return (
       <>
         {head}
@@ -527,11 +570,13 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
     )
   }
 
-  const slotStandings = v.standings.filter((s) => s.slot_key === activePool.slot_key)
+  const currentSlotKey = activePool?.slot_key ?? v.selected_model_slot_key ?? null
+  const currentViewingModelId = activePool?.model_id ?? v.selected_model_id ?? null
+  const slotStandings = currentSlotKey ? v.standings.filter((s) => s.slot_key === currentSlotKey) : v.standings
   const briefingSlotKeys = new Set(v.champion_pools.map((c) => c.slot_key))
   const allStandings = v.standings.toSorted((a, b) => {
-    const aActive = a.slot_key === activePool.slot_key ? 0 : 1
-    const bActive = b.slot_key === activePool.slot_key ? 0 : 1
+    const aActive = currentSlotKey && a.slot_key === currentSlotKey ? 0 : 1
+    const bActive = currentSlotKey && b.slot_key === currentSlotKey ? 0 : 1
     if (aActive !== bActive) return aActive - bActive
     if (a.slot_key !== b.slot_key) return a.slot_key.localeCompare(b.slot_key)
     const aRole = a.role === 'champion' ? 0 : 1
@@ -539,17 +584,22 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
     if (aRole !== bRole) return aRole - bRole
     return a.model_id.localeCompare(b.model_id)
   })
-  const slotEquity = v.equity_series.filter((e) => e.slot_key === activePool.slot_key)
-  const slotMonitor = v.monitor_series.filter((m) => m.slot_key === activePool.slot_key)
-  const champEquity = slotEquity.filter((e) => e.model_id === activePool.model_id)
+  const slotEquity = v.equity_series.filter((e) => (
+    (currentSlotKey && e.slot_key === currentSlotKey)
+    || (currentViewingModelId && e.model_id === currentViewingModelId)
+  ))
+  const slotMonitor = v.selected_model_id
+    ? v.monitor_series.filter((m) => (m.model_id ? m.model_id === v.selected_model_id : (currentSlotKey ? m.slot_key === currentSlotKey : true)))
+    : (currentSlotKey ? v.monitor_series.filter((m) => m.slot_key === currentSlotKey) : v.monitor_series)
+  const champEquity = currentViewingModelId ? slotEquity.filter((e) => e.model_id === currentViewingModelId) : []
 
   const posSpark = slotMonitor.length >= 2 ? slotMonitor.slice(-20).map((m) => m.suggested_position_scale) : undefined
   const ddSpark = champEquity.length >= 2 ? champEquity.slice(-20).map((e) => e.drawdown) : undefined
   const psiVals = slotMonitor.slice(-20).map((m) => m.drift_psi)
   const psiSpark = psiVals.filter((x) => x !== null).length >= 2 ? psiVals : undefined
 
-  const isTrade = activePool.action === 'TRADE'
-  const fillColTitle = fillRateLabel(activePool.entry_mode)
+  const isTrade = activePool?.action === 'TRADE'
+  const fillColTitle = fillRateLabel(activePool?.entry_mode ?? '')
 
   const pickCols: ColumnsType<ArenaPickCard> = [
     { title: '排名', dataIndex: 'rank', width: 56, render: (r: number) => `#${r}` },
@@ -588,11 +638,13 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       title: '参赛模型',
       key: 'id',
       render: (_, r) => {
-        const showNoBriefingTag = !v.historical && !briefingSlotKeys.has(r.slot_key)
+        const showNoBriefingTag = !v.historical && !v.selected_model_id && !briefingSlotKeys.has(r.slot_key)
+        const isViewing = r.model_id === currentViewingModelId
         return (
           <div>
             <div style={{ fontWeight: 600, color: p.head }}>
               {r.model_id}
+              {isViewing && <Tag color="blue" style={{ marginLeft: 6 }}>查看中</Tag>}
               {showNoBriefingTag && <Tag color="cyan" style={{ marginLeft: 6 }}>当前日暂无简报</Tag>}
             </div>
             <div style={{ fontSize: 11, color: p.muted }}>
@@ -606,7 +658,11 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       title: '角色',
       dataIndex: 'role',
       width: 96,
-      render: (role: string) => <Tag color={role === 'champion' ? 'green' : 'default'}>{role === 'champion' ? 'Champion' : 'Challenger'}</Tag>,
+      render: (role: string) => (
+        <Tag color={role === 'champion' ? 'green' : role === 'retired' ? 'red' : 'default'}>
+          {role === 'champion' ? 'Champion' : role === 'retired' ? '已退役' : 'Challenger'}
+        </Tag>
+      ),
     },
     {
       title: '已结算日数 / 区间',
@@ -659,6 +715,52 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
     { title: '实际净收益', dataIndex: 'outcome_net_return', align: 'right', render: (x: number) => <span style={{ color: x >= 0 ? p.up : p.down, fontWeight: 600 }}>{fmtPct(x, 2, true)}</span> },
   ]
 
+  const standingsPanel = (
+    <Panel
+      title="影子赛马场排行榜（Champion vs Challengers）"
+      flush
+      extra={onPickModel ? (
+        <Space size={6}>
+          <span style={{ fontSize: 11, color: p.muted }}>点击模型行切换详情</span>
+          {activeModelId && <Button size="small" onClick={() => onPickModel(null)}>切回现役主模型</Button>}
+        </Space>
+      ) : undefined}
+      info="按（专家池 · 入场 · 退出）槽位分组展示全部活跃参赛模型（截至当前最新累计）；晋级硬门槛（已结算 ≥ 60 日且限槽成交 ≥ 30 笔且累计净收益显著优于主模型）仅在同槽位内生效，样本不足时暂不可评价模型表现（纯只读）。"
+    >
+      <Table
+        className={onPickModel ? 'qs-click' : undefined}
+        size="small"
+        rowKey="model_id"
+        pagination={false}
+        scroll={{ x: 'max-content' }}
+        columns={standingCols}
+        dataSource={allStandings}
+        rowClassName={(r) => (r.model_id === currentViewingModelId ? 'qs-row-sel' : '')}
+        onRow={onPickModel ? (r) => clickableRowProps(() => onPickModel(r.model_id)) : undefined}
+      />
+    </Panel>
+  )
+
+  if (!activePool) {
+    return (
+      <>
+        {head}
+        <Hero
+          s="idle"
+          statusText="暂无快照"
+          title={v.selected_model_missing_reason ?? v.message}
+          subtitle="该模型当前预测日尚无评分快照，可从下方排行榜切换其他已登记模型或一键切回现役主模型。"
+        />
+        <div className="qs-grid-32" style={{ marginBottom: 10 }}>
+          {standingsPanel}
+          <Panel title="仿真仓位缩放系数 & p_close 分布 PSI 监控" info="研究仿真缩放系数（非真实账户绝对仓位），独立于已结算净值序列，当日及未结算快照也会实时展示；警戒虚线 0.20。">
+            <MonitorChart points={slotMonitor} />
+          </Panel>
+        </div>
+      </>
+    )
+  }
+
   const checkedCount = activePool.checklist.filter((_, idx) => checked[`${activePool.slot_key}_${idx}`]).length
   const champStanding = slotStandings.find((s) => s.model_id === activePool.model_id)
     ?? slotStandings.find((s) => s.role === 'champion')
@@ -675,6 +777,11 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
         ? `同槽位全员共同可比 ${compSessions} 日（${activePool.comparable_window_start} ~ ${activePool.comparable_window_end}）`
         : `同槽位全员共同可比 0 日（含未结算新模型或区间无重叠，共 ${activeCount} 个活跃模型）`)
   const sampleInsufficient = champStanding !== null && champStanding.settled_sessions < champStanding.min_sessions_required
+  const poolRolePrefix = activePool.model_role === 'retired'
+    ? '已退役模型 · '
+    : activePool.model_role === 'challenger'
+      ? 'Challenger 视角 · '
+      : ''
 
   return (
     <>
@@ -685,7 +792,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
           ? `事后重评 · ${activePool.action} · ${actionLabel(activePool.action)}`
           : `${activePool.action} · ${actionLabel(activePool.action)}`}
         title={`预测 ${v.prediction_date} → 目标 ${activePool.target_session}`}
-        subtitle={`${v.replayed_at ? `事后重评快照（${dateTime(v.replayed_at)}） · ` : '原始盘后快照 · '}模型版本 ${activePool.model_id} · ${POOL_LABEL[activePool.pool] ?? activePool.pool} · ${ENTRY_LABEL[activePool.entry_mode] ?? activePool.entry_mode} · 候选池 ${activePool.eligible_count} 只`}
+        subtitle={`${poolRolePrefix}${v.replayed_at ? `事后重评快照（${dateTime(v.replayed_at)}） · ` : '原始盘后快照 · '}模型版本 ${activePool.model_id} · ${POOL_LABEL[activePool.pool] ?? activePool.pool} · ${ENTRY_LABEL[activePool.entry_mode] ?? activePool.entry_mode} · 候选池 ${activePool.eligible_count} 只`}
         kpis={[
           { k: '市场情绪周期', v: REGIME_LABEL[activePool.sentiment_regime] ?? activePool.sentiment_regime, sub: `regime: ${activePool.sentiment_regime}` },
           { k: '仿真仓位缩放系数', v: fmtScale(activePool.suggested_position_scale), sub: `仿真基准 ${fmtPct(activePool.suggested_position_scale, 0)} · 非账户绝对仓位`, spark: posSpark, sparkColor: p.info },
@@ -710,7 +817,12 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
           alignItems: 'center',
         }}
       >
-        <span><span style={{ color: p.muted }}>模型版本：</span><b style={{ color: p.head }}>{activePool.model_id}</b></span>
+        <span>
+          <span style={{ color: p.muted }}>模型版本：</span>
+          <b style={{ color: p.head }}>{activePool.model_id}</b>
+          {activePool.model_role === 'retired' && <Tag color="red" style={{ marginLeft: 6, marginInlineEnd: 0 }}>已退役</Tag>}
+          {activePool.model_role === 'challenger' && <Tag color="blue" style={{ marginLeft: 6, marginInlineEnd: 0 }}>Challenger 视角</Tag>}
+        </span>
         <span>
           <span style={{ color: p.muted }}>重评标记：</span>
           {v.replayed_at
@@ -763,6 +875,8 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
               <div style={{ minWidth: 0 }}>
                 <Space size={8} wrap>
                   <span style={{ fontWeight: 600, color: p.head }}>{POOL_LABEL[pool.pool] ?? pool.pool} · {ENTRY_LABEL[pool.entry_mode] ?? pool.entry_mode}</span>
+                  {pool.model_role === 'retired' && <Tag color="red">已退役</Tag>}
+                  {pool.model_role === 'challenger' && <Tag color="blue">Challenger</Tag>}
                   <Tag color={pool.action === 'TRADE' ? 'green' : 'orange'}>{actionLabel(pool.action)} · {pool.action} ({pool.selected_cards.length}/{pool.eligible_count})</Tag>
                 </Space>
                 <div style={{ fontSize: 11, color: p.muted, marginTop: 2, overflowWrap: 'anywhere' }}>{pool.slot_key} · {EXIT_LABEL[pool.exit_policy] ?? pool.exit_policy}</div>
@@ -790,7 +904,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
       {/* Row 1: 净值与水下回撤 + 风险收益门控象限 */}
       <div className="qs-grid-32" style={{ marginBottom: 10 }}>
         <Panel title="Champion vs Challengers 累计净值与水下回撤" info="与晋级门禁共享同一套限槽并发仿真口径（截至当前最新累计）；点击曲线日期可切换对应历史 PIT 简报。">
-          <EquityChart series={slotEquity} standings={slotStandings} onPickDay={onPickDay} />
+          <EquityChart series={slotEquity} standings={slotStandings} focusModelId={v.selected_model_id ?? activePool.model_id} onPickDay={onPickDay} />
         </Panel>
         <Panel
           title="今日候选池 · 风险收益门控象限"
@@ -871,9 +985,7 @@ export function ArenaView({ day, onPickDay }: { day: string | null; onPickDay(d:
 
       {/* Row 3: 赛马场排行榜 + 仿真仓位缩放系数 & PSI 双轴监控 */}
       <div className="qs-grid-32" style={{ marginBottom: 10 }}>
-        <Panel title="影子赛马场排行榜（Champion vs Challengers）" flush info="按（专家池 · 入场 · 退出）槽位分组展示全部活跃参赛模型（截至当前最新累计）；晋级硬门槛（已结算 ≥ 60 日且限槽成交 ≥ 30 笔且累计净收益显著优于主模型）仅在同槽位内生效，样本不足时暂不可评价模型表现（纯只读）。">
-          <Table size="small" rowKey="model_id" pagination={false} scroll={{ x: 'max-content' }} columns={standingCols} dataSource={allStandings} />
-        </Panel>
+        {standingsPanel}
         <Panel title="仿真仓位缩放系数 & p_close 分布 PSI 监控" info="研究仿真缩放系数（非真实账户绝对仓位），独立于已结算净值序列，当日及未结算快照也会实时展示；警戒虚线 0.20。">
           <MonitorChart points={slotMonitor} />
         </Panel>

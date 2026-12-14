@@ -68,6 +68,7 @@ class ArenaEquityPoint(Contract):
 class ArenaMonitorPoint(Contract):
     prediction_date: date
     slot_key: str
+    model_id: str | None = None
     sentiment_regime: str
     action: Literal["TRADE", "NO_TRADE"]
     suggested_position_scale: float
@@ -77,6 +78,7 @@ class ArenaMonitorPoint(Contract):
 class ArenaPoolBriefing(Contract):
     slot_key: str
     model_id: str
+    model_role: Literal["champion", "challenger", "retired"] = "champion"
     pool: Literal["continuation", "first_board"]
     entry_mode: ArenaEntryMode
     exit_policy: ArenaExitPolicy
@@ -145,6 +147,10 @@ class ArenaBoard(Contract):
     historical: bool
     prediction_date: date | None
     replayed_at: Timestamp | None = None
+    selected_model_id: str | None = None
+    selected_model_role: Literal["champion", "challenger", "retired"] | None = None
+    selected_model_slot_key: str | None = None
+    selected_model_missing_reason: str | None = None
     overall_action: Literal["TRADE", "NO_TRADE"] | None
     sentiment_regime: str | None
     champion_pools: list[ArenaPoolBriefing]
