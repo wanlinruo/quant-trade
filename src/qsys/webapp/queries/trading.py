@@ -879,8 +879,10 @@ class TradingQuery:
                 lin = self.lineage()
             except Exception as exc:  # noqa: BLE001
                 log.info("webapp.trading.lineage_unavailable", error_type=type(exc).__name__)
-        version = (getattr(lin, "version_id", "") or None) if lin is not None else None
-        account = (getattr(lin, "paper_account_name", "") or None) if lin is not None else None
+        version = (str(getattr(lin, "version_id", "") or "").strip() or None) if lin is not None else None
+        account = (str(getattr(lin, "paper_account_name", "") or "").strip() or None) if lin is not None else None
+        strategy_id = (str(getattr(lin, "strategy_id", "") or "").strip() or None) if lin is not None else None
+        strategy_name = (str(getattr(lin, "strategy_name", "") or "").strip() or None) if lin is not None else None
         if version is None:
             missing["binding_version"] = "未读到实盘核心承袭的模拟账户版本"
         sha = released = None
@@ -899,7 +901,7 @@ class TradingQuery:
         if sha is None:
             missing["binding_release"] = "live-core 发布记录不可读"
         return RunBinding(version_id=version, paper_account_name=account, release_sha=sha,
-                          released_at=released)
+                          released_at=released, strategy_id=strategy_id, strategy_name=strategy_name)
 
     def paper_accounts(self) -> PaperAccounts | TradingDisabled:
         if self.paper is None:

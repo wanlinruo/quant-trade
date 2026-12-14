@@ -247,6 +247,8 @@ class RunBinding(Contract):
     paper_account_name: str | None    # 承袭的模拟账户
     release_sha: str | None           # live-core 当前发布的 source_sha（节点 release.json 直取）
     released_at: Timestamp | None     # current 指针切换时刻（文件系统 mtime）
+    strategy_id: str | None = None    # 承袭模拟账户对应的策略 ID（当前绑定，非历史运行快照）
+    strategy_name: str | None = None  # 承袭模拟账户对应的策略名称（当前绑定，非历史运行快照）
 
 
 class TradingRuns(Contract):

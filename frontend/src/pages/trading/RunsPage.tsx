@@ -1,6 +1,6 @@
-import { Button, Collapse, Descriptions, Drawer, Input, Result, Segmented, Space, Table } from 'antd'
-import { CopyOutlined, DownloadOutlined } from '@ant-design/icons'
-import type { StrategyRunInfo } from '../../api/contracts.gen'
+import { Button, Collapse, Descriptions, Drawer, Input, Result, Segmented, Space, Table, Tag } from 'antd'
+import { CopyOutlined, DownloadOutlined, DownOutlined, RightOutlined } from '@ant-design/icons'
+import type { RunBinding, StrategyRunInfo } from '../../api/contracts.gen'
 import { clickableRowProps } from '../../page/a11y'
 import { DrawerNav } from '../../page/DrawerNav'
 import { useEffect, useMemo, useState } from 'react'
@@ -8,7 +8,7 @@ import { fetchRuns, reportUrl } from '../../api/trading'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
-import { goTo, navigate } from '../../shell/router'
+import { goTo, Link, navigate } from '../../shell/router'
 import { axisHm, dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { Missing, MissingBlock } from '../../ui/Missing'
@@ -85,6 +85,283 @@ function StepBadge({ row }: { row: RunDetailItem }) {
   if (b === 'route') return <StatusTag s="idle" text="入档前过滤" />
   if (row.step === 'excluded') return <StatusTag s="idle" text="候选池排除" />
   return <StatusTag s="idle" text={row.step || '未知'} />
+}
+
+interface ReasonSummary {
+  label: string
+  stage?: string
+  count: number
+}
+
+type StageDrop = number | 'invalid' | null
+
+interface FunnelAnalysis {
+  hasSelectionScope: boolean
+  hasInvalidCounts: boolean
+  drops: {
+    toRouted: StageDrop
+    toPassed: StageDrop
+    toOrders: StageDrop
+  }
+  detailReasons: ReasonSummary[]
+  aggregateReasons: ReasonSummary[]
+  stopStage: string | null
+  reasonMissing: boolean
+  reasonMissingText: string | null
+}
+
+function stageDrop(upstream: number | null, downstream: number | null): StageDrop {
+  if (upstream == null || downstream == null) return null
+  if (upstream < 0 || downstream < 0 || downstream > upstream) return 'invalid'
+  return upstream - downstream
+}
+
+const EXCLUDE_STAGE_LABEL: Partial<Record<DetailBucket, string>> = {
+  excluded: '候选池排除',
+  route: '入档前过滤',
+  gate: '闸门拦截',
+  rejected: '风控拦截',
+}
+
+/** 统一计算漏斗流失、双源排除原因与零发单停止环节（Hero、展开行、抽屉共用，fail-closed）。 */
+function analyzeFunnel(run: StrategyRunInfo): FunnelAnalysis {
+  const raw = (run.details ?? []) as Record<string, unknown>[]
+  const detailMap = new Map<string, ReasonSummary>()
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = normalizeDetail(raw[i], i)
+    const bucket = bucketOf(item)
+    const stage = EXCLUDE_STAGE_LABEL[bucket]
+    if (!stage) continue
+    const rawReason = bucket === 'rejected'
+      ? (item.reject_reason ? riskReasonLabel(item.reject_reason) : (item.reason && item.reason !== 'allowed' ? item.reason : ''))
+      : (item.reason && item.reason !== 'allowed' ? item.reason : '')
+    const text = rawReason.trim()
+    if (!text) continue
+    const key = `${stage}|${text}`
+    const prev = detailMap.get(key)
+    if (prev) prev.count += 1
+    else detailMap.set(key, { label: text, stage, count: 1 })
+  }
+  const detailReasons = [...detailMap.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+
+  const aggregateReasons: ReasonSummary[] = Object.entries(run.reasons ?? {})
+    .filter(([k, n]) => k.trim().length > 0 && typeof n === 'number' && n > 0)
+    .map(([k, n]) => ({ label: k.trim(), count: n }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+
+  const { candidates, routed, passed, orders, rejects } = run
+  const drops = {
+    toRouted: stageDrop(candidates, routed),
+    toPassed: stageDrop(routed, passed),
+    toOrders: stageDrop(passed, orders),
+  }
+  const hasInvalidCounts = [candidates, routed, passed, orders, rejects].some((v) => v != null && v < 0)
+    || drops.toRouted === 'invalid' || drops.toPassed === 'invalid' || drops.toOrders === 'invalid'
+  const hasAnyReason = detailReasons.length > 0 || aggregateReasons.length > 0
+  const hasSelectionScope = candidates != null || routed != null || passed != null
+    || orders > 0 || rejects > 0 || hasAnyReason || run.status === 'failed'
+
+  if (orders > 0) {
+    return {
+      hasSelectionScope,
+      hasInvalidCounts,
+      drops,
+      detailReasons,
+      aggregateReasons,
+      stopStage: null,
+      reasonMissing: false,
+      reasonMissingText: null,
+    }
+  }
+
+  let stopStage: string | null = null
+  let reasonMissing = false
+  if (run.status === 'failed') {
+    stopStage = '执行失败'
+    reasonMissing = !run.error.trim() && !hasAnyReason
+  } else if (hasInvalidCounts) {
+    stopStage = '计数异常（无法定位停止环节）'
+    reasonMissing = !hasAnyReason
+  } else if (!hasSelectionScope) {
+    stopStage = '未记录选股计数'
+    reasonMissing = false
+  } else if (candidates === 0) {
+    stopStage = '无候选'
+    reasonMissing = !hasAnyReason
+  } else if (candidates == null) {
+    if (rejects > 0 && routed == null && passed == null) {
+      stopStage = `过闸 → 发单（记录到 ${rejects} 笔风控拦截）`
+    } else {
+      stopStage = '上游候选计数未记录（无法定位停止环节）'
+    }
+    reasonMissing = !hasAnyReason
+  } else if (candidates > 0 && routed == null) {
+    stopStage = '入档计数未记录（无法定位停止环节）'
+    reasonMissing = !hasAnyReason
+  } else if (candidates > 0 && routed === 0) {
+    stopStage = '候选 → 入档（全部未入档）'
+    reasonMissing = !hasAnyReason
+  } else if (routed != null && routed > 0 && passed == null) {
+    stopStage = '过闸计数未记录（无法定位停止环节）'
+    reasonMissing = !hasAnyReason
+  } else if (routed != null && routed > 0 && passed === 0) {
+    stopStage = '入档 → 过闸（全部未过闸）'
+    reasonMissing = !hasAnyReason
+  } else if (passed != null && passed > 0) {
+    stopStage = rejects > 0 ? `过闸 → 发单（记录到 ${rejects} 笔风控拦截）` : '过闸 → 发单（未发单）'
+    reasonMissing = !hasAnyReason
+  } else {
+    stopStage = '计数不完整（无法定位停止环节）'
+    reasonMissing = !hasAnyReason
+  }
+
+  let reasonMissingText: string | null = null
+  if (reasonMissing) {
+    if (stopStage === '无候选') {
+      reasonMissingText = '候选数为 0，但未记录无候选原因（保持未知），不推定为主动空仓。'
+    } else if (rejects > 0) {
+      reasonMissingText = `已记录 ${rejects} 笔风控拦截，但本条运行未留存具体拦截原因（保持未知），请查看同日委托页拒单明细。`
+    } else if (stopStage === '执行失败') {
+      reasonMissingText = '运行状态为失败，但未记录具体错误信息（保持未知）。'
+    } else {
+      reasonMissingText = '原因未记录（保持未知），不推定为主动空仓。'
+    }
+  }
+
+  return {
+    hasSelectionScope,
+    hasInvalidCounts,
+    drops,
+    detailReasons,
+    aggregateReasons,
+    stopStage,
+    reasonMissing,
+    reasonMissingText,
+  }
+}
+
+function ordersRoute(selectedDay: string | null, focusRejects = false): string {
+  const qs = new URLSearchParams()
+  if (selectedDay) qs.set('day', selectedDay)
+  if (focusRejects) qs.set('focus', 'rejects')
+  const s = qs.toString()
+  return s ? `orders?${s}` : 'orders'
+}
+
+function strategyLinkText(binding: RunBinding): string {
+  const ver = binding.version_id ? ` · 当前实盘版本 ${binding.version_id.slice(0, 8)}` : ''
+  const name = binding.strategy_name ? ` ${binding.strategy_name}` : ''
+  return `查看当前绑定策略${name}${ver}（非历史运行快照）`
+}
+
+function FunnelExplanation({
+  run,
+  analysis,
+  binding,
+  selectedDay,
+  onOpenDrawer,
+  onPickStage,
+  showLinks = true,
+}: {
+  run: StrategyRunInfo
+  analysis: FunnelAnalysis
+  binding: RunBinding
+  selectedDay: string | null
+  onOpenDrawer?: () => void
+  onPickStage?: (filter: DetailFilter) => void
+  showLinks?: boolean
+}) {
+  const p = usePalette()
+  const dropText = (v: StageDrop) => (v == null ? '流失未记录' : v === 'invalid' ? '计数异常' : `-${v}`)
+  const stageBtn = (text: React.ReactNode, filter: DetailFilter, ariaLabel: string) => (
+    onPickStage
+      ? <button type="button" aria-label={ariaLabel} onClick={() => onPickStage(filter)} style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', font: 'inherit', color: 'inherit', textDecoration: 'underline dotted' }}>{text}</button>
+      : <span>{text}</span>
+  )
+  return (
+    <div data-testid="funnel-explanation" onClick={(e) => e.stopPropagation()} style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 10px' }}>
+        <span style={{ color: p.muted }}>阶段变化</span>
+        {stageBtn(<>候选 <Num color={p.head}>{run.candidates ?? '未记录'}</Num></>, 'all', '筛选全部候选')}
+        <span style={{ color: analysis.drops.toRouted === 'invalid' ? p.bad : p.muted }}>
+          →（{stageBtn(dropText(analysis.drops.toRouted), 'route', '筛选入档前过滤')}）→
+        </span>
+        <span>入档 <Num color={p.head}>{run.routed ?? '未记录'}</Num></span>
+        <span style={{ color: analysis.drops.toPassed === 'invalid' ? p.bad : p.muted }}>
+          →（{stageBtn(dropText(analysis.drops.toPassed), 'gate', '筛选闸门拦截')}）→
+        </span>
+        {stageBtn(<>过闸 <Num color={p.ok}>{run.passed ?? '未记录'}</Num></>, 'allowed', '筛选闸门通过')}
+        <span style={{ color: analysis.drops.toOrders === 'invalid' ? p.bad : p.muted }}>→（{dropText(analysis.drops.toOrders)}）→</span>
+        {stageBtn(<>发单 <Num color={run.orders ? p.info : p.muted}>{run.orders}</Num> · 风控拦截 <Num color={run.rejects ? p.bad : p.muted}>{run.rejects}</Num></>, 'outcome', '筛选下单与风控拦截')}
+      </div>
+
+      {analysis.stopStage && (
+        <div data-testid="zero-order-stop" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+          <Tag color={run.status === 'failed' ? 'error' : analysis.reasonMissing ? 'warning' : 'default'} style={{ marginInlineEnd: 0 }}>
+            零发单停止环节：{analysis.stopStage}
+          </Tag>
+          {analysis.reasonMissingText && (
+            <span data-testid="reason-missing-notice" style={{ color: p.warn }}>
+              {analysis.reasonMissingText}
+            </span>
+          )}
+        </div>
+      )}
+
+      {(analysis.detailReasons.length > 0 || analysis.aggregateReasons.length > 0) && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          {analysis.detailReasons.length > 0 && (
+            <div data-testid="detail-reasons" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+              <span style={{ color: p.muted }}>逐标的排除原因：</span>
+              {analysis.detailReasons.slice(0, 6).map((item) => (
+                <Tag key={`${item.stage}-${item.label}`} style={{ marginInlineEnd: 0 }}>
+                  {item.stage} · {item.label}（{item.count}）
+                </Tag>
+              ))}
+              {analysis.detailReasons.length > 6 && <span style={{ color: p.muted }}>等 {analysis.detailReasons.length} 项</span>}
+            </div>
+          )}
+          {analysis.aggregateReasons.length > 0 && (
+            <div data-testid="aggregate-reasons" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+              <span style={{ color: p.muted }}>运行聚合原因：</span>
+              {analysis.aggregateReasons.slice(0, 6).map((item) => (
+                <Tag key={item.label} style={{ marginInlineEnd: 0 }}>
+                  {item.label}（{item.count}）
+                </Tag>
+              ))}
+              {analysis.aggregateReasons.length > 6 && <span style={{ color: p.muted }}>等 {analysis.aggregateReasons.length} 项</span>}
+            </div>
+          )}
+        </div>
+      )}
+
+      {(run.error || run.note || run.summary) && (
+        <div style={{ color: p.muted }}>
+          运行备注（辅助上下文）：{run.error || run.note || run.summary}
+        </div>
+      )}
+
+      {showLinks && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
+          {onOpenDrawer && (
+            <Button size="small" type="link" style={{ padding: 0, height: 'auto' }} onClick={onOpenDrawer}>
+              打开完整抽屉
+            </Button>
+          )}
+          <Link to={ordersRoute(selectedDay, run.orders === 0 && run.rejects > 0)}>
+            {run.orders === 0 && run.rejects > 0 ? '查看当日风控拦截' : '查看当日委托'}
+          </Link>
+          {binding.strategy_id ? (
+            <Link to={`strategies?id=${encodeURIComponent(binding.strategy_id)}`}>
+              {strategyLinkText(binding)}
+            </Link>
+          ) : (
+            <span style={{ color: p.muted }}>当前绑定策略 ID 未记录</span>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 export function RunsPage() {
@@ -182,9 +459,27 @@ export function RunsPage() {
   const orders = d.runs.reduce((n, r) => n + r.orders, 0)
   const rejects = d.runs.reduce((n, r) => n + r.rejects, 0)
   const slowest = d.runs.length ? d.runs.reduce((a, b) => (b.duration_ms > a.duration_ms ? b : a)) : null
+  const analyses = new Map(d.runs.map((r) => [r.event_key, analyzeFunnel(r)]))
+  const zeroOrderRuns = orders === 0
+    ? d.runs
+      .map((r) => ({ run: r, analysis: analyses.get(r.event_key)! }))
+      .filter(({ analysis }) => analysis.hasSelectionScope && analysis.stopStage && analysis.stopStage !== '未记录选股计数')
+    : []
+  const zeroOrderSummary = (() => {
+    if (!zeroOrderRuns.length) return ''
+    const parts = [...new Set(zeroOrderRuns.map(({ run, analysis }) => `${label(run.phase)}：${analysis.stopStage}`))]
+    const head = parts.length > 3 ? `${parts.slice(0, 3).join('；')} 等 ${parts.length} 项` : parts.join('；')
+    const anyMissing = zeroOrderRuns.some(({ analysis }) => analysis.reasonMissing)
+    return ` · 当日零发单（技术完成不代表业务已解释）：${head}${anyMissing ? '；存在未记录原因，不推定为主动空仓' : ''}`
+  })()
   const copy = async () => { if (!d.report_text) return; await navigator.clipboard.writeText(d.report_text); setCopied(true) }
   const openOrder = (orderId: string) => {
     const params: Record<string, string> = { order: orderId }
+    if (d.day.selected) params.day = d.day.selected
+    goTo('orders', params)
+  }
+  const openDayOrders = () => {
+    const params: Record<string, string> = {}
     if (d.day.selected) params.day = d.day.selected
     goTo('orders', params)
   }
@@ -193,6 +488,11 @@ export function RunsPage() {
     if (d.day.selected) params.day = d.day.selected
     goTo('orders', params)
   }
+  const openBindingStrategy = () => {
+    if (d.binding.strategy_id) goTo('strategies', { id: d.binding.strategy_id })
+    else navigate('strategies')
+  }
+  const selAnalysis = sel ? (analyses.get(sel.event_key) ?? analyzeFunnel(sel)) : null
 
   const filterOptions: { label: string; value: DetailFilter }[] = [
     { label: `全部 (${detailState.counts.all})`, value: 'all' },
@@ -205,16 +505,18 @@ export function RunsPage() {
 
   return <>
     <Hero s={failed ? 'bad' : d.runs.length ? 'ok' : 'idle'} title={failed ? `${failed} 个策略事件失败` : d.runs.length ? `${d.runs.length} 个策略事件全部完成` : '当日没有运行记录'}
-      subtitle={`${dayNote(d.day)} · 计划时刻与实际开始分别展示；缺计划记录时不推算。`}
+      subtitle={`${dayNote(d.day)} · 计划时刻与实际开始分别展示；缺计划记录时不推算。${zeroOrderSummary}`}
       kpis={[
         // 运行记录本身不带版本：这里是读取时刻实盘核心的**当前**绑定（承袭模拟账户的策略版本 + live-core 发布）
         { k: '策略 / 发布', v: <span title="当前绑定，不是这一天运行时的版本">
             {d.binding.version_id ? d.binding.version_id.slice(0, 8) : <Missing why={d.missing.binding_version ?? '未读到策略版本'} />} · {d.binding.release_sha ? d.binding.release_sha.slice(0, 7) : <Missing why={d.missing.binding_release ?? '未读到发布记录'} />}
           </span>,
-          sub: `当前绑定${d.binding.paper_account_name ? ` · ${d.binding.paper_account_name}` : ''}${d.binding.released_at ? ` · 发布于 ${dateTime(d.binding.released_at).slice(5, 16)}` : ''}`,
-          onClick: () => navigate('strategies') },
+          sub: `当前绑定${d.binding.paper_account_name ? ` · ${d.binding.paper_account_name}` : ''}${d.binding.released_at ? ` · 发布于 ${dateTime(d.binding.released_at).slice(5, 16)}` : ''} · 非历史快照${d.binding.strategy_id ? '' : '（策略列表）'}`,
+          onClick: openBindingStrategy },
         { k: '候选（竞价）', v: auction?.candidates ?? '—', sub: auction ? `入档 ${auction.routed ?? '—'} · 闸门通过 ${auction.passed ?? '—'}` : '当日没有竞价事件' },
-        { k: '发出委托 / 被拒', v: `${orders} / ${rejects}`, color: rejects ? p.warn : undefined },
+        { k: '发出委托 / 被拒', v: `${orders} / ${rejects}`, color: rejects ? p.warn : undefined,
+          sub: orders === 0 && rejects > 0 ? '查看当日风控拦截' : '查看当日委托与拒单',
+          onClick: () => (orders === 0 && rejects > 0 ? openRejects() : openDayOrders()) },
         { k: '最慢一步', v: slowest ? `${(slowest.duration_ms / 1000).toFixed(1)}s` : '—', sub: slowest ? label(slowest.phase) : undefined },
       ]} />
     <Panel title="今天每个时点按时触发了吗？" info="空心圈＝计划时间，实心点＝实际触发，连线表示偏差；午间休市以阴影标出。没有计划时刻不补点。点击点或行看这次运行的候选与过滤。">
@@ -222,9 +524,39 @@ export function RunsPage() {
         onClick={(raw) => { const i = (raw as { data?: unknown }).data; const idx = Array.isArray(i) ? Number(i[1]) : Number((i as { value?: number[] })?.value?.[1]); if (Number.isFinite(idx) && d.runs[idx]) setSel(d.runs[idx]) }} />
         : <MissingBlock why="当日没有可绘制的计划 / 实际时点" height={220} />}
     </Panel>
-    <Panel title="运行明细" flush info="点击行查看候选过滤、闸门与摘要。计划时刻缺失不补。">
+    <Panel title="运行明细" flush info="展开行可查看候选→入档→过闸→发单数量变化与零发单停止环节；点击行打开完整抽屉。计划时刻缺失不补。">
       <Table size="small" pagination={false} rowKey="event_key" dataSource={d.runs} scroll={{ x: 'max-content' }}
         rowClassName={(r) => (r.event_key === sel?.event_key ? 'qs-row-sel' : '')}
+        expandable={{
+          rowExpandable: (r) => Boolean(analyses.get(r.event_key)?.hasSelectionScope),
+          expandIcon: ({ expanded, onExpand, record, expandable }) => (
+            expandable ? (
+              <button
+                type="button"
+                aria-label={expanded ? '收起漏斗说明' : '展开漏斗说明'}
+                aria-expanded={expanded}
+                onClick={(e) => { e.stopPropagation(); onExpand(record, e) }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.stopPropagation()
+                  }
+                }}
+                style={{ background: 'none', border: 'none', padding: '0 4px', cursor: 'pointer', color: p.muted }}
+              >
+                {expanded ? <DownOutlined /> : <RightOutlined />}
+              </button>
+            ) : null
+          ),
+          expandedRowRender: (r) => (
+            <FunnelExplanation
+              run={r}
+              analysis={analyses.get(r.event_key)!}
+              binding={d.binding}
+              selectedDay={d.day.selected}
+              onOpenDrawer={() => setSel(r)}
+            />
+          ),
+        }}
         onRow={(r) => clickableRowProps(() => setSel(r))} columns={[
         { title: '计划', dataIndex: 'scheduled_at', render: (v) => v ? <Num color={p.muted}>{dateTime(v).slice(11)}</Num> : <Missing why="调度记录未关联" /> },
         { title: '实际', dataIndex: 'started_at', render: (v) => v ? <Num>{dateTime(v).slice(11)}</Num> : '—' },
@@ -246,7 +578,7 @@ export function RunsPage() {
         </Space>,
         children: d.report_text ? <pre style={{ whiteSpace: 'pre-wrap', color: p.text, margin: 0, fontSize: 12 }}>{d.report_text}</pre> : <Missing why={d.missing.report ?? '没有日报'} /> }]} />
     </div>
-    {sel && <Drawer open title={`${label(sel.phase)} · ${sel.scheduled_at ? dateTime(sel.scheduled_at).slice(11, 16) : '计划未记录'}`} size="large" onClose={() => setSel(null)}
+    {sel && selAnalysis && <Drawer open title={`${label(sel.phase)} · ${sel.scheduled_at ? dateTime(sel.scheduled_at).slice(11, 16) : '计划未记录'}`} size="large" onClose={() => setSel(null)}
       extra={<DrawerNav<StrategyRunInfo> rows={d.runs} current={sel} identify={(x) => x.event_key} onPick={(r) => setSel(r)} copyText={sel.event_key} />}>
       <Descriptions size="small" column={2} bordered items={[
         { key: 'a', label: '计划', children: sel.scheduled_at ? dateTime(sel.scheduled_at) : <Missing why="调度记录未关联" /> },
@@ -257,23 +589,36 @@ export function RunsPage() {
         { key: 'f', label: '发出 / 拦截', children: `${sel.orders} / ${sel.rejects}` },
         { key: 'g', label: '摘要', span: 2, children: sel.summary || '—' },
         { key: 'h', label: '事件', span: 2, children: <Num size={12}>{sel.event_key}</Num> },
+        {
+          key: 'i',
+          label: '同日入口',
+          span: 2,
+          children: (
+            <Space wrap size={12}>
+              <Link to={ordersRoute(d.day.selected, false)}>查看当日委托</Link>
+              {sel.rejects > 0 && <Link to={ordersRoute(d.day.selected, true)}>查看当日风控拦截（{sel.rejects}）</Link>}
+              {d.binding.strategy_id ? (
+                <Link to={`strategies?id=${encodeURIComponent(d.binding.strategy_id)}`}>{strategyLinkText(d.binding)}</Link>
+              ) : (
+                <span style={{ color: p.muted }}>当前绑定策略 ID 未记录</span>
+              )}
+            </Space>
+          ),
+        },
       ]} />
 
-      {(sel.candidates != null || sel.orders > 0 || sel.rejects > 0) && (
+      {selAnalysis.hasSelectionScope && (
         <div data-region="funnel-summary" style={{
-          marginTop: 12, padding: '8px 12px', background: p.panel2, border: `1px solid ${p.border}`,
-          borderRadius: 4, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 12px', fontSize: 12,
+          marginTop: 12, padding: '10px 12px', background: p.panel2, border: `1px solid ${p.border}`, borderRadius: 4,
         }}>
-          <span style={{ color: p.muted }}>漏斗</span>
-          <span>候选 <Num color={p.head}>{sel.candidates ?? '—'}</Num></span>
-          <span style={{ color: p.muted }}>→</span>
-          <span>入档 <Num color={p.head}>{sel.routed ?? '—'}</Num></span>
-          <span style={{ color: p.muted }}>→</span>
-          <span>闸门通过 <Num color={p.ok}>{sel.passed ?? '—'}</Num></span>
-          <span style={{ color: p.muted }}>→</span>
-          <span>下单 <Num color={sel.orders ? p.info : p.muted}>{sel.orders}</Num></span>
-          <span style={{ color: p.muted }}>·</span>
-          <span>风控拦截 <Num color={sel.rejects ? p.bad : p.muted}>{sel.rejects}</Num></span>
+          <FunnelExplanation
+            run={sel}
+            analysis={selAnalysis}
+            binding={d.binding}
+            selectedDay={d.day.selected}
+            onPickStage={detailState.items.length > 0 ? setDetailFilter : undefined}
+            showLinks={false}
+          />
         </div>
       )}
 

@@ -1,7 +1,7 @@
 import trading from '../../../e2e/fixtures/trading.json'
 import { refreshPage } from '../../shell/refresh'
 import { setSearch } from '../../shell/router'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ThemeProvider } from '../../shell/ThemeProvider'
 import { LivePage } from './LivePage'
@@ -348,7 +348,174 @@ test('runs drawer shows four funnel paths, supports filtering, and flags missing
   // 切到历史无逐标的记录的运行，必须明确提示“逐标的证据未记录”
   await user.click(screen.getByText('11:25:00'))
   expect(await screen.findByTestId('details-missing-notice')).toHaveTextContent('逐标的证据未记录')
-  expect(screen.getByText('入档前·不在低开/高开价格带')).toBeInTheDocument()
+  expect(within(screen.getByRole('dialog')).getByRole('cell', { name: '入档前·不在低开/高开价格带' })).toBeInTheDocument()
+})
+
+test('runs expandable funnel explains zero-order stops, dual reasons, missing reasons and links without guessing active empty (#857)', async () => {
+  payload = {
+    schema_version: 1, enabled: true, day,
+    binding: {
+      version_id: 'v12345678',
+      paper_account_name: '结构模拟',
+      release_sha: '1faf2df',
+      released_at: '2026-11-19T08:00:00+08:00',
+      strategy_id: 'strat-v12',
+      strategy_name: 'Structural V1.2',
+    },
+    report_text: null, missing: { report: '尚未生成' },
+    runs: [
+      // 1) 43 候选、0 入档、0 发单，同时有 details 和 reasons，两类来源均保留
+      {
+        event_key: '2026-11-19:auction:09:25:00', phase: 'auction',
+        scheduled_at: '2026-11-19T09:25:00+08:00', started_at: '2026-11-19T09:25:01+08:00', finished_at: '2026-11-19T09:25:03+08:00',
+        duration_ms: 2000, status: 'completed', candidates: 43, routed: 0, passed: 0, orders: 0, rejects: 0,
+        summary: '竞价完成', reasons: { '全局情绪未达标': 43 }, note: '', error: '', event_status: 'completed', event_detail: null,
+        details: [
+          { symbol: '000001.SZ', name: '平安银行', step: 'route', reason: '不在低开/高开价格带' },
+        ],
+      },
+      // 2) 候选=0 且无任何排除原因（仅 summary 非空）：summary 不得消除原因缺失提示，不推定为主动空仓
+      {
+        event_key: '2026-11-19:checkpoint:10:30:00', phase: 'checkpoint',
+        scheduled_at: '2026-11-19T10:30:00+08:00', started_at: '2026-11-19T10:30:01+08:00', finished_at: '2026-11-19T10:30:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 0, routed: 0, passed: 0, orders: 0, rejects: 0,
+        summary: '检查点完成', reasons: {}, note: '例行完成', error: '', event_status: 'completed', event_detail: null,
+        details: [],
+      },
+      // 3) 部分计数为 null（candidates=5, routed=null）：不得把 null 当 0 或穿透下游
+      {
+        event_key: '2026-11-19:checkpoint:11:25:00', phase: 'checkpoint',
+        scheduled_at: '2026-11-19T11:25:00+08:00', started_at: '2026-11-19T11:25:01+08:00', finished_at: '2026-11-19T11:25:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 5, routed: null, passed: 0, orders: 0, rejects: 0,
+        summary: '', reasons: {}, note: '', error: '', event_status: 'completed', event_detail: null,
+        details: [],
+      },
+      // 4) 过闸 2 但发单 0、风控拦截 2 且无逐标的/聚合原因：计数与原因解耦
+      {
+        event_key: '2026-11-19:checkpoint:14:50:00', phase: 'checkpoint',
+        scheduled_at: '2026-11-19T14:50:00+08:00', started_at: '2026-11-19T14:50:01+08:00', finished_at: '2026-11-19T14:50:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 2, routed: 2, passed: 2, orders: 0, rejects: 2,
+        summary: '', reasons: {}, note: '', error: '', event_status: 'completed', event_detail: null,
+        details: [],
+      },
+    ],
+  }
+  const user = userEvent.setup()
+  wrap(<RunsPage />)
+  // Hero 副标题聚合多条零发单停止环节，且声明技术完成不代表业务已解释、不推定主动空仓
+  const sub = (await screen.findByTestId('hero-subtitle')).textContent!
+  expect(sub).toContain('当日零发单（技术完成不代表业务已解释）')
+  expect(sub).toContain('候选 → 入档（全部未入档）')
+  expect(sub).toContain('不推定为主动空仓')
+
+  // 点击展开第一行（43 候选、0 入档）：不应触发抽屉，且同时展示逐标的与聚合两类原因与正确入口
+  const expandBtns = screen.getAllByRole('button', { name: '展开漏斗说明' })
+  await user.click(expandBtns[0])
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  expect(screen.getByTestId('zero-order-stop')).toHaveTextContent('零发单停止环节：候选 → 入档（全部未入档）')
+  expect(screen.getByTestId('detail-reasons')).toHaveTextContent('入档前过滤 · 不在低开/高开价格带（1）')
+  expect(screen.getByTestId('aggregate-reasons')).toHaveTextContent('全局情绪未达标（43）')
+  expect(screen.getByRole('link', { name: '查看当日委托' })).toHaveAttribute('href', '/app/orders?day=2026-11-19')
+  expect(screen.getByRole('link', { name: /查看当前绑定策略.*v1234567.*非历史运行快照/ })).toHaveAttribute('href', '/app/strategies?id=strat-v12')
+
+  // 展开第二行（candidates=0 无原因）：仍提示原因缺失且不推定主动空仓
+  await user.click(expandBtns[1])
+  expect(screen.getByText(/候选数为 0，但未记录无候选原因（保持未知），不推定为主动空仓/)).toBeInTheDocument()
+
+  // 展开第三行（routed=null）：明确显示入档计数未记录，流失未记录，不把 null 当 0
+  await user.click(expandBtns[2])
+  expect(screen.getByText('零发单停止环节：入档计数未记录（无法定位停止环节）')).toBeInTheDocument()
+  expect(screen.getAllByText(/流失未记录/).length).toBeGreaterThan(0)
+
+  // 展开第四行（orders=0, rejects=2 但无原因记录）：定位到风控拦截并提示未留存具体原因，提供风控拦截直达链接
+  await user.click(expandBtns[3])
+  expect(screen.getByText(/过闸 → 发单（记录到 2 笔风控拦截）/)).toBeInTheDocument()
+  expect(screen.getByText(/已记录 2 笔风控拦截，但本条运行未留存具体拦截原因/)).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: '查看当日风控拦截' })).toHaveAttribute('href', '/app/orders?day=2026-11-19&focus=rejects')
+
+  // 点击行主体仍可正常打开抽屉
+  await user.click(screen.getByText('09:25:00'))
+  expect(await screen.findByRole('dialog')).toBeInTheDocument()
+})
+
+test('runs omits fake strategy link when binding.strategy_id is null (#857)', async () => {
+  payload = {
+    schema_version: 1, enabled: true, day,
+    binding: { version_id: null, paper_account_name: null, release_sha: null, released_at: null, strategy_id: null, strategy_name: null },
+    report_text: null, missing: {},
+    runs: [{
+      event_key: '2026-11-19:auction:09:25:00', phase: 'auction',
+      scheduled_at: '2026-11-19T09:25:00+08:00', started_at: '2026-11-19T09:25:01+08:00', finished_at: '2026-11-19T09:25:02+08:00',
+      duration_ms: 1000, status: 'completed', candidates: 10, routed: 0, passed: 0, orders: 0, rejects: 0,
+      summary: '', reasons: {}, note: '', error: '', event_status: 'completed', event_detail: null, details: [],
+    }],
+  }
+  const user = userEvent.setup()
+  wrap(<RunsPage />)
+  await user.click(await screen.findByRole('button', { name: '展开漏斗说明' }))
+  expect(screen.getByText('当前绑定策略 ID 未记录')).toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: /查看当前绑定策略/ })).toBeNull()
+})
+
+test('runs funnel handles keyboard expand, drawer stage filters, invalid counts and partial orders (#857)', async () => {
+  payload = {
+    schema_version: 1, enabled: true, day,
+    binding: { version_id: 'v12345678', paper_account_name: '结构模拟', release_sha: '1faf2df', released_at: '2026-11-19T08:00:00+08:00', strategy_id: 'strat-v12', strategy_name: 'Structural V1.2' },
+    report_text: null, missing: {},
+    runs: [
+      // 1) 计数倒挂（candidates=2, routed=3）：必须显示“计数异常”而不是 -0
+      {
+        event_key: '2026-11-19:auction:09:25:00', phase: 'auction',
+        scheduled_at: '2026-11-19T09:25:00+08:00', started_at: '2026-11-19T09:25:01+08:00', finished_at: '2026-11-19T09:25:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 2, routed: 3, passed: 0, orders: 0, rejects: 0,
+        summary: '', reasons: {}, note: '', error: '', event_status: 'completed', event_detail: null, details: [],
+      },
+      // 2) 有发单也有拒单（orders=1, rejects=1）：非零发单，不误标零发单停止环节，且抽屉漏斗点击精确联动对应 filter
+      {
+        event_key: '2026-11-19:checkpoint:10:30:00', phase: 'checkpoint',
+        scheduled_at: '2026-11-19T10:30:00+08:00', started_at: '2026-11-19T10:30:01+08:00', finished_at: '2026-11-19T10:30:02+08:00',
+        duration_ms: 1000, status: 'completed', candidates: 4, routed: 3, passed: 2, orders: 1, rejects: 1,
+        summary: '', reasons: {}, note: '', error: '', event_status: 'completed', event_detail: null,
+        details: [
+          { symbol: '000001.SZ', name: '平安银行', step: 'route', reason: '价格带过滤' },
+          { symbol: '000002.SZ', name: '万科A', step: 'gate', reason: '情绪闸门拦截' },
+          { symbol: '600000.SH', name: '浦发银行', step: 'allowed', reason: '闸门通过', order_id: 'ord-9', order_side: 'buy', qty: 100, limit_price: 10, order_status: 'terminal' },
+          { symbol: '600519.SH', name: '贵州茅台', step: 'allowed', reason: '闸门通过', reject_order_id: 'rej-9', reject_reason: '单笔超限', order_side: 'buy', qty: 100, order_status: 'rejected' },
+        ],
+      },
+    ],
+  }
+  const user = userEvent.setup()
+  wrap(<RunsPage />)
+  const expandBtns = await screen.findAllByRole('button', { name: '展开漏斗说明' })
+  // 键盘 Space 展开第一行，不应误触发抽屉，且点击展开区内容也不打开抽屉
+  expandBtns[0].focus()
+  await user.keyboard(' ')
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  const invalidExp = screen.getByTestId('funnel-explanation')
+  expect(invalidExp).toHaveTextContent('候选 2→（计数异常）→入档 3')
+  expect(invalidExp).toHaveTextContent('零发单停止环节：计数异常（无法定位停止环节）')
+  await user.click(invalidExp)
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+
+  // 打开第二行（orders=1, rejects=1）抽屉：不出现零发单停止环节，且点击漏斗按钮精确联动对应桶
+  await user.click(screen.getByText('10:30:00'))
+  const dialog = await screen.findByRole('dialog')
+  expect(within(dialog).queryByTestId('zero-order-stop')).toBeNull()
+  // 点击“过闸” -> 筛出闸门通过（600000.SH + 600519.SH），不含入档前/闸门拦截
+  await user.click(within(dialog).getByRole('button', { name: '筛选闸门通过' }))
+  expect(within(dialog).getByText('600000.SH')).toBeInTheDocument()
+  expect(within(dialog).getByText('600519.SH')).toBeInTheDocument()
+  expect(within(dialog).queryByText('000001.SZ')).toBeNull()
+  expect(within(dialog).queryByText('000002.SZ')).toBeNull()
+  // 点击入档前流失 -> 只剩 000001.SZ
+  await user.click(within(dialog).getByRole('button', { name: '筛选入档前过滤' }))
+  expect(within(dialog).getByText('000001.SZ')).toBeInTheDocument()
+  expect(within(dialog).queryByText('600000.SH')).toBeNull()
+  // 点击闸门拦截流失 -> 只剩 000002.SZ
+  await user.click(within(dialog).getByRole('button', { name: '筛选闸门拦截' }))
+  expect(within(dialog).getByText('000002.SZ')).toBeInTheDocument()
+  expect(within(dialog).queryByText('000001.SZ')).toBeNull()
 })
 
 test('orders page opens matching order drawer from ?order query parameter', async () => {

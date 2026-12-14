@@ -1496,6 +1496,8 @@ export interface RunBinding {
   paper_account_name: string | null
   release_sha: string | null
   released_at: string | null
+  strategy_id: string | null
+  strategy_name: string | null
 }
 
 export interface RunFileInfo {

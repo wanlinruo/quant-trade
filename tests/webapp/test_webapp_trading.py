@@ -209,11 +209,24 @@ def test_runs_binding_reads_lineage_and_release_pointer(warehouse, tmp_path):
     rel.mkdir(parents=True)
     (rel / "release.json").write_text(_json.dumps({"source_sha": "a" * 40}), encoding="utf-8")
     (comp / "current").symlink_to(rel)
-    q.lineage = lambda: SimpleNamespace(version_id="24f79413abcd", paper_account_name="结构模拟")
+    q.lineage = lambda: SimpleNamespace(
+        version_id="24f79413abcd",
+        paper_account_name="结构模拟",
+        strategy_id="strat-structural-v12",
+        strategy_name="Structural V1.2",
+    )
     q.live_release = comp / "current" / "release.json"
     b = q.runs(DAY).binding
     assert (b.version_id, b.paper_account_name, b.release_sha) == ("24f79413abcd", "结构模拟", "a" * 40)
+    assert (b.strategy_id, b.strategy_name) == ("strat-structural-v12", "Structural V1.2")
     assert b.released_at is not None and b.released_at.tzinfo is not None
+
+    # 空串策略字段应归一为 None（#857）
+    q.lineage = lambda: SimpleNamespace(
+        version_id="24f79413abcd", paper_account_name="  ", strategy_id="  ", strategy_name="",
+    )
+    b2 = q.runs(DAY).binding
+    assert b2.paper_account_name is None and b2.strategy_id is None and b2.strategy_name is None
 
 
 def test_runs_binding_missing_sources_are_null_with_reasons(warehouse, tmp_path):
