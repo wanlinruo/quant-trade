@@ -145,13 +145,16 @@ export function ReleasesPage() {
 
   const isLegacyUnknown = !known && !data.main_sha && failedCurrent.length === 0 && threeWayGaps.every((c) => c.three_way_consistent == null)
   const allClean = known && ok === all && threeWayGaps.length === 0 && rollbackGaps.length === 0 && abnormalCurrent.length === 0 && !countMismatch
+  const baseTitle = data.main_sha
+    ? `main ${shortSha(data.main_sha)} · ${known ? `${ok}/${all} 个组件三方一致` : '三方一致性未知'}`
+    : known ? `${ok}/${all} 个组件三方一致` : '三方一致性未知'
   const title = isLegacyUnknown
     ? '三方一致性未知'
     : allClean
       ? (data.main_sha ? `main ${shortSha(data.main_sha)} · ${ok}/${all} 个组件三方一致` : `三方一致性 ${ok}/${all}`)
       : (gapSummaryParts.length > 0
-        ? `${data.main_sha ? `main ${shortSha(data.main_sha)} · ` : ''}${gapSummaryParts.join('；')}`
-        : (data.main_sha ? `main ${shortSha(data.main_sha)} · 三方一致性未知` : '三方一致性未知'))
+        ? `${baseTitle}（${gapSummaryParts.join('；')}）`
+        : baseTitle)
 
   const currentImpactText = failedCurrent.length > 0
     ? `当前在用异常 ${failedCurrent.length} 个（${formatCompNames(failedCurrent)}）`
