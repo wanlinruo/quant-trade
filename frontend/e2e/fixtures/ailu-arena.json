@@ -66,7 +66,11 @@
           "filter_reason": ""
         }
       ],
-      "checklist": ["核对晚间公告与减持风险", "核对板块龙头封单与情绪一致性"]
+      "checklist": ["复核晚间公告与减持风险", "复核板块龙头封单与情绪一致性"],
+      "comparable_window_start": "2026-12-02",
+      "comparable_window_end": "2026-12-03",
+      "comparable_sessions": 2,
+      "active_model_count": 1
     }
   ],
   "standings": [
@@ -81,6 +85,9 @@
       "min_sessions_required": 60,
       "settled_fills": 35,
       "min_fills_required": 30,
+      "settled_start": "2026-12-02",
+      "settled_end": "2026-12-03",
+      "comparable_sessions_vs_champion": null,
       "cum_return": 0.145,
       "max_drawdown": -0.042,
       "sharpe": 1.82,

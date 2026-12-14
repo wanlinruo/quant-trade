@@ -20,23 +20,23 @@ _REGIME_POSITION_SCALE = {
 }
 
 _POST_CLOSE_CHECKLIST = (
-    "核查晚间公告：是否存在减持、问询函、立案调查、业绩预亏或异常波动停牌风险",
-    "核查 T+1 盘前 ST/退市风险与涨跌停板价位，确认未临时停牌",
-    "若为夜市涨停价排板，确认单票仓位不超过当日建议仓位上限且接受炸板风险",
+    "复核晚间公告：记录是否存在减持、问询函、立案调查、业绩预亏或异常波动停牌事件",
+    "复核 T+1 盘前 ST/退市风险与涨跌停板价位，记录是否临时停牌",
+    "复核影子仿真缩放假设：记录当日仿真仓位缩放系数与炸板假设差异（仅研究复盘，非账户仓位指令）",
 )
 
 _CHECKLIST_BY_POOL: dict[str, tuple[str, ...]] = {
     "continuation": (
-        "核查盘后龙虎榜：排除机构大额净卖出与“一日游”砸盘席位主导",
-        "核查晚间公告：排除减持预披露、监管问询函、立案调查与异常波动停牌风险",
-        "核查晚间板块舆情：确认核心催化逻辑未被证伪或澄清",
-        "次日 09:15–09:25 竞价确认：若主线高标出现核按钮跌停，放弃跟风排板",
+        "复核盘后龙虎榜：记录是否存在机构大额净卖出或短线砸盘席位主导",
+        "复核晚间公告：记录减持预披露、监管问询函、立案调查与异常波动停牌风险",
+        "复核晚间板块舆情：记录核心催化逻辑是否被证伪或澄清",
+        "复盘次日 09:15–09:25 竞价特征：记录主线高标强弱与情绪分化表现（仅研究观察）",
     ),
     "first_board": (
-        "核查 K 线压力位：确认距离前期密集成交套牢区或跳空缺口仍有充足空间",
-        "核查首板催化逻辑：确认属于当日新发酵主线或核心龙头强反包，而非无逻辑补涨",
-        "核查晚间公告：排除减持预披露、业绩预告暴雷、监管问询与立案风险",
-        "次日 09:20–09:25 竞价核验：仅当竞价高开幅度与量比落在门控区间内才触发介入",
+        "复核 K 线压力位：记录距离前期密集成交套牢区或跳空缺口的空间特征",
+        "复核首板催化逻辑：记录是否属于当日新发酵主线或核心强反包",
+        "复核晚间公告：记录减持预披露、业绩预告暴雷、监管问询与立案风险",
+        "复盘次日 09:20–09:25 竞价特征：记录竞价高开幅度与量比是否落在研究门控区间（仅研究观察）",
     ),
 }
 
@@ -231,9 +231,9 @@ def build_overnight_briefing(
 def render_briefing_markdown(briefing: dict[str, Any]) -> str:
     """Render an overnight decision briefing into concise Chinese Markdown."""
     lines = [
-        f"# 隔夜挂单决策简报（预测日：{briefing['prediction_date']}）",
+        f"# 隔夜影子仿真研究简报（预测日：{briefing['prediction_date']}）",
         "",
-        f"- **综合行动建议**：`{briefing['overall_action']}`",
+        f"- **综合仿真状态**：`{briefing['overall_action']}`（仅研究仿真，不进入实盘决策）",
         f"- **当日市场情绪周期**：`{briefing['sentiment_regime']}`",
         "",
     ]
@@ -244,16 +244,16 @@ def render_briefing_markdown(briefing: dict[str, Any]) -> str:
         dd_str = (
             f"{pool['recent_20d_drawdown']:.2%}"
             if pool["recent_20d_drawdown"] is not None
-            else "待累计（冷启动 0.5x）"
+            else "待累计（冷启动 0.50×）"
         )
         lines.extend([
             f"## 专家池：`{pool['pool']}` / `{pool['entry_mode']}` / `{pool['exit_policy']}`",
-            f"- 模型：`{pool['model_id']}` | 行动：`{pool['action']}` | 建议仓位系数：`{pool['suggested_position_scale']:.2f}` | 近 20 日回撤：`{dd_str}`",
+            f"- 模型：`{pool['model_id']}` | 仿真状态：`{pool['action']}` | 仿真仓位缩放系数：`{pool['suggested_position_scale']:.2f}×`（非账户绝对仓位） | 近 20 日回撤：`{dd_str}`",
             "",
         ])
         cards = pool.get("selected_cards", [])
         if not cards:
-            lines.append("- **今日建议空仓（NO_TRADE）**：当前无满足可成交/期望收益/左尾风险与情绪门控的标的。\n")
+            lines.append("- **影子仿真未入选（NO_TRADE）**：当前无满足可成交/期望收益/左尾风险与情绪门控的候选标的（仅研究仿真，非实盘空仓指令）。\n")
             continue
         lines.append("| 排名 | 标的 | 分层 | 可成交概率 | 预期净收益 | Q10 左尾 | 封板概率 | 不确定性 | 核心正向支撑 | 核心风险警示 |")
         lines.append("|---:|---|---|---:|---:|---:|---:|---|---|---|")

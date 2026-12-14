@@ -193,6 +193,40 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                         )
             if replayed_at is None:
                 raw_brief = build_overnight_briefing(reader, selected_day, con=con)
+            # Standings + shared slot-constrained equity curves + independent monitor series.
+            # 先计算活跃模型已结算序列与同槽位共同可比区间（截至当前累计，非历史当日 PIT）。
+            proposals = reader.list_proposals(con=con)
+            latest_prop_by_chall: dict[str, str] = {}
+            for prop in proposals:
+                if prop.challenger_id not in latest_prop_by_chall:
+                    latest_prop_by_chall[prop.challenger_id] = prop.status
+
+            active_models = [m for m in models if m.role in ("champion", "challenger")]
+            sim_by_model: dict[str, dict[str, Any]] = {}
+            dates_by_model: dict[str, list[date]] = {}
+            slot_date_sets: dict[str, list[set[date]]] = {}
+            champ_dates_by_slot: dict[str, set[date]] = {}
+            for m in active_models:
+                skey = _slot_key(m.pool, m.entry_mode, m.exit_policy)
+                sim = simulate_slot_equity_curve(reader, m.model_id, con=con)
+                sim_by_model[m.model_id] = sim
+                pts_dates = sorted({ep["prediction_date"] for ep in sim["points"]})
+                dates_by_model[m.model_id] = pts_dates
+                dset = set(pts_dates)
+                slot_date_sets.setdefault(skey, []).append(dset)
+                if m.role == "champion" and skey not in champ_dates_by_slot:
+                    champ_dates_by_slot[skey] = dset
+
+            slot_comparable: dict[str, tuple[date | None, date | None, int, int]] = {}
+            for skey, sets_list in slot_date_sets.items():
+                common = sorted(set.intersection(*sets_list)) if sets_list else []
+                slot_comparable[skey] = (
+                    common[0] if common else None,
+                    common[-1] if common else None,
+                    len(common),
+                    len(sets_list),
+                )
+
             champion_pools: list[ArenaPoolBriefing] = []
             for pool_dict in raw_brief["champion_pools"]:
                 cards: list[ArenaPickCard] = []
@@ -238,8 +272,10 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                         filter_reason=str(pt.get("filter_reason") or ""),
                     ))
                 gt = pool_dict["gate_thresholds"]
+                skey = str(pool_dict["slot_key"])
+                comp_start, comp_end, comp_cnt, active_cnt = slot_comparable.get(skey, (None, None, 0, 0))
                 champion_pools.append(ArenaPoolBriefing(
-                    slot_key=str(pool_dict["slot_key"]),
+                    slot_key=skey,
                     model_id=str(pool_dict["model_id"]),
                     pool=pool_dict["pool"],
                     entry_mode=pool_dict["entry_mode"],
@@ -261,26 +297,28 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                     selected_cards=cards,
                     candidate_points=pts,
                     checklist=[str(x) for x in pool_dict.get("checklist", [])],
+                    comparable_window_start=comp_start,
+                    comparable_window_end=comp_end,
+                    comparable_sessions=comp_cnt,
+                    active_model_count=active_cnt,
                 ))
-
-            # Standings + shared slot-constrained equity curves + independent monitor series.
-            proposals = reader.list_proposals(con=con)
-            latest_prop_by_chall: dict[str, str] = {}
-            for prop in proposals:
-                if prop.challenger_id not in latest_prop_by_chall:
-                    latest_prop_by_chall[prop.challenger_id] = prop.status
 
             standings: list[ArenaModelStanding] = []
             equity_series: list[ArenaEquityPoint] = []
-            for m in models:
-                if m.role not in ("champion", "challenger"):
-                    continue
+            for m in active_models:
                 skey = _slot_key(m.pool, m.entry_mode, m.exit_policy)
-                sim = simulate_slot_equity_curve(reader, m.model_id, con=con)
+                sim = sim_by_model[m.model_id]
+                pts_dates = dates_by_model[m.model_id]
                 m_snaps = reader.list_snapshots(model_id=m.model_id, limit=1, descending=True, con=con)
                 latest_psi = (
                     float(m_snaps[0]["drift_psi"])
                     if m_snaps and m_snaps[0]["drift_psi"] is not None
+                    else None
+                )
+                champ_dates = champ_dates_by_slot.get(skey)
+                comp_vs_champ = (
+                    len(set(pts_dates) & champ_dates)
+                    if m.role == "challenger" and champ_dates is not None
                     else None
                 )
                 standings.append(ArenaModelStanding(
@@ -294,6 +332,9 @@ def arena_board(reader, day: date | None, *, name_lookup=None) -> ArenaBoard:
                     min_sessions_required=MIN_PROMOTION_SESSIONS,
                     settled_fills=int(sim["settled_fills"]),
                     min_fills_required=MIN_PROMOTION_FILLS,
+                    settled_start=pts_dates[0] if pts_dates else None,
+                    settled_end=pts_dates[-1] if pts_dates else None,
+                    comparable_sessions_vs_champion=comp_vs_champ,
                     cum_return=sim["cum_return"],
                     max_drawdown=sim["max_drawdown"],
                     sharpe=sim["sharpe"],

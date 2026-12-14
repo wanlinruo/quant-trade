@@ -183,6 +183,9 @@ export interface ArenaModelStanding {
   min_sessions_required: number
   settled_fills: number
   min_fills_required: number
+  settled_start: string | null
+  settled_end: string | null
+  comparable_sessions_vs_champion: number | null
   cum_return: number | null
   max_drawdown: number | null
   sharpe: number | null
@@ -248,6 +251,10 @@ export interface ArenaPoolBriefing {
   selected_cards: ArenaPickCard[]
   candidate_points: ArenaCandidatePoint[]
   checklist: string[]
+  comparable_window_start: string | null
+  comparable_window_end: string | null
+  comparable_sessions: number
+  active_model_count: number
 }
 
 export interface ArenaSectorOverlap {
