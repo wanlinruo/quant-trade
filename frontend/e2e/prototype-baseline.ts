@@ -51,6 +51,7 @@ export const BASELINE: Record<string, PageBaseline> = {
   recon: {
     path: '/app/recon', hero: 6,
     rows: [
+      [{ title: /^所选日分层对账覆盖/, span: 1, el: ['table:层级|结论|原因与覆盖说明|核对时刻'] }],
       [{ title: '最近 30 个交易日每一层都对上了吗？', span: 1, el: ['chart'] }],
       [{ title: '风控门禁都在吗？', span: F3, el: ['table:规则|上限|当前|状态'] }, { title: '急停记录', span: F2, el: ['region:kill-log'] }],
       [{ title: '不一致记录', span: 1, el: ['table:交易日|层级|差异条数|结论|说明'] }],
