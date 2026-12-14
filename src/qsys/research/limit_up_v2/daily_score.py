@@ -37,6 +37,16 @@ from qsys.research.limit_up_v2.arena_route_b import (
 from qsys.research.limit_up_v2.arena_store import ArenaReader, ArenaWriter, arena_replay_path
 
 
+_CURSOR_ACTION_LABELS = {
+    "initialized": "游标初始化",
+    "advanced": "游标推进",
+    "wrapped": "游标回卷",
+    "corrupt_reset": "损坏游标已重置",
+    "preserved_on_budget": "游标保持",
+    "cas_skipped": "游标并发跳过",
+}
+
+
 def _format_backfill_detail(summary: BackfillSummary) -> str:
     parts = [
         f"写入 {summary.recorded}",
@@ -49,6 +59,9 @@ def _format_backfill_detail(summary: BackfillSummary) -> str:
         detail += f"（最老待处理 {summary.oldest_pending_date.isoformat()}）"
     if summary.stopped_by_budget:
         detail += "；达到时间预算已提前收口"
+    cursor_label = _CURSOR_ACTION_LABELS.get(summary.cursor_action)
+    if cursor_label:
+        detail += f"；{cursor_label}"
     return detail
 
 
@@ -108,6 +121,7 @@ def score_daily(
                 batch_prediction_days=backfill_batch_days,
                 max_rows=backfill_max_rows,
                 time_budget_s=backfill_time_budget_s,
+                use_cursor=True,
             )
             step.rows = summary.recorded
             step.detail = _format_backfill_detail(summary)

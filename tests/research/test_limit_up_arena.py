@@ -878,3 +878,209 @@ def test_retire_model_preserves_metadata_rejects_pending_proposals_and_allows_re
     briefing = build_overnight_briefing(reader, day)
     assert len(briefing["champion_pools"]) == 1
     assert briefing["champion_pools"][0]["model_id"] == "champ-old"
+
+
+def test_backfill_cursor_rotates_past_oversized_incomplete_day_and_wraps(tmp_path: Path):
+    """#793：极端单日 > max_rows 永久缺数行下，跨运行游标轮转仍能结算更老日期并自动回卷。"""
+    from qsys.research.limit_up_v2.arena import backfill_arena_outcomes_detailed
+
+    wh = tmp_path / "wh"
+    db = tmp_path / "arena.sqlite3"
+    writer = ArenaWriter(db)
+    reader = ArenaReader(db)
+
+    d_old_pred, d_old_target, d_old_exit = date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)
+    d_new_pred, d_new_target = date(2026, 1, 8), date(2026, 1, 9)
+
+    for name, df in (
+        ("trading_calendar", pl.DataFrame({
+            "dt": [d_old_pred, d_old_target, d_old_exit, d_new_pred, d_new_target],
+            "is_open": [True, True, True, True, True],
+        })),
+        ("market_regime", pl.DataFrame({"dt": [d_old_pred, d_old_target, d_old_exit, d_new_pred, d_new_target]})),
+        ("daily_flags", pl.DataFrame({
+            "dt": [d_old_target, d_old_exit, d_old_target, d_old_exit],
+            "symbol": ["600001.SH", "600001.SH", "600002.SH", "600002.SH"],
+            "touched_limit_up": [True, False, True, False],
+            "is_limit_up": [True, False, True, False],
+            "is_first_board": [False, False, False, False],
+            "is_st": [False, False, False, False],
+        })),
+        ("security_status_daily", pl.DataFrame({
+            "dt": [d_old_target, d_old_exit, d_old_target, d_old_exit],
+            "symbol": ["600001.SH", "600001.SH", "600002.SH", "600002.SH"],
+            "is_suspended": [False, False, False, False],
+            "is_delisting": [False, False, False, False],
+        })),
+        ("bar_daily", pl.DataFrame({
+            "dt": [d_old_target, d_old_exit, d_old_target, d_old_exit],
+            "symbol": ["600001.SH", "600001.SH", "600002.SH", "600002.SH"],
+            "open": [10.3, 10.6, 20.3, 20.8], "high": [11.0, 10.8, 22.0, 21.0],
+            "low": [10.1, 10.5, 20.1, 20.5], "close": [11.0, 10.7, 22.0, 20.9],
+            "pre_close": [10.0, 11.0, 20.0, 22.0],
+        })),
+        ("price_limit_daily", pl.DataFrame({
+            "dt": [d_old_target, d_old_exit, d_old_target, d_old_exit],
+            "symbol": ["600001.SH", "600001.SH", "600002.SH", "600002.SH"],
+            "pre_close": [10.0, 11.0, 20.0, 22.0],
+            "limit_up": [11.0, 12.1, 22.0, 24.2],
+            "limit_down": [9.0, 9.9, 18.0, 19.8],
+        })),
+    ):
+        folder = wh / name / "year=2026"
+        folder.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(folder / "part.parquet")
+    (wh / "corporate_actions").mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": pl.Series([], dtype=pl.String),
+        "ex_date": pl.Series([], dtype=pl.Date),
+        "cash_per_share": pl.Series([], dtype=pl.Float64),
+        "stock_per_share": pl.Series([], dtype=pl.Float64),
+        "rights_per_share": pl.Series([], dtype=pl.Float64),
+        "rights_price": pl.Series([], dtype=pl.Float64),
+    }).write_parquet(wh / "corporate_actions" / "part.parquet")
+
+    writer.register_model(ArenaModelRecord(
+        model_id="m1", role="champion", pool="continuation",
+        entry_mode="overnight_limit_queue", exit_policy="next_open",
+        artifact_path="/tmp/m1.joblib", artifact_sha="a" * 64,
+        registered_at=datetime(2026, 1, 2, 19, 0, tzinfo=SHANGHAI),
+    ))
+
+    def _pick(rank: int, sym: str) -> ArenaPickRecord:
+        return ArenaPickRecord(
+            rank=rank, symbol=sym, pool_tier="cold_20d",
+            p_fill=0.7, expected_net_return=0.03, q10_return=-0.03,
+            p_touch=0.7, p_seal_given_touch=0.5, p_close=0.35,
+            utility=0.02, selected_for_trade=(rank == 1),
+        )
+
+    # 老日 2 只可结算
+    writer.publish_snapshot(ArenaSnapshotRecord(
+        prediction_date=d_old_pred, target_session=d_old_target,
+        model_id="m1", model_role="champion",
+        generated_at=datetime(2026, 1, 5, 19, 35, tzinfo=SHANGHAI),
+        sentiment_regime="strong", action="TRADE", eligible_count=2, data_sha="b" * 64,
+        picks=(_pick(1, "600001.SH"), _pick(2, "600002.SH")),
+    ))
+    # 新日 6 只永久缺数（> max_rows=4）
+    writer.publish_snapshot(ArenaSnapshotRecord(
+        prediction_date=d_new_pred, target_session=d_new_target,
+        model_id="m1", model_role="champion",
+        generated_at=datetime(2026, 1, 8, 19, 35, tzinfo=SHANGHAI),
+        sentiment_regime="strong", action="TRADE", eligible_count=6, data_sha="c" * 64,
+        picks=tuple(_pick(i, f"60010{i}.SH") for i in range(1, 7)),
+    ))
+
+    obs = datetime(2026, 1, 10, 18, 0, tzinfo=SHANGHAI)
+    # 对比：不启用游标时，固定降序 LIMIT 4 永远卡在新日前 4 行
+    no_cur = backfill_arena_outcomes_detailed(wh, writer, reader, observed_at=obs, max_rows=4, use_cursor=False)
+    assert no_cur.recorded == 0 and no_cur.cursor_action == "unchanged"
+
+    # Run 1：初始化游标到新日第 4 行
+    s1 = backfill_arena_outcomes_detailed(wh, writer, reader, observed_at=obs, max_rows=4, use_cursor=True)
+    assert s1.recorded == 0 and s1.cursor_action == "initialized"
+    c1, corrupt1 = reader.read_backfill_cursor()
+    assert not corrupt1 and c1 is not None and c1.prediction_date == d_new_pred and c1.rank == 4
+
+    # Run 2：recent(2) + cursor(2) 越过新日第 5..6 行，游标推进到第 6 行
+    s2 = backfill_arena_outcomes_detailed(wh, writer, reader, observed_at=obs, max_rows=4, use_cursor=True)
+    assert s2.recorded == 0 and s2.cursor_action == "advanced"
+    c2, _ = reader.read_backfill_cursor()
+    assert c2 is not None and c2.prediction_date == d_new_pred and c2.rank == 6
+
+    # Run 3：recent(2) + cursor(2) 命中老日 2 只可结算股并扫到表尾自然回卷
+    s3 = backfill_arena_outcomes_detailed(wh, writer, reader, observed_at=obs, max_rows=4, use_cursor=True)
+    assert s3.recorded == 2 and s3.cursor_action == "wrapped" and s3.pending_remaining == 6
+    c3, corrupt3 = reader.read_backfill_cursor()
+    assert c3 is None and not corrupt3
+
+
+def test_backfill_cursor_four_tuple_max_rows_one_cas_corrupt_and_budget_guard(tmp_path: Path):
+    """#793：验证 4 元组同 rank 不漏行、max_rows=1 推进、未截断不空转、损坏重置、CAS 冲突与预算中断不倒退。"""
+    import sqlite3
+    from qsys.research.limit_up_v2.arena import backfill_arena_outcomes_detailed
+    from qsys.research.limit_up_v2.arena_store import BACKFILL_CURSOR_META_KEY, BackfillCursor
+
+    wh = tmp_path / "wh"
+    db = tmp_path / "arena.sqlite3"
+    writer = ArenaWriter(db)
+    reader = ArenaReader(db)
+
+    writer.register_model(ArenaModelRecord(
+        model_id="m1", role="champion", pool="continuation",
+        entry_mode="overnight_limit_queue", exit_policy="next_open",
+        artifact_path="/tmp/m1.joblib", artifact_sha="a" * 64,
+        registered_at=datetime(2026, 1, 2, 19, 0, tzinfo=SHANGHAI),
+    ))
+    def _pick(rank: int, sym: str) -> ArenaPickRecord:
+        return ArenaPickRecord(
+            rank=rank, symbol=sym, pool_tier="cold_20d",
+            p_fill=0.7, expected_net_return=0.03, q10_return=-0.03,
+            p_touch=0.7, p_seal_given_touch=0.5, p_close=0.35,
+            utility=0.02, selected_for_trade=(rank == 1),
+        )
+    writer.publish_snapshot(ArenaSnapshotRecord(
+        prediction_date=date(2026, 1, 5), target_session=date(2026, 1, 6),
+        model_id="m1", model_role="champion",
+        generated_at=datetime(2026, 1, 5, 19, 35, tzinfo=SHANGHAI),
+        sentiment_regime="strong", action="TRADE", eligible_count=2, data_sha="b" * 64,
+        picks=(_pick(1, "600001.SH"), _pick(2, "600002.SH")),
+    ))
+    writer.publish_snapshot(ArenaSnapshotRecord(
+        prediction_date=date(2026, 1, 8), target_session=date(2026, 1, 9),
+        model_id="m1", model_role="champion",
+        generated_at=datetime(2026, 1, 8, 19, 35, tzinfo=SHANGHAI),
+        sentiment_regime="strong", action="TRADE", eligible_count=1, data_sha="c" * 64,
+        picks=(_pick(1, "600009.SH"),),
+    ))
+
+    # 1) 制造历史脏数据：同日同模型两行 rank 同为 1，验证 4 元组游标在 max_rows=1 下不漏 600002.SH
+    con = sqlite3.connect(str(db))
+    con.execute("UPDATE arena_picks SET rank = 1 WHERE prediction_date = '2026-01-05' AND symbol = '600002.SH'")
+    con.commit()
+    con.close()
+
+    w1 = reader.list_pending_outcome_picks_window(max_rows=1, cursor=None)
+    assert [(r["prediction_date"], r["symbol"]) for r in w1.rows] == [("2026-01-08", "600009.SH")] and w1.has_more
+    cur1 = BackfillCursor.from_row(w1.rows[0])
+    w2 = reader.list_pending_outcome_picks_window(max_rows=1, cursor=cur1)
+    assert [(r["prediction_date"], r["symbol"]) for r in w2.rows] == [("2026-01-05", "600001.SH")] and w2.has_more
+    cur2 = BackfillCursor.from_row(w2.rows[0])
+    w3 = reader.list_pending_outcome_picks_window(max_rows=1, cursor=cur2)
+    assert [(r["prediction_date"], r["symbol"]) for r in w3.rows] == [("2026-01-05", "600002.SH")] and not w3.has_more
+    cur3 = BackfillCursor.from_row(w3.rows[0])
+    w4 = reader.list_pending_outcome_picks_window(max_rows=1, cursor=cur3)
+    assert [(r["prediction_date"], r["symbol"]) for r in w4.rows] == [("2026-01-08", "600009.SH")] and not w4.has_more
+
+    # 2) 未截断时（max_rows=10 > 3 行）绝不空转写游标
+    obs = datetime(2026, 1, 10, 18, 0, tzinfo=SHANGHAI)
+    untrunc = backfill_arena_outcomes_detailed(wh, writer, reader, observed_at=obs, max_rows=10, use_cursor=True)
+    assert untrunc.cursor_action == "unchanged"
+    assert reader.read_backfill_cursor() == (None, False)
+
+    # 3) 损坏游标（含 bool rank、非法 JSON 等）安全识别并在未截断运行时自动清除
+    for bad_val in ("{bad json", '{"prediction_date":"2026-01-05","model_id":"m1","rank":true,"symbol":"600001.SH"}', '{"prediction_date":"20260105","model_id":"m1","rank":1,"symbol":"600001.SH"}'):
+        con = sqlite3.connect(str(db))
+        con.execute("INSERT OR REPLACE INTO arena_meta (key, value) VALUES (?, ?)", (BACKFILL_CURSOR_META_KEY, bad_val))
+        con.commit()
+        con.close()
+        assert reader.read_backfill_cursor() == (None, True)
+    fixed = backfill_arena_outcomes_detailed(wh, writer, reader, observed_at=obs, max_rows=10, use_cursor=True)
+    assert fixed.cursor_action == "corrupt_reset"
+    assert reader.read_backfill_cursor() == (None, False)
+
+    # 4) CAS 并发保护：期望值不匹配时拒绝覆盖
+    assert writer.compare_and_set_backfill_cursor(None, cur1) is True
+    assert writer.compare_and_set_backfill_cursor(None, cur2) is False
+    assert reader.read_backfill_cursor() == (cur1, False)
+
+    # 5) time_budget_s 在跑完 recent(2026-01-08) 后即刻中止，cursor 段(2026-01-05) 0 行完成 -> 绝不倒退游标！
+    assert writer.compare_and_set_backfill_cursor(cur1, cur2) is True
+    budget_res = backfill_arena_outcomes_detailed(
+        wh, writer, reader, observed_at=obs,
+        max_rows=2, batch_prediction_days=1, time_budget_s=0.0, use_cursor=True,
+    )
+    assert budget_res.stopped_by_budget is True
+    assert budget_res.cursor_action == "preserved_on_budget"
+    assert reader.read_backfill_cursor() == (cur2, False)

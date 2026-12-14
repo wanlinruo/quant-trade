@@ -23,8 +23,10 @@ import sqlite3
 import stat
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+import re
 from typing import Any, Iterator, Literal, Sequence
 from urllib.parse import quote
 
@@ -48,6 +50,81 @@ ARENA_SCHEMA_VERSION = 3
 SUPPORTED_SCHEMA_VERSIONS = frozenset({2, 3})
 MIN_PROMOTION_SESSIONS = 60
 MIN_PROMOTION_FILLS = 30
+BACKFILL_CURSOR_META_KEY = "backfill_cursor_v1"
+_ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+
+@dataclass(frozen=True)
+class BackfillCursor:
+    """4 元组严格全序回填游标，对应 (prediction_date DESC, model_id ASC, rank ASC, symbol ASC)（#793）。"""
+
+    prediction_date: date
+    model_id: str
+    rank: int
+    symbol: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.prediction_date, date) or isinstance(self.prediction_date, datetime):
+            raise ValueError("BackfillCursor.prediction_date must be a date")
+        if type(self.model_id) is not str or not self.model_id or self.model_id != self.model_id.strip():
+            raise ValueError("BackfillCursor.model_id must be a non-empty trimmed str")
+        if type(self.rank) is not int or self.rank < 1:
+            raise ValueError("BackfillCursor.rank must be an int >= 1")
+        if type(self.symbol) is not str or not self.symbol or self.symbol != self.symbol.strip():
+            raise ValueError("BackfillCursor.symbol must be a non-empty trimmed str")
+
+    def order_key(self) -> tuple[int, str, int, str]:
+        """越大表示在 (prediction_date DESC, model_id ASC, rank ASC, symbol ASC) 中越靠后。"""
+        return (-self.prediction_date.toordinal(), self.model_id, self.rank, self.symbol)
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "prediction_date": self.prediction_date.isoformat(),
+                "model_id": self.model_id,
+                "rank": self.rank,
+                "symbol": self.symbol,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> "BackfillCursor":
+        if type(raw) is not str:
+            raise ValueError("cursor payload must be a JSON string")
+        data = json.loads(raw)
+        if type(data) is not dict or set(data.keys()) != {"prediction_date", "model_id", "rank", "symbol"}:
+            raise ValueError("cursor payload must be an object with exact 4 keys")
+        pred_raw = data["prediction_date"]
+        if type(pred_raw) is not str or not _ISO_DATE_RE.fullmatch(pred_raw):
+            raise ValueError("cursor prediction_date must be YYYY-MM-DD")
+        return cls(
+            prediction_date=date.fromisoformat(pred_raw),
+            model_id=data["model_id"],
+            rank=data["rank"],
+            symbol=data["symbol"],
+        )
+
+    @classmethod
+    def from_row(cls, row: dict[str, Any]) -> "BackfillCursor":
+        pred = row["prediction_date"]
+        pred_date = pred if isinstance(pred, date) and not isinstance(pred, datetime) else date.fromisoformat(str(pred))
+        return cls(
+            prediction_date=pred_date,
+            model_id=str(row["model_id"]),
+            rank=int(row["rank"]),
+            symbol=str(row["symbol"]),
+        )
+
+
+@dataclass(frozen=True)
+class PendingBackfillWindow:
+    """单轮有界回填窗口：合并去重后的待处理行、游标段键集合与游标后继是否仍有更多行。"""
+
+    rows: list[dict[str, Any]]
+    cursor_keys: frozenset[tuple[str, str, str]]
+    has_more: bool
 
 
 def arena_replay_path(state: Path, day: date) -> Path:
@@ -1038,6 +1115,43 @@ class ArenaWriter:
             "rejected_proposals": rejected_ids,
         }
 
+    def compare_and_set_backfill_cursor(
+        self,
+        expected: BackfillCursor | None,
+        new_cursor: BackfillCursor | None,
+        *,
+        allow_corrupt_reset: bool = False,
+    ) -> bool:
+        """原子 CAS 更新/清除回填游标，防止并发运行互相覆盖或回退（#793）。"""
+        with _immediate_tx(self.path) as con:
+            row = con.execute(
+                "SELECT value FROM arena_meta WHERE key = ?",
+                (BACKFILL_CURSOR_META_KEY,),
+            ).fetchone()
+            current: BackfillCursor | None = None
+            is_corrupt = False
+            if row is not None:
+                try:
+                    current = BackfillCursor.from_json(str(row["value"]))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    is_corrupt = True
+            if is_corrupt:
+                if not allow_corrupt_reset:
+                    return False
+            elif current != expected:
+                return False
+            if new_cursor is None:
+                con.execute(
+                    "DELETE FROM arena_meta WHERE key = ?",
+                    (BACKFILL_CURSOR_META_KEY,),
+                )
+            else:
+                con.execute(
+                    "INSERT OR REPLACE INTO arena_meta (key, value) VALUES (?, ?)",
+                    (BACKFILL_CURSOR_META_KEY, new_cursor.to_json()),
+                )
+        return True
+
 
 def _row_to_model(row: sqlite3.Row) -> ArenaModelRecord:
     return ArenaModelRecord(
@@ -1345,6 +1459,157 @@ class ArenaReader:
         with self._use_con(con) as c:
             rows = c.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
+
+    def read_backfill_cursor(
+        self,
+        *,
+        con: sqlite3.Connection | None = None,
+    ) -> tuple[BackfillCursor | None, bool]:
+        """只读读取回填游标；返回 (cursor, was_corrupt)，损坏时不崩溃。"""
+        with self._use_con(con) as c:
+            row = c.execute(
+                "SELECT value FROM arena_meta WHERE key = ?",
+                (BACKFILL_CURSOR_META_KEY,),
+            ).fetchone()
+        if row is None:
+            return None, False
+        try:
+            return BackfillCursor.from_json(str(row["value"])), False
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return None, True
+
+    def list_pending_outcome_picks_window(
+        self,
+        *,
+        max_rows: int,
+        cursor: BackfillCursor | None = None,
+        max_prediction_days: int | None = None,
+        con: sqlite3.Connection | None = None,
+    ) -> PendingBackfillWindow:
+        """双段配额 + 4 元组游标轮转查询，以 LIMIT N+1 精确判定表尾防饿死与空转（#793）。"""
+        if type(max_rows) is not int or max_rows < 1:
+            raise ValueError("max_rows must be an int >= 1")
+        if max_prediction_days is not None and (type(max_prediction_days) is not int or max_prediction_days < 1):
+            raise ValueError("max_prediction_days must be an int >= 1")
+
+        def _row_key(r: dict[str, Any]) -> tuple[str, str, str]:
+            return (str(r["prediction_date"]), str(r["model_id"]), str(r["symbol"]))
+
+        def _query_recent(c: sqlite3.Connection, limit: int, days_limit: int | None) -> list[dict[str, Any]]:
+            params: list[Any] = []
+            day_clause = ""
+            if days_limit is not None:
+                day_clause = """
+                    AND s.prediction_date IN (
+                        SELECT DISTINCT s2.prediction_date
+                        FROM arena_snapshots s2
+                        JOIN arena_picks p2
+                          ON p2.prediction_date = s2.prediction_date AND p2.model_id = s2.model_id
+                        LEFT JOIN arena_outcomes o2
+                          ON o2.prediction_date = p2.prediction_date
+                         AND o2.model_id = p2.model_id
+                         AND o2.symbol = p2.symbol
+                        WHERE o2.prediction_date IS NULL
+                        ORDER BY s2.prediction_date DESC
+                        LIMIT ?
+                    )
+                """
+                params.append(days_limit)
+            params.append(limit)
+            sql = f"""
+                SELECT s.prediction_date, s.target_session, s.model_id, p.symbol, p.rank
+                FROM arena_snapshots s
+                JOIN arena_picks p
+                  ON p.prediction_date = s.prediction_date AND p.model_id = s.model_id
+                LEFT JOIN arena_outcomes o
+                  ON o.prediction_date = p.prediction_date
+                 AND o.model_id = p.model_id
+                 AND o.symbol = p.symbol
+                WHERE o.prediction_date IS NULL
+                {day_clause}
+                ORDER BY s.prediction_date DESC, s.model_id ASC, p.rank ASC, p.symbol ASC
+                LIMIT ?
+            """
+            return [dict(r) for r in c.execute(sql, params).fetchall()]
+
+        def _query_after_cursor(c: sqlite3.Connection, cur: BackfillCursor, limit: int) -> list[dict[str, Any]]:
+            pred_iso = cur.prediction_date.isoformat()
+            sql = """
+                SELECT s.prediction_date, s.target_session, s.model_id, p.symbol, p.rank
+                FROM arena_snapshots s
+                JOIN arena_picks p
+                  ON p.prediction_date = s.prediction_date AND p.model_id = s.model_id
+                LEFT JOIN arena_outcomes o
+                  ON o.prediction_date = p.prediction_date
+                 AND o.model_id = p.model_id
+                 AND o.symbol = p.symbol
+                WHERE o.prediction_date IS NULL
+                  AND s.prediction_date <= ?
+                  AND (
+                    s.prediction_date < ?
+                    OR (s.prediction_date = ? AND (
+                      s.model_id > ?
+                      OR (s.model_id = ? AND (
+                        p.rank > ?
+                        OR (p.rank = ? AND p.symbol > ?)
+                      ))
+                    ))
+                  )
+                ORDER BY s.prediction_date DESC, s.model_id ASC, p.rank ASC, p.symbol ASC
+                LIMIT ?
+            """
+            params = (
+                pred_iso, pred_iso, pred_iso,
+                cur.model_id, cur.model_id,
+                cur.rank, cur.rank, cur.symbol,
+                limit,
+            )
+            return [dict(r) for r in c.execute(sql, params).fetchall()]
+
+        with self._use_con(con) as c:
+            if cursor is None:
+                # 首次无游标：按全序 LIMIT max_rows + 1 扫描，不套用旧 UNION 日期截断
+                raw = _query_recent(c, max_rows + 1, None)
+                has_more = len(raw) > max_rows
+                rows = raw[:max_rows]
+                return PendingBackfillWindow(
+                    rows=rows,
+                    cursor_keys=frozenset(_row_key(r) for r in rows),
+                    has_more=has_more,
+                )
+
+            if max_rows == 1:
+                raw_cursor = _query_after_cursor(c, cursor, 2)
+                if raw_cursor:
+                    cursor_rows = raw_cursor[:1]
+                    return PendingBackfillWindow(
+                        rows=cursor_rows,
+                        cursor_keys=frozenset(_row_key(r) for r in cursor_rows),
+                        has_more=len(raw_cursor) > 1,
+                    )
+                fallback_recent = _query_recent(c, 1, max_prediction_days)
+                return PendingBackfillWindow(
+                    rows=fallback_recent,
+                    cursor_keys=frozenset(),
+                    has_more=False,
+                )
+
+            recent_quota = max(1, max_rows // 2)
+            cursor_quota = max_rows - recent_quota
+            recent_rows = _query_recent(c, recent_quota, max_prediction_days)
+            raw_cursor = _query_after_cursor(c, cursor, cursor_quota + 1)
+            has_more = len(raw_cursor) > cursor_quota
+            cursor_rows = raw_cursor[:cursor_quota]
+            cursor_keys = frozenset(_row_key(r) for r in cursor_rows)
+
+            merged: list[dict[str, Any]] = []
+            seen: set[tuple[str, str, str]] = set()
+            for r in (*recent_rows, *cursor_rows):
+                k = _row_key(r)
+                if k not in seen:
+                    seen.add(k)
+                    merged.append(r)
+            return PendingBackfillWindow(rows=merged, cursor_keys=cursor_keys, has_more=has_more)
 
     def count_pending_outcome_picks(
         self,
