@@ -235,7 +235,7 @@ def test_real_export_bundle_import_checkpoint_and_unknown_delivery(warehouse, tm
     assert len([c for c in calls if c[0] == "run"]) == 2
 
 
-def cash_client(cash=.033001, *, mutation=None, calls=None):
+def cash_client(cash=.033001, *, mutation=None, calls=None, extra=None):
     from qsys.data.providers.tushare_client import TushareClient
 
     def transport(body, timeout):
@@ -243,18 +243,35 @@ def cash_client(cash=.033001, *, mutation=None, calls=None):
         if calls is not None:
             calls.append(request)
         assert request['api_name'] == 'dividend'
-        assert request['params'] == {'ts_code': SYMBOLS[1], 'ex_date': '20261028'}
-        fields = ['ts_code', 'ann_date', 'div_proc', 'cash_div_tax', 'ex_date']
+        fields = [
+            'ts_code', 'ann_date', 'div_proc',
+            'cash_div', 'cash_div_tax',
+            'stk_div', 'stk_bo_rate', 'stk_co_rate',
+            'ex_date', 'pay_date',
+        ]
         assert request['fields'] == ','.join(fields)
-        value = [SYMBOLS[1], '20260917', '实施', cash, '20261028']
+        row_map = {
+            'ts_code': request['params']['ts_code'],
+            'ann_date': '20260917',
+            'div_proc': '实施',
+            'cash_div': cash,
+            'cash_div_tax': cash,
+            'stk_div': 0.0,
+            'stk_bo_rate': 0.0,
+            'stk_co_rate': 0.0,
+            'ex_date': request['params']['ex_date'],
+            'pay_date': '20261028',
+            **(extra or {}),
+        }
         if mutation == 'wrong_symbol':
-            value[0] = SYMBOLS[0]
+            row_map['ts_code'] = SYMBOLS[0]
         if mutation == 'wrong_date':
-            value[4] = '20261027'
+            row_map['ex_date'] = '20261027'
         if mutation == 'proposal':
-            value[2] = '预案'
+            row_map['div_proc'] = '预案'
         if mutation == 'request_error':
             raise RuntimeError('PRIVATE_INPUT_MUST_NOT_LEAK')
+        value = [row_map[k] for k in fields]
         rows = [] if mutation == 'missing' else [value]
         if mutation == 'duplicate':
             rows.append(value)
@@ -477,3 +494,165 @@ def test_activation_unit_argument_is_supported_by_compatible_baseline_before_api
     assert constructors == [{}, {'max_retries': 1, 'timeout': 10.0}]
     assert marker.is_file() and not (marker.parent / 'last-imported.json').exists()
     assert not warehouse.exists()
+
+
+def test_pure_stock_zero_cash_confirmed_by_both_sources(tmp_path):
+    """#869：603596.SH 类纯送转实施行（cash_div_tax=None, pay_date=None, 双源送转比例一致且 QMT 现金为 0）确认入库 0.0。"""
+    from qsys.data.pipeline.dividend_sync import select_tushare_cash
+    fresh = pl.DataFrame({
+        'symbol': ['603596.SH'],
+        'ex_date': [date(2026, 11, 10)],
+        'cash_per_share': [0.0],
+        'stock_per_share': [0.42],
+        'rights_per_share': [0.0],
+        'rights_price': [0.0],
+    })
+    client = cash_client(None, extra={
+        'cash_div': None, 'cash_div_tax': None,
+        'stk_div': 0.42, 'stk_bo_rate': None, 'stk_co_rate': 0.42,
+        'pay_date': None,
+    })
+    accepted, deferred = select_tushare_cash(
+        fresh, client=client, audit_dir=tmp_path, run_id='pure-stock', qmt_sha256='a' * 64)
+    assert deferred == []
+    assert accepted['cash_per_share'].to_list() == [0.0]
+    assert accepted['stock_per_share'].to_list() == [0.42]
+    records = [json.loads(line) for line in (tmp_path / 'cash-source.jsonl').read_text().splitlines()]
+    assert any(r.get('pure_stock_zero_cash_confirmed') is True for r in records)
+    assert records[-1]['status'] == 'accepted'
+
+
+@pytest.mark.parametrize('qmt_cash,qmt_stock,extra', [
+    # QMT 侧有现金：不可静默归零
+    (0.10, 0.42, {'cash_div': None, 'cash_div_tax': None, 'stk_div': 0.42, 'stk_bo_rate': None, 'stk_co_rate': 0.42, 'pay_date': None}),
+    # Tushare cash_div 非零
+    (0.0, 0.42, {'cash_div': 0.05, 'cash_div_tax': None, 'stk_div': 0.42, 'stk_bo_rate': None, 'stk_co_rate': 0.42, 'pay_date': None}),
+    # Tushare cash_div 为 bool False（不能当作 0.0）
+    (0.0, 0.42, {'cash_div': False, 'cash_div_tax': None, 'stk_div': 0.42, 'stk_bo_rate': None, 'stk_co_rate': 0.42, 'pay_date': None}),
+    # Tushare 有派息日 pay_date
+    (0.0, 0.42, {'cash_div': None, 'cash_div_tax': None, 'stk_div': 0.42, 'stk_bo_rate': None, 'stk_co_rate': 0.42, 'pay_date': '20261110'}),
+    # 双源送转比例不一致
+    (0.0, 0.42, {'cash_div': None, 'cash_div_tax': None, 'stk_div': 0.50, 'stk_bo_rate': None, 'stk_co_rate': 0.50, 'pay_date': None}),
+    # Tushare stk_bo_rate + stk_co_rate != stk_div
+    (0.0, 0.42, {'cash_div': None, 'cash_div_tax': None, 'stk_div': 0.42, 'stk_bo_rate': 0.10, 'stk_co_rate': 0.42, 'pay_date': None}),
+    # stk_bo_rate 与 stk_co_rate 全为 None
+    (0.0, 0.42, {'cash_div': None, 'cash_div_tax': None, 'stk_div': 0.42, 'stk_bo_rate': None, 'stk_co_rate': None, 'pay_date': None}),
+    # stk_div 非有限数或字符串
+    (0.0, 0.42, {'cash_div': None, 'cash_div_tax': None, 'stk_div': float('nan'), 'stk_bo_rate': None, 'stk_co_rate': 0.42, 'pay_date': None}),
+    (0.0, 0.42, {'cash_div': None, 'cash_div_tax': None, 'stk_div': '0.42', 'stk_bo_rate': None, 'stk_co_rate': 0.42, 'pay_date': None}),
+])
+def test_pure_stock_zero_cash_rejects_any_inconsistent_or_missing_evidence(tmp_path, qmt_cash, qmt_stock, extra):
+    """#869：任一双源一致性条件不满足时仍必须 fail-closed 暂缓为 cash_value_missing。"""
+    from qsys.data.pipeline.dividend_sync import select_tushare_cash
+    fresh = pl.DataFrame({
+        'symbol': ['603596.SH'],
+        'ex_date': [date(2026, 11, 10)],
+        'cash_per_share': [qmt_cash],
+        'stock_per_share': [qmt_stock],
+        'rights_per_share': [0.0],
+        'rights_price': [0.0],
+    })
+    accepted, deferred = select_tushare_cash(
+        fresh, client=cash_client(None, extra=extra), audit_dir=tmp_path,
+        run_id='neg', qmt_sha256='b' * 64)
+    assert accepted.is_empty()
+    assert deferred == [{'symbol': '603596.SH', 'ex_date': '2026-11-10', 'issue': 'cash_value_missing'}]
+
+
+def test_import_window_splits_regular_gap_and_deferred_gap(tmp_path):
+    """#869：max_deferred_gap_days 只放宽 deferred_cash 回查，绝不放宽 previous 主断流 31 天上限。"""
+    from qsys.data.pipeline.dividend_sync import validate_max_deferred_gap_days
+    checkpoint = tmp_path / 'last-imported.json'
+    start = date(2026, 10, 28)
+    # 生产真实场景：previous=2026-12-11（正常 3 天），deferred=2026-11-10（34 天 > 31）
+    checkpoint.write_text(json.dumps({
+        'protocol': 'qsys-dividend-import-v1',
+        'initial_start': start.isoformat(),
+        'end': '2026-12-11',
+        'deferred_cash': [{'symbol': '603596.SH', 'ex_date': '2026-11-10', 'issue': 'cash_value_missing'}],
+    }))
+    # 默认 31 天拒绝；显式 45 天放行
+    with pytest.raises(ValueError, match='exceeds'):
+        import_window(date(2026, 12, 14), start, checkpoint)
+    assert import_window(date(2026, 12, 14), start, checkpoint, max_deferred_gap_days=45) == date(2026, 11, 10)
+
+    # 主断流超 31 天（previous=2026-11-10 -> regular_start=2026-11-03，距 12-14 为 41 天）：即使 45 天也必须拒绝！
+    checkpoint.write_text(json.dumps({
+        'protocol': 'qsys-dividend-import-v1',
+        'initial_start': start.isoformat(),
+        'end': '2026-11-10',
+        'deferred_cash': [{'symbol': '603596.SH', 'ex_date': '2026-11-10', 'issue': 'cash_value_missing'}],
+    }))
+    with pytest.raises(ValueError, match='exceeds'):
+        import_window(date(2026, 12, 14), start, checkpoint, max_deferred_gap_days=45)
+
+    # 参数边界校验：接受 31/90，拒绝 bool、< 31、> 90、非整数
+    assert validate_max_deferred_gap_days(31) == 31
+    assert validate_max_deferred_gap_days(90) == 90
+    for bad in (True, False, 0, 30, 91, -1, '45', 45.0, None):
+        with pytest.raises(ValueError, match='max_deferred_gap_days'):
+            validate_max_deferred_gap_days(bad)
+
+
+def test_pure_stock_edge_cases_and_audit_safety(tmp_path):
+    """#869：覆盖双向单侧缺失、-0.0、超大比例拒绝、非字符串 pay_date（模拟 pd.NA）及坏 __repr__ 审计安全。"""
+    from decimal import Decimal
+    from qsys.data.pipeline.dividend_sync import _audit_value, select_tushare_cash
+
+    class BadRepr:
+        def __repr__(self):
+            raise RuntimeError('boom')
+
+    class AmbiguousNA:
+        def __eq__(self, other):
+            raise TypeError('boolean value of NA is ambiguous')
+
+    assert _audit_value(BadRepr()) == {'non_json_value': '<unrepresentable>', 'type': 'BadRepr'}
+    assert _audit_value(Decimal('0.42')) == {'non_json_value': "Decimal('0.42')", 'type': 'Decimal'}
+
+    # 反向单侧缺失（stk_bo_rate=0.3, stk_co_rate=None）+ cash_div=-0.0 + pay_date="" 合法通过并规范为 0.0
+    fresh_ok = pl.DataFrame({
+        'symbol': ['603596.SH'], 'ex_date': [date(2026, 11, 10)],
+        'cash_per_share': [0.0], 'stock_per_share': [0.3], 'rights_per_share': [0.0], 'rights_price': [0.0],
+    })
+    (tmp_path / 'ok').mkdir()
+    acc, defd = select_tushare_cash(
+        fresh_ok,
+        client=cash_client(None, extra={'cash_div': -0.0, 'stk_div': 0.3, 'stk_bo_rate': 0.3, 'stk_co_rate': None, 'pay_date': ''}),
+        audit_dir=tmp_path / 'ok', run_id='rev', qmt_sha256='c' * 64)
+    assert defd == [] and acc['cash_per_share'].to_list() == [0.0]
+
+    # 超大比例（1000.0 > 10.0）与 pay_date 为 AmbiguousNA（模拟 pd.NA）或空白串均安全暂缓不抛异常
+    for idx, (qmt_s, ex) in enumerate([
+        (1000.0, {'cash_div': None, 'stk_div': 1000.0, 'stk_bo_rate': 1000.0, 'stk_co_rate': 0.0, 'pay_date': None}),
+        (0.42, {'cash_div': None, 'stk_div': 0.42, 'stk_bo_rate': None, 'stk_co_rate': 0.42, 'pay_date': AmbiguousNA()}),
+        (0.42, {'cash_div': None, 'stk_div': 0.42, 'stk_bo_rate': None, 'stk_co_rate': 0.42, 'pay_date': '   '}),
+    ]):
+        d = tmp_path / f'neg-{idx}'
+        d.mkdir()
+        fresh_n = pl.DataFrame({
+            'symbol': ['603596.SH'], 'ex_date': [date(2026, 11, 10)],
+            'cash_per_share': [0.0], 'stock_per_share': [qmt_s], 'rights_per_share': [0.0], 'rights_price': [0.0],
+        })
+        acc_n, defd_n = select_tushare_cash(
+            fresh_n, client=cash_client(None, extra=ex), audit_dir=d, run_id=f'n-{idx}', qmt_sha256='d' * 64)
+        assert acc_n.is_empty() and defd_n[0]['issue'] == 'cash_value_missing'
+
+
+@pytest.mark.parametrize('val', ['30', '91', '0', '-1', 'abc'])
+def test_cli_max_deferred_gap_days_requires_dividend_sync_and_valid_bounds(monkeypatch, capsys, val):
+    from qsys.data import tushare_sync_cli
+    monkeypatch.setattr('sys.argv', ['qsys-tushare-sync', '--dividend-max-deferred-gap-days', '45'])
+    with pytest.raises(SystemExit) as exc:
+        tushare_sync_cli.main()
+    assert exc.value.code == 2
+    assert '--dividend-max-deferred-gap-days requires --dividend-sync' in capsys.readouterr().err
+
+    monkeypatch.setattr('sys.argv', [
+        'qsys-tushare-sync', '--dividend-sync', '--dividend-initial-start', DAY.isoformat(),
+        '--late-minute-win-transport', 'gateway', '--late-minute-win-known-hosts', '/tmp/kh',
+        '--dividend-win-script-source', '/tmp/s.py', '--dividend-max-deferred-gap-days', val,
+    ])
+    with pytest.raises(SystemExit) as exc2:
+        tushare_sync_cli.main()
+    assert exc2.value.code == 2

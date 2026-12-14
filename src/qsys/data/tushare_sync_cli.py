@@ -282,6 +282,10 @@ def main() -> int:
     parser.add_argument("--dividend-cash-source", choices=("qmt", "tushare"), default="qmt",
                         help="显式现金选源；tushare只认唯一实施记录，不回退或补空")
     parser.add_argument(
+        "--dividend-max-deferred-gap-days", type=int, default=31,
+        help="显式恢复参数：仅放宽 deferred_cash 回查跨度（31..90 天），不放宽主断流 31 天上限；日常定时任务不传",
+    )
+    parser.add_argument(
         "--late-minute-convergence", action="store_true",
         help="同步成功后收敛当日晚到上市标的；生产定时任务显式启用",
     )
@@ -292,6 +296,15 @@ def main() -> int:
     args = parser.parse_args()
     if args.dividend_cash_source != "qmt" and not args.dividend_sync:
         parser.error("--dividend-cash-source requires --dividend-sync")
+    if args.dividend_max_deferred_gap_days != 31 and not args.dividend_sync:
+        parser.error("--dividend-max-deferred-gap-days requires --dividend-sync")
+    if args.dividend_sync:
+        from qsys.data.pipeline.dividend_sync import validate_max_deferred_gap_days
+
+        try:
+            validate_max_deferred_gap_days(args.dividend_max_deferred_gap_days)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.dividend_sync and (args.dividend_initial_start is None
                               or args.dividend_win_script_source is None
                               or args.late_minute_win_known_hosts is None
@@ -348,7 +361,9 @@ def main() -> int:
                             work_root=args.late_minute_work_root, transport=transport,
                             script=args.dividend_win_script_source, run_id=run.run_id,
                             cash_source=args.dividend_cash_source,
-                            cash_client=cash_client, warn=deferred_cash.append,
+                            cash_client=cash_client,
+                            max_deferred_gap_days=args.dividend_max_deferred_gap_days,
+                            warn=deferred_cash.append,
                         )
                         step.detail = f"现金选源 {args.dividend_cash_source}；原始QMT快照保留；仅追加无冲突事件"
                         if deferred_cash:
