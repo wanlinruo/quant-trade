@@ -9,6 +9,7 @@ import { escapeHtml, pct } from '../../page/format'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
+import { Link, useSearch } from '../../shell/router'
 import { axisHm, dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import type { Palette } from '../../theme/palette'
@@ -66,10 +67,82 @@ function DurationSpark({ row }: { row: ServiceRow }) {
   </svg>
 }
 
+const DAY = /^\d{4}-\d{2}-\d{2}$/
+
+function isValidIsoDay(value: string): boolean {
+  if (!DAY.test(value)) return false
+  const [y, m, d] = value.split('-').map(Number)
+  const dt = new Date(Date.UTC(y, m - 1, d))
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
+}
+const SERVICE_STAGE: Record<string, string> = {
+  'premarket-limits': '盘前采集',
+  'daily-archive': '收盘归档',
+  'tushare-sync': '日线采集',
+  'limit-up-arena': '下游榜单',
+  'limit-up-arena-auction': '盘前竞价榜单',
+  'limit-up-shadow': '下游榜单(已退役)',
+  'catalog-verify': '数据质检',
+  'service-checks': '服务巡检',
+  'daily-digest': '每日汇报',
+}
+
+function shanghaiDay(iso: string | null | undefined): string | null {
+  const formatted = dateTime(iso)
+  return /^\d{4}-\d{2}-\d{2}/.test(formatted) ? formatted.slice(0, 10) : null
+}
+
+function runDayOf(item: ServiceRunItem): string {
+  return item.session ?? shanghaiDay(item.started_at) ?? item.started_at.slice(0, 10)
+}
+
+/** 统一 30 日执行完成率 / 无告警率 / 监测覆盖计算（与后端 _service_row 口径一致）。 */
+function summarizeCells(cells: ServiceRow['cells']) {
+  const observed = cells.filter((x) => ['ok', 'warning', 'fixed', 'failed'].includes(x.state))
+  const completed = observed.filter((x) => ['ok', 'warning', 'fixed'].includes(x.state)).length
+  const clean = observed.filter((x) => ['ok', 'fixed'].includes(x.state)).length
+  const warnings = observed.filter((x) => x.state === 'warning').length
+  const failed = observed.filter((x) => x.state === 'failed').length
+  const fixed = observed.filter((x) => x.state === 'fixed').length
+  const due = cells.filter((x) => x.state !== 'not_due')
+  const covered = due.filter((x) => x.state !== 'unknown').length
+  return {
+    observedCount: observed.length,
+    completed,
+    clean,
+    warnings,
+    failed,
+    fixed,
+    dueTotal: due.length,
+    coveredDue: covered,
+    completionRatio: observed.length ? completed / observed.length : null,
+    cleanRatio: observed.length ? clean / observed.length : null,
+  }
+}
+
 function RunDrawer({ run, runs, onPick, onClose }: {
   run: ServiceRunItem; runs: ServiceRunItem[]; onPick: (run: ServiceRunItem) => void; onClose: () => void
 }) {
-  return <Drawer open onClose={onClose} title={`${run.service_id} · ${run.session ?? run.started_at.slice(0, 10)}`} width="min(620px, 100vw)"
+  const p = usePalette()
+  const batchDay = runDayOf(run)
+  const exactSession = run.session != null
+  const batchRuns = useMemo(() => {
+    const same = runs.filter((x) => (exactSession
+      ? x.session === run.session
+      : x.session == null && runDayOf(x) === batchDay))
+    return [...same].sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at))
+  }, [runs, exactSession, run.session, batchDay])
+  const firstFailedIdx = useMemo(() => {
+    const firstByService = new Map<string, number>()
+    batchRuns.forEach((item, idx) => {
+      if (runState(item.state) === 'failed' && !firstByService.has(item.service_id)) {
+        firstByService.set(item.service_id, idx)
+      }
+    })
+    return firstByService
+  }, [batchRuns])
+  const alertDay = isValidIsoDay(batchDay) ? batchDay : null
+  return <Drawer open onClose={onClose} title={`${run.service_id} · ${batchDay}`} width="min(680px, 100vw)"
     extra={<DrawerNav rows={runs} current={run} identify={(x) => x.run_id} onPick={onPick} copyText={run.run_id} />}>
     <Descriptions size="small" bordered column={1} items={[
       { key: 'state', label: '结果', children: stateTag(runState(run.state)) },
@@ -77,6 +150,11 @@ function RunDrawer({ run, runs, onPick, onClose }: {
       { key: 'finish', label: '结束', children: run.finished_at ? dateTime(run.finished_at) : <Missing why="运行尚未结束" /> },
       { key: 'id', label: 'Run ID', children: <Typography.Text code copyable>{run.run_id}</Typography.Text> },
       { key: 'detail', label: '说明', children: run.error || run.note || '—' },
+      ...(alertDay ? [{
+        key: 'alerts',
+        label: '同日告警证据',
+        children: <Link to={`alerts?day=${alertDay}`}>查看截至 {alertDay} 的告警记录（14 日窗口，只读）</Link>,
+      }] : []),
     ]} />
     <Typography.Title level={5} style={{ marginTop: 18 }}>运行步骤与证据</Typography.Title>
     {run.steps.length ? <Table size="small" pagination={false} rowKey={(x) => `${x.name}-${x.started_at ?? ''}`} dataSource={run.steps} columns={[
@@ -86,12 +164,40 @@ function RunDrawer({ run, runs, onPick, onClose }: {
       { title: '影响总结果', dataIndex: 'affects_run', render: (v) => v ? '是' : '否' },
       { title: '说明 / 证据', dataIndex: 'detail', render: (v) => v || '—' },
     ]} /> : <Missing why="本次运行没有结构化步骤记录" />}
+    <Typography.Title level={5} style={{ marginTop: 18 }}>同批次运行链路（{batchDay}）</Typography.Title>
+    <div style={{ fontSize: 11, color: p.muted, marginBottom: 6 }}>
+      数据范围：当前 30 日查询窗口（含次日补跑），按实际启动时间排序；首次失败原样保留，补跑不抹去首次失败。
+      {!exactSession && ' 本次运行未记录业务批次 session，仅按启动日聚合同样无 session 的记录，不保证包含跨午夜补跑。'}
+    </div>
+    {batchRuns.length ? <Table size="small" pagination={false} rowKey="run_id" dataSource={batchRuns} className="qs-click" scroll={{ x: 'max-content' }}
+      rowClassName={(x) => (x.run_id === run.run_id ? 'qs-row-sel' : '')}
+      onRow={(x) => clickableRowProps(() => onPick(x))} columns={[
+        { title: '阶段', key: 'stage', width: 96, render: (_, x) => <Tag>{SERVICE_STAGE[x.service_id] ?? '未归类'}</Tag> },
+        { title: '服务', dataIndex: 'service_id', width: 130 },
+        { title: '开始', dataIndex: 'started_at', width: 120, render: (v) => <Num size={12} color={p.muted}>{dateTime(v).slice(5, 16)}</Num> },
+        { title: '结果', dataIndex: 'state', width: 140, render: (v, x, index) => {
+          const st = runState(v)
+          const failedIdx = firstFailedIdx.get(x.service_id)
+          const isFirstFailure = st === 'failed' && failedIdx === index
+          const isSubsequentFailure = st === 'failed' && failedIdx !== undefined && index > failedIdx
+          const isRerun = st === 'ok' && failedIdx !== undefined && index > failedIdx
+          return <span style={{ display: 'inline-flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
+            {stateTag(st)}
+            {isFirstFailure && <Tag color="error">首次失败已保留</Tag>}
+            {isSubsequentFailure && <Tag color="error">后续失败已保留</Tag>}
+            {isRerun && <Tag color="blue">补跑修复</Tag>}
+          </span>
+        } },
+        { title: '说明', key: 'detail', render: (_, x) => x.error || x.note || '—' },
+      ]} /> : <Missing why="当前窗口没有同批次运行记录" />}
   </Drawer>
 }
 
 export function ServicesPage() {
   const p = usePalette()
-  const day = new URLSearchParams(location.search).get('day')
+  const q = useSearch()
+  const rawDay = q.get('day')
+  const day = rawDay && isValidIsoDay(rawDay) ? rawDay : null
   const { data, error } = useFetch((signal) => fetchServices(day, signal), [day])
   const [view, setView] = useState<View>('matrix')
   const [run, setRun] = useState<ServiceRunItem | null>(null)
@@ -106,14 +212,13 @@ export function ServicesPage() {
     const residents = data.services.filter((x) => x.kind !== 'timer')
     const matrixRows = timers.filter((x) => MATRIX_CADENCE.has(x.cadence))
     const byRun = new Map(data.runs.map((x) => [x.run_id, x]))
-    const runDay = (x: ServiceRunItem) => x.session ?? x.started_at.slice(0, 10)
     const completeRuns = data.runs.filter((x) => x.finished_at)
     // 时间线：所选日是交易日且有完整运行就画当日，否则画上一交易日。交易日只认 trade_cal 直取；
     // 拿不到日历时退回“此前最近一个有完整运行的日期”，不按星期推算。
-    const candidates = [...new Set(completeRuns.map(runDay))].filter((d) => d <= selected
+    const candidates = [...new Set(completeRuns.map(runDayOf))].filter((d) => d <= selected
       && (!hasCalendar || tradingDays[d] === true)).sort()
     const timelineDay = candidates.at(-1) ?? null
-    const timelineRuns = timelineDay == null ? [] : completeRuns.filter((x) => runDay(x) === timelineDay)
+    const timelineRuns = timelineDay == null ? [] : completeRuns.filter((x) => runDayOf(x) === timelineDay)
     const timelineLabel = timelineDay === selected ? '当日时间线' : hasCalendar ? '上一交易日时间线' : '最近运行日时间线'
 
     const cellOf = (row: ServiceRow, d: string) => row.cells.find((x) => x.day === d)
@@ -133,20 +238,17 @@ export function ServicesPage() {
     const okRows = verdict.filter((x) => ['ok', 'fixed'].includes(x.cell.state))
     const pendingRows = verdict.filter((x) => ['running', 'unknown'].includes(x.cell.state))
 
-    const allCells = timers.flatMap((x) => x.cells)
-    const observed = allCells.filter((x) => !['not_due', 'unknown', 'paused', 'running'].includes(x.state))
-    const completed = observed.filter((x) => ['ok', 'warning', 'fixed'].includes(x.state)).length
-    const failedDays = allCells.filter((x) => x.state === 'failed').length
-    const fixedDays = allCells.filter((x) => x.state === 'fixed').length
+    const timerStats = summarizeCells(timers.flatMap((x) => x.cells))
     const residentKnown = residents.filter((x) => !['unknown', 'not_due'].includes(x.latest_state))
     const residentOk = residentKnown.filter((x) => ['ok', 'fixed'].includes(x.latest_state)).length
+    const residentWarn = residentKnown.filter((x) => x.latest_state === 'warning').length
     const residentBad = residentKnown.filter((x) => x.latest_state === 'failed').length
+    const residentUnknown = residents.length - residentKnown.length
     const timed = timelineRuns.map((x) => ({ run: x, seconds: (Date.parse(x.finished_at!) - Date.parse(x.started_at)) / 1000 })).filter((x) => x.seconds >= 0)
     const slowest = timed.sort((a, b) => b.seconds - a.seconds)[0]
     return { selected, selectedClosed, hasCalendar, timers, residents, matrixRows, byRun, timelineDay, timelineRuns, timelineLabel,
       knownDue, finished, running, unknown, conclusionDay, conclusionLabel, failedRows, warnRows, okRows, pendingRows,
-      ratio: observed.length ? completed / observed.length : null, failedDays, fixedDays,
-      residentKnown, residentOk, residentBad, slowest }
+      timerStats, residentKnown, residentOk, residentWarn, residentBad, residentUnknown, slowest }
   }, [data])
 
   const matrix = useMemo<EChartsOption | null>(() => {
@@ -242,12 +344,29 @@ export function ServicesPage() {
     ? { k: '所选日', v: '休市', sub: `休市日任务 ${m.finished} / ${m.knownDue.length}${m.timelineDay ? ` · 上一交易日 ${md(m.timelineDay)}` : ''}`, color: p.muted }
     : { k: '所选日计划', v: m.knownDue.length ? `${m.finished} / ${m.knownDue.length}` : '—',
       sub: [m.running ? `${m.running} 运行中` : null, m.unknown ? `${m.unknown} 项未知` : null].filter(Boolean).join(' · ') || undefined }
+  const ts = m.timerStats
+  const residentDetails = [
+    `监测覆盖 ${m.residentKnown.length}/${m.residents.length}`,
+    m.residentBad ? `${m.residentBad} 项失败` : null,
+    m.residentWarn ? `${m.residentWarn} 项警告` : null,
+    m.residentUnknown ? `${m.residentUnknown} 项未知（无可信观测，不标离线）` : null,
+  ].filter(Boolean).join(' · ')
   const kpis = [
     todayKpi,
-    { k: '近 30 日成功率', v: m.ratio == null ? '缺失' : pct(m.ratio), color: m.ratio == null ? p.muted : m.ratio >= 0.95 ? p.ok : p.warn,
-      sub: `未修复失败 ${m.failedDays} 次 · 已补跑 ${m.fixedDays} 次` },
-    { k: '常驻进程', v: `${m.residentOk} / ${m.residents.length}`, color: m.residentBad ? p.bad : m.residentOk === m.residents.length ? p.ok : p.warn,
-      sub: m.residentOk === m.residents.length ? '全部正常' : `${m.residents.length - m.residentKnown.length} 项无可信观测${m.residentBad ? ` · ${m.residentBad} 项异常` : ''}` },
+    {
+      k: '近 30 日执行完成率',
+      v: ts.completionRatio == null ? '缺失' : pct(ts.completionRatio),
+      color: ts.completionRatio == null ? p.muted : (ts.failed === 0 && ts.warnings === 0 && ts.completionRatio >= 0.95 ? p.ok : p.warn),
+      sub: ts.observedCount
+        ? `完成 ${ts.completed}/${ts.observedCount}（含警告 ${ts.warnings}、补跑 ${ts.fixed}）· 无告警 ${ts.clean}/${ts.observedCount}（${pct(ts.cleanRatio)}）· 监测覆盖 ${ts.coveredDue}/${ts.dueTotal}`
+        : `监测覆盖 ${ts.coveredDue}/${ts.dueTotal}`,
+    },
+    {
+      k: '常驻进程',
+      v: `${m.residentOk} / ${m.residents.length}`,
+      color: m.residentBad ? p.bad : m.residentWarn ? p.warn : m.residentUnknown ? p.muted : p.ok,
+      sub: m.residentOk === m.residents.length ? `监测覆盖 ${m.residents.length}/${m.residents.length} · 全部正常` : residentDetails,
+    },
     { k: '最慢任务', v: m.slowest ? duration(m.slowest.seconds) : '缺失',
       sub: m.slowest ? `${m.slowest.run.service_id} · ${md(m.timelineDay!)}` : undefined },
   ]
@@ -255,18 +374,32 @@ export function ServicesPage() {
   const rows = [...m.timers, ...m.residents]
   // 常驻/守护进程不按次运行，耗时列不适用：显示“—”而不是告警色的“缺失”
   const notApplicable = <span title="常驻进程不按次运行，不适用" style={{ color: p.muted }}>—</span>
-  const ratioOf = (r: ServiceRow) => r.completion_ratio_30d ?? -1
+  const ratioOf = (r: ServiceRow) => summarizeCells(r.cells).completionRatio ?? r.completion_ratio_30d ?? -1
   const kindNote = (r: ServiceRow) => KIND_LABEL[r.kind] ?? CADENCE_LABEL[r.cadence]
-  const table = <Table size="small" rowKey="id" pagination={false} dataSource={rows} scroll={{ x: 1080 }}
-    expandable={{ expandedRowRender: (row) => row.recent_runs.length ? <Table size="small" pagination={false} rowKey="run_id" dataSource={row.recent_runs}
-      onRow={(item) => clickableRowProps(() => setRun(item))} columns={[
-        { title: '运行日', dataIndex: 'session', width: 110, render: (v, item) => <Num>{v ?? item.started_at.slice(0, 10)}</Num> },
-        { title: '结果', dataIndex: 'state', width: 110, render: (v) => stateTag(runState(v)) },
-        { title: '开始', dataIndex: 'started_at', width: 170, render: (v) => <Num color={p.muted}>{dateTime(v)}</Num> },
-        { title: '耗时', key: 'duration', width: 100, align: 'right', render: (_, item) => <Num>{item.finished_at ? duration((Date.parse(item.finished_at) - Date.parse(item.started_at)) / 1000) : '运行中'}</Num> },
-        { title: '说明', key: 'detail', render: (_, item) => item.error || item.note || '—' },
-        { title: '', key: 'open', width: 110, render: (_, item) => <button type="button" onClick={(e) => { e.stopPropagation(); setRun(item) }} style={{ background: 'transparent', border: 'none', color: p.accent, cursor: 'pointer', padding: 0, font: 'inherit' }}>打开这次运行</button> },
-      ]} /> : <Missing why="近 30 日没有运行记录" /> }}
+  const expandedRunsFor = (row: ServiceRow): ServiceRunItem[] => {
+    const fromAll = data.runs.filter((x) => x.service_id === row.id)
+      .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))
+    if (!fromAll.length) return row.recent_runs
+    const top = fromAll.slice(0, 5)
+    const topIds = new Set(top.map((x) => x.run_id))
+    const topSessions = new Set(top.map((x) => runDayOf(x)))
+    // 补跑不抹去首次失败：若最近 5 条涉及的批次存在更早的首次失败记录，一并保留
+    const extraFailed = fromAll.slice(5).filter((x) => runState(x.state) === 'failed' && topSessions.has(runDayOf(x)) && !topIds.has(x.run_id))
+    return [...top, ...extraFailed]
+  }
+  const table = <Table size="small" rowKey="id" pagination={false} dataSource={rows} scroll={{ x: 1120 }}
+    expandable={{ expandedRowRender: (row) => {
+      const list = expandedRunsFor(row)
+      return list.length ? <Table size="small" pagination={false} rowKey="run_id" dataSource={list}
+        onRow={(item) => clickableRowProps(() => setRun(item))} columns={[
+          { title: '运行日', dataIndex: 'session', width: 110, render: (v, item) => <Num>{v ?? shanghaiDay(item.started_at) ?? item.started_at.slice(0, 10)}</Num> },
+          { title: '结果', dataIndex: 'state', width: 110, render: (v) => stateTag(runState(v)) },
+          { title: '开始', dataIndex: 'started_at', width: 170, render: (v) => <Num color={p.muted}>{dateTime(v)}</Num> },
+          { title: '耗时', key: 'duration', width: 100, align: 'right', render: (_, item) => <Num>{item.finished_at ? duration((Date.parse(item.finished_at) - Date.parse(item.started_at)) / 1000) : '运行中'}</Num> },
+          { title: '说明', key: 'detail', render: (_, item) => item.error || item.note || '—' },
+          { title: '', key: 'open', width: 110, render: (_, item) => <button type="button" onClick={(e) => { e.stopPropagation(); setRun(item) }} style={{ background: 'transparent', border: 'none', color: p.accent, cursor: 'pointer', padding: 0, font: 'inherit' }}>打开这次运行</button> },
+        ]} /> : <Missing why="近 30 日没有运行记录" />
+    } }}
     columns={[
       { title: '服务', dataIndex: 'name', fixed: 'left', width: 220, sorter: (a, b) => a.name.localeCompare(b.name, 'zh'),
         render: (v, row) => <span><span style={{ color: p.head }}>{v}</span>{kindNote(row) && <span style={{ marginLeft: 6, fontSize: 11, color: p.muted }}>{kindNote(row)}</span>}</span> },
@@ -275,8 +408,17 @@ export function ServicesPage() {
         filters: (['ok', 'warning', 'failed', 'fixed', 'unknown'] as OpsState[]).map((x) => ({ text: STATE_LABEL[x].slice(2), value: x })),
         onFilter: (v, row) => row.latest_state === v,
         render: (v, row) => <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>{stateTag(v)}{row.latest_at && <Num size={11} color={p.muted}>{dateTime(row.latest_at).slice(5, 16)}</Num>}</span> },
-      { title: '30 日完成率', dataIndex: 'completion_ratio_30d', width: 116, align: 'right', sorter: (a, b) => ratioOf(a) - ratioOf(b),
-        render: (v) => v == null ? <Missing why="没有可判定运行" /> : <Num color={v < 0.9 ? p.warn : p.text}>{pct(v)}</Num> },
+      { title: '30 日完成率', dataIndex: 'completion_ratio_30d', width: 155, align: 'right', sorter: (a, b) => ratioOf(a) - ratioOf(b),
+        render: (v, row) => {
+          const st = summarizeCells(row.cells)
+          const ratio = st.completionRatio ?? v
+          if (ratio == null) return <Missing why="没有可判定运行" />
+          const tone = ratio < 0.9 || st.warnings > 0 ? p.warn : p.text
+          return <div title={st.observedCount ? `执行完成（含警告/补跑）${st.completed}/${st.observedCount}；无告警 ${st.clean}/${st.observedCount}；监测覆盖 ${st.coveredDue}/${st.dueTotal}` : undefined}>
+            <Num color={tone}>{pct(ratio)}</Num>
+            {st.observedCount > 0 && <div style={{ fontSize: 10, color: p.muted }}>完成 {st.completed}/{st.observedCount} · 无告警 {st.clean}/{st.observedCount}</div>}
+          </div>
+        } },
       { title: '耗时趋势', width: 145, render: (_, row) => row.kind === 'timer' ? <span style={{ color: p.line }}><DurationSpark row={row} /></span> : notApplicable },
       { title: '平均耗时', dataIndex: 'average_duration_seconds', width: 100, align: 'right',
         sorter: (a, b) => (a.average_duration_seconds ?? -1) - (b.average_duration_seconds ?? -1),

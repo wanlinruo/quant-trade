@@ -194,26 +194,18 @@ class OperationsQuery:
                     state = "not_due"
                     chosen = mine[-1]
                 else:
-                    observed += 1
                     chosen, raw = meaningful[-1]
                     state = _run_state(raw)
                     if state == "ok" and any(_run_state(s) == "failed"
                                                for _, s in meaningful[:-1]):
                         state = "fixed"
-                    if state in ("ok", "warning", "fixed"):
-                        successful += 1
                 run_id = str(chosen.get("run_id"))
                 detail = chosen.get("note") or chosen.get("error") or None
             elif h and not (spec.kind == "timer"
                             and self._health_state(h[-1].get("state")) == "ok"):
                 # 健康观测的失败/警告是真实证据；timer 的“就绪”观测只说明调度器在线，
                 # 不是运行事实，不能画成正常或计入成功率（#700）。
-                observed += 1
                 state = self._health_state(h[-1].get("state"))
-                if state == "not_due":
-                    observed -= 1
-                if state == "ok":
-                    successful += 1
                 detail = str(h[-1].get("reason_code", "")) or None
             elif spec.cadence == "monthly" and day.day != spec.run_day:
                 state = "not_due"
@@ -225,6 +217,12 @@ class OperationsQuery:
                 state, detail = "not_due", f"非执行日（当月最后休市日 {expected.isoformat()}）"
             elif h:
                 detail = str(h[-1].get("reason_code", "")) or None
+            # 统一 30 日执行完成率口径（#856）：仅可判定终态进入分母，running/unknown/not_due/paused 不污染分母；
+            # ok/warning/fixed 统一计入执行完成分子（与前端无告警率独立区分）。
+            if state in ("ok", "warning", "fixed", "failed"):
+                observed += 1
+                if state in ("ok", "warning", "fixed"):
+                    successful += 1
             cells.append(ServiceCell(day=day, state=state, run_id=run_id, detail=detail))
         latest_run = next((run for run in reversed(runs)
                            if effective_status(run, now=now.replace(tzinfo=None)) != "skipped"),

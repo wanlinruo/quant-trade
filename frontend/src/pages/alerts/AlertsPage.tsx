@@ -10,7 +10,7 @@ import { PageHead } from '../../page/PageHead'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
 import { usePolling } from '../../page/usePolling'
-import { useSearch } from '../../shell/router'
+import { Link, useSearch } from '../../shell/router'
 import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import type { Status } from '../../theme/status'
@@ -30,6 +30,11 @@ const TABS = [
 ] as const
 export const ACK_NOTE = '只记录已知悉，不改变任何交易状态'
 
+function shanghaiDay(iso: string | null | undefined): string | null {
+  const formatted = dateTime(iso)
+  return /^\d{4}-\d{2}-\d{2}/.test(formatted) ? formatted.slice(0, 10) : null
+}
+
 function AlertDrawer({ item, rows, day, onPick, onClose, onAcked }: {
   item: AlertItem; rows: AlertItem[]; day: string | null; onPick(item: AlertItem): void; onClose(): void; onAcked(title: string): void
 }) {
@@ -42,6 +47,10 @@ function AlertDrawer({ item, rows, day, onPick, onClose, onAcked }: {
     try { await ackAlert(item.key, item.subject, item.last_at); onAcked(item.title); onClose() } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
   }
   const canAck = !day && (item.status === 'unhandled')
+  const ackExpired = Boolean(item.ack && item.status === 'unhandled')
+  const resolvedCount = d?.events.filter((e) => e.state === 'resolved').length ?? 0
+  const hasMultiCycle = resolvedCount > 1 || (resolvedCount > 0 && item.status !== 'resolved')
+  const serviceDay = shanghaiDay(item.last_at)
   return (
     <Drawer open onClose={onClose} size="large" title={item.title} destroyOnHidden
       extra={<DrawerNav rows={rows} current={item} identify={(x) => `${x.key}|${x.subject}`} onPick={onPick} copyText={item.key} />}>
@@ -50,12 +59,37 @@ function AlertDrawer({ item, rows, day, onPick, onClose, onAcked }: {
         { key: 'd', label: '说明', children: item.description ?? '未登记键：受管清单中没有说明' },
         { key: 's', label: '对象', children: item.subject || '—' }, { key: 'src', label: '来源', children: item.source },
         { key: 'st', label: '状态', children: <StatusTag s={STATUS[item.status][0]} text={STATUS[item.status][1]} /> },
-        { key: 'a', label: '最近确认', children: item.ack ? `${item.ack.by} · ${dateTime(item.ack.acked_at)}（确认到 ${dateTime(item.ack.through)}）` : '无' },
+        {
+          key: 'life',
+          label: '生命周期串联',
+          children: (
+            <div data-testid="alert-lifecycle" style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+              <div><span style={{ color: p.muted }}>首次触发（14 日窗口内）：</span><Num size={12}>{dateTime(item.first_at)}</Num></div>
+              <div><span style={{ color: p.muted }}>最近触发：</span><Num size={12}>{dateTime(item.last_at)}</Num>（窗口内累计 {item.count} 次事件）</div>
+              <div>
+                <span style={{ color: p.muted }}>确认已知悉：</span>
+                {ackExpired && item.ack
+                  ? <span style={{ color: p.warn }}>上次确认已过期（{item.ack.by} 于 {dateTime(item.ack.acked_at)} 仅覆盖至 {dateTime(item.ack.through)}，早于最近触发）</span>
+                  : item.ack
+                    ? `${item.ack.by} · ${dateTime(item.ack.acked_at)}（覆盖至 ${dateTime(item.ack.through)}）`
+                    : '尚未确认'}
+              </div>
+              <div>
+                <span style={{ color: p.muted }}>恢复：</span>
+                {item.resolved_at
+                  ? <Num size={12} color={p.ok}>{dateTime(item.resolved_at)}</Num>
+                  : item.status === 'resolved' ? '已恢复（时刻未记录）' : '尚未恢复'}
+              </div>
+              {hasMultiCycle && <div style={{ color: p.muted }}>窗口内存在多轮触发与恢复，完整顺序见下方事件时间线。</div>}
+            </div>
+          ),
+        },
       ]} />
       <div style={{ margin: '12px 0', display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
         {canAck && <Button type="primary" loading={busy} onClick={ack}>确认已知悉</Button>}
         {canAck && <span style={{ fontSize: 12, color: p.muted }}>{ACK_NOTE}</span>}
         {day && <span style={{ fontSize: 12, color: p.warn }}>回看 {day}：只读，不能确认</span>}
+        {serviceDay && <Link to={`services?day=${serviceDay}`} style={{ fontSize: 12 }}>查看 {serviceDay} 服务运行记录</Link>}
         {err && <span role="alert" style={{ color: p.bad }}>{err}</span>}
       </div>
       <h4 style={{ fontSize: 13, fontWeight: 600, margin: '0 0 6px' }}>时间线</h4>
@@ -98,16 +132,36 @@ export function AlertsPage() {
   if (!d) return poll.error ? <Hero s="bad" title="告警中心接口无法访问" subtitle={poll.error} /> : <Hero s="running" title="加载中" />
   if (!d.enabled) return <Result status="info" title="告警中心未启用" />
   const c = d as AlertCenter
+  const unhandledItems = c.items.filter((i) => i.status === 'unhandled')
+  const unhandledCritical = c.unhandled_critical ?? unhandledItems.filter((i) => i.severity === 'CRITICAL').length
+  const unhandledWarning = unhandledItems.filter((i) => i.severity === 'WARNING').length
+  const unhandledInfo = unhandledItems.filter((i) => i.severity === 'INFO').length
+  const unhandledTotal = c.unhandled ?? unhandledItems.length
+  const earliestUnhandled = unhandledItems.reduce<string | null>((min, i) => {
+    const ts = Date.parse(i.first_at)
+    if (!Number.isFinite(ts)) return min
+    return !min || ts < Date.parse(min) ? i.first_at : min
+  }, null)
+  const earliestFormatted = earliestUnhandled ? dateTime(earliestUnhandled) : null
+  const earliestLabel = earliestFormatted && /^\d{4}-\d{2}-\d{2}/.test(earliestFormatted)
+    ? earliestFormatted.slice(5, 16)
+    : (unhandledTotal > 0 ? '未知' : '无未处理')
+  const resolvedIssues = c.items.filter((i) => i.status === 'resolved').length
+  const windowCriticalEvents = c.trend.reduce((n, t) => n + t.critical, 0)
+  const windowResolvedEvents = c.trend.reduce((n, t) => n + t.resolved, 0)
+  const heroTitle = unhandledTotal
+    ? `近 14 日窗口未处理：严重 ${unhandledCritical} · 警告 ${unhandledWarning}${unhandledInfo ? ` · 提示 ${unhandledInfo}` : ''}`
+    : '近 14 日窗口无未处理告警'
   const hero = c.state === 'unknown'
     ? <Hero s="idle" title="告警存储不可读" subtitle={Object.values(c.missing).join('；')} />
-    : <Hero s={c.unhandled_critical ? 'bad' : c.unhandled ? 'warn' : 'ok'}
-        title={`${c.unhandled} 条未处理 · ${c.unhandled_critical ? `${c.unhandled_critical} 条严重` : '无严重告警'}`}
-        subtitle={`窗口 ${c.window_start} ~ ${c.window_end} · 同一问题自动合并计数${day ? ' · 回看只读' : ''}`}
+    : <Hero s={unhandledCritical ? 'bad' : unhandledTotal ? 'warn' : 'ok'}
+        title={heroTitle}
+        subtitle={`窗口 ${c.window_start} ~ ${c.window_end} · 当前未结按去重问题计数（同一告警重复发送不增加未结数）；历史趋势按事件次数统计${day ? ' · 回看只读' : ''}`}
         kpis={[
-          { k: '未处理', v: c.unhandled ?? '—', color: c.unhandled_critical ? p.bad : c.unhandled ? p.warn : p.ok, onClick: () => setTab('unhandled') },
-          { k: '已确认', v: c.acknowledged ?? '—', onClick: () => setTab('acknowledged') },
-          { k: '窗口内已恢复', v: c.trend.reduce((n, t) => n + t.resolved, 0), color: p.ok, onClick: () => setTab('resolved') },
-          { k: '窗口内严重', v: c.trend.reduce((n, t) => n + t.critical, 0), color: c.trend.some((t) => t.critical) ? p.bad : undefined, sub: `通知 ${c.notices ?? '—'} 条` },
+          { k: '未处理严重', v: `${unhandledCritical} 个`, color: unhandledCritical ? p.bad : p.ok, sub: '去重问题数 · 重复发送不增加', onClick: () => setTab('unhandled') },
+          { k: '未处理警告', v: `${unhandledWarning} 个`, color: unhandledWarning ? p.warn : p.ok, sub: `未处理共 ${unhandledTotal} 个 · 已确认 ${c.acknowledged ?? 0} 个`, onClick: () => setTab('unhandled') },
+          { k: '最早未处理时间', v: earliestLabel, color: unhandledTotal > 0 ? p.warn : p.ok, sub: '当前未结去重问题中最早首次触发' },
+          { k: '14 日历史统计', v: `严重 ${windowCriticalEvents} 次`, color: windowCriticalEvents ? p.bad : undefined, sub: `事件次数 · 恢复 ${windowResolvedEvents} 次 · 已恢复去重问题 ${resolvedIssues} 个 · 通知类条目 ${c.notices ?? '—'} 个`, onClick: () => setTab('resolved') },
         ]} />
   const current = TABS.find((t) => t.key === tab) ?? TABS[0]
   const rows = c.items.filter(current.pick)
@@ -120,8 +174,8 @@ export function AlertsPage() {
       <div role="status" aria-live="polite" style={{ color: p.ok, fontSize: 12, marginBottom: ackMsg ? 8 : 0 }}>{ackMsg}</div>
       {/* 原型：趋势在左、列表在右；窄屏改单栏 */}
       <div className="qs-grid-12">
-      <Panel title="告警是在变多还是变少？" info="近 14 日按天堆叠：严重、警告、通知；已恢复单独一列。同一问题自动合并计数。">{option ? <EChart option={option} height={240} /> : <div style={{ color: p.muted }}>没有趋势数据</div>}</Panel>
-      <Panel title="告警" info="同一问题自动合并计数；点击行查看详情与处理记录。确认只记录已知悉，不改变任何交易状态。" flush
+      <Panel title="告警是在变多还是变少？" info="单位：事件次数（近 14 日按天堆叠严重、警告、通知事件；已恢复单独一列，与右侧去重问题数口径不同）。">{option ? <EChart option={option} height={240} /> : <div style={{ color: p.muted }}>没有趋势数据</div>}</Panel>
+      <Panel title="告警" info="单位：去重问题数（同一 key + subject 合并为一行，列尾“次数”为窗口内事件次数）；恢复后保留在“已恢复 / 全部”供追查。确认只记录已知悉，不改变任何交易状态。" flush
         extra={<Segmented size="small" value={current.key} onChange={(v) => setTab(String(v))}
           options={TABS.map((t) => ({ value: t.key, label: `${t.label}${c.items.filter(t.pick).length ? ` ${c.items.filter(t.pick).length}` : ''}` }))} />}>
         <div data-testid="alerts-table">

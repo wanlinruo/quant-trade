@@ -104,6 +104,89 @@ test('hero reason comes from the failing step of the run, not invented', async (
   expect(screen.getAllByTitle('常驻进程不按次运行，不适用')).toHaveLength(2)
 })
 
+test('services separates completion rate, no-warning rate, coverage, resident four-state and links batch runs with first failure (#856)', async () => {
+  const warnedCells = novDays.map((day, idx) => ({
+    day,
+    state: !novCalendar[day] ? 'not_due' : idx === 28 ? 'warning' : idx === 27 ? 'fixed' : idx === 26 ? 'unknown' : 'ok',
+    run_id: idx === 28 ? 'r-sync-2' : null,
+    detail: null,
+  }))
+  payload = {
+    schema_version: 2, enabled: true, selected_day: '2026-11-20', days: novDays, trading_days: novCalendar,
+    services: [
+      svc({ id: 'tushare-sync', name: 'Tushare 收盘同步', cells: warnedCells }),
+      svc({ id: 'paper', name: '模拟交易', kind: 'resident', schedule: '常驻', latest_state: 'warning', cells: [] }),
+      svc({ id: 'watchdog', name: '看门狗', kind: 'supervisor', schedule: '每 5 分钟', latest_state: 'unknown', cells: [] }),
+    ],
+    runs: [
+      { ...run('r-sync-1', 'tushare-sync', '2026-11-20', 17), state: 'failed', error: '首次网络超时' },
+      { ...run('r-sync-2', 'tushare-sync', '2026-11-20', 19), state: 'succeeded', note: '补跑成功' },
+      { ...run('r-cat-1', 'catalog-verify', '2026-11-20', 19), state: 'warning', note: '历史字段警告' },
+    ],
+    missing: {},
+  }
+  wrap(<ServicesPage />)
+  const kpis = (await screen.findAllByTestId('hero-kpi')).map((x) => x.textContent)
+  expect(kpis[1]).toContain('近 30 日执行完成率')
+  expect(kpis[1]).toContain('含警告 1')
+  expect(kpis[1]).toContain('无告警')
+  expect(kpis[1]).toContain('监测覆盖')
+  expect(kpis[2]).toContain('1 项警告')
+  expect(kpis[2]).toContain('1 项未知（无可信观测，不标离线）')
+  // 切到当日时间线并打开运行抽屉：应串联同批次采集与质检，保留首次失败并展示补跑修复与告警链接
+  fireEvent.click(screen.getByText('当日时间线'))
+  fireEvent.click(screen.getByTestId('echart'))
+  expect(await screen.findByText('同批次运行链路（2026-11-20）')).toBeInTheDocument()
+  expect(screen.getByText('首次失败已保留')).toBeInTheDocument()
+  expect(screen.getByText('补跑修复')).toBeInTheDocument()
+  expect(screen.getByText('数据质检')).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: '查看截至 2026-11-20 的告警记录（14 日窗口，只读）' })).toHaveAttribute('href', '/app/alerts?day=2026-11-20')
+})
+
+test('services batch drawer distinguishes first vs subsequent failure, avoids false rerun, isolates null session and validates ?day (#856)', async () => {
+  const seenUrls: string[] = []
+  payload = {
+    schema_version: 2, enabled: true, selected_day: '2026-11-20', days: novDays, trading_days: novCalendar,
+    services: [svc({ id: 'tushare-sync', name: 'Tushare 收盘同步' })],
+    runs: [
+      // 先成功后两次失败：成功在失败之前，不能标“补跑修复”；第二次失败应标“后续失败已保留”
+      { ...run('r-ok-early', 'tushare-sync', '2026-11-20', 16), state: 'succeeded', note: '首次成功' },
+      { ...run('r-fail-1', 'tushare-sync', '2026-11-20', 17), state: 'failed', error: '第一次失败' },
+      { ...run('r-fail-2', 'tushare-sync', '2026-11-20', 18), state: 'failed', error: '第二次失败' },
+    ],
+    missing: {},
+  }
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    seenUrls.push(String(url))
+    return new Response(JSON.stringify(payload), { status: 200 })
+  }))
+  window.history.pushState({}, '', '/app/services?day=2026-11-18')
+  try {
+    wrap(<ServicesPage />)
+    expect(await screen.findByText('当日时间线')).toBeInTheDocument()
+    expect(seenUrls.some((u) => u.includes('day=2026-11-18'))).toBe(true)
+    fireEvent.click(screen.getByText('当日时间线'))
+    fireEvent.click(screen.getByTestId('echart'))
+    expect(await screen.findByText('同批次运行链路（2026-11-20）')).toBeInTheDocument()
+    expect(screen.getAllByText('首次失败已保留')).toHaveLength(1)
+    expect(screen.getAllByText('后续失败已保留')).toHaveLength(1)
+    expect(screen.queryByText('补跑修复')).toBeNull()
+  } finally {
+    window.history.pushState({}, '', '/app/services')
+  }
+
+  // 非法日历日期 ?day=2026-02-31 应被过滤（不发给后端）
+  seenUrls.length = 0
+  window.history.pushState({}, '', '/app/services?day=2026-02-31')
+  try {
+    wrap(<ServicesPage />)
+    await screen.findAllByTestId('hero-kpi')
+    expect(seenUrls.every((u) => !u.includes('day='))).toBe(true)
+  } finally {
+    window.history.pushState({}, '', '/app/services')
+  }
+})
+
 const CAP = '2026-11-19T14:00:00+08:00'
 const pts = (n: number, v: number) => Array.from({ length: n }, (_, i) => ({ at: new Date(Date.parse(CAP) - (n - 1 - i) * 60_000).toISOString(), value: v }))
 const disk = (id: string, label: string, free: number, state = 'ok') => ({ id, label, mount: id === 'system' ? '/' : '/data', free_bytes: free, total_bytes: 100 * 2 ** 30, used_bytes: 100 * 2 ** 30 - free, fail_below_bytes: 10 * 2 ** 30, state })
