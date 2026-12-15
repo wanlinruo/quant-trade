@@ -166,18 +166,32 @@ def execute_backtest(
         raise ValueError("所选区间没有可用交易日数据")
     strategy = load_strategy(strategy_file, deps)
 
-    def validate_schedule(checkpoints, auction_at):
-        if not checkpoints:
-            return
-        bounds = deps.market.intraday_bounds()
-        validate_minute_coverage(
-            start, end, bounds, calendar=calendar, reason="策略声明了盘中检查点",
-        )
-
     fees, slippage, cost_label = cost_model(jq_compat)
     if entry_rule is not None and entry_fill != "open":
         raise ValueError("entry_rule and non-default entry_fill cannot be combined")
     entry = entry_rule if entry_rule is not None else entry_fill_rule(entry_fill)
+    market_data = CutoverMarketData(query, CutoverConfig.from_env())
+    # 当使用仓库默认分钟加载器（entry_minutes is None）且入场口径为连续竞价时，Worker 端强制复核仓库分钟覆盖；
+    # 若调用方显式注入内存 entry_minutes（单测/离线回放），则由注入方自行保证分钟数据源。
+    entry_needs_minute = (
+        entry is not None and entry.mode is EntryFillMode.CONTINUOUS and entry_minutes is None
+    )
+
+    def validate_schedule(checkpoints, auction_at):
+        if not checkpoints and not entry_needs_minute:
+            return
+        covered_days = market_data.intraday_days()
+        bounds = (min(covered_days), max(covered_days)) if covered_days else None
+        if checkpoints and entry_needs_minute:
+            reason = "策略声明了盘中检查点且选择了连续竞价入场（09:31 分钟线）"
+        elif checkpoints:
+            reason = "策略声明了盘中检查点"
+        else:
+            reason = "选择了连续竞价入场（09:31 分钟线）"
+        validate_minute_coverage(
+            start, end, bounds, calendar=calendar, covered_days=covered_days,
+            reason=reason,
+        )
     result = BacktestEngine(
         strategy, feed=deps.feed, calendar=calendar, universe=universe,
         initial_cash=cash, pipeline=ashare_pipeline(), fees=fees, slippage=slippage,
@@ -189,9 +203,7 @@ def execute_backtest(
         schedule_validator=validate_schedule,
         entry_fill=entry,
         entry_minutes=(
-            entry_minutes or entry_minute_loader(
-                CutoverMarketData(query, CutoverConfig.from_env())
-            ) if entry is not None else None
+            entry_minutes or entry_minute_loader(market_data) if entry is not None else None
         ),
     ).run(start, end)
 

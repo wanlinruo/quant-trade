@@ -65,12 +65,22 @@ def _missing() -> HTTPException:
     return HTTPException(status_code=404, detail="文件不存在")
 
 
+def _unpack_minute_coverage(raw: tuple) -> tuple[tuple[date, date] | None, object | None, frozenset[date] | None]:
+    if len(raw) == 2:
+        bounds, calendar = raw
+        return bounds, calendar, None
+    if len(raw) == 3:
+        bounds, calendar, covered_days = raw
+        return bounds, calendar, covered_days
+    raise ValueError(f"unexpected minute coverage tuple length: {len(raw)}")
+
+
 class ResearchQuery:
     def __init__(self, *, workbench=None, runs: BacktestRuns | None = None, paper=None,
                  research_jobs=None, strategy_templates: Path | None = None,
                  shadow_lineage: Callable[[], object | None] | None = None,
                  core_label: str = "影子盘",
-                 minute_coverage: Callable[[], tuple[tuple[date, date] | None, object | None]] | None = None) -> None:
+                 minute_coverage: Callable[[], tuple] | None = None) -> None:
         self.workbench = workbench
         self.runs = runs
         self.paper = paper
@@ -210,7 +220,7 @@ class ResearchQuery:
 
         req = inspect_backtest_minute_requirement(source, entry_fill="open")
         try:
-            bounds, _calendar = self.minute_coverage()
+            bounds, _calendar, _covered_days = _unpack_minute_coverage(self.minute_coverage())
         except Exception as exc:  # noqa: BLE001
             log.warning("webapp.research.minute_coverage_unavailable", error_type=type(exc).__name__)
             return BacktestCoverage(
@@ -414,13 +424,14 @@ class ResearchWrites:
                 log.warning("webapp.research.minute_coverage_not_configured")
                 raise _http(503, "分钟行情覆盖探针未配置，无法确认能否精确回测，请稍后重试")
             try:
-                bounds, calendar = self.q.minute_coverage()
+                bounds, calendar, covered_days = _unpack_minute_coverage(self.q.minute_coverage())
             except Exception as exc:  # noqa: BLE001
                 log.warning("webapp.research.minute_coverage_unavailable", error_type=type(exc).__name__)
                 raise _http(503, "分钟行情覆盖范围暂时不可读，无法确认能否精确回测，请稍后重试") from exc
             try:
                 validate_minute_coverage(
-                    body.start, body.end, bounds, calendar=calendar, reason=req.reason_label(),
+                    body.start, body.end, bounds, calendar=calendar, covered_days=covered_days,
+                    reason=req.reason_label(),
                 )
             except ValueError as exc:
                 raise _http(422, str(exc)) from exc

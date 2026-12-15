@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import date, datetime
 import threading
@@ -184,28 +184,58 @@ def validate_minute_coverage(
     bounds: tuple[date, date] | None,
     *,
     calendar: TradingCalendar | None = None,
+    covered_days: AbstractSet[date] | None = None,
     reason: str = "策略声明了盘中检查点",
 ) -> None:
-    """统一校验回测区间是否被当前分钟行情覆盖（按交易日历实际 session 对齐）。"""
+    """统一校验回测区间是否被当前分钟行情覆盖（支持按交易日历逐日核验，#731/#875）。"""
+    sessions: list[date] | None = None
     req_start, req_end = start, end
     if calendar is not None:
-        sessions = calendar.sessions_in_range(start, end)
+        sessions = list(calendar.sessions_in_range(start, end))
         if not sessions:
             raise ValueError("所选区间没有可用交易日数据")
         req_start, req_end = sessions[0], sessions[-1]
 
-    if bounds is None:
+    if (
+        bounds is None
+        or bounds[0] is None
+        or bounds[1] is None
+        or (covered_days is not None and not covered_days)
+    ):
         raise ValueError(f"{reason}，但仓库没有分钟行情")
     first_day, last_day = _as_date(bounds[0]), _as_date(bounds[1])
+    if covered_days is not None:
+        cov_first, cov_last = min(covered_days), max(covered_days)
+        if (first_day, last_day) != (cov_first, cov_last):
+            raise ValueError("分钟行情边界与逐日覆盖集合不一致")
     if req_start < first_day or req_end > last_day:
         raise ValueError(
             f"分钟行情仅覆盖 {first_day} ~ {last_day}（当前最大可回测交易日为 {last_day}），"
             "不能精确回测所选区间"
         )
+    if covered_days is not None:
+        if calendar is None or sessions is None:
+            raise ValueError("交易日历不可用，无法逐日校验分钟行情覆盖")
+        missing = [d for d in sessions if d not in covered_days]
+        if missing:
+            preview = "、".join(str(d) for d in missing[:5])
+            if len(missing) > 5:
+                preview += f" 等 {len(missing)} 个交易日"
+            raise ValueError(
+                f"所选区间内缺失 {len(missing)} 个交易日的分钟行情（{preview}），"
+                "不能精确回测所选区间"
+            )
+
+
+MinuteCoverageSnapshot = tuple[
+    tuple[date, date] | None,
+    TradingCalendar | None,
+    frozenset[date],
+]
 
 
 class CachedMinuteCoverageProvider:
-    """线程安全短 TTL 缓存的分钟覆盖与交易日历读取器，避免 Web 线程反复全仓扫描。"""
+    """线程安全短 TTL 缓存的分钟覆盖与交易日历读取器（singleflight，绝不缓存异常）。"""
 
     def __init__(
         self,
@@ -221,28 +251,28 @@ class CachedMinuteCoverageProvider:
         self._cutover_config = cutover_config
         self._lock = threading.Lock()
         self._cached_at: float | None = None
-        self._cached: tuple[tuple[date, date] | None, TradingCalendar | None] | None = None
+        self._cached: MinuteCoverageSnapshot | None = None
 
-    def _load(self) -> tuple[tuple[date, date] | None, TradingCalendar | None]:
+    def _load(self) -> MinuteCoverageSnapshot:
         cfg = self._cutover_config or CutoverConfig.from_env()
         market = CutoverMarketData(self._query, cfg)
-        bounds = market.intraday_bounds()
+        covered_days = market.intraday_days()
+        bounds = (min(covered_days), max(covered_days)) if covered_days else None
         cal_df = self._query.trading_calendar(date(1990, 1, 1), date(2100, 12, 31), open_only=True)
         cal = AShareCalendar(cal_df["dt"].to_list()) if cal_df.height else None
-        return bounds, cal
+        return bounds, cal, covered_days
 
-    def snapshot(self) -> tuple[tuple[date, date] | None, TradingCalendar | None]:
-        now = self._clock()
+    def snapshot(self) -> MinuteCoverageSnapshot:
         with self._lock:
+            now = self._clock()
             if (
                 self._cached is not None
                 and self._cached_at is not None
                 and (now - self._cached_at) < self._ttl
             ):
                 return self._cached
-        # 读取异常绝不缓存，原样上抛由路由映射 503
-        value = self._load()
-        with self._lock:
+            # 读取异常绝不缓存，原样上抛由路由映射 503；锁内加载避免 TTL 过期并发重扫。
+            value = self._load()
             self._cached = value
             self._cached_at = self._clock()
-        return value
+            return value
