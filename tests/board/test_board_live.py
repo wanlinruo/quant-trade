@@ -1,8 +1,10 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 from qsys.data.board.concepts import ConceptSnapshot
 from qsys.data.board.live import (
-    BELOW, NO_LIMIT, OPEN, SEALED, UNKNOWN, BoardDay, limit_up_price, seal_state,
+    BELOW, NO_LIMIT, OPEN, SEALED, UNKNOWN, BoardDay, is_call_auction,
+    is_non_continuous_auction, limit_up_price, resolve_card_status, seal_state,
 )
 from qsys.live.messages import MarketQuote
 
@@ -122,3 +124,108 @@ def test_columns_follow_cumulative_sealed_counts_and_bj_excluded():
     assert board.tracked["X.BJ"].column == "其他"
     board.ingest(t("09:31:15"), {"A.SH": q("A.SH", "09:31:15", 11.0, bidv=1)})
     assert board.tracked["A.SH"].column == "885002.TI"  # 885002 有 2 家（含 A），885001 仅 1 家
+
+
+def test_call_auction_boundaries_and_timezone_normalization():
+    # 左闭右开：[09:15:00, 09:25:00) 和 [14:57:00, 15:00:00)
+    assert is_call_auction(t("09:14:59")) is False
+    assert is_call_auction(t("09:15:00")) is True
+    assert is_call_auction(t("09:24:59")) is True
+    assert is_call_auction(t("09:25:00")) is False
+    assert is_call_auction(t("14:56:59")) is False
+    assert is_call_auction(t("14:57:00")) is True
+    assert is_call_auction(t("14:59:59")) is True
+    assert is_call_auction(t("15:00:00")) is False
+    # 盘前 < 09:25 也纳入非连续竞价保护
+    assert is_non_continuous_auction(t("09:14:47")) is True
+    assert is_non_continuous_auction(t("09:25:00")) is False
+    # aware UTC / +08:00 自动按北京时间归一化（06:57 UTC == 14:57 CST）
+    utc_1457 = datetime(2026, 11, 13, 6, 57, 18, tzinfo=timezone.utc)
+    cst_1500 = datetime(2026, 11, 13, 15, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    assert is_call_auction(utc_1457) is True
+    assert is_call_auction(cst_1500) is False
+
+    # 集合竞价期间无论虚拟价等于还是低于涨停价，seal_state 均返回 UNKNOWN（除停牌与无涨停价）
+    for sym, up in (("A.SH", 11.0), ("B.SZ", 11.0), ("X.BJ", 13.0)):
+        assert seal_state(q(sym, "14:57:18", up, bidv=21, askv=21), up) == UNKNOWN
+        assert seal_state(q(sym, "14:58:00", up - 0.5, bidv=21, askv=21), up) == UNKNOWN
+        assert seal_state(q(sym, "09:15:09", up, bidv=200, askv=200), up) == UNKNOWN
+        assert seal_state(q(sym, "09:25:00", up, bidv=500, askv=0), up) == SEALED
+        assert seal_state(q(sym, "15:00:00", up, bidv=500, askv=0), up) == SEALED
+        assert seal_state(q(sym, "15:00:00", up, bidv=100, askv=5), up) == OPEN
+    assert seal_state(q("A.SH", "14:57:18", 11.0, bidv=21, askv=21), None) == NO_LIMIT
+
+
+def test_closing_auction_freezes_state_without_false_open_or_sentiment_drop():
+    """#674：14:57-14:59 集合竞价虚拟盘口不计开板、情绪连续；15:00 仍封死无虚假 reseal，真砸开准确 +1。"""
+    board = BoardDay(DAY, LIMITS, {"A.SH": 1, "B.SZ": 1, "C.SZ": 2}, None)
+    # 14:56:48：A.SH 封死，B.SZ 曾封后炸板，C.SZ 跌停未入选
+    board.ingest(t("14:55:00"), {
+        "A.SH": q("A.SH", "14:55:00", 11.0, bidv=100000, askv=0),
+        "B.SZ": q("B.SZ", "14:55:00", 11.0, bidv=50000, askv=0),
+    })
+    _, s_pre = board.ingest(t("14:56:48"), {
+        "A.SH": q("A.SH", "14:56:48", 11.0, bidv=114731, askv=0),
+        "B.SZ": q("B.SZ", "14:56:48", 10.8, high=11.0, bidv=200, askv=100),
+        "C.SZ": q("C.SZ", "14:56:48", 9.0, bidv=0, askv=500),
+    })
+    assert (s_pre.sealed, s_pre.broken, s_pre.limit_down, s_pre.seal_unknown) == (1, 1, 1, 0)
+    assert s_pre.max_height == 2 and s_pre.promote_1_2 == (2, 1)
+
+    # 14:57:18 收盘集合竞价：A.SH 虚拟等量(21/21)，B.SZ 虚拟价回升，C.SZ 虚拟跌停；不应产生 open、不归零、不拉爆 seal_unknown
+    ev_auc1, s_auc1 = board.ingest(t("14:57:18"), {
+        "A.SH": q("A.SH", "14:57:18", 11.0, bidv=21, askv=21),
+        "B.SZ": q("B.SZ", "14:57:18", 11.0, high=11.0, bidv=50, askv=50),
+        "C.SZ": q("C.SZ", "14:57:18", 9.0, bidv=10, askv=10),
+    })
+    assert ev_auc1 == []
+    assert board.tracked["A.SH"].open_times == 0
+    assert (s_auc1.sealed, s_auc1.broken, s_auc1.limit_down, s_auc1.seal_unknown) == (1, 1, 0, 0)
+    assert s_auc1.max_height == 2 and s_auc1.promote_1_2 == (2, 1)
+
+    # 14:57:33 收盘集合竞价：A.SH 虚拟参考价短暂低于涨停价，仍冻结不误计开板且 touched/rushing 不变
+    ev_auc2, s_auc2 = board.ingest(t("14:57:33"), {
+        "A.SH": q("A.SH", "14:57:33", 10.5, high=11.0, bidv=30, askv=30),
+        "B.SZ": q("B.SZ", "14:57:33", 10.8, high=11.0, bidv=40, askv=40),
+    })
+    assert ev_auc2 == []
+    assert board.tracked["A.SH"].open_times == 0 and s_auc2.sealed == 1 and s_auc2.broken == 1
+    assert s_auc2.touched == s_pre.touched and s_auc2.rushing == 0
+
+    # 15:00:00 撮合完成：A.SH 恢复封单（无虚假 open/reseal），B.SZ 保持炸板
+    ev_close, s_close = board.ingest(t("15:00:06"), {
+        "A.SH": q("A.SH", "15:00:00", 11.0, bidv=114139, askv=0),
+        "B.SZ": q("B.SZ", "15:00:00", 10.8, high=11.0, bidv=100, askv=200),
+    })
+    assert [e for e in ev_close if e.kind != "gap"] == []
+    assert board.tracked["A.SH"].open_times == 0 and s_close.sealed == 1 and s_close.broken == 1
+
+    # 另测：14:56 封死 -> 14:57 竞价冻结 -> 15:00 真实被砸开，准确记 open_times == 1
+    board2 = BoardDay(DAY, LIMITS, {}, None)
+    board2.ingest(t("14:56:48"), {"A.SH": q("A.SH", "14:56:48", 11.0, bidv=1000, askv=0)})
+    board2.ingest(t("14:57:18"), {"A.SH": q("A.SH", "14:57:18", 11.0, bidv=21, askv=21)})
+    ev_break, s_break = board2.ingest(t("15:00:06"), {"A.SH": q("A.SH", "15:00:00", 10.95, high=11.0, bidv=100, askv=50)})
+    assert [e.kind for e in ev_break if e.kind != "gap"] == ["open"]
+    assert board2.tracked["A.SH"].open_times == 1 and s_break.broken == 1 and s_break.sealed == 0
+
+
+def test_pre_open_and_open_auction_do_not_pollute_tracked_until_0925():
+    """09:14 盘前与 09:15-09:24 开盘集合竞价虚拟价不触发 enter/seal/rushing；09:25:00 正常首封。"""
+    board = BoardDay(DAY, LIMITS, {}, None)
+    ev0, s0 = board.ingest(t("09:14:47"), {"A.SH": q("A.SH", "00:00:00", 11.0, high=11.0, bidv=0, askv=0)})
+    assert ev0 == [] and board.tracked == {} and s0.sealed == 0 and s0.seal_unknown == 0
+    ev1, s1 = board.ingest(t("09:15:17"), {
+        "A.SH": q("A.SH", "09:15:09", 11.0, high=0.0, bidv=26577, askv=26577),
+        "C.SZ": q("C.SZ", "09:15:09", 9.0, high=0.0, bidv=500, askv=500),
+    })
+    assert ev1 == [] and board.tracked == {} and s1.rushing == 0 and s1.limit_down == 0 and s1.seal_unknown == 0
+    # 09:25:00 开盘撮合完成：一字板正常首封（忽略中间超过 45s 的 gap 事件）
+    ev2, s2 = board.ingest(t("09:25:05"), {"A.SH": q("A.SH", "09:25:00", 11.0, high=11.0, bidv=80000, askv=0)})
+    assert [e.kind for e in ev2 if e.kind != "gap"] == ["enter", "seal"]
+    assert board.tracked["A.SH"].first_seal == t("09:25:00") and s2.sealed == 1
+    assert resolve_card_status(None, 11.0, ever_sealed=True, last_sealed=True) == "unknown"
+    assert resolve_card_status(q("A.SH", "14:57:18", 11.0, bidv=21, askv=21), 11.0, ever_sealed=True, last_sealed=True) == "sealed"
+    assert resolve_card_status(q("A.SH", "14:57:18", 10.8, high=11.0, bidv=21, askv=21), 11.0, ever_sealed=True, last_sealed=False) == "broken"
+    assert resolve_card_status(q("A.SH", "14:57:18", 10.8, high=11.0, bidv=21, askv=21), 11.0, ever_sealed=False, last_sealed=False) == "touched"
+    assert resolve_card_status(q("A.SH", "14:57:18", 10.8, high=10.8, bidv=21, askv=21), 11.0, ever_sealed=False, last_sealed=False) == "rush"
+    assert resolve_card_status(q("A.SH", "14:57:18", 10.8, high=11.0, bidv=21, askv=21), None, ever_sealed=False, last_sealed=False) == "rush"

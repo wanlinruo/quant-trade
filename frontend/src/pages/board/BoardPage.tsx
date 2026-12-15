@@ -148,7 +148,7 @@ export function BoardPage() {
         kpis={d.available && d.sentiment ? sentimentKpis(d.sentiment, d.columns, !!d.provisional, d.cards) : undefined} />
       {d.available && <>
         <Panel title={shown === 'compare' ? '昨天的涨停，今天接上了吗？' : '今天的连板梯队'}
-          info={shown === 'compare' ? EFFECT_INFO : '按连板高度分列，最高板在左、首板在右；非封板入选卡片拆分为“曾封后开（炸板）”、“触板未封”、“冲板（卡片）”三列。仅同时间、同范围、同定义可比；盘中回放帧不含收盘对账差异。ST 只认 stock_st 直取；北交所仅用于情绪。≈ 为 15 秒快照观测值。'}
+          info={shown === 'compare' ? EFFECT_INFO : '按连板高度分列，最高板在左、首板在右；非封板入选卡片拆分为“曾封后开（炸板）”、“触板未封”、“冲板（卡片）”三列。仅同时间、同范围、同定义可比；盘中回放帧不含收盘对账差异。ST 只认 stock_st 直取；北交所仅用于情绪。≈ 为 15 秒快照观测值（快照间极短暂封/开板可能未被观测）；集合竞价（09:15–09:25、14:57–15:00）期间盘口为虚拟参考量，不计封/开板，以 09:25 / 15:00 撮合结果为准；盘后与直取 limit_list_d 独立对账，差异仅标注不改写。'}
           extra={<div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
             <span data-testid="board-frame-badge" style={{ fontSize: 11, fontWeight: 500, color: p.muted, padding: '1px 6px', border: `1px solid ${p.border}`, borderRadius: 3 }}>
               {d.day} {atBadge} · {frameTag}

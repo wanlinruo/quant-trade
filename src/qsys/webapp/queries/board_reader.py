@@ -25,7 +25,12 @@ from pydantic import BaseModel
 from qsys.data.board.assign import OTHER, concept_counts
 from qsys.data.board.concepts import ConceptSnapshot
 from qsys.data.board.ladder import today_height
-from qsys.data.board.live import SEALED, UNKNOWN, limit_down_price, limit_up_price, seal_state
+from qsys.data.board.live import (
+    is_non_continuous_auction,
+    limit_down_price,
+    limit_up_price,
+    resolve_card_status,
+)
 from qsys.live.messages import MarketQuote
 
 log = structlog.get_logger(__name__)
@@ -290,15 +295,19 @@ class LimitUpBoardReader:
         first_seal: dict[str, datetime] = {}
         opens: Counter[str] = Counter()
         resealed: set[str] = set()
+        last_sealed: set[str] = set()
         for _, ev_at, symbol, kind, detail in events:
             if kind == "enter":
                 entered[symbol] = (datetime.fromisoformat(ev_at), detail)
             elif kind == "seal":
                 first_seal[symbol] = datetime.fromisoformat(ev_at)
+                last_sealed.add(symbol)
             elif kind == "open":
                 opens[symbol] += 1
+                last_sealed.discard(symbol)
             elif kind == "reseal":
                 resealed.add(symbol)
+                last_sealed.add(symbol)
 
         yesterday = {s: h for s, h in prev.items() if h is not None and h >= 1}
         need = sorted(set(entered) | set(yesterday))
@@ -313,18 +322,10 @@ class LimitUpBoardReader:
         for symbol, (entered_at, reason) in entered.items():
             quote = quotes.get(symbol)
             up = limit_up_price(limits, symbol)
-            state = seal_state(quote, up) if quote is not None else None
-            sealed = state == SEALED
-            if sealed:
-                status: CardStatus = "sealed"
-            elif quote is None or state == UNKNOWN:
-                status = "unknown"
-            elif symbol in first_seal:
-                status = "broken"
-            elif up is not None and quote.high >= up - 1e-6:
-                status = "touched"
-            else:
-                status = "rush"
+            status: CardStatus = resolve_card_status(
+                quote, up, ever_sealed=symbol in first_seal, last_sealed=symbol in last_sealed,
+            )  # type: ignore[assignment]
+            sealed = status == "sealed"
             prev_h = prev.get(symbol) if heights_ok else None
             cards[symbol] = Card(
                 symbol=symbol, name=names.get(symbol, ""), status=status,
@@ -538,7 +539,9 @@ class LimitUpBoardReader:
                 status = "unknown"
             elif card is not None and card.status == "broken":
                 status = "broken"
-            elif quote is not None and down is not None and abs(quote.price - down) <= 1e-6:
+            elif (quote is not None and down is not None
+                  and not is_non_continuous_auction(quote.at)
+                  and abs(quote.price - down) <= 1e-6):
                 status = "limit_down"
             elif card is not None:
                 status = "rush"

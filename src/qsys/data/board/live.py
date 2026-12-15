@@ -13,7 +13,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from qsys.data.board.assign import OTHER, assign, concept_counts
 from qsys.data.board.concepts import ConceptSnapshot
@@ -25,8 +26,30 @@ GAP_SECONDS = 45.0
 _EPS = 1e-6
 # Tushare stk_limit 对无涨跌幅限制标的的哨兵值（与 paper/quotes.py 的核对一致）。
 _UNBOUNDED_UP = (1_000_000.0, 999_999.999)
+_BJ_TZ = ZoneInfo("Asia/Shanghai")
+_OPEN_AUCTION_START = time(9, 15, 0)
+_OPEN_AUCTION_END = time(9, 25, 0)
+_CLOSE_AUCTION_START = time(14, 57, 0)
+_CLOSE_AUCTION_END = time(15, 0, 0)
 
 SEALED, OPEN, UNKNOWN, BELOW, NO_LIMIT = "sealed", "open", "unknown", "below", "no_limit"
+
+
+def _bj_dt(at: datetime) -> datetime:
+    return at.astimezone(_BJ_TZ) if at.tzinfo is not None else at
+
+
+def is_call_auction(at: datetime) -> bool:
+    """沪深北三所开盘/收盘集合竞价时段（左闭右开，09:25 与 15:00 撮合完成不属于集合竞价）。"""
+    clock = _bj_dt(at).time()
+    return (_OPEN_AUCTION_START <= clock < _OPEN_AUCTION_END
+            or _CLOSE_AUCTION_START <= clock < _CLOSE_AUCTION_END)
+
+
+def is_non_continuous_auction(at: datetime) -> bool:
+    """盘前（< 09:25）与收盘集合竞价（14:57–15:00）：不发生连续撮合，盘口为虚拟参考量（#674）。"""
+    clock = _bj_dt(at).time()
+    return clock < _OPEN_AUCTION_END or _CLOSE_AUCTION_START <= clock < _CLOSE_AUCTION_END
 
 
 def limit_up_price(limits: Mapping[str, tuple[float, float]], symbol: str) -> float | None:
@@ -50,13 +73,48 @@ def limit_down_price(limits: Mapping[str, tuple[float, float]], symbol: str) -> 
 def seal_state(quote: MarketQuote, up: float | None) -> str:
     if up is None:
         return NO_LIMIT
-    if quote.suspended or abs(quote.price - up) > _EPS:
+    if quote.suspended:
+        return BELOW
+    # 集合竞价/盘前期间交易所隐藏真实封单、播报等额虚拟参考撮合量，不能判定封板或开板（#674）。
+    if is_non_continuous_auction(quote.at):
+        return UNKNOWN
+    if abs(quote.price - up) > _EPS:
         return BELOW
     if quote.ask1_volume > 0:
         return OPEN
     if quote.bid1_volume > 0 and abs(quote.bid1 - up) <= _EPS:
         return SEALED
     return UNKNOWN
+
+
+def resolve_card_status(
+    quote: MarketQuote | None,
+    up: float | None,
+    *,
+    ever_sealed: bool,
+    last_sealed: bool,
+) -> str:
+    """统一卡片展示状态（Web 实时/回放与 BoardDay 共用集合竞价冻结口径，#674）。"""
+    if quote is None:
+        return "unknown"
+    if is_non_continuous_auction(quote.at):
+        if last_sealed:
+            return "sealed"
+        if ever_sealed:
+            return "broken"
+        if up is not None and quote.high >= up - _EPS:
+            return "touched"
+        return "rush"
+    state = seal_state(quote, up)
+    if state == SEALED:
+        return "sealed"
+    if state == UNKNOWN:
+        return "unknown"
+    if ever_sealed:
+        return "broken"
+    if up is not None and quote.high >= up - _EPS:
+        return "touched"
+    return "rush"
 
 
 @dataclass
@@ -112,7 +170,7 @@ class BoardDay:
     def ingest(self, published_at: datetime,
                quotes: Mapping[str, MarketQuote]) -> tuple[list[Event], Sentiment] | None:
         """处理一份快照；重复或更旧的 ``published_at`` 返回 None（按发布时间去重）。"""
-        if published_at.date() != self.day:
+        if _bj_dt(published_at).date() != self.day:
             return None
         if self.last_published is not None and published_at <= self.last_published:
             return None
@@ -125,9 +183,17 @@ class BoardDay:
         states: dict[str, str] = {}
         rushing = missing = limit_down = 0
         for symbol, quote in quotes.items():
-            if quote.at.date() != self.day:
+            if _bj_dt(quote.at).date() != self.day:
                 continue  # 非当日行情（停牌残留等）不参与
             up = limit_up_price(self.limits, symbol)
+            if is_non_continuous_auction(quote.at):
+                if up is None:
+                    states[symbol] = NO_LIMIT
+                    missing += 1
+                else:
+                    existing = self.tracked.get(symbol)
+                    states[symbol] = existing.state if existing is not None else BELOW
+                continue
             state = seal_state(quote, up)
             states[symbol] = state
             if state == NO_LIMIT:
