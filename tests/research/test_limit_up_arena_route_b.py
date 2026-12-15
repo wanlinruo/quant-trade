@@ -1206,3 +1206,88 @@ def test_issue_867_premarket_limits_pre_close_invariants(tmp_path: Path) -> None
     )
     with pytest.raises(ValueError, match="invalid non-null pre_close rows"):
         load_warehouse_premarket_limits(wh_dir, t_day)
+
+
+def test_issue_874_0925_coverage_gate_uses_a_share_universe_and_fails_closed_on_bad_inputs() -> None:
+    """#874: 09:25 覆盖率门禁按沪深 A 股计算（排除北交所 .BJ 与 B 股 200/201/900），同时保留全量特征、候选 100% 与格式 fail-closed。"""
+    from qsys.research.limit_up_v2.arena_route_b import (
+        count_a_share_auction_symbols,
+        is_a_share_auction_symbol,
+    )
+
+    # 1) 精确分类验证
+    for sym in ("600001.SH", "601318.SH", "603596.SH", "605001.SH", "688001.SH", "689009.SH", "000001.SZ", "002001.SZ", "003001.SZ", "300001.SZ", "301001.SZ"):
+        assert is_a_share_auction_symbol(sym) is True
+    for sym in ("920001.BJ", "900001.BJ", "200011.SZ", "201872.SZ", "900901.SH", "600001.sh", " 600001.SH", "BAD"):
+        assert is_a_share_auction_symbol(sym) is False
+
+    # 2) 模拟 2026-12-15 生产比例：100 只沪深 A 股（99 只有效 open -> 99.0% >= 98%），
+    #    加上 8 只 .BJ + 2 只深 B (200/201) + 2 只沪 B (900) 全部无 09:25 open，
+    #    使全量覆盖率仅 99/112 = 88.4% < 98%，但沪深 A 股覆盖率 99/100 = 99.0% 应正常通过！
+    a_syms = [f"600{i:03d}.SH" for i in range(1, 51)] + [f"000{i:03d}.SZ" for i in range(1, 51)]
+    non_a_syms = [f"920{i:03d}.BJ" for i in range(1, 9)] + ["200011.SZ", "201872.SZ", "900901.SH", "900902.SH"]
+    all_syms = a_syms + non_a_syms
+
+    ctx = pl.DataFrame({
+        "symbol": all_syms,
+        "prev_is_limit_up": [i < 5 for i in range(len(all_syms))],
+        "prev_limit_times": [1 if i < 5 else 0 for i in range(len(all_syms))],
+        "l2_code": ["801010"] * len(all_syms),
+    })
+    assert count_a_share_auction_symbols(ctx, label="ctx") == 100
+
+    lim = pl.DataFrame({
+        "symbol": all_syms,
+        "pre_close": [10.0] * len(all_syms),
+        "limit_up": [11.0] * len(all_syms),
+        "limit_down": [9.0] * len(all_syms),
+        "is_suspended": [False] * len(all_syms),
+    })
+    # 仅 1 只非候选 A 股 + 全部 12 只非 A 股缺失 09:25 open
+    opens = [10.2] * len(a_syms) + [None] * len(non_a_syms)
+    opens[-13] = None  # 最后一只 A 股（非候选）无 open -> 99/100 = 99%
+    quotes = pl.DataFrame({"symbol": all_syms, "open": opens}, schema={"symbol": pl.String, "open": pl.Float64})
+    cands = pl.DataFrame({"symbol": a_syms[:3]})
+
+    joined, meta = build_live_auction_95d_frame(cands, ctx, quotes, lim)
+    assert joined.height == 3
+    assert meta["t1_universe_total"] == 112
+    assert meta["t1_a_share_universe_total"] == 100
+    assert meta["total_active_market"] == 100
+    assert meta["valid_active_market"] == 99
+    assert meta["market_coverage_ratio"] == 0.99
+    assert meta["all_market_active"] == 112
+    assert meta["all_market_valid_open"] == 99
+    assert meta["excluded_non_a_share_active"] == 12
+
+    # 3) 沪深 A 股自身覆盖率跌破 98%（97/100 = 97%）-> 仍必须 fail-closed 拒绝
+    opens_low_a = list(opens)
+    opens_low_a[-14] = None
+    opens_low_a[-15] = None
+    quotes_low_a = pl.DataFrame({"symbol": all_syms, "open": opens_low_a}, schema={"symbol": pl.String, "open": pl.Float64})
+    with pytest.raises(ValueError, match=r"insufficient 09:25 market coverage \(A-share\)"):
+        build_live_auction_95d_frame(cands, ctx, quotes_low_a, lim)
+
+    # 4) 截断 premarket_limits_df 中 3 只 T-1 沪深 A 股 -> 必须在 A 股截断门禁 fail-closed 拒绝
+    lim_trunc = lim.filter(~pl.col("symbol").is_in(a_syms[-3:]))
+    with pytest.raises(ValueError, match=r"premarket_limits_df truncated vs independent T-1 market universe \(A-share\)"):
+        build_live_auction_95d_frame(cands, ctx, quotes, lim_trunc)
+
+    # 5) 纯非 A 股（无任何沪深 A 股）-> fail-closed 拒绝
+    ctx_bj = ctx.filter(pl.col("symbol").is_in(non_a_syms))
+    lim_bj = lim.filter(pl.col("symbol").is_in(non_a_syms))
+    quotes_bj = quotes.filter(pl.col("symbol").is_in(non_a_syms))
+    with pytest.raises(ValueError, match="no active A-share symbols"):
+        build_live_auction_95d_frame(pl.DataFrame({"symbol": [non_a_syms[0]]}), ctx_bj, quotes_bj, lim_bj)
+
+    # 6) 非法格式 symbol（小写/空白/null）绝不能被静默排除出 A 股分母 -> 必须 fail-closed
+    bad_ctx = ctx.with_columns(
+        pl.when(pl.col("symbol") == a_syms[-1]).then(pl.lit("600050.sh")).otherwise(pl.col("symbol")).alias("symbol")
+    )
+    with pytest.raises(ValueError, match="non-canonical symbol"):
+        build_live_auction_95d_frame(cands, bad_ctx, quotes, lim)
+
+    # 7) 即使是非 A 股候选股缺失 09:25 open，候选 100% 校验仍必须 fail-closed
+    bad_bj_cand = pl.DataFrame({"symbol": [a_syms[0], non_a_syms[0]]})
+    with pytest.raises(ValueError, match="active continuation candidates missing/out-of-band"):
+        build_live_auction_95d_frame(bad_bj_cand, ctx, quotes, lim)

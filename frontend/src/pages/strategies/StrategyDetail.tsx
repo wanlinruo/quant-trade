@@ -114,7 +114,15 @@ export function StrategyDetail({ id, onChanged }: { id: string; onChanged(): voi
           ]} />
         </div>
       </Panel>
-      <NewBacktestDialog open={newBt} onClose={() => setNewBt(false)} strategyId={d.id} strategyName={d.name} specs={d.parameters} />
+      <NewBacktestDialog
+        open={newBt}
+        onClose={() => setNewBt(false)}
+        strategyId={d.id}
+        strategyName={d.name}
+        specs={d.parameters}
+        coverage={d.backtest_coverage}
+        hasUnsavedChanges={!d.in_use && (source !== d.source || name !== d.name)}
+      />
       {holder}
     </>
   )

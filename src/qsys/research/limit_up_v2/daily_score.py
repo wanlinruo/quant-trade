@@ -26,6 +26,7 @@ from qsys.research.limit_up_v2.arena_route_b import (
     DEFAULT_MIN_MARKET_COVERAGE,
     ROUTE_B_ENTRY_MODE,
     build_route_b_snapshot_batch,
+    count_a_share_auction_symbols,
     extract_board_raw_0925_quotes,
     load_verified_premarket_88d_cache,
     load_warehouse_premarket_limits,
@@ -35,6 +36,16 @@ from qsys.research.limit_up_v2.arena_route_b import (
     write_verified_quotes_snapshot,
 )
 from qsys.research.limit_up_v2.arena_store import ArenaReader, ArenaWriter, arena_replay_path
+
+
+_CURSOR_ACTION_LABELS = {
+    "initialized": "游标初始化",
+    "advanced": "游标推进",
+    "wrapped": "游标回卷",
+    "corrupt_reset": "损坏游标已重置",
+    "preserved_on_budget": "游标保持",
+    "cas_skipped": "游标并发跳过",
+}
 
 
 def _format_backfill_detail(summary: BackfillSummary) -> str:
@@ -49,6 +60,9 @@ def _format_backfill_detail(summary: BackfillSummary) -> str:
         detail += f"（最老待处理 {summary.oldest_pending_date.isoformat()}）"
     if summary.stopped_by_budget:
         detail += "；达到时间预算已提前收口"
+    cursor_label = _CURSOR_ACTION_LABELS.get(summary.cursor_action)
+    if cursor_label:
+        detail += f"；{cursor_label}"
     return detail
 
 
@@ -108,6 +122,7 @@ def score_daily(
                 batch_prediction_days=backfill_batch_days,
                 max_rows=backfill_max_rows,
                 time_budget_s=backfill_time_budget_s,
+                use_cursor=True,
             )
             step.rows = summary.recorded
             step.detail = _format_backfill_detail(summary)
@@ -268,7 +283,7 @@ def score_auction_daily(
 
         route_b_pools = sorted({m.pool for m in route_b_models})
         cached_by_pool: dict[str, tuple[object, object]] = {}
-        max_t1_universe = 0
+        max_t1_a_share_universe = 0
         with run.step("校验盘前 88 维缓存", interface="缓存只读", table="premarket_88d_cache") as step:
             total_cands = 0
             for pool in route_b_pools:
@@ -277,11 +292,16 @@ def score_auction_daily(
                 )
                 cached_by_pool[pool] = (cand_df, ctx_df)
                 total_cands += cand_df.height
-                max_t1_universe = max(max_t1_universe, ctx_df.height)
+                max_t1_a_share_universe = max(
+                    max_t1_a_share_universe,
+                    count_a_share_auction_symbols(ctx_df, label=f"premarket_market_ctx({pool})"),
+                )
+            if max_t1_a_share_universe == 0:
+                raise ValueError("premarket_market_ctx contains no active A-share symbols")
             step.rows = total_cands
             step.detail = f"预测日 {pred_day} -> 目标日 {target_day}，池={route_b_pools}"
 
-        min_frame_symbols = max(1, math.ceil(max_t1_universe * min_market_coverage))
+        min_frame_symbols = max(1, math.ceil(max_t1_a_share_universe * min_market_coverage))
         limits_df = None
         quotes_df = None
         quote_published_at = None

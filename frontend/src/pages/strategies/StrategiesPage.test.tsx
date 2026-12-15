@@ -178,3 +178,79 @@ test('live hero subtitle never falls back to draft version when N-1 omits live_v
   expect(sub.textContent).toContain('首板打板（版本未知）')
   expect(sub.textContent).not.toContain('draftonl')
 })
+
+test('NewBacktestDialog shows minute coverage, blocks out-of-range/invalid dates without rewriting input (#731)', async () => {
+  const { NewBacktestDialog, isValidIsoDate } = await import('./NewBacktestDialog')
+  expect(isValidIsoDate('2026-11-23')).toBe(true)
+  expect(isValidIsoDate('2026-02-31')).toBe(false)
+
+  const postSpy = vi.fn(async () => new Response(JSON.stringify({ schema_version: 1, id: 'bt-1' }), { status: 201 }))
+  vi.stubGlobal('fetch', postSpy)
+
+  const user = userEvent.setup()
+  render(
+    <NewBacktestDialog
+      open
+      onClose={() => {}}
+      strategyId="s1"
+      strategyName="Structural V1.2"
+      specs={[]}
+      hasUnsavedChanges
+      coverage={{
+        checkpoint_requires_minute: true,
+        dynamic_param: null,
+        non_checkpoint_values: [],
+        minute_start: '2020-01-02',
+        minute_end: '2026-11-23',
+        unavailable_reason: null,
+      }}
+    />,
+  )
+
+  expect(await screen.findByTestId('bt-unsaved-note')).toHaveTextContent('未保存修改')
+  expect(screen.getByTestId('bt-minute-coverage')).toHaveTextContent('2020-01-02 ~ 2026-11-23')
+
+  const startInput = screen.getByLabelText('开始日期') as HTMLInputElement
+  const endInput = screen.getByLabelText('结束日期') as HTMLInputElement
+  await user.type(startInput, '2025-01-01')
+  await user.type(endInput, '2026-11-24')
+  await user.click(screen.getByRole('button', { name: '提交回测' }))
+
+  // 明确拒绝超界区间且不自动把 2026-11-24 改写为 2026-11-23，不触发 POST
+  expect(await screen.findByRole('alert')).toHaveTextContent('当前最大可回测日期为 2026-11-23')
+  expect(endInput.value).toBe('2026-11-24')
+  expect(postSpy).not.toHaveBeenCalled()
+})
+
+test('NewBacktestDialog allows weekend end date past Friday minute_end for backend calendar validation (#731)', async () => {
+  const { NewBacktestDialog } = await import('./NewBacktestDialog')
+  const postSpy = vi.fn(async () => new Response(JSON.stringify({ schema_version: 1, id: 'bt-wknd' }), { status: 201 }))
+  vi.stubGlobal('fetch', postSpy)
+
+  const user = userEvent.setup()
+  render(
+    <NewBacktestDialog
+      open
+      onClose={() => {}}
+      strategyId="s1"
+      strategyName="Structural V1.2"
+      specs={[]}
+      coverage={{
+        checkpoint_requires_minute: true,
+        dynamic_param: null,
+        non_checkpoint_values: [],
+        minute_start: '2020-01-02',
+        minute_end: '2026-11-20', // 周五
+        unavailable_reason: null,
+      }}
+    />,
+  )
+
+  await user.type(screen.getByLabelText('开始日期'), '2026-11-19')
+  await user.type(screen.getByLabelText('结束日期'), '2026-11-22') // 周日
+  await user.click(screen.getByRole('button', { name: '提交回测' }))
+
+  // 不应被前端硬拦截，应弹出确认对话框交由后端按交易日历复核
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  expect(await screen.findByText(/将为「Structural V1.2」排队一次回测：2026-11-19 ~ 2026-11-22/)).toBeInTheDocument()
+})

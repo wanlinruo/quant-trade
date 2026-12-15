@@ -219,3 +219,80 @@ def test_board_compare_arena_shadow_requires_continuation_champion(tmp_path):
     assert v_ready.shadow is not None
     assert v_ready.shadow.state == "ready"
     assert v_ready.shadow.model_version == "cont_champ"
+
+
+def test_closing_auction_replay_preserves_sealed_broken_ladder_and_compare(tmp_path):
+    """#674：14:56 -> 14:58（收盘集合竞价）-> 15:00 跨帧回放中，封板/炸板卡片、梯队与昨日连板对照连续不掉线。"""
+    from qsys.data.board.concepts import ConceptSnapshot
+    from qsys.data.board.live import BoardDay
+    from qsys.data.board.store import BoardStore
+    from qsys.live.messages import MarketQuote
+
+    limits = {"A.SH": (11.0, 9.0), "B.SZ": (11.0, 9.0), "C.SZ": (11.0, 9.0)}
+    concepts = ConceptSnapshot(
+        DAY, t("08:40:00"),
+        {"885001.TI": frozenset({"A.SH", "B.SZ"}), "885002.TI": frozenset({"C.SZ"})},
+        {"885001.TI": 2, "885002.TI": 1}, "s" * 64,
+    )
+
+    def _q(sym: str, hhmmss: str, price: float, *, high: float | None = None, bidv: int = 0, askv: int = 0):
+        return MarketQuote(
+            symbol=sym, at=t(hhmmss), price=price, open=10.0, high=high if high is not None else price,
+            low=10.0, prev_close=10.0, bid1=price, bid1_volume=bidv, ask1_volume=askv,
+        )
+
+    store = BoardStore(tmp_path)
+    store.save_preparation(
+        DAY, prev_day=PREV, limits=limits,
+        prev_heights={"A.SH": 1, "B.SZ": 1, "C.SZ": 2},
+        heights_error=None, st_symbols=[], concepts=concepts,
+        concept_names={"885001.TI": "机器人", "885002.TI": "固态电池"},
+        concept_error=None, prepared_at=t("08:58:00"),
+    )
+    board = store.load_board_day(DAY)
+
+    frames = [
+        ("14:55:00", {
+            "A.SH": _q("A.SH", "14:55:00", 11.0, bidv=100000, askv=0),
+            "B.SZ": _q("B.SZ", "14:55:00", 11.0, bidv=50000, askv=0),
+        }),
+        ("14:56:48", {
+            "A.SH": _q("A.SH", "14:56:48", 11.0, bidv=114731, askv=0),
+            "B.SZ": _q("B.SZ", "14:56:48", 10.8, high=11.0, bidv=200, askv=100),
+            "C.SZ": _q("C.SZ", "14:56:48", 9.0, bidv=0, askv=500),
+        }),
+        ("14:58:06", {
+            "A.SH": _q("A.SH", "14:58:03", 11.0, bidv=50, askv=50),
+            "B.SZ": _q("B.SZ", "14:58:03", 10.8, high=11.0, bidv=30, askv=30),
+            "C.SZ": _q("C.SZ", "14:58:03", 9.0, bidv=10, askv=10),
+        }),
+        ("15:00:06", {
+            "A.SH": _q("A.SH", "15:00:00", 11.0, bidv=114139, askv=0),
+            "B.SZ": _q("B.SZ", "15:00:00", 10.8, high=11.0, bidv=100, askv=200),
+            "C.SZ": _q("C.SZ", "15:00:00", 9.0, bidv=0, askv=500),
+        }),
+    ]
+    for pub, quotes in frames:
+        store.append_raw(DAY, t(pub), quotes)
+        res = board.ingest(t(pub), quotes)
+        assert res is not None
+        events, sent = res
+        store.save_step(DAY, t(pub), events, sent, board.tracked)
+
+    r = reader(tmp_path)
+    v_1458 = r.view(DAY, t("14:58:10"))
+    assert v_1458.at == t("14:58:06")
+    assert (v_1458.cards["A.SH"].status, v_1458.cards["A.SH"].height, v_1458.cards["A.SH"].open_times) == ("sealed", 2, 0)
+    assert (v_1458.cards["B.SZ"].status, v_1458.cards["B.SZ"].height, v_1458.cards["B.SZ"].open_times) == ("broken", None, 1)
+    rows_1458 = {row.key: row for row in v_1458.rows}
+    assert rows_1458["2"].cells["885001.TI"] == ["A.SH"]
+    assert v_1458.sentiment.sealed == 1 and v_1458.sentiment.broken == 1 and v_1458.sentiment.seal_unknown == 0
+    cmp_1458 = {g.level: {i.symbol: i.status for i in g.items} for g in v_1458.compare}
+    assert cmp_1458[1] == {"A.SH": "promoted", "B.SZ": "broken"}
+    assert cmp_1458[2]["C.SZ"] != "limit_down"  # 集合竞价虚拟跌停价不误标 limit_down
+
+    v_1500 = r.view(DAY, t("15:00:10"))
+    assert (v_1500.cards["A.SH"].status, v_1500.cards["A.SH"].open_times, v_1500.cards["A.SH"].resealed) == ("sealed", 0, False)
+    assert (v_1500.cards["B.SZ"].status, v_1500.cards["B.SZ"].open_times) == ("broken", 1)
+    cmp_1500 = {g.level: {i.symbol: i.status for i in g.items} for g in v_1500.compare}
+    assert cmp_1500[2]["C.SZ"] == "limit_down"

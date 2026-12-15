@@ -6,7 +6,7 @@ import type {
 
 /** 研究侧接口类型由后端契约生成（src/qsys/webapp/contracts/research.py）。比例一律 0–1。 */
 export type {
-  ArtifactInfo, BacktestJobInfo, BacktestList, BacktestPending, BacktestReport, BacktestRow, Episode, MonthReturn,
+  ArtifactInfo, BacktestCoverage, BacktestJobInfo, BacktestList, BacktestPending, BacktestReport, BacktestRow, Episode, MonthReturn,
   ParameterSpec, ResearchDisabled, ResearchJob, ResearchJobList, ReturnPoint, RunFileInfo, RunSummary, StrategyDetail,
   StrategyList, StrategyRow, StrategyVersion,
 } from './contracts.gen'

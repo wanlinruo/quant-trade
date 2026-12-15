@@ -44,8 +44,10 @@ from qsys.research.limit_up_v2.arena_store import (
     ArenaReader,
     ArenaSnapshotRecord,
     ArenaWriter,
+    BackfillCursor,
     MIN_PROMOTION_FILLS,
     MIN_PROMOTION_SESSIONS,
+    PendingBackfillWindow,
     PromotionProposalRecord,
 )
 from qsys.research.limit_up_v2.ensemble import (
@@ -616,6 +618,7 @@ class BackfillSummary:
     oldest_pending_date: date | None
     batches_processed: int
     stopped_by_budget: bool
+    cursor_action: str = "unchanged"
 
 
 def backfill_arena_outcomes_detailed(
@@ -630,6 +633,7 @@ def backfill_arena_outcomes_detailed(
     batch_prediction_days: int = 5,
     max_rows: int | None = None,
     time_budget_s: float | None = None,
+    use_cursor: bool = False,
 ) -> BackfillSummary:
     """Backfill immutable outcomes with strict completeness, short locks, and single-tx batch commits."""
     if observed_at is not None and observed_at.tzinfo is None:
@@ -649,11 +653,45 @@ def backfill_arena_outcomes_detailed(
     ):
         raise ValueError("time_budget_s must be a finite number >= 0")
 
-    pending = reader.list_pending_outcome_picks(
-        max_prediction_days=max_prediction_days,
-        max_rows=max_rows,
-    )
+    existing_cursor: BackfillCursor | None = None
+    cursor_was_corrupt = False
+    window: PendingBackfillWindow | None = None
+    active_writer = writer
+
+    def _apply_cursor_cas(
+        target_cursor: BackfillCursor | None, desired_action: str,
+    ) -> str:
+        nonlocal active_writer
+        if active_writer is None:
+            active_writer = ArenaWriter(reader.path)
+        ok = active_writer.compare_and_set_backfill_cursor(
+            existing_cursor,
+            target_cursor,
+            allow_corrupt_reset=cursor_was_corrupt,
+        )
+        return desired_action if ok else "cas_skipped"
+
+    if use_cursor:
+        existing_cursor, cursor_was_corrupt = reader.read_backfill_cursor()
+
+    if use_cursor and max_rows is not None:
+        window = reader.list_pending_outcome_picks_window(
+            max_rows=max_rows,
+            cursor=existing_cursor,
+            max_prediction_days=max_prediction_days,
+        )
+        pending = window.rows
+    else:
+        pending = reader.list_pending_outcome_picks(
+            max_prediction_days=max_prediction_days,
+            max_rows=max_rows,
+        )
     if not pending:
+        cursor_action = "unchanged"
+        if use_cursor and (existing_cursor is not None or cursor_was_corrupt):
+            cursor_action = _apply_cursor_cas(
+                None, "corrupt_reset" if cursor_was_corrupt else "wrapped",
+            )
         remaining, oldest = reader.count_pending_outcome_picks()
         return BackfillSummary(
             recorded=0,
@@ -663,6 +701,7 @@ def backfill_arena_outcomes_detailed(
             oldest_pending_date=oldest,
             batches_processed=0,
             stopped_by_budget=False,
+            cursor_action=cursor_action,
         )
 
     models_by_id = {m.model_id: m for m in reader.list_models()}
@@ -696,7 +735,7 @@ def backfill_arena_outcomes_detailed(
     pending_incomplete = 0
     batches_processed = 0
     stopped_by_budget = False
-    active_writer = writer
+    processed_rows: list[dict[str, Any]] = []
 
     for batch_idx, batch_days in enumerate(day_batches):
         if deadline is not None and batches_processed > 0 and time_mod.monotonic() >= deadline:
@@ -713,6 +752,7 @@ def backfill_arena_outcomes_detailed(
 
         if not flags_paths:
             pending_incomplete += len(batch_rows)
+            processed_rows.extend(batch_rows)
             batches_processed += 1
             if deadline is not None and time_mod.monotonic() >= deadline and batch_idx + 1 < len(day_batches):
                 stopped_by_budget = True
@@ -899,10 +939,55 @@ def backfill_arena_outcomes_detailed(
             if active_writer is None:
                 active_writer = ArenaWriter(reader.path)
             total_recorded += active_writer.record_outcomes(batch_outcomes)
+        processed_rows.extend(batch_rows)
         batches_processed += 1
         if deadline is not None and time_mod.monotonic() >= deadline and batch_idx + 1 < len(day_batches):
             stopped_by_budget = True
             break
+
+    cursor_action = "unchanged"
+    if use_cursor and window is not None:
+        processed_keys = {
+            (str(r["prediction_date"]), str(r["model_id"]), str(r["symbol"]))
+            for r in processed_rows
+        }
+        if existing_cursor is not None:
+            cursor_processed = [
+                r for r in processed_rows
+                if (str(r["prediction_date"]), str(r["model_id"]), str(r["symbol"])) in window.cursor_keys
+            ]
+            all_cursor_batches_done = window.cursor_keys.issubset(processed_keys)
+            if all_cursor_batches_done and not window.has_more:
+                cursor_action = _apply_cursor_cas(None, "wrapped")
+            elif cursor_processed:
+                candidate = max(
+                    (BackfillCursor.from_row(r) for r in cursor_processed),
+                    key=lambda c: c.order_key(),
+                )
+                if candidate.order_key() > existing_cursor.order_key():
+                    cursor_action = _apply_cursor_cas(candidate, "advanced")
+            elif stopped_by_budget:
+                cursor_action = "preserved_on_budget"
+        else:
+            all_selected_done = len(processed_rows) == len(window.rows)
+            if (window.has_more or not all_selected_done) and processed_rows:
+                candidate = max(
+                    (BackfillCursor.from_row(r) for r in processed_rows),
+                    key=lambda c: c.order_key(),
+                )
+                cursor_action = _apply_cursor_cas(candidate, "initialized")
+            elif cursor_was_corrupt:
+                cursor_action = _apply_cursor_cas(None, "corrupt_reset")
+    elif (
+        use_cursor
+        and max_rows is None
+        and max_prediction_days is None
+        and not stopped_by_budget
+        and (existing_cursor is not None or cursor_was_corrupt)
+    ):
+        cursor_action = _apply_cursor_cas(
+            None, "corrupt_reset" if cursor_was_corrupt else "wrapped",
+        )
 
     remaining, oldest = reader.count_pending_outcome_picks()
     return BackfillSummary(
@@ -913,6 +998,7 @@ def backfill_arena_outcomes_detailed(
         oldest_pending_date=oldest,
         batches_processed=batches_processed,
         stopped_by_budget=stopped_by_budget,
+        cursor_action=cursor_action,
     )
 
 

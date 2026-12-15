@@ -5,16 +5,19 @@ from __future__ import annotations
 from collections.abc import Sequence
 import json
 from pathlib import Path
+import re
 from datetime import date, datetime, time, timedelta
 
 import polars as pl
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from qsys.data import schema
 from qsys.data.query_budget import connect_warehouse_query
 from qsys.data.storage import Warehouse
 
 PAID_MINUTE_VISIBILITY_LAG = timedelta(minutes=1)
+_DATE_DIR_RE = re.compile(r"^date=(\d{8})$")
 
 
 class CanonicalMinuteCoverageError(RuntimeError):
@@ -30,10 +33,14 @@ def _empty(arrow_schema: pa.Schema) -> pl.DataFrame:
 _UNION = "union_by_name=true"
 
 
+def _sql_quote(path: str) -> str:
+    return path.replace("'", "''")
+
+
 def _read(glob: str | Sequence[str]) -> str:
     if isinstance(glob, str):
-        return f"read_parquet('{glob}', {_UNION})"
-    files = ", ".join(f"'{path}'" for path in glob)
+        return f"read_parquet('{_sql_quote(glob)}', {_UNION})"
+    files = ", ".join(f"'{_sql_quote(path)}'" for path in glob)
     return f"read_parquet([{files}], {_UNION})"
 
 
@@ -108,11 +115,16 @@ class WarehouseQuery:
         self, dataset: str, column: str = "dt", *, partitioned: bool = True
     ) -> tuple[object, object] | None:
         """只读元数据聚合，不把整张大表搬进 Python。"""
-        table_schema = schema.ALL.get(dataset)
+        table_schema = schema.ALL.get(dataset) or schema.READ_ONLY.get(dataset)
         if table_schema is None or column not in table_schema.names:
             raise ValueError(f"unknown dataset column: {dataset}.{column}")
-        glob = (self._minute_files(None, None) or None) if dataset == "minute_bars" \
-            else self._glob(dataset, partitioned)
+        if dataset == "minute_bars":
+            glob = self._minute_files(None, None) or None
+        elif dataset == "bar_minute_1m":
+            base = self._wh.root / "bar_minute_1m"
+            glob = [str(p) for p in sorted(base.glob("year=*/date=*/part.parquet"))] or None
+        else:
+            glob = self._glob(dataset, partitioned)
         if glob is None:
             return None
         row = self._con.execute(
@@ -513,25 +525,157 @@ class WarehouseQuery:
     def tushare_minute_days(self, start: date, end: date) -> set[date]:
         return self._minute_days("tushare_minute_bars", start, end)
 
+    def _partition_days(self, dataset: str, column: str = "dt") -> set[date]:
+        """精确枚举数据集实际可读且非空的覆盖日期集合（#875）。
+
+        安全与一致性契约：
+        - 以 ``self._wh.root.resolve()`` 为唯一可信边界，拒绝 dataset 根/年份目录/目标文件越界 symlink；
+        - ``year=*/date=YYYYMMDD/part.parquet``：校验目录名、边界与 parquet footer ``num_rows > 0``；
+        - ``year=*/shard=*/part.parquet`` 与 ``year=*/part.parquet``：逐文件校验 metadata/schema 后
+          由 DuckDB 读取精确 ``DISTINCT DATE``，单个损坏文件局部跳过而不阻断全表扫描，且绝不把
+          ``manifest.json`` 的自然日范围当成无缺口覆盖事实。
+        """
+        import duckdb
+
+        table_schema = schema.ALL.get(dataset) or schema.READ_ONLY.get(dataset)
+        if table_schema is None or column not in table_schema.names:
+            raise ValueError(f"unknown dataset column: {dataset}.{column}")
+        wh_root = self._wh.root.resolve()
+        base = self._wh.root / dataset
+        if base.is_symlink() or not base.exists():
+            return set()
+        try:
+            base_resolved = base.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return set()
+        if not base_resolved.is_relative_to(wh_root):
+            return set()
+        covered: set[date] = set()
+        sql_files: list[tuple[int | None, str]] = []
+
+        def _safe_resolved(path: Path) -> Path | None:
+            try:
+                resolved = path.resolve(strict=True)
+            except (OSError, RuntimeError):
+                return None
+            return resolved if resolved.is_relative_to(base_resolved) else None
+
+        for year_dir in sorted(base.glob("year=*")):
+            if year_dir.is_symlink() or not year_dir.is_dir():
+                continue
+            if _safe_resolved(year_dir) is None:
+                continue
+            try:
+                dir_year = int(year_dir.name.split("=", 1)[1])
+            except ValueError:
+                continue
+            for path in sorted(year_dir.glob("date=*/part.parquet")):
+                if path.parent.is_symlink():
+                    continue
+                m = _DATE_DIR_RE.match(path.parent.name)
+                if m is None:
+                    continue
+                try:
+                    day = datetime.strptime(m.group(1), "%Y%m%d").date()
+                except ValueError:
+                    continue
+                if day.year != dir_year:
+                    continue
+                resolved = _safe_resolved(path)
+                if resolved is None:
+                    continue
+                try:
+                    meta = pq.read_metadata(resolved)
+                    if meta.num_rows <= 0:
+                        continue
+                    pq_names = meta.schema.names
+                    if column not in pq_names:
+                        continue
+                    col_idx = pq_names.index(column)
+                    # 先用 footer row-group 统计快速判定；若某非空 row group 全 null 则跳过；
+                    # 仅当存在真正缺失统计（如 write_statistics=False）的 row group 时退回单文件 DuckDB 精确核验。
+                    matched_day = False
+                    needs_sql = False
+                    for rg_i in range(meta.num_row_groups):
+                        rg = meta.row_group(rg_i)
+                        if rg.num_rows <= 0:
+                            continue
+                        stats = rg.column(col_idx).statistics
+                        if stats is not None and stats.has_null_count and stats.null_count >= rg.num_rows:
+                            continue
+                        if stats is None or not stats.has_min_max:
+                            needs_sql = True
+                            continue
+                        lo = stats.min.date() if isinstance(stats.min, datetime) else stats.min
+                        hi = stats.max.date() if isinstance(stats.max, datetime) else stats.max
+                        if not (isinstance(lo, date) and isinstance(hi, date)):
+                            needs_sql = True
+                            continue
+                        if lo <= day <= hi:
+                            matched_day = True
+                            break
+                    if matched_day:
+                        covered.add(day)
+                    elif needs_sql:
+                        row = self._con.execute(
+                            f"SELECT 1 FROM {_read(str(resolved))} "
+                            f"WHERE CAST({column} AS DATE) = ? LIMIT 1",
+                            [day],
+                        ).fetchone()
+                        if row is not None:
+                            covered.add(day)
+                except (duckdb.Error, OSError, pa.ArrowInvalid):
+                    continue
+            for path in sorted(year_dir.glob("shard=*/part.parquet")):
+                if path.parent.is_symlink():
+                    continue
+                resolved = _safe_resolved(path)
+                if resolved is not None:
+                    sql_files.append((dir_year, str(resolved)))
+            yearly = year_dir / "part.parquet"
+            if yearly.exists():
+                resolved = _safe_resolved(yearly)
+                if resolved is not None:
+                    sql_files.append((dir_year, str(resolved)))
+
+        for dir_year, file_path in sql_files:
+            try:
+                meta = pq.read_metadata(file_path)
+                if meta.num_rows <= 0:
+                    continue
+                if column not in pq.read_schema(file_path).names:
+                    continue
+                rows = self._con.execute(
+                    f"SELECT DISTINCT CAST({column} AS DATE) FROM {_read(file_path)} "
+                    f"WHERE {column} IS NOT NULL"
+                ).fetchall()
+            except (duckdb.Error, OSError, pa.ArrowInvalid):
+                continue
+            for (val,) in rows:
+                if val is not None:
+                    d = val.date() if isinstance(val, datetime) else val
+                    if dir_year is None or d.year == dir_year:
+                        covered.add(d)
+        return covered
+
+    def intraday_days(self) -> frozenset[date]:
+        """LEGACY 模式下检查点可用分钟线的精确覆盖日期并集（#875）。"""
+        covered: set[date] = set()
+        for dataset in ("paid_minute_bars", "tushare_minute_bars", "joinquant_minute_bars", "minute_bars"):
+            covered.update(self._partition_days(dataset, column="dt"))
+        return frozenset(covered)
+
+    def bar_minute_1m_days(self) -> frozenset[date]:
+        """CANONICAL 规范股票分钟线（bar_minute_1m）精确覆盖日期集合（#875）。"""
+        return frozenset(self._partition_days("bar_minute_1m", column="ts"))
+
+    def etf_minute_days(self) -> frozenset[date]:
+        """受管 ETF 分钟线（etf_minute_bars）精确覆盖日期集合（#875）。"""
+        return frozenset(self._partition_days("etf_minute_bars", column="dt"))
+
     def intraday_bounds(self) -> tuple[date, date] | None:
-        """检查点可用分钟线的最早与最晚交易日（显式来源并集）。"""
-        days: list[date] = []
-        for dataset, reader in (
-            ("paid_minute_bars", self.paid_minute_days),
-            ("tushare_minute_bars", self.tushare_minute_days),
-            ("joinquant_minute_bars", self.joinquant_minute_days),
-        ):
-            base = self._wh.root / dataset
-            years = sorted(
-                int(path.name.split("=", 1)[1]) for path in base.glob("year=*")
-            ) if base.exists() else []
-            if years:
-                covered = reader(date(years[0], 1, 1), date(years[-1], 12, 31))
-                if covered:
-                    days.extend((min(covered), max(covered)))
-        qmt = self.dataset_bounds("minute_bars")
-        if qmt is not None:
-            days.extend(v.date() if isinstance(v, datetime) else v for v in qmt)
+        """检查点可用分钟线的最早与最晚日期（与 intraday_days 同源，#875）。"""
+        days = self.intraday_days()
         return (min(days), max(days)) if days else None
 
     def intraday_bars(self, symbols: Sequence[str], day: date) -> pl.DataFrame:

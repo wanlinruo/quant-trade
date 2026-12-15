@@ -171,6 +171,21 @@ class CutoverMarketData:
         rows = self._query.suspensions(symbols, day, day)
         return set(full_day_suspensions(rows)["symbol"].to_list())
 
+    def intraday_days(self) -> frozenset[date]:
+        """当前门面模式下仓库级可用分钟线的精确覆盖日期集合（#875）。
+
+        CANONICAL 模式下取 ``bar_minute_1m`` 与 ``etf_minute_bars`` 并集，与
+        ``intraday_bars()`` 补读 ETF 分钟线的仓库级覆盖口径对齐。
+        """
+        if self.config.mode is FacadeMode.LEGACY:
+            return self._query.intraday_days()
+        return self._query.bar_minute_1m_days() | self._query.etf_minute_days()
+
+    def intraday_bounds(self) -> tuple[date, date] | None:
+        """当前门面模式下检查点与连续竞价入场实际可读分钟线的最早与最晚日期（与 intraday_days 同源，#731/#875）。"""
+        days = self.intraday_days()
+        return (min(days), max(days)) if days else None
+
     def intraday_bars(
         self, symbols: Sequence[str], day: date
     ) -> pl.DataFrame:
