@@ -26,6 +26,7 @@ from qsys.research.limit_up_v2.arena_route_b import (
     DEFAULT_MIN_MARKET_COVERAGE,
     ROUTE_B_ENTRY_MODE,
     build_route_b_snapshot_batch,
+    count_a_share_auction_symbols,
     extract_board_raw_0925_quotes,
     load_verified_premarket_88d_cache,
     load_warehouse_premarket_limits,
@@ -282,7 +283,7 @@ def score_auction_daily(
 
         route_b_pools = sorted({m.pool for m in route_b_models})
         cached_by_pool: dict[str, tuple[object, object]] = {}
-        max_t1_universe = 0
+        max_t1_a_share_universe = 0
         with run.step("校验盘前 88 维缓存", interface="缓存只读", table="premarket_88d_cache") as step:
             total_cands = 0
             for pool in route_b_pools:
@@ -291,11 +292,16 @@ def score_auction_daily(
                 )
                 cached_by_pool[pool] = (cand_df, ctx_df)
                 total_cands += cand_df.height
-                max_t1_universe = max(max_t1_universe, ctx_df.height)
+                max_t1_a_share_universe = max(
+                    max_t1_a_share_universe,
+                    count_a_share_auction_symbols(ctx_df, label=f"premarket_market_ctx({pool})"),
+                )
+            if max_t1_a_share_universe == 0:
+                raise ValueError("premarket_market_ctx contains no active A-share symbols")
             step.rows = total_cands
             step.detail = f"预测日 {pred_day} -> 目标日 {target_day}，池={route_b_pools}"
 
-        min_frame_symbols = max(1, math.ceil(max_t1_universe * min_market_coverage))
+        min_frame_symbols = max(1, math.ceil(max_t1_a_share_universe * min_market_coverage))
         limits_df = None
         quotes_df = None
         quote_published_at = None

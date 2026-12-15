@@ -72,6 +72,44 @@ AUCTION_CUTOFF_TIME = time(9, 30, 0)
 ROUTE_B_ENTRY_MODE = "intraday_broken_reseal_0925"
 DEFAULT_MIN_MARKET_COVERAGE = 0.98
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+CANONICAL_CN_EQUITY_SYMBOL_PATTERN = r"^[0-9]{6}\.(?:SH|SZ|BJ)$"
+NON_A_SHARE_AUCTION_EXCLUSION_PATTERN = r"^(?:[0-9]{6}\.BJ|20[01][0-9]{3}\.SZ|900[0-9]{3}\.SH)$"
+_CANONICAL_CN_EQUITY_RE = re.compile(CANONICAL_CN_EQUITY_SYMBOL_PATTERN)
+_NON_A_SHARE_AUCTION_EXCLUSION_RE = re.compile(NON_A_SHARE_AUCTION_EXCLUSION_PATTERN)
+
+
+def validate_canonical_equity_symbols(df: pl.DataFrame, *, label: str) -> None:
+    """严格校验 symbol 列无 null 且匹配 canonical 6 位证券代码，防脏数据静默滑出覆盖率分母（#874）。"""
+    sym_col = pl.col("symbol")
+    null_count = df.filter(sym_col.is_null()).height
+    if null_count > 0:
+        raise ValueError(f"{label} contains {null_count} null symbol(s)")
+    bad_df = df.filter(~sym_col.cast(pl.String).str.contains(CANONICAL_CN_EQUITY_SYMBOL_PATTERN))
+    if not bad_df.is_empty():
+        samples = bad_df["symbol"].head(5).to_list()
+        raise ValueError(f"{label} contains non-canonical symbol(s): {samples}")
+
+
+def is_a_share_auction_symbol(symbol: str) -> bool:
+    """判定是否为沪深 A 股（先验 canonical 证券代码，排除北交所 .BJ 与沪深 B 股 200/201/900，#874）。"""
+    return bool(
+        _CANONICAL_CN_EQUITY_RE.fullmatch(symbol)
+        and not _NON_A_SHARE_AUCTION_EXCLUSION_RE.fullmatch(symbol)
+    )
+
+
+def is_a_share_auction_symbol_expr(col_name: str = "symbol") -> pl.Expr:
+    """与 ``is_a_share_auction_symbol`` 等价的 Polars 过滤表达式（#874）。"""
+    s = pl.col(col_name).cast(pl.String)
+    return s.str.contains(CANONICAL_CN_EQUITY_SYMBOL_PATTERN) & ~s.str.contains(
+        NON_A_SHARE_AUCTION_EXCLUSION_PATTERN
+    )
+
+
+def count_a_share_auction_symbols(df: pl.DataFrame, *, label: str) -> int:
+    """校验 canonical 格式后返回沪深 A 股数量（供上下游门禁共用，#874）。"""
+    validate_canonical_equity_symbols(df, label=label)
+    return df.filter(is_a_share_auction_symbol_expr()).height
 
 
 def validate_feature_columns_sha256(value: Any) -> str:
@@ -739,9 +777,12 @@ def build_live_auction_95d_frame(
     if miss := req_ctx_cols - set(market_ctx_df.columns):
         raise ValueError(f"market_ctx_df missing required columns: {sorted(miss)}")
 
-    # Ensure unique symbol keys on T-1 context & T-day limits/quotes (fail-closed on duplicates).
+    # Ensure canonical & unique symbol keys on T-1 context & T-day limits/quotes (fail-closed, #874).
     if market_ctx_df.is_empty():
         raise ValueError("market_ctx_df cannot be empty (independent T-1 market universe required)")
+    validate_canonical_equity_symbols(market_ctx_df, label="market_ctx_df")
+    validate_canonical_equity_symbols(premarket_limits_df, label="premarket_limits_df")
+    validate_canonical_equity_symbols(market_quotes_df, label="market_quotes_df")
     if market_ctx_df.height != market_ctx_df["symbol"].n_unique():
         raise ValueError("market_ctx_df contains duplicate symbol rows")
     if premarket_limits_df.height != premarket_limits_df["symbol"].n_unique():
@@ -749,16 +790,23 @@ def build_live_auction_95d_frame(
     if market_quotes_df.height != market_quotes_df["symbol"].n_unique():
         raise ValueError("market_quotes_df contains duplicate symbol rows")
 
-    # Cross-check premarket_limits_df against independent T-1 full-market universe (#835 H-5).
+    # Cross-check premarket_limits_df against independent T-1 A-share universe (#835 H-5 / #874).
     t1_universe_syms = set(market_ctx_df["symbol"].cast(pl.String).to_list())
     limit_syms = set(premarket_limits_df["symbol"].cast(pl.String).to_list())
     missing_from_limits = len(t1_universe_syms - limit_syms)
     limits_universe_cov = (len(t1_universe_syms) - missing_from_limits) / float(len(t1_universe_syms))
-    if limits_universe_cov < min_market_coverage:
+    t1_a_share_syms = {s for s in t1_universe_syms if is_a_share_auction_symbol(s)}
+    if not t1_a_share_syms:
+        raise ValueError("market_ctx_df contains no active A-share symbols for 09:25 coverage check")
+    missing_a_share_from_limits = len(t1_a_share_syms - limit_syms)
+    limits_a_share_universe_cov = (
+        len(t1_a_share_syms) - missing_a_share_from_limits
+    ) / float(len(t1_a_share_syms))
+    if limits_a_share_universe_cov < min_market_coverage:
         raise ValueError(
-            f"premarket_limits_df truncated vs independent T-1 market universe: "
-            f"{len(t1_universe_syms) - missing_from_limits}/{len(t1_universe_syms)} "
-            f"({limits_universe_cov:.4f} < {min_market_coverage:.4f})"
+            f"premarket_limits_df truncated vs independent T-1 market universe (A-share): "
+            f"{len(t1_a_share_syms) - missing_a_share_from_limits}/{len(t1_a_share_syms)} "
+            f"({limits_a_share_universe_cov:.4f} < {min_market_coverage:.4f})"
         )
 
     day_frame = (
@@ -798,7 +846,7 @@ def build_live_auction_95d_frame(
     )
 
     active_df = day_frame.filter(~pl.col("is_suspended"))
-    total_active = active_df.height
+    total_active_all = active_df.height
 
     valid_open_expr = (
         pl.col("open").is_not_null()
@@ -809,14 +857,19 @@ def build_live_auction_95d_frame(
         & (pl.col("open") >= pl.col("limit_down") - 1e-9)
         & (pl.col("open") <= pl.col("limit_up") + 1e-9)
     )
-    valid_active = active_df.filter(valid_open_expr).height
-    # Denominator includes T-1 universe symbols missing from premarket_limits_df so
-    # dropping rows from premarket_limits_df cannot artificially inflate coverage (#835 H-5).
-    denominator_active = total_active + missing_from_limits
-    coverage_ratio = valid_active / float(denominator_active)
+    valid_active_all = active_df.filter(valid_open_expr).height
+    # 09:25 覆盖率门禁按非停牌沪深 A 股计算（排除北交所 .BJ 与 B 股 200/201/900 零集合竞价成交干扰，#874）；
+    # 分母仍纳入 T-1 沪深 A 股中缺失于 premarket_limits_df 的标的，防截断虚增覆盖率（#835 H-5）。
+    active_a_df = active_df.filter(is_a_share_auction_symbol_expr())
+    excluded_non_a_share_active = total_active_all - active_a_df.height
+    denominator_a_active = active_a_df.height + missing_a_share_from_limits
+    if denominator_a_active == 0:
+        raise ValueError("no active A-share symbols available for 09:25 coverage check")
+    valid_active_a = active_a_df.filter(valid_open_expr).height
+    coverage_ratio = valid_active_a / float(denominator_a_active)
     if coverage_ratio < min_market_coverage:
         raise ValueError(
-            f"insufficient 09:25 market coverage: {valid_active}/{denominator_active} "
+            f"insufficient 09:25 market coverage (A-share): {valid_active_a}/{denominator_a_active} "
             f"({coverage_ratio:.4f} < {min_market_coverage:.4f})"
         )
 
@@ -845,12 +898,19 @@ def build_live_auction_95d_frame(
 
     coverage_meta = {
         "t1_universe_total": len(t1_universe_syms),
+        "t1_a_share_universe_total": len(t1_a_share_syms),
         "limits_universe_coverage": round(limits_universe_cov, 6),
-        "total_active_market": denominator_active,
+        "limits_a_share_universe_coverage": round(limits_a_share_universe_cov, 6),
+        # total_active_market / valid_active_market / market_coverage_ratio 为沪深 A 股门禁口径（#874）；
+        # all_market_* 为全量（含 .BJ / B 股）特征输入观测口径。
+        "total_active_market": denominator_a_active,
         "valid_active_pre_close": pre_close_health["valid_active_pre_close"],
         "pre_close_coverage_ratio": pre_close_health["pre_close_coverage_ratio"],
-        "valid_active_market": valid_active,
+        "valid_active_market": valid_active_a,
         "market_coverage_ratio": round(coverage_ratio, 6),
+        "all_market_active": total_active_all + missing_from_limits,
+        "all_market_valid_open": valid_active_all,
+        "excluded_non_a_share_active": excluded_non_a_share_active,
         "candidates_total": len(set(cand_syms)),
         "candidates_active": active_cands.height,
         "candidates_suspended": cand_check.height - active_cands.height,
