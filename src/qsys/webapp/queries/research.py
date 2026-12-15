@@ -16,7 +16,7 @@ import structlog
 from fastapi import HTTPException
 
 from qsys.webapp.contracts.research import (
-    ArtifactInfo, BacktestJobInfo, BacktestList, BacktestPending, BacktestReport, BacktestRequest,
+    ArtifactInfo, BacktestCoverage, BacktestJobInfo, BacktestList, BacktestPending, BacktestReport, BacktestRequest,
     BacktestRow, Cancelled, Created, ResearchJobRequest, Resubmitted, StageVersionRef, StrategyInput,
     TemplateImport, Episode, MonthReturn, ParameterSpec, ResearchDisabled, ResearchJob,
     ResearchJobList, RunFileInfo, ReturnPoint, RunSummary, StrategyDetail, StrategyList,
@@ -69,7 +69,8 @@ class ResearchQuery:
     def __init__(self, *, workbench=None, runs: BacktestRuns | None = None, paper=None,
                  research_jobs=None, strategy_templates: Path | None = None,
                  shadow_lineage: Callable[[], object | None] | None = None,
-                 core_label: str = "影子盘") -> None:
+                 core_label: str = "影子盘",
+                 minute_coverage: Callable[[], tuple[tuple[date, date] | None, object | None]] | None = None) -> None:
         self.workbench = workbench
         self.runs = runs
         self.paper = paper
@@ -77,6 +78,7 @@ class ResearchQuery:
         self.strategy_templates = strategy_templates
         self._lineage = shadow_lineage
         self.core_label = core_label
+        self.minute_coverage = minute_coverage
 
     # ---- 上下文 ----
     def lineage(self):
@@ -201,6 +203,30 @@ class ResearchQuery:
                             strategies=[StrategyRow(**self._strategy_row(s, **ctx))
                                         for s in self.workbench.strategies()])
 
+    def _backtest_coverage(self, source: str) -> BacktestCoverage | None:
+        if self.minute_coverage is None:
+            return None
+        from qsys.backtest.coverage import inspect_backtest_minute_requirement
+
+        req = inspect_backtest_minute_requirement(source, entry_fill="open")
+        try:
+            bounds, _calendar = self.minute_coverage()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("webapp.research.minute_coverage_unavailable", error_type=type(exc).__name__)
+            return BacktestCoverage(
+                checkpoint_requires_minute=req.checkpoint_required,
+                dynamic_param=req.dynamic_param,
+                non_checkpoint_values=list(req.non_checkpoint_values),
+                unavailable_reason="分钟行情覆盖范围暂时不可读",
+            )
+        return BacktestCoverage(
+            checkpoint_requires_minute=req.checkpoint_required,
+            dynamic_param=req.dynamic_param,
+            non_checkpoint_values=list(req.non_checkpoint_values),
+            minute_start=bounds[0] if bounds is not None else None,
+            minute_end=bounds[1] if bounds is not None else None,
+        )
+
     def strategy(self, ident: str) -> StrategyDetail | ResearchDisabled:
         if self.workbench is None:
             return ResearchDisabled()
@@ -214,7 +240,8 @@ class ResearchQuery:
             versions=[StrategyVersion(id=v["id"], created_at=parse_time(v["created_at"]),
                                       used_by=ctx["used"].get(v["id"], []))
                       for v in self.workbench.versions(s.id)],
-            backtests=[r for r, _ in ctx["rows"] if r.strategy_id == s.id])
+            backtests=[r for r, _ in ctx["rows"] if r.strategy_id == s.id],
+            backtest_coverage=self._backtest_coverage(s.draft))
 
     # ---- 回测详情 ----
     @staticmethod
@@ -364,6 +391,7 @@ class ResearchWrites:
         return Created(id=self.q.workbench.import_file(target).id)
 
     def enqueue_backtest(self, body: BacktestRequest) -> Created:
+        from qsys.backtest.coverage import inspect_backtest_minute_requirement, validate_minute_coverage
         from qsys.backtest.runner import ENTRY_FILL_MODES
         from qsys.strategy.parameters import validate_parameters
 
@@ -378,6 +406,24 @@ class ResearchWrites:
             params = validate_parameters(s.parameters, body.params)
         except (TypeError, ValueError) as exc:
             raise _http(422, str(exc)) from exc
+        req = inspect_backtest_minute_requirement(
+            s.draft, params=params, entry_fill=body.entry_fill,
+        )
+        if req.requires_minute:
+            if self.q.minute_coverage is None:
+                log.warning("webapp.research.minute_coverage_not_configured")
+                raise _http(503, "分钟行情覆盖探针未配置，无法确认能否精确回测，请稍后重试")
+            try:
+                bounds, calendar = self.q.minute_coverage()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("webapp.research.minute_coverage_unavailable", error_type=type(exc).__name__)
+                raise _http(503, "分钟行情覆盖范围暂时不可读，无法确认能否精确回测，请稍后重试") from exc
+            try:
+                validate_minute_coverage(
+                    body.start, body.end, bounds, calendar=calendar, reason=req.reason_label(),
+                )
+            except ValueError as exc:
+                raise _http(422, str(exc)) from exc
         job = self.q.workbench.enqueue(s.id, {
             "start": str(body.start), "end": str(body.end), "cash": float(body.cash),
             "jq_compat": body.jq_compat, "params": params, "entry_fill": body.entry_fill})

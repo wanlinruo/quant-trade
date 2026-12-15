@@ -102,10 +102,14 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     app.include_router(market_router(deps.market))
     app.include_router(ailu_router(arena=deps.arena, name_lookup=deps.name_lookup))
     app.include_router(board_router(BoardQuery(deps.board, deps.market, relay=deps.board_relay)))
+    minute_coverage = None
+    if deps.data_assets is not None:
+        from qsys.backtest.coverage import CachedMinuteCoverageProvider
+        minute_coverage = CachedMinuteCoverageProvider(deps.data_assets.query).snapshot
     research_query = ResearchQuery(
         workbench=deps.workbench, runs=deps.runs, paper=deps.paper, research_jobs=deps.research_jobs,
         strategy_templates=deps.strategy_templates, shadow_lineage=deps.shadow_lineage,
-        core_label=deps.core_label)
+        core_label=deps.core_label, minute_coverage=minute_coverage)
     app.include_router(research_router(research_query))
     from qsys.webapp.routes.trading import trading_router
     app.include_router(trading_router(deps.trading, activation=deps.paper_activation))

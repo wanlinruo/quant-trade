@@ -111,8 +111,13 @@ class WarehouseQuery:
         table_schema = schema.ALL.get(dataset)
         if table_schema is None or column not in table_schema.names:
             raise ValueError(f"unknown dataset column: {dataset}.{column}")
-        glob = (self._minute_files(None, None) or None) if dataset == "minute_bars" \
-            else self._glob(dataset, partitioned)
+        if dataset == "minute_bars":
+            glob = self._minute_files(None, None) or None
+        elif dataset == "bar_minute_1m":
+            base = self._wh.root / "bar_minute_1m"
+            glob = [str(p) for p in sorted(base.glob("year=*/date=*/part.parquet"))] or None
+        else:
+            glob = self._glob(dataset, partitioned)
         if glob is None:
             return None
         row = self._con.execute(

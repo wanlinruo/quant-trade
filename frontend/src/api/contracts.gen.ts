@@ -275,6 +275,15 @@ export interface ArtifactInfo {
   sha256: string | null
 }
 
+export interface BacktestCoverage {
+  checkpoint_requires_minute: boolean
+  dynamic_param: string | null
+  non_checkpoint_values: string[]
+  minute_start: string | null
+  minute_end: string | null
+  unavailable_reason: string | null
+}
+
 export interface BacktestJobInfo {
   id: string
   strategy_name: string
@@ -1670,6 +1679,7 @@ export interface StrategyDetail {
   parameters: ParameterSpec[]
   versions: StrategyVersion[]
   backtests: BacktestRow[]
+  backtest_coverage: BacktestCoverage | null
 }
 
 export interface StrategyList {

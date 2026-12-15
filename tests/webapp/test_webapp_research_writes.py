@@ -64,7 +64,10 @@ def test_backtest_enqueue_validation(env):
         assert r.status_code == 422 and set(r.json()) == {"error"}, body
     assert c.post("/api/app/backtests", json=_req("nope")).status_code == 404
     assert env.wb.jobs() == []
-    ok = c.post("/api/app/backtests", json=_req(s.id))
+    # 未配置 minute_coverage 探针时，需要分钟线的连续竞价默认入场 fail-closed 返回 503 且不入队
+    no_cov = c.post("/api/app/backtests", json=_req(s.id))
+    assert no_cov.status_code == 503 and env.wb.jobs() == []
+    ok = c.post("/api/app/backtests", json=_req(s.id, entry_fill="open"))
     assert ok.status_code == 201
     jid = ok.json()["id"]
     assert c.post(f"/api/app/backtests/{jid}/cancel").json() == {"schema_version": 1, "status": "cancelled"}
@@ -136,3 +139,185 @@ def test_resubmit_rejected_when_submission_disabled_or_job_active(env, tmp_path)
     ro = env.client()
     assert ro.get("/api/app/research-jobs").json()["submission_enabled"] is False
     assert ro.post(f"/api/app/research-jobs/{active}/resubmit").status_code == 403
+
+
+def test_backtest_enqueue_minute_coverage_preflight_and_non_trading_day(env):
+    """#731：提交前校验分钟行情覆盖、区分不需要分钟的策略、空库/超界 422、读取异常 503 与非交易日边界。"""
+    from fastapi import FastAPI
+    from qsys.backtest.coverage import inspect_backtest_minute_requirement
+    from qsys.core.calendar import AShareCalendar
+    from qsys.webapp.app import install_error_handlers
+    from qsys.webapp.queries.research import ResearchQuery
+    from qsys.webapp.routes.research import research_router
+
+    structural_src = (
+        "from qsys.strategy.structural.strategy import StructuralStrategy\n"
+        "PARAMETERS = {'gate_enabled': {'type': 'bool', 'default': True}}\n"
+    )
+    ai_src = (
+        "from qsys.strategy.ai_limit_up_continuation import AiLimitUpContinuationStrategy\n"
+        "PARAMETERS = {'exit_policy': {'type': 'str', 'default': 'next_open', 'choices': ['next_open', '11:25']}}\n"
+    )
+    ma_src = SOURCE  # 无 checkpoint，无盘中策略导入
+
+    # 1) 静态 AST 探测校验（含 from-import、import 模块别名、from pkg import mod as alias、负例）
+    assert inspect_backtest_minute_requirement(structural_src, entry_fill="open").checkpoint_required is True
+    assert inspect_backtest_minute_requirement(
+        "import qsys.strategy.structural.strategy as mod\nclass X(mod.StructuralStrategy): pass\n",
+        entry_fill="open",
+    ).checkpoint_required is True
+    assert inspect_backtest_minute_requirement(
+        "from qsys.strategy.structural import strategy as mod\nclass X(mod.StructuralStrategy): pass\n",
+        entry_fill="open",
+    ).checkpoint_required is True
+    assert inspect_backtest_minute_requirement(
+        "import qsys.strategy.structural.strategy\nclass X(qsys.strategy.structural.strategy.StructuralStrategy): pass\n",
+        entry_fill="open",
+    ).checkpoint_required is True
+    assert inspect_backtest_minute_requirement(
+        "from qsys.strategy.structural.strategy import *\nclass X(StructuralStrategy): pass\n",
+        entry_fill="open",
+    ).checkpoint_required is True
+    assert inspect_backtest_minute_requirement(
+        "import other_pkg as mod\nclass X(mod.StructuralStrategy): pass\n",
+        entry_fill="open",
+    ).requires_minute is False
+    assert inspect_backtest_minute_requirement(ma_src, entry_fill="open").requires_minute is False
+    assert inspect_backtest_minute_requirement(ma_src, entry_fill="continuous").entry_minute_required is True
+    assert inspect_backtest_minute_requirement(ai_src, params={"exit_policy": "next_open"}, entry_fill="open").requires_minute is False
+    assert inspect_backtest_minute_requirement(ai_src, params={"exit_policy": "11:25"}, entry_fill="open").checkpoint_required is True
+
+    s_struct = env.wb.create_strategy("structural", structural_src)
+    s_ai = env.wb.create_strategy("ai_cont", ai_src)
+    s_ma = env.wb.create_strategy("ma_only", ma_src)
+
+    # 交易日历仅含工作日 2026-11-19(四)、2026-11-20(五)、2026-11-23(一)、2026-11-24(二)
+    cal = AShareCalendar([date(2026, 11, 19), date(2026, 11, 20), date(2026, 11, 23), date(2026, 11, 24)])
+    state: dict[str, object] = {"bounds": (date(2026, 11, 19), date(2026, 11, 20)), "boom": False}
+
+    def provider():
+        if state["boom"]:
+            raise OSError("duckdb read error")
+        return state["bounds"], cal
+
+    app = FastAPI()
+    install_error_handlers(app)
+    app.include_router(research_router(ResearchQuery(workbench=env.wb, minute_coverage=provider)))
+    client = TestClient(app)
+
+    # 2) 策略详情返回适用覆盖范围
+    detail = client.get(f"/api/app/strategies/{s_struct.id}").json()
+    assert detail["backtest_coverage"] == {
+        "checkpoint_requires_minute": True,
+        "dynamic_param": None,
+        "non_checkpoint_values": [],
+        "minute_start": "2026-11-19",
+        "minute_end": "2026-11-20",
+        "unavailable_reason": None,
+    }
+
+    # 3) 当日尚未归档（2026-11-23 > 2026-11-20）：入队前 422 拒绝，不创建 job
+    r_over = client.post("/api/app/backtests", json={
+        "strategy_id": s_struct.id, "start": "2026-11-19", "end": "2026-11-23",
+        "cash": 100000, "params": {"gate_enabled": True}, "entry_fill": "open",
+    })
+    assert r_over.status_code == 422
+    assert "2026-11-20" in r_over.json()["error"]["message"]
+    assert env.wb.jobs() == []
+
+    # 4) 周末非交易日（end=2026-11-22 周日，但区间内最晚交易日为已覆盖的 2026-11-20 周五）：允许入队
+    r_weekend = client.post("/api/app/backtests", json={
+        "strategy_id": s_struct.id, "start": "2026-11-19", "end": "2026-11-22",
+        "cash": 100000, "params": {"gate_enabled": True}, "entry_fill": "open",
+    })
+    assert r_weekend.status_code == 201
+    assert len(env.wb.jobs()) == 1
+
+    # 5) 连续竞价（continuous）即使策略无 checkpoint 也会触发覆盖校验
+    r_cont_over = client.post("/api/app/backtests", json={
+        "strategy_id": s_ma.id, "start": "2026-11-19", "end": "2026-11-23",
+        "cash": 100000, "params": {"window": 20}, "entry_fill": "continuous",
+    })
+    assert r_cont_over.status_code == 422
+    assert len(env.wb.jobs()) == 1
+
+    # 6) AI 策略随 exit_policy 动态判定：next_open + open 放行，11:25 + open 拦截
+    r_ai_ok = client.post("/api/app/backtests", json={
+        "strategy_id": s_ai.id, "start": "2026-11-19", "end": "2026-11-23",
+        "cash": 100000, "params": {"exit_policy": "next_open"}, "entry_fill": "open",
+    })
+    assert r_ai_ok.status_code == 201
+    r_ai_block = client.post("/api/app/backtests", json={
+        "strategy_id": s_ai.id, "start": "2026-11-19", "end": "2026-11-23",
+        "cash": 100000, "params": {"exit_policy": "11:25"}, "entry_fill": "open",
+    })
+    assert r_ai_block.status_code == 422
+
+    # 7) 分钟库为空：需要分钟的策略 422；不需要分钟的策略（ma_cross + open）不被误挡
+    state["bounds"] = None
+    r_empty = client.post("/api/app/backtests", json={
+        "strategy_id": s_struct.id, "start": "2026-11-19", "end": "2026-11-20",
+        "cash": 100000, "params": {"gate_enabled": True}, "entry_fill": "open",
+    })
+    assert r_empty.status_code == 422 and "没有分钟行情" in r_empty.json()["error"]["message"]
+    r_ma_open = client.post("/api/app/backtests", json={
+        "strategy_id": s_ma.id, "start": "2026-11-19", "end": "2026-11-23",
+        "cash": 100000, "params": {"window": 20}, "entry_fill": "open",
+    })
+    assert r_ma_open.status_code == 201
+
+    # 8) 覆盖读取异常：fail-closed 返回 503 且不创建 job，详情接口返回 unavailable_reason
+    jobs_before = len(env.wb.jobs())
+    state["boom"] = True
+    r_err = client.post("/api/app/backtests", json={
+        "strategy_id": s_struct.id, "start": "2026-11-19", "end": "2026-11-20",
+        "cash": 100000, "params": {"gate_enabled": True}, "entry_fill": "open",
+    })
+    assert r_err.status_code == 503
+    assert len(env.wb.jobs()) == jobs_before
+    detail_err = client.get(f"/api/app/strategies/{s_struct.id}").json()
+    assert detail_err["backtest_coverage"]["unavailable_reason"] is not None
+
+    # 9) minute_coverage 探针未配置（None）：盘中策略 fail-closed 返回 503 且不入队
+    app_no_cov = FastAPI()
+    install_error_handlers(app_no_cov)
+    app_no_cov.include_router(research_router(ResearchQuery(workbench=env.wb, minute_coverage=None)))
+    client_no_cov = TestClient(app_no_cov)
+    r_no_cov = client_no_cov.post("/api/app/backtests", json={
+        "strategy_id": s_struct.id, "start": "2026-11-19", "end": "2026-11-20",
+        "cash": 100000, "params": {"gate_enabled": True}, "entry_fill": "open",
+    })
+    assert r_no_cov.status_code == 503
+    assert len(env.wb.jobs()) == jobs_before
+
+
+def test_cutover_market_data_intraday_bounds_canonical(warehouse):
+    """#731：canonical 模式下 CutoverMarketData.intraday_bounds() 正确读取 bar_minute_1m 的 ts 列。"""
+    from datetime import datetime
+    import polars as pl
+    import pyarrow.parquet as pq
+    from qsys.data import schema
+    from qsys.data.cutover import CutoverConfig, CutoverMarketData, FacadeMode
+    from qsys.data.query import WarehouseQuery
+
+    market = CutoverMarketData(WarehouseQuery(warehouse), CutoverConfig(mode=FacadeMode.CANONICAL))
+    assert market.intraday_bounds() is None
+
+    for day_str, ts in (("20261119", datetime(2026, 11, 19, 9, 31)), ("20261120", datetime(2026, 11, 20, 14, 55))):
+        frame = pl.DataFrame({
+            "symbol": ["000001.SZ"],
+            "ts": [ts],
+            "open": [10.0],
+            "high": [10.1],
+            "low": [9.9],
+            "close": [10.05],
+            "volume": [100.0],
+            "amount": [100500.0],
+            "source": ["qmt"],
+            "visible_at": [ts],
+        })
+        part = warehouse.root / "bar_minute_1m" / "year=2026" / f"date={day_str}" / "part.parquet"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(frame.to_arrow().cast(schema.BAR_MINUTE_1M), part)
+
+    assert market.intraday_bounds() == (date(2026, 11, 19), date(2026, 11, 20))

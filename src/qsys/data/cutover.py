@@ -171,6 +171,18 @@ class CutoverMarketData:
         rows = self._query.suspensions(symbols, day, day)
         return set(full_day_suspensions(rows)["symbol"].to_list())
 
+    def intraday_bounds(self) -> tuple[date, date] | None:
+        """当前门面模式下检查点与连续竞价入场实际可读分钟线的最早与最晚日期（#731）。"""
+        if self.config.mode is FacadeMode.LEGACY:
+            return self._query.intraday_bounds()
+        bounds = self._query.dataset_bounds("bar_minute_1m", column="ts")
+        if bounds is None:
+            return None
+        first, last = bounds
+        first_day = first.date() if isinstance(first, datetime) else first
+        last_day = last.date() if isinstance(last, datetime) else last
+        return (first_day, last_day)
+
     def intraday_bars(
         self, symbols: Sequence[str], day: date
     ) -> pl.DataFrame:

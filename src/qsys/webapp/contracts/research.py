@@ -97,6 +97,17 @@ class StrategyList(Contract):
     strategies: list[StrategyRow]
 
 
+class BacktestCoverage(Contract):
+    """新建回测适用的分钟行情覆盖范围与需求说明（#731）。"""
+
+    checkpoint_requires_minute: bool
+    dynamic_param: str | None = None
+    non_checkpoint_values: list[str] = []
+    minute_start: date | None = None
+    minute_end: date | None = None
+    unavailable_reason: str | None = None
+
+
 class StrategyDetail(StrategyRow):
     schema_version: Literal[1] = 1
     enabled: Literal[True] = True
@@ -105,6 +116,7 @@ class StrategyDetail(StrategyRow):
     parameters: list[ParameterSpec]
     versions: list[StrategyVersion]
     backtests: list[BacktestRow]
+    backtest_coverage: BacktestCoverage | None = None
 
 
 class BacktestList(Contract):
