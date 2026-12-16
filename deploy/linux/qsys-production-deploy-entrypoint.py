@@ -1372,8 +1372,10 @@ def _systemd_show_props(
     unit: str, props: tuple[str, ...], repo: Path,
 ) -> dict[str, str]:
     """Fail-closed systemd property query; refuses non-zero exit or missing keys."""
+    # A first installation may have no drop-ins. Explicitly request empty fields.
+    show_empty = ["--all"] if unit == _PREMARKET_UNIT and "DropInPaths" in props else []
     result = _run(
-        ["systemctl", "show", unit, f"--property={','.join(props)}"],
+        ["systemctl", "show", unit, *show_empty, f"--property={','.join(props)}"],
         cwd=repo, check=False,
     )
     if result.returncode != 0:
@@ -2494,6 +2496,291 @@ def _write_record(config: dict[str, object], run_id: str, record: dict[str, Any]
     return root / "record.json"
 
 
+_PREMARKET = "premarket-limits"
+_PREMARKET_ROOT = Path("/opt/qsys/components/premarket-limits")
+_PREMARKET_UNIT = "qsys-premarket-limits.service"
+_PREMARKET_GUARD = "[Unit]\nRefuseManualStart=yes\nConditionPathExists=!/\n"
+
+
+def _trusted_directory(path: Path) -> None:
+    for parent in (*reversed(path.parents), path):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError(f"unsafe premarket parent: {parent}")
+
+
+def _premarket_file(path: Path, repo: Path) -> tuple:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_nlink != 1
+            or info.st_uid != 0 or info.st_gid != 0 or info.st_mode & 0o7022):
+        raise ValueError(f"unsafe premarket file: {path}")
+    acl = _run(["getfacl", "-cpn", "--", str(path)], cwd=repo).stdout
+    if not acl.strip():
+        raise ValueError("missing premarket ACL")
+    return (_sha256(path), info.st_uid, info.st_gid, info.st_mode, info.st_mtime_ns, acl)
+
+
+class _PremarketSwitch:
+    """Keep the oneshot fenced across the inner installer and outer compensation."""
+
+    def __init__(self, repo: Path, run_id: str, previous: str):
+        self.repo = repo
+        self.previous = previous
+        spec = COMPONENT_RELEASES[_PREMARKET]
+        self.current = _PREMARKET_ROOT / "current"
+        self.releases = _PREMARKET_ROOT / "releases"
+        self.dropin = SYSTEMD_UNIT_ROOT / (_PREMARKET_UNIT + ".d") / "zz-isolated-release.conf"
+        if (spec["unit"] != _PREMARKET_UNIT or Path(spec["current"]) != self.current
+                or Path(spec["release_root"]) != self.releases or Path(spec["dropin"]) != self.dropin):
+            raise ValueError("unexpected premarket release paths")
+        self.guard = self.dropin.with_name("zzz-qsys-deploy-guard.conf")
+        self.backup = self.dropin.with_name(f".premarket-{run_id}.bak")
+        self.displaced = self.dropin.with_name(f".premarket-{run_id}.displaced")
+        self.displaced_link = self.current.with_name(f".premarket-{run_id}.displaced")
+        self.saved_guard = self.dropin.with_name(f".premarket-{run_id}.guard")
+        self.temp = self.dropin.with_name(f".premarket-{run_id}.restore")
+        self.link = self.current.with_name(f".premarket-{run_id}.link")
+        self._paths()
+        for path in (self.backup, self.temp, self.link, self.guard, self.saved_guard,
+                     self.displaced, self.displaced_link):
+            if os.path.lexists(path):
+                raise ValueError(f"premarket recovery artifact already present: {path}")
+        self.original = self._pair(previous)
+        self.loaded = self._idle(guarded=False)
+
+    def _sudo(self, *args: str) -> None:
+        _run(["sudo", "-n", *args], cwd=self.repo)
+
+    def _paths(self) -> None:
+        _trusted_directory(self.releases)
+        _trusted_directory(self.dropin.parent)
+        _require_no_runtime_mask(SYSTEMD_UNIT_ROOT / _PREMARKET_UNIT, _PREMARKET_UNIT)
+
+    def candidate(self, sha: str, *, staged: bool = False) -> None:
+        self._paths()
+        if not SHA_PATTERN.fullmatch(sha):
+            raise ValueError("invalid premarket target SHA")
+        try:
+            info = (self.releases / sha).lstat()
+        except FileNotFoundError:
+            if staged:
+                raise
+            return
+        # Staging uses the maintenance account until the installer takes ownership.
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()}
+                or info.st_mode & 0o022):
+            raise ValueError("unsafe premarket candidate directory")
+
+    def _pair(self, sha: str) -> tuple | None:
+        self._paths()
+        if sha == "uninstalled":
+            if os.path.lexists(self.current) or os.path.lexists(self.dropin):
+                raise ValueError("inconsistent uninstalled premarket release")
+            return None
+        if not SHA_PATTERN.fullmatch(sha):
+            raise ValueError("unknown premarket release")
+        target = self.releases / sha
+        _trusted_directory(target)
+        if not target.is_dir() or not self.current.is_symlink() or self.current.readlink() != target:
+            raise ValueError("unexpected premarket current target")
+        return _premarket_file(self.dropin, self.repo)
+
+    def _idle_properties(self, partial: bool) -> dict[str, str]:
+        self._paths()
+        for unit in ("qsys-premarket-limits.timer", _PREMARKET_UNIT):
+            keys = ("LoadState", "ActiveState", "NeedDaemonReload")
+            if unit == _PREMARKET_UNIT:
+                keys += ("DropInPaths", "RefuseManualStart", "ExecStart")
+            props = _systemd_show_props(unit, keys, self.repo)
+            if (props["LoadState"] != "loaded" or props["ActiveState"] != "inactive"
+                    or props["NeedDaemonReload"] not in ({"no", "yes"} if partial and unit == _PREMARKET_UNIT else {"no"})
+                    or _systemd_list_jobs(unit, self.repo)):
+                raise ValueError(f"pause timer and ensure unit is idle and loaded: {unit}")
+        return props
+
+    def _idle(self, *, guarded: bool, partial: bool = False) -> str:
+        props = self._idle_properties(partial)
+        files = shlex.split(props["DropInPaths"])
+        if (props["RefuseManualStart"] != ("yes" if guarded else "no")
+                or (str(self.guard) in files) != guarded
+                or (not partial and (str(self.dropin) in files) != os.path.lexists(self.dropin))
+                or not props["ExecStart"]):
+            raise ValueError("premarket loaded unit differs from disk or isolation lost")
+        if guarded:
+            _premarket_file(self.guard, self.repo)
+            if self.guard.read_bytes() != _PREMARKET_GUARD.encode() or files[-1] != str(self.guard):
+                raise ValueError("premarket isolation overridden")
+        elif os.path.lexists(self.guard):
+            raise ValueError("unexpected premarket guard")
+        # systemctl includes mutable process timestamps after the argument vector.
+        command, separator, rest = props["ExecStart"].partition(" ; argv[]=")
+        argv, end, _ = rest.partition(" ;")
+        if not end or not argv or props["ExecStart"].count("argv[]=") != 1:
+            raise ValueError("ambiguous premarket ExecStart")
+        return command + separator + argv
+
+    def protect(self) -> None:
+        if self._pair(self.previous) != self.original or self._idle(guarded=False) != self.loaded:
+            raise ValueError("premarket changed while staging")
+        if not self.dropin.parent.exists():
+            self._sudo("mkdir", "-m", "0755", "--", str(self.dropin.parent))
+        if self.original is not None:
+            self._sudo("cp", "-aTn", "--", str(self.dropin), str(self.backup))
+            if _premarket_file(self.backup, self.repo) != self.original:
+                raise ValueError("premarket backup mismatch")
+        try:
+            self._arm()
+            self.verify(self.previous, guarded=True, restored=True)
+        except (OSError, ValueError, subprocess.CalledProcessError) as failure:
+            # No installer has run. Only remove our guard if both the old
+            # release and the effective fence can be positively verified.
+            if os.path.lexists(self.guard):
+                try:
+                    self.release(self.previous, restored=True)
+                except (OSError, ValueError, subprocess.CalledProcessError) as cleanup:
+                    raise ValueError(
+                        f"premarket protection failed; keep timer paused, check {self.guard} against DropInPaths before reload: "
+                        + _failure_detail(failure) + " | " + _failure_detail(cleanup)
+                    ) from cleanup
+            raise
+
+    def _arm(self) -> None:
+        self._paths()
+        if os.path.lexists(self.guard):
+            raise ValueError("refuse to replace premarket guard")
+        with tempfile.NamedTemporaryFile() as src:
+            src.write(_PREMARKET_GUARD.encode())
+            src.flush()
+            self._sudo("install", "-o", "root", "-g", "root", "-m", "0644", src.name, str(self.guard))
+        self._sudo("systemctl", "daemon-reload")
+
+    def verify(self, sha: str, *, guarded: bool, restored: bool) -> None:
+        pair = self._pair(sha)
+        loaded = self._idle(guarded=guarded)
+        if restored:
+            if pair != self.original or loaded != self.loaded:
+                raise ValueError("premarket compensation mismatch")
+        else:
+            lines = COMPONENT_RELEASES[_PREMARKET]["dropin_lines"]
+            command, = [line.removeprefix("ExecStart=") for line in lines
+                        if line.startswith("ExecStart=/")]
+            if (self.dropin.read_bytes() != ("\n".join(lines) + "\n").encode()
+                    or loaded != f"{{ path={command.split()[0]} ; argv[]={command}"):
+                raise ValueError("premarket activated command mismatch")
+
+    def _move_new(self, src: Path, dst: Path) -> None:
+        if os.path.lexists(dst):
+            raise ValueError(f"premarket destination occupied: {dst}")
+        self._sudo("mv", "-Tn", "--", str(src), str(dst))
+        # GNU mv -n may return success after skipping an occupied target.
+        if os.path.lexists(src):
+            raise ValueError(f"premarket paths changed during move: {src} -> {dst}")
+        if not os.path.lexists(dst):
+            raise ValueError(f"premarket destination missing: {dst}")
+
+    def _displace(self, target: str) -> tuple | None:
+        # A separate maintenance process need not honour our lock. Preserve and
+        # verify the objects actually moved, including on first installation.
+        link = self.current.readlink() if os.path.lexists(self.current) else None
+        if link is not None and link not in {
+            self.releases / sha for sha in (target, self.previous) if SHA_PATTERN.fullmatch(sha)
+        }:
+            raise ValueError("unknown premarket pointer during compensation")
+        observed = None
+        if os.path.lexists(self.dropin):
+            observed = _premarket_file(self.dropin, self.repo)
+            lines = COMPONENT_RELEASES[_PREMARKET]["dropin_lines"]
+            candidate = ("\n".join(lines) + "\n").encode()
+            if ((self.original is None or observed[0] != self.original[0])
+                    and self.dropin.read_bytes() != candidate):
+                raise ValueError("foreign premarket drop-in during compensation")
+        if link is not None:
+            self._move_new(self.current, self.displaced_link)
+            if self.displaced_link.readlink() != link:
+                raise ValueError("premarket pointer changed during move")
+        if observed is not None:
+            self._move_new(self.dropin, self.displaced)
+            if _premarket_file(self.displaced, self.repo) != observed:
+                raise ValueError("premarket drop-in changed during move")
+        return observed
+
+    def restore(self, target: str) -> None:
+        self._idle(guarded=True, partial=True)
+        if self.original is not None:
+            if _premarket_file(self.backup, self.repo) != self.original:
+                raise ValueError("premarket backup changed")
+            old = self.releases / self.previous
+            _trusted_directory(old)
+            if not old.is_dir() or os.path.lexists(self.temp) or os.path.lexists(self.link):
+                raise ValueError("unsafe premarket rollback target")
+            self._sudo("cp", "-aT", "--", str(self.backup), str(self.temp))
+            if _premarket_file(self.temp, self.repo) != self.original:
+                raise ValueError("premarket restore copy mismatch")
+            self._sudo("ln", "-sT", "--", str(old), str(self.link))
+        observed = self._displace(target)
+        if self.original is not None:
+            self._move_new(self.link, self.current)
+            try:
+                self._move_new(self.temp, self.dropin)
+            except (OSError, ValueError, subprocess.CalledProcessError) as failure:
+                # Preserve the displaced file without replacing a concurrent writer.
+                try:
+                    if (observed and not os.path.lexists(self.dropin)
+                            and _premarket_file(self.displaced, self.repo) == observed):
+                        self._sudo("cp", "-aTn", "--", str(self.displaced), str(self.dropin))
+                        if _premarket_file(self.dropin, self.repo) != observed:
+                            raise ValueError("displaced file recovery mismatch")
+                except (OSError, ValueError, subprocess.CalledProcessError) as recovery:
+                    raise ValueError(
+                        _failure_detail(failure) + " | displaced recovery: " + _failure_detail(recovery)
+                    ) from recovery
+                raise
+        self._sudo("systemctl", "daemon-reload")
+        self.verify(self.previous, guarded=True, restored=True)
+
+    def release(self, sha: str, *, restored: bool) -> None:
+        self.verify(sha, guarded=True, restored=restored)
+        if os.path.lexists(self.saved_guard):
+            raise ValueError("unexpected saved premarket guard")
+        try:
+            self._move_new(self.guard, self.saved_guard)
+            self._sudo("systemctl", "daemon-reload")
+            self.verify(sha, guarded=False, restored=restored)
+        except (OSError, ValueError, subprocess.CalledProcessError) as failure:
+            errors = [_failure_detail(failure)]
+            try:
+                self._paths()
+                if not os.path.lexists(self.guard):
+                    _premarket_file(self.saved_guard, self.repo)
+                    if self.saved_guard.read_bytes() != _PREMARKET_GUARD.encode():
+                        raise ValueError("saved guard changed")
+                    self._move_new(self.saved_guard, self.guard)
+                    self._sudo("systemctl", "daemon-reload")
+                self._idle(guarded=True)
+            except (OSError, ValueError, subprocess.CalledProcessError) as recovery:
+                errors.append(_failure_detail(recovery))
+                try:
+                    props = self._idle_properties(partial=True)
+                    if not os.path.lexists(self.guard):
+                        self._arm()
+                    elif (props["RefuseManualStart"] != "yes"
+                          or str(self.guard) not in shlex.split(props["DropInPaths"])):
+                        # Rename succeeded but the manager still has the unfenced unit.
+                        _premarket_file(self.guard, self.repo)
+                        if self.guard.read_bytes() != _PREMARKET_GUARD.encode():
+                            raise ValueError("refusing to load a foreign guard")
+                        self._sudo("systemctl", "daemon-reload")
+                    self._idle(guarded=True)
+                except (OSError, ValueError, subprocess.CalledProcessError) as fallback:
+                    errors.append(_failure_detail(fallback))
+                    raise ValueError("isolation unverified; keep timer paused: " + " | ".join(errors)) from fallback
+                raise ValueError("guard restored by fallback: " + " | ".join(errors)) from recovery
+            raise
+
+
 def _rollback_component(component: str, previous: str, repo: Path) -> bool:
     spec = COMPONENT_RELEASES[component]
     current = Path(str(spec["current"]))
@@ -2637,6 +2924,21 @@ print(json.dumps({'ready':bool(b and b.source=='core' and at.timestamp()>=float(
     return False
 
 def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int:
+    if args.component != _PREMARKET or args.dry_run:
+        return _component_deploy(args, config)
+    import fcntl
+
+    # Stable directory inode, shared by independent forced-command invocations.
+    _trusted_directory(SYSTEMD_UNIT_ROOT)
+    fd = os.open(SYSTEMD_UNIT_ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return _component_deploy(args, config)
+    finally:
+        os.close(fd)
+
+
+def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int:
     if not RUN_ID_PATTERN.fullmatch(args.run_id):
         raise ValueError("run-id contains unsupported characters")
     if not ACTOR_PATTERN.fullmatch(args.actor):
@@ -2705,6 +3007,12 @@ def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int
     live_identity = guard if maintenance else _live_identity
     preflight = guard if maintenance else _live_preflight
     before_live = live_identity(repo)
+    premarket = None
+    if args.component == _PREMARKET:
+        if before_component_active:
+            raise ValueError("premarket oneshot must be inactive")
+        premarket = _PremarketSwitch(repo, args.run_id, before_component)
+        premarket.candidate(args.sha)
     protected_units = COMPONENT_PROTECTED_PEERS.get(args.component, {})
     if web_evidence_maintenance:
         protected_units = {name: unit for name, unit in COMPONENT_PROTECTED_PEERS["catalog-verify"].items()
@@ -2826,6 +3134,8 @@ def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int
             _run(["git", "worktree", "add", "--detach", str(worktree), args.sha], cwd=repo)
             try:
                 _verify_component_release(worktree, args.sha, args.component, extracted)
+                if premarket:
+                    premarket.candidate(args.sha)
                 _stage_component_release(
                     config, worktree, args.sha, args.component, extracted,
                 )
@@ -2859,6 +3169,9 @@ def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int
                         raise ValueError("Live state binding did not return valid evidence")
                     checks.append({"name": "live-state-binding", "status": "passed",
                                    "detail": "latest stopped state verified; original retained; code compensation preserves binding"})
+                if premarket:
+                    premarket.candidate(args.sha, staged=True)
+                    premarket.protect()
                 activation_attempted = True
                 installer = GENERIC_COMPONENT_INSTALLER
                 installer_environment = dict(os.environ)
@@ -2924,6 +3237,8 @@ def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int
         checks.extend({
             "name": f"{name}-continuity", "status": "passed", "detail": identity,
         } for name, identity in before_protected.items())
+        if premarket:
+            premarket.verify(args.sha, guarded=True, restored=False)
         success = True
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError,
             json.JSONDecodeError, zipfile.BadZipFile) as exc:
@@ -2937,7 +3252,13 @@ def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int
                     )
             except (OSError, subprocess.CalledProcessError):
                 unit_quiesced = False
-        if activation_attempted:
+        if activation_attempted and premarket:
+            try:
+                premarket.restore(args.sha)
+                rollback_ok = True
+            except (OSError, ValueError, subprocess.CalledProcessError) as failure:
+                error += " | premarket recovery failed: " + _failure_detail(failure)
+        elif activation_attempted:
             rollback_ok = (
                 unit_quiesced
                 and _rollback_component(args.component, before_component, repo)
@@ -2967,13 +3288,14 @@ def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         after_live = {
             "pid": "unavailable", "started_monotonic": "unavailable",
-            "repo_sha": _head(repo),
+            "repo_sha": "unavailable" if premarket else _head(repo),
         }
         success = False
         checks.append({
             "name": "live-core-identity-after", "status": "failed",
             "detail": str(exc)[:500],
         })
+    observations_ok = True
     try:
         current_component = _current_component_sha(args.component)
     except (OSError, ValueError):
@@ -2981,6 +3303,7 @@ def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int
     try:
         after_component_active = _active(component_unit, repo)
     except (OSError, subprocess.CalledProcessError):
+        observations_ok = False
         after_component_active = False
     try:
         after_protected = {
@@ -2988,14 +3311,34 @@ def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int
             for name, unit in protected_units.items()
         }
     except (OSError, subprocess.CalledProcessError):
+        observations_ok = False
         after_protected = {name: "unavailable" for name in protected_units}
+    try:
+        final_head = _head(repo)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        if not premarket:
+            raise
+        final_head = "unavailable"
+        checks.append({"name": "premarket-head", "status": "failed", "detail": _failure_detail(exc)})
     fully_rolled_back = (
         rollback_ok and current_component == before_component
         and (args.component == "live-core" or after_live == before_live)
-        and _head(repo) == production_sha
+        and final_head == production_sha
         and after_component_active == before_component_active
         and after_protected == before_protected
     )
+    if premarket and activation_attempted:
+        try:
+            if (not observations_ok or after_live != before_live or final_head != production_sha
+                    or after_protected != before_protected or after_component_active
+                    or not (success or fully_rolled_back)
+                    or current_component != (args.sha if success else before_component)):
+                raise ValueError("final state unverified; keep timer paused and inspect premarket guard")
+            premarket.release(current_component, restored=fully_rolled_back)
+        except (OSError, ValueError, subprocess.CalledProcessError) as failure:
+            success = fully_rolled_back = False
+            error += " | premarket guard release failed: " + _failure_detail(failure)
+            checks.append({"name": "premarket-guard", "status": "failed", "detail": error})
     status_value = "success" if success else ("rolled_back" if fully_rolled_back else "failure")
     before = {
         "linux": production_sha,
@@ -3006,7 +3349,7 @@ def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int
         **({f"{name}-identity": value for name, value in before_protected.items()}),
     }
     after = {
-        "linux": _head(repo),
+        "linux": final_head,
         args.component: current_component,
         "live-core-pid": after_live["pid"],
         "live-core-started": after_live["started_monotonic"],

@@ -4338,3 +4338,444 @@ def test_systemd_batch_retire_unit_with_planned_dropin_and_partial_install_rollb
         pre_inactive={"qsys-a.service": False, "qsys-b.service": True},
     ) is True
     assert ["sudo", "-n", "systemctl", "stop", "qsys-b.service"] in stop_cmds
+
+
+@pytest.fixture
+def premarket_node(tmp_path, monkeypatch):
+    gateway = _production_entrypoint_module()
+    root = tmp_path / "premarket"
+    systemd = tmp_path / "systemd"
+    unit = gateway._PREMARKET_UNIT
+    dropin = systemd / (unit + ".d") / "zz-isolated-release.conf"
+    guard = dropin.with_name("zzz-qsys-deploy-guard.conf")
+    old, new = "a" * 40, "b" * 40
+    for sha in (old, new):
+        (root / "releases" / sha).mkdir(parents=True)
+    current = root / "current"
+    current.symlink_to(root / "releases" / old)
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text("[Service]\nExecStart=/old\n")
+    monkeypatch.setattr(gateway, "SYSTEMD_UNIT_ROOT", systemd)
+    monkeypatch.setattr(gateway, "SYSTEMD_RUNTIME_ROOT", tmp_path / "run")
+    monkeypatch.setattr(gateway, "_PREMARKET_ROOT", root)
+    spec = gateway.COMPONENT_RELEASES[gateway._PREMARKET]
+    spec.update(current=str(current), release_root=str(root / "releases"), dropin=str(dropin),
+                dropin_lines=["[Service]", "ExecStart=/new"])
+    node = SimpleNamespace(gateway=gateway, old=old, new=new, current=current, guard=guard,
+                           dropin=dropin, commands=[], fail=None, queued=False, timer="inactive",
+                           loaded="/old", fenced=False, present=True, dirty=False)
+    # Model a root-owned test tree without requiring privileges on developer machines.
+    lstat = Path.lstat
+
+    def owned(path):
+        info = lstat(path)
+        if path in tmp_path.parents:
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=0, st_size=info.st_size,
+                               st_nlink=info.st_nlink, st_mtime_ns=info.st_mtime_ns)
+
+    monkeypatch.setattr(Path, "lstat", owned)
+
+    def props(name, keys, repo):
+        files = ([str(dropin)] if node.present else []) + ([str(guard)] if node.fenced else [])
+        return dict(LoadState="loaded", ActiveState=node.timer if name.endswith(".timer") else "inactive",
+                    NeedDaemonReload="yes" if node.dirty and name == unit else "no",
+                    DropInPaths=" ".join(files), RefuseManualStart="yes" if node.fenced else "no",
+                    ExecStart="{ path=" + node.loaded.split()[0] + " ; argv[]=" + node.loaded + " ; }")
+
+    monkeypatch.setattr(gateway, "_systemd_show_props", props)
+    monkeypatch.setattr(gateway, "_systemd_list_jobs", lambda *args: ["queued"] if node.queued else [])
+
+    def run(cmd, **kwargs):
+        node.commands.append(cmd)
+        if cmd[0] == "getfacl":
+            return subprocess.CompletedProcess(cmd, 0, "user::rw-\n", "")
+        if cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if gateway.GENERIC_COMPONENT_INSTALLER in cmd:
+            current.unlink()
+            current.symlink_to(root / "releases" / new)
+            dropin.write_text("[Service]\nExecStart=/new\n")
+            node.dirty = True
+            if node.fail:
+                raise subprocess.CalledProcessError(1, cmd)
+            node.loaded, node.dirty = "/new", False
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        assert cmd[:2] == ["sudo", "-n"]
+        op = cmd[2]
+        if node.fail == "second-move" and op == "mv" and cmd[-1] == str(dropin):
+            raise OSError("second move failed")
+        if op == "systemctl":
+            assert cmd[3:] == ["daemon-reload"]
+            if node.fail == "reload" and node.dirty:
+                raise subprocess.CalledProcessError(1, cmd)
+            node.fenced, node.present = guard.exists(), dropin.exists()
+            node.loaded = dropin.read_text().split("ExecStart=")[-1].splitlines()[0].strip() if node.present else "/base"
+            if node.fail == "readback" and node.dirty:
+                node.loaded = "/stale"
+            node.dirty = False
+        elif op == "mkdir":
+            Path(cmd[-1]).mkdir()
+        elif op in ("cp", "install"):
+            shutil.copy2(cmd[-2], cmd[-1])
+        elif op == "ln":
+            Path(cmd[-1]).symlink_to(cmd[-2])
+        elif op == "mv":
+            if "-Tn" not in cmd or not os.path.lexists(cmd[-1]):
+                Path(cmd[-2]).replace(cmd[-1])
+        elif op == "rm":
+            for path in cmd[cmd.index("--") + 1:]:
+                Path(path).unlink(missing_ok=True)
+        else:
+            pytest.fail(f"unexpected operation {op}")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(gateway, "_run", run)
+    return node
+
+
+@pytest.mark.parametrize("fault", ["missing", "empty", "symlink", "parent", "mode", "timer",
+                                   "queued", "backup", "foreign-current"])
+def test_premarket_refuses_unsafe_preview(premarket_node, tmp_path, fault):
+    n = premarket_node
+    if fault == "missing":
+        n.dropin.unlink()
+    elif fault == "empty":
+        n.dropin.write_bytes(b"")
+    elif fault == "symlink":
+        n.dropin.unlink()
+        n.dropin.symlink_to("/dev/null")
+    elif fault == "parent":
+        n.dropin.parent.rename(tmp_path / "real")
+        n.dropin.parent.symlink_to(tmp_path / "real")
+    elif fault == "mode":
+        n.dropin.chmod(0o666)
+    elif fault == "timer":
+        n.timer = "active"
+    elif fault == "queued":
+        n.queued = True
+    elif fault == "backup":
+        n.dropin.with_name(".premarket-run.bak").symlink_to(tmp_path / "missing")
+    else:
+        n.current.unlink()
+        n.current.symlink_to(tmp_path / n.old)
+    with pytest.raises((ValueError, OSError)):
+        n.gateway._PremarketSwitch(tmp_path, "run", n.old)
+    assert not any(cmd[0] == "sudo" for cmd in n.commands)
+
+
+@pytest.mark.parametrize("fault,status", [(None, "success"), ("installer", "rolled_back"),
+                                         ("second-move", "failure"), ("reload", "failure"),
+                                         ("readback", "failure"), ("live-change", "failure"),
+                                         ("live-error", "failure"), ("head-change", "failure"),
+                                         ("head-error", "failure")])
+def test_premarket_outer_compensation(premarket_node, tmp_path, monkeypatch, fault, status):
+    n = premarket_node
+    g = n.gateway
+    n.fail = fault
+    records = []
+    live = {"pid": "42", "started_monotonic": "99", "repo_sha": n.old}
+    for name, value in {
+        "_branch": "main", "_dirty": False, "_head": n.old, "_fetch_and_validate_target": n.new,
+        "_successful_test_run": "test", "_active": False, "_unit_identity_token": "stable",
+        "_live_identity": live, "_live_preflight": None, "_fingerprints": {"linux": "f"},
+        "_receive_component_archive": tmp_path / "archive", "_extract_component_archive": None,
+        "_verify_component_release": None, "_stage_component_release": tmp_path / n.new,
+    }.items():
+        monkeypatch.setattr(g, name, lambda *args, result=value: result)
+    if fault in {"live-change", "live-error", "head-change", "head-error"}:
+        def identity(repo):
+            if not n.fenced:
+                return live
+            if fault == "live-error":
+                raise OSError("live unavailable")
+            return dict(live, pid="43") if fault == "live-change" else live
+
+        monkeypatch.setattr(g, "_live_identity", identity)
+        def head(repo):
+            if n.fenced and fault == "head-error":
+                raise OSError("head unavailable")
+            return n.new if n.fenced and fault == "head-change" else n.old
+
+        monkeypatch.setattr(g, "_head", head)
+    monkeypatch.setattr(g, "_write_record", lambda config, run, record: records.append(record))
+    args = argparse.Namespace(component=g._PREMARKET, run_id="run", sha=n.new, actor="maintainer",
+                              repository="owner/repo", dry_run=False, pr_number=810,
+                              artifact_sha256="f" * 64)
+    rc = g.component_deploy(args, {"production_repo": tmp_path, "production_record_root": tmp_path})
+    assert rc == (0 if status == "success" else 1)
+    validate_record(records[0])
+    assert records[0]["status"] == status
+    assert n.fenced == n.guard.exists() == (status == "failure")
+    assert n.current.readlink().name == (n.new if not fault else n.old)
+    assert n.dropin.read_text().strip().endswith("/new" if fault in (None, "second-move") else "/old")
+    assert not any("start" in cmd for cmd in n.commands)
+
+
+def test_premarket_first_install_restores_absence(premarket_node, tmp_path):
+    n = premarket_node
+    n.current.unlink()
+    n.dropin.unlink()
+    n.dropin.parent.rmdir()
+    n.present, n.loaded = False, "/base"
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", "uninstalled")
+    switch.protect()
+    n.current.symlink_to(n.current.parent / "releases" / n.new)
+    n.dropin.write_text("[Service]\nExecStart=/new\n")
+    n.dirty = True
+    switch.restore(n.new)
+    switch.release("uninstalled", restored=True)
+    assert not os.path.lexists(n.current) and not os.path.lexists(n.dropin)
+    assert not n.fenced and n.loaded == "/base"
+
+
+def test_premarket_corrupt_backup_blocks_pointer_restore(premarket_node, tmp_path):
+    n = premarket_node
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", n.old)
+    switch.protect()
+    n.current.unlink()
+    n.current.symlink_to(n.current.parent / "releases" / n.new)
+    switch.backup.write_text("corrupt")
+    with pytest.raises(ValueError, match="backup changed"):
+        switch.restore(n.new)
+    assert n.current.readlink().name == n.new and n.fenced
+
+
+def test_premarket_guard_release_failure_rearms(premarket_node, tmp_path, monkeypatch):
+    n = premarket_node
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", n.old)
+    switch.protect()
+    verify = switch.verify
+
+    def failed_readback(sha, *, guarded, restored):
+        verify(sha, guarded=guarded, restored=restored)
+        if not guarded:
+            raise OSError("guard readback failed")
+
+    monkeypatch.setattr(switch, "verify", failed_readback)
+    with pytest.raises(OSError, match="guard readback failed"):
+        switch.release(n.old, restored=True)
+    assert n.fenced and n.guard.exists()
+
+
+def test_premarket_simultaneous_deploy_refused(premarket_node, monkeypatch):
+    gateway = premarket_node.gateway
+    args = argparse.Namespace(component=gateway._PREMARKET, dry_run=False)
+
+    def nested(*unused):
+        with pytest.raises(BlockingIOError):
+            gateway.component_deploy(args, {})
+        return 1
+
+    monkeypatch.setattr(gateway, "_component_deploy", nested)
+    assert gateway.component_deploy(args, {}) == 1
+
+
+def test_premarket_candidate_symlink_rejected_before_staging(premarket_node, tmp_path):
+    n = premarket_node
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", n.old)
+    candidate = n.current.parent / "releases" / n.new
+    candidate.rename(tmp_path / "foreign")
+    candidate.symlink_to(tmp_path / "foreign")
+    with pytest.raises(ValueError, match="unsafe premarket candidate"):
+        switch.candidate(n.new)
+    assert not n.guard.exists() and n.current.readlink().name == n.old
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_premarket_unknown_dropin_is_not_overwritten(premarket_node, tmp_path, first):
+    n = premarket_node
+    if first:
+        n.dropin.unlink()
+        n.current.unlink()
+        n.present, n.loaded = False, "/base"
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", "uninstalled" if first else n.old)
+    switch.protect()
+    n.dropin.write_text("[Service]\nExecStart=/external\n")
+    with pytest.raises(ValueError, match="foreign premarket"):
+        switch.restore(n.new)
+    assert n.fenced and "/external" in n.dropin.read_text()
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+def test_premarket_protection_reload_error(premarket_node, tmp_path, monkeypatch, loaded):
+    n = premarket_node
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", n.old)
+    sudo = switch._sudo
+
+    def fail_reload(*args):
+        if args[0] == "systemctl" and n.guard.exists():
+            if loaded:
+                sudo(*args)
+            raise OSError("reload response lost")
+        sudo(*args)
+
+    monkeypatch.setattr(switch, "_sudo", fail_reload)
+    if loaded:
+        with pytest.raises(OSError, match="reload response lost"):
+            switch.protect()
+        assert not n.guard.exists() and not n.fenced
+    else:
+        with pytest.raises(ValueError, match="keep timer paused"):
+            switch.protect()
+        assert n.guard.exists()
+    assert n.current.readlink().name == n.old
+
+
+def test_premarket_release_rename_failure_uses_independent_guard(premarket_node, tmp_path, monkeypatch):
+    n = premarket_node
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", n.old)
+    switch.protect()
+    sudo = switch._sudo
+
+    def fail_release(*args):
+        if args[0] == "systemctl" and not n.guard.exists():
+            sudo(*args)
+            raise OSError("release failed")
+        if args[0] == "mv" and args[-1] == str(n.guard):
+            raise OSError("rename failed")
+        sudo(*args)
+
+    monkeypatch.setattr(switch, "_sudo", fail_release)
+    with pytest.raises(ValueError, match="guard restored by fallback: release failed .*rename failed"):
+        switch.release(n.old, restored=True)
+    assert n.fenced and n.guard.exists() and n.loaded == "/old"
+
+
+def test_premarket_restored_guard_on_disk_must_also_be_loaded(premarket_node, tmp_path, monkeypatch):
+    n = premarket_node
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", n.old)
+    switch.protect()
+    sudo = switch._sudo
+    reloads = []
+
+    def fail_twice(*args):
+        if args[0] == "systemctl":
+            reloads.append(n.guard.exists())
+            if len(reloads) == 1:
+                sudo(*args)
+                raise OSError("release response lost")
+            if len(reloads) == 2:
+                raise OSError("recovery reload failed")
+        sudo(*args)
+
+    monkeypatch.setattr(switch, "_sudo", fail_twice)
+    with pytest.raises(ValueError, match="release response lost .*recovery reload failed"):
+        switch.release(n.old, restored=True)
+    assert reloads == [False, True, True]
+    assert n.fenced and n.guard.exists()
+
+
+@pytest.mark.parametrize("race", ["before-displace", "before-restore"])
+def test_premarket_preserves_racing_dropin(premarket_node, tmp_path, monkeypatch, race):
+    n = premarket_node
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", n.old)
+    switch.protect()
+    sudo = switch._sudo
+
+    def external_writer(*args):
+        if args[0] == "mv" and args[-1] == str(switch.displaced):
+            if race == "before-displace":
+                n.dropin.write_text("foreign")
+            sudo(*args)
+            if race == "before-restore":
+                n.dropin.write_text("foreign")
+            return
+        sudo(*args)
+
+    monkeypatch.setattr(switch, "_sudo", external_writer)
+    with pytest.raises(ValueError, match="changed during move|destination occupied"):
+        switch.restore(n.new)
+    preserved = switch.displaced if race == "before-displace" else n.dropin
+    assert preserved.read_text() == "foreign" and n.fenced
+
+
+@pytest.mark.parametrize("fail_inner", [True, False])
+def test_premarket_real_installer(premarket_node, tmp_path, monkeypatch, fail_inner):
+    from scripts import install_component_release as installer
+    from scripts.component_release_config import load_component_releases
+
+    n = premarket_node
+    g = n.gateway
+    spec = g.COMPONENT_RELEASES[g._PREMARKET]
+    spec["dropin_lines"] = load_component_releases(Path("."))[g._PREMARKET]["dropin_lines"]
+    release = n.current.parent / "releases" / n.new
+    executable = release / spec["executable"]
+    executable.parent.mkdir(parents=True)
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    (release / "release.json").write_text("{}")
+    monkeypatch.setattr(installer, "load_component_releases", lambda repo: g.COMPONENT_RELEASES)
+    monkeypatch.setattr(installer, "verify", lambda *args: None)
+
+    def run(cmd, **kwargs):
+        if cmd[:2] == ["systemctl", "is-active"]:
+            return subprocess.CompletedProcess(cmd, 3)
+        assert cmd[:2] == ["sudo", "-n"]
+        if cmd[2] == "chown" or cmd[2:4] == ["install", "-d"]:
+            return subprocess.CompletedProcess(cmd, 0)
+        if cmd[2] == "systemctl" and fail_inner and n.current.readlink() == release:
+            raise OSError("installer reload failed")
+        result = g._run(cmd, **kwargs)
+        if cmd[2] == "install":
+            Path(cmd[-1]).chmod(int(cmd[cmd.index("-m") + 1], 8))
+        return result
+
+    monkeypatch.setattr(installer, "_run", run)
+    n.dropin.chmod(0o640)
+    switch = g._PremarketSwitch(tmp_path, "run", n.old)
+    switch.protect()
+    if fail_inner:
+        with pytest.raises(OSError, match="installer reload failed"):
+            installer.activate(tmp_path, n.new, g._PREMARKET)
+        assert n.current.readlink().name == n.old and n.fenced
+        assert n.dropin.read_text().endswith("/old\n")
+        assert stat.S_IMODE(n.dropin.stat().st_mode) == 0o644
+        switch.restore(n.new)
+        switch.release(n.old, restored=True)
+        assert g._premarket_file(n.dropin, tmp_path) == switch.original
+    else:
+        assert installer.activate(tmp_path, n.new, g._PREMARKET) == release
+        switch.release(n.new, restored=False)
+        assert n.current.readlink() == release and n.loaded.startswith("/usr/bin/flock ")
+    assert not n.fenced
+
+
+def test_premarket_move_skip_preserves_both(premarket_node, tmp_path, monkeypatch):
+    n = premarket_node
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", n.old)
+    switch.protect()
+    sudo = switch._sudo
+
+    def race(*args):
+        if args[0] == "mv":
+            switch.saved_guard.write_text("foreign")
+        sudo(*args)
+
+    monkeypatch.setattr(switch, "_sudo", race)
+    with pytest.raises(ValueError, match="paths changed during move"):
+        switch.release(n.old, restored=True)
+    assert switch.saved_guard.read_text() == "foreign"
+    assert n.guard.exists() and n.fenced
+
+
+def test_premarket_all_guard_reloads_fail(premarket_node, tmp_path, monkeypatch):
+    n = premarket_node
+    switch = n.gateway._PremarketSwitch(tmp_path, "run", n.old)
+    switch.protect()
+    sudo = switch._sudo
+    attempts = []
+
+    def reload_failure(*args):
+        if args[0] == "systemctl":
+            attempts.append(n.guard.exists())
+            if not n.guard.exists():
+                sudo(*args)
+            raise OSError("lost reload")
+        sudo(*args)
+
+    monkeypatch.setattr(switch, "_sudo", reload_failure)
+    with pytest.raises(ValueError, match="isolation unverified; keep timer paused"):
+        switch.release(n.old, restored=True)
+    assert attempts == [False, True, True]
+    assert n.guard.exists() and not n.fenced
