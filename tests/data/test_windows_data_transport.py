@@ -356,3 +356,62 @@ def test_snapshot_success_after_preauth_reset(monkeypatch, tmp_path):
     monkeypatch.setattr(windows_data_transport.time, "sleep", lambda _: None)
     assert client.run_snapshot("job", script, "run", day, day, timeout=900) is None
     assert calls == [client.download_command("job", script, "run", day, day)] * 2
+
+
+@pytest.mark.parametrize("first_kex,output,stderr", [
+    (False, b"", b""),
+    (False, b"", b" \r\n"),
+    (False, b"progress", PREAUTH),
+    (True, b"", b""),
+])
+def test_snapshot_stops_on_uncertain_255(monkeypatch, tmp_path, first_kex, output, stderr):
+    from datetime import date
+    from qsys.data import windows_data_transport as module
+
+    client = WindowsDataTransport("host", "key", component="tushare-sync", known_hosts="pinned")
+    script = tmp_path / "approved.py"
+    script.write_text("# approved")
+    day = date(2026, 12, 16)
+    calls, sleeps = [], []
+
+    def execute(command, **kwargs):
+        calls.append(command)
+        if first_kex and len(calls) == 1:
+            raise subprocess.CalledProcessError(255, command, stderr=CLOSED)
+        raise subprocess.CalledProcessError(255, command, output=output, stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="SSH 执行状态未知（退出码 255）"):
+        client.run_snapshot("job", script, "run", day, day, timeout=900)
+    assert len(calls) == (2 if first_kex else 1)
+    assert sleeps == ([2] if first_kex else [])
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_get_retries_silent_255_only_before_first_byte(monkeypatch, tmp_path, partial):
+    from qsys.data import windows_data_transport as module
+
+    client = transport(monkeypatch, b"complete")
+    calls, sleeps = [], []
+
+    def execute(command, *, stdout, stderr, timeout, check):
+        calls.append(command)
+        if len(calls) == 1:
+            if partial:
+                stdout.write(b"partial")
+            raise subprocess.CalledProcessError(255, command, stderr=b"")
+        stdout.write(b"complete")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    if partial:
+        with pytest.raises(subprocess.CalledProcessError):
+            client.receive("minute_20261021", tmp_path)
+        assert len(calls) == 1 and not sleeps
+        assert not list(tmp_path.iterdir())
+    else:
+        assert client.receive("minute_20261021", tmp_path) == 1
+        assert (tmp_path / "minutes_00000.parquet").read_bytes() == b"complete"
+        assert len(calls) == 2 and sleeps == [2]

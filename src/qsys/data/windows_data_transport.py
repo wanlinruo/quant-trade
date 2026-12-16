@@ -42,12 +42,7 @@ def preauthentication_reset(returncode: int, output: bytes | str, *, error: str 
 
 
 def silent_rpc_drop(returncode: int, stdout: bytes, stderr: bytes) -> bool:
-    """RPC 专用：255 且 stdout、stderr 全空（#723）。
-
-    网关 RPC（probe / prepare / put / list）只以 0 或 1 退出，拒绝时必写 stderr；会话建立后被断开，
-    ssh 客户端也会写 “Connection to … closed”。所以完全静默的 255 只可能是 ssh 在认证前被丢。
-    下载器（run）可能以任意退出码结束，不适用本规则。
-    """
+    """仅供显式允许的管理和读取操作使用。静默 255 无法证明下载器尚未执行。"""
     return returncode == 255 and not stdout and not (stderr or b'').strip()
 
 
@@ -102,6 +97,7 @@ class WindowsDataTransport:
 
     def _json(self, op: str, *, data: bytes | None = None, **fields) -> dict:
         completed = self._run_ssh(self.command(op, **fields), input=data,
+                                  allow_silent_retry=op in {"probe", "prepare", "put", "list"},
                                   capture_output=True, timeout=120, check=True)
         value = json.loads(completed.stdout)
         if not isinstance(value, dict):
@@ -112,7 +108,7 @@ class WindowsDataTransport:
             raise ValueError(f"data gateway response does not match {op}")
         return value
 
-    def _run_ssh(self, command, **kwargs):
+    def _run_ssh(self, command, *, allow_silent_retry: bool = False, **kwargs):
         stream = kwargs.get('stdout')
         start_position = stream.tell() if stream is not None else None
         deadline = time.monotonic() + kwargs['timeout']
@@ -121,9 +117,10 @@ class WindowsDataTransport:
                 return subprocess.run(command, **{**kwargs, 'timeout': max(1, math.ceil(deadline-time.monotonic()))})
             except subprocess.CalledProcessError as exc:
                 no_output = not exc.stdout and (stream is None or stream.tell() == start_position)
-                preauth = (preauthentication_reset(exc.returncode, exc.stderr or b'')
-                           or silent_rpc_drop(exc.returncode, exc.stdout or b'', exc.stderr or b''))
-                if (not no_output or not preauth
+                retryable = preauthentication_reset(exc.returncode, exc.stderr or b'') or (
+                    allow_silent_retry and silent_rpc_drop(exc.returncode, exc.stdout or b'', exc.stderr or b'')
+                )
+                if (not no_output or not retryable
                         or attempt == len(PREAUTH_DELAYS) or deadline-time.monotonic() <= PREAUTH_DELAYS[attempt]):
                     raise
                 delay = PREAUTH_DELAYS[attempt]
@@ -211,7 +208,7 @@ class WindowsDataTransport:
                 temporary = Path(stream.name)
                 try:
                     self._run_ssh(self.command("get", job=job, file=name), stdout=stream,
-                                  stderr=subprocess.PIPE, timeout=120, check=True)
+                                  allow_silent_retry=True, stderr=subprocess.PIPE, timeout=120, check=True)
                     stream.flush()
                     with temporary.open("rb") as downloaded:
                         actual = hashlib.file_digest(downloaded, "sha256").hexdigest()
