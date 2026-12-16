@@ -276,3 +276,83 @@ def test_silent_255_is_not_retried_for_downloader_streams(monkeypatch):
     calls.clear()
     assert client.run_download(['ssh'], runner=lambda *a, **kw: calls.append(kw) or closed, timeout=120) is closed
     assert len(calls) == 5                            # kex 阶段关闭在下载器路径同样可重试
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("empty", "未知远端异常（退出码 1）"),
+    ("unknown", "未知远端异常（退出码 1）"),
+    ("traceback", "远端异常 PermissionError（退出码 1）"),
+    ("gateway", "数据网关拒绝请求（退出码 1）"),
+    ("disconnect", "SSH 执行状态未知（退出码 255）"),
+    ("timeout", "执行超时"),
+    ("local", "本地调用失败"),
+    ("missing", "本地调用失败"),
+])
+def test_snapshot_failure_is_safe_in_cli_run_and_services_page(monkeypatch, tmp_path, failure, expected):
+    import traceback
+    from datetime import date, datetime
+
+    from qsys.ops.services import ServiceRun
+    from qsys.webapp.queries.operations import OperationsQuery
+
+    script = tmp_path / "private-script.py"
+    if failure != "missing":
+        script.write_text("# approved")
+    client = WindowsDataTransport("private-host", "/private/key", component="tushare-sync",
+                                  known_hosts="/private/known_hosts")
+    day = date(2026, 12, 16)
+    calls = []
+
+    def execute(command, **kwargs):
+        calls.append(command)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(command, 900, stderr=b"private-output")
+        if failure == "local":
+            raise OSError("private-path")
+        stderr = {
+            "empty": b"",
+            "traceback": b"Traceback (most recent call last):\r\n  private-path\r\nPermissionError: private-output\r\n",
+            "gateway": b"data gateway refused: ValueError: private-output",
+            "disconnect": b"Connection to private-host closed",
+        }.get(failure, b"\xffprivate-output: PermissionError")
+        raise subprocess.CalledProcessError(255 if failure == "disconnect" else 1, command,
+                                            output=b"private-stdout", stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    with pytest.raises(RuntimeError) as caught:
+        with ServiceRun.open(tmp_path, "tushare-sync") as run:
+            with run.step("QMT送配完整快照"):
+                client.run_snapshot("job", script, run.run_id, day, day, timeout=900)
+
+    assert len(calls) == (0 if failure == "missing" else 1)
+    record = json.loads(next(tmp_path.rglob("*.json")).read_text())
+    item = OperationsQuery._run_item(record, datetime.now())
+    assert item.run_id == run.run_id
+    assert item.state == item.steps[0].state == "failed"
+    assert item.error == item.steps[0].detail == f"RuntimeError: QMT 送配快照执行失败：{expected}"
+    assert caught.value.__context__ is None
+    output = "".join(traceback.format_exception(caught.value)) + json.dumps(record)
+    assert "private-" not in output and "/private/key" not in output and "qsys-data " not in output
+
+
+def test_snapshot_success_after_preauth_reset(monkeypatch, tmp_path):
+    from datetime import date
+
+    from qsys.data import windows_data_transport
+
+    script = tmp_path / "approved.py"
+    script.write_text("# approved")
+    client = WindowsDataTransport("host", "key", component="tushare-sync", known_hosts="pinned")
+    day = date(2026, 12, 16)
+    calls = []
+
+    def execute(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(255, command, stderr=PREAUTH)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    monkeypatch.setattr(windows_data_transport.time, "sleep", lambda _: None)
+    assert client.run_snapshot("job", script, "run", day, day, timeout=900) is None
+    assert calls == [client.download_command("job", script, "run", day, day)] * 2

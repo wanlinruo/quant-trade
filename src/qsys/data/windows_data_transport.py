@@ -51,6 +51,24 @@ def silent_rpc_drop(returncode: int, stdout: bytes, stderr: bytes) -> bool:
     return returncode == 255 and not stdout and not (stderr or b'').strip()
 
 
+def _snapshot_failure(exc: subprocess.CalledProcessError) -> str:
+    """远端输出不可信，只向运行记录传递固定分类和进程退出码。"""
+    stderr = exc.stderr or b""
+    reason = "未知远端异常"
+    if exc.returncode == 255:
+        reason = "SSH 执行状态未知"
+    elif exc.returncode == 1 and stderr.startswith(b"data gateway refused: "):
+        reason = "数据网关拒绝请求"
+    elif b"Traceback (most recent call last):" in stderr:
+        last = stderr.rstrip().rsplit(b"\n", 1)[-1]
+        for name in ("PermissionError", "FileNotFoundError", "OSError", "MemoryError",
+                     "ValueError", "RuntimeError", "ImportError", "ModuleNotFoundError"):
+            if last == name.encode() or last.startswith(name.encode() + b":"):
+                reason = f"远端异常 {name}"
+                break
+    return f"{reason}（退出码 {exc.returncode}）"
+
+
 class WindowsDataTransport:
     def __init__(self, host: str, key: str, *, component: str, known_hosts: str):
         if component not in {"daily-archive", "tushare-sync"}:
@@ -146,8 +164,18 @@ class WindowsDataTransport:
 
     def run_snapshot(self, job: str, script: Path, run_id: str, start, end,
                      *, timeout: int) -> None:
-        self._run_ssh(self.download_command(job, script, run_id, start, end),
-                      capture_output=True, timeout=timeout, check=True)
+        try:
+            self._run_ssh(self.download_command(job, script, run_id, start, end),
+                          capture_output=True, timeout=timeout, check=True)
+            return
+        except subprocess.CalledProcessError as exc:
+            reason = _snapshot_failure(exc)
+        except subprocess.TimeoutExpired:
+            reason = "执行超时"
+        except (OSError, ValueError):
+            reason = "本地调用失败"
+        # 离开 except 再抛出，避免原命令、路径和远端输出随异常链进入日志。
+        raise RuntimeError(f"QMT 送配快照执行失败：{reason}")
 
     def receive(self, job: str, destination: Path) -> int:
         files = self._json("list", job=job).get("files")
