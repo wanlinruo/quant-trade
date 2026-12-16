@@ -80,7 +80,7 @@ def test_calendar_has_a_real_denominator(ctx, warehouse):
 def test_all_completeness_rules_are_registered():
     ids = {cid for cid in C.CHECKS if cid.startswith("B")}
     assert ids == {
-        "B1.calendar", "B2.holes", "B2.paid_minute_override_structure",
+        "B1.calendar", "B1.moneyflow_calendar", "B2.holes", "B2.paid_minute_override_structure",
         "B2.canonical_minute_override_inclusion",
         "B2.canonical_qmt_leading_padding",
         "B2.paid_minute_known_symbol_gap", "B2.paid_minute_structure",

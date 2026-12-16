@@ -223,3 +223,39 @@ def test_upstream_contradiction_is_reported_as_warning_not_task_failure(
     step = _record(runs)["steps"][1]
     assert step["status"] == "warning"
     assert "上游数据自相矛盾（非本系统故障）：A3.market_cap_vs_shares" in step["detail"]
+
+
+def test_missing_moneyflow_day_blocks_catalog_service_and_exit(monkeypatch, tmp_path, warehouse):
+    from datetime import timedelta
+
+    import polars as pl
+
+    from qsys.data.catalog import checks
+    from qsys.data.query import WarehouseQuery
+
+    rule = checks.CHECKS["B1.moneyflow_calendar"]
+    monkeypatch.setattr(checks, "CHECKS", {rule.id: rule})
+    runs = tmp_path / "runs"
+    _argv(monkeypatch, warehouse, runs)
+    missing = date(2025, 10, 8)
+    covered = [date(2023, 1, 3), date(2024, 1, 2), DAY]
+    for year in range(2023, DAY.year + 1):
+        start = date(year, 1, 1)
+        end = min(date(year, 12, 31), DAY)
+        dates = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+        path = warehouse.path_for("trading_calendar", year)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"dt": dates, "market": ["SSE"] * len(dates),
+                      "is_open": [d == missing or d in covered for d in dates]}).write_parquet(path)
+    for day in covered:
+        path = warehouse.path_for("moneyflow_daily", day.year)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({"dt": [day]}).write_parquet(path)
+
+    assert catalog_verify.main() == 1
+    result = WarehouseQuery(warehouse).metric_checks(check_id=rule.id).row(0, named=True)
+    assert result["violations"] == 1 and str(missing) in result["detail"]
+    assert result["scope_start"] == date(2023, 1, 1)
+    record = _record(runs)
+    assert record["status"] == record["steps"][1]["status"] == "failed"
+    assert rule.id in record["steps"][1]["detail"]

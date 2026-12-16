@@ -59,6 +59,71 @@ register(Check("B1.calendar", Category.COMPLETENESS, Scope.INCREMENTAL,
                "日频表日期与仓库交易日基准对齐", _calendar))
 
 
+# #233 的受管历史从 2023 年开始。按年初重置会漏掉上年度的衔接缺口。
+_MONEYFLOW_START = date(2023, 1, 1)
+
+
+def _moneyflow_calendar(ctx: CheckContext) -> CheckResult:
+    start = _MONEYFLOW_START
+    if ctx.end < start:
+        return CheckResult(0, 0, "早于资金流受管历史", applicable=False)
+    incomplete = f"{start} 至 {ctx.end} 资金流历史未完成"
+    expected: set[date] = set()
+    actual: set[date] = set()
+    for year in range(start.year, ctx.end.year + 1):
+        lo, hi = date(year, 1, 1), min(date(year, 12, 31), ctx.end)
+        calendar = ctx.warehouse.path_for("trading_calendar", year)
+        failure = f"{incomplete}，{year} 年 SSE 日历"
+        if not calendar.is_file():
+            return CheckResult(1, 0, failure + "分区缺失")
+        try:
+            frame = pl.read_parquet(calendar, columns=["market", "dt", "is_open"])
+        except (OSError, pl.exceptions.PolarsError) as exc:
+            return CheckResult(1, 0, f"{failure} trading_calendar 读取失败 {type(exc).__name__}")
+        if frame.schema["dt"] != pl.Date or frame.schema["is_open"] != pl.Boolean:
+            return CheckResult(1, 0, failure + "字段类型错误")
+        sessions = frame.filter(pl.col("market") == "SSE", pl.col("dt").is_between(lo, hi))
+        count = (hi - lo).days + 1
+        if (sessions.height != count or sessions["dt"].n_unique() != count
+                or sessions["is_open"].null_count()):
+            return CheckResult(1, 0, failure + "自然日缺失、重复或开市标志为空")
+        opened = sessions.filter(pl.col("is_open"))["dt"]
+        if opened.is_empty():
+            reason = "全年无开市日" if hi == date(year, 12, 31) else f"截至 {hi} 无开市日证据"
+            return CheckResult(1, 0, failure + reason)
+        expected.update(opened.to_list())
+
+        path = ctx.warehouse.path_for("moneyflow_daily", year)
+        if path.is_file():
+            try:
+                dates = pl.read_parquet(path, columns=["dt"])["dt"]
+            except (OSError, pl.exceptions.PolarsError) as exc:
+                return CheckResult(1, 0, f"{incomplete}，{year} 年 moneyflow_daily "
+                                         f"读取失败 {type(exc).__name__}")
+            if dates.dtype != pl.Date or dates.null_count():
+                return CheckResult(1, 0, f"{incomplete}，{year} 年资金流日期类型错误或为空")
+            for day in dates.unique().to_list():
+                if day.year != year:
+                    return CheckResult(1, 0, f"{incomplete}，{year} 年资金流分区混入 {day}")
+                if day <= ctx.end:
+                    actual.add(day)
+
+    missing, extra = sorted(expected - actual), sorted(actual - expected)
+    bad = [{"dt": day, "kind": kind} for kind, days in (
+        ("缺交易日", missing), ("非交易日", extra),
+    ) for day in days]
+    detail = (f"SSE 开市 {len(expected)} 日，资金流 {len(actual)} 日，"
+              f"缺交易日 {len(missing)} {list(map(str, missing[:10]))}，"
+              f"非交易日 {len(extra)} {list(map(str, extra[:10]))}")
+    return CheckResult(len(bad), len(expected), detail, pl.DataFrame(bad) if bad else None,
+                       scope_start=start)
+
+
+register(Check("B1.moneyflow_calendar", Category.COMPLETENESS, Scope.FULL,
+               ("moneyflow_daily.dt",), (),
+               "2023 年起资金流日期与 SSE 开市日双向核对", _moneyflow_calendar))
+
+
 def _holes(ctx: CheckContext) -> CheckResult:
     daily = ctx.query.tushare_daily(None, ctx.start, ctx.end, columns=["symbol", "dt"])
     sessions = sorted(daily["dt"].unique().to_list()) if daily.height else []

@@ -58,6 +58,8 @@ class CheckResult:
     # 否则 live_recon 的问题会把 auction_ticks、instruments 一起标成失败，
     # 页面上看就像三个数据源同时出事（2026-09-30 维护者截图指出）。
     failed_metrics: tuple[str, ...] | None = None
+    # 按资产契约回看更长历史的规则须记录实际核验起点。
+    scope_start: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +183,7 @@ def run_checks(
                 "metric_id": metric_id,
                 "check_id": check.id,
                 "category": check.category.value,
-                "scope_start": ctx.start,
+                "scope_start": result.scope_start or ctx.start,
                 "scope_end": ctx.end,
                 "passed": metric_passed,
                 "severity": severity,

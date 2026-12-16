@@ -55,7 +55,8 @@ def _metrics() -> list[Metric]:
                 note="源成交额单位为万元；落库统一换算为元"
                 if multiplier != 1.0 else None,
             ),
-            checks=UNCOVERED("完整交易日替换、唯一键及存储契约验证"),
+            checks=(("B1.moneyflow_calendar",) if column == "dt" else
+                    UNCOVERED("完整交易日替换、唯一键及存储契约验证")),
             ext_consumers=("首板研究",),
         ))
     return out
