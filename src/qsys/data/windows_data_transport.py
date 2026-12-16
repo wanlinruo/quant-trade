@@ -42,13 +42,26 @@ def preauthentication_reset(returncode: int, output: bytes | str, *, error: str 
 
 
 def silent_rpc_drop(returncode: int, stdout: bytes, stderr: bytes) -> bool:
-    """RPC 专用：255 且 stdout、stderr 全空（#723）。
-
-    网关 RPC（probe / prepare / put / list）只以 0 或 1 退出，拒绝时必写 stderr；会话建立后被断开，
-    ssh 客户端也会写 “Connection to … closed”。所以完全静默的 255 只可能是 ssh 在认证前被丢。
-    下载器（run）可能以任意退出码结束，不适用本规则。
-    """
+    """仅供显式允许的管理和读取操作使用。静默 255 无法证明下载器尚未执行。"""
     return returncode == 255 and not stdout and not (stderr or b'').strip()
+
+
+def _snapshot_failure(exc: subprocess.CalledProcessError) -> str:
+    """远端输出不可信，只向运行记录传递固定分类和进程退出码。"""
+    stderr = exc.stderr or b""
+    reason = "未知远端异常"
+    if exc.returncode == 255:
+        reason = "SSH 执行状态未知"
+    elif exc.returncode == 1 and stderr.startswith(b"data gateway refused: "):
+        reason = "数据网关拒绝请求"
+    elif b"Traceback (most recent call last):" in stderr:
+        last = stderr.rstrip().rsplit(b"\n", 1)[-1]
+        for name in ("PermissionError", "FileNotFoundError", "OSError", "MemoryError",
+                     "ValueError", "RuntimeError", "ImportError", "ModuleNotFoundError"):
+            if last == name.encode() or last.startswith(name.encode() + b":"):
+                reason = f"远端异常 {name}"
+                break
+    return f"{reason}（退出码 {exc.returncode}）"
 
 
 class WindowsDataTransport:
@@ -84,6 +97,7 @@ class WindowsDataTransport:
 
     def _json(self, op: str, *, data: bytes | None = None, **fields) -> dict:
         completed = self._run_ssh(self.command(op, **fields), input=data,
+                                  allow_silent_retry=op in {"probe", "prepare", "put", "list"},
                                   capture_output=True, timeout=120, check=True)
         value = json.loads(completed.stdout)
         if not isinstance(value, dict):
@@ -94,7 +108,7 @@ class WindowsDataTransport:
             raise ValueError(f"data gateway response does not match {op}")
         return value
 
-    def _run_ssh(self, command, **kwargs):
+    def _run_ssh(self, command, *, allow_silent_retry: bool = False, **kwargs):
         stream = kwargs.get('stdout')
         start_position = stream.tell() if stream is not None else None
         deadline = time.monotonic() + kwargs['timeout']
@@ -103,9 +117,10 @@ class WindowsDataTransport:
                 return subprocess.run(command, **{**kwargs, 'timeout': max(1, math.ceil(deadline-time.monotonic()))})
             except subprocess.CalledProcessError as exc:
                 no_output = not exc.stdout and (stream is None or stream.tell() == start_position)
-                preauth = (preauthentication_reset(exc.returncode, exc.stderr or b'')
-                           or silent_rpc_drop(exc.returncode, exc.stdout or b'', exc.stderr or b''))
-                if (not no_output or not preauth
+                retryable = preauthentication_reset(exc.returncode, exc.stderr or b'') or (
+                    allow_silent_retry and silent_rpc_drop(exc.returncode, exc.stdout or b'', exc.stderr or b'')
+                )
+                if (not no_output or not retryable
                         or attempt == len(PREAUTH_DELAYS) or deadline-time.monotonic() <= PREAUTH_DELAYS[attempt]):
                     raise
                 delay = PREAUTH_DELAYS[attempt]
@@ -146,8 +161,18 @@ class WindowsDataTransport:
 
     def run_snapshot(self, job: str, script: Path, run_id: str, start, end,
                      *, timeout: int) -> None:
-        self._run_ssh(self.download_command(job, script, run_id, start, end),
-                      capture_output=True, timeout=timeout, check=True)
+        try:
+            self._run_ssh(self.download_command(job, script, run_id, start, end),
+                          capture_output=True, timeout=timeout, check=True)
+            return
+        except subprocess.CalledProcessError as exc:
+            reason = _snapshot_failure(exc)
+        except subprocess.TimeoutExpired:
+            reason = "执行超时"
+        except (OSError, ValueError):
+            reason = "本地调用失败"
+        # 离开 except 再抛出，避免原命令、路径和远端输出随异常链进入日志。
+        raise RuntimeError(f"QMT 送配快照执行失败：{reason}")
 
     def receive(self, job: str, destination: Path) -> int:
         files = self._json("list", job=job).get("files")
@@ -183,7 +208,7 @@ class WindowsDataTransport:
                 temporary = Path(stream.name)
                 try:
                     self._run_ssh(self.command("get", job=job, file=name), stdout=stream,
-                                  stderr=subprocess.PIPE, timeout=120, check=True)
+                                  allow_silent_retry=True, stderr=subprocess.PIPE, timeout=120, check=True)
                     stream.flush()
                     with temporary.open("rb") as downloaded:
                         actual = hashlib.file_digest(downloaded, "sha256").hexdigest()

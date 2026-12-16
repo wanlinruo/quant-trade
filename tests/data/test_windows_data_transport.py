@@ -276,3 +276,142 @@ def test_silent_255_is_not_retried_for_downloader_streams(monkeypatch):
     calls.clear()
     assert client.run_download(['ssh'], runner=lambda *a, **kw: calls.append(kw) or closed, timeout=120) is closed
     assert len(calls) == 5                            # kex 阶段关闭在下载器路径同样可重试
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("empty", "未知远端异常（退出码 1）"),
+    ("unknown", "未知远端异常（退出码 1）"),
+    ("traceback", "远端异常 PermissionError（退出码 1）"),
+    ("gateway", "数据网关拒绝请求（退出码 1）"),
+    ("disconnect", "SSH 执行状态未知（退出码 255）"),
+    ("timeout", "执行超时"),
+    ("local", "本地调用失败"),
+    ("missing", "本地调用失败"),
+])
+def test_snapshot_failure_is_safe_in_cli_run_and_services_page(monkeypatch, tmp_path, failure, expected):
+    import traceback
+    from datetime import date, datetime
+
+    from qsys.ops.services import ServiceRun
+    from qsys.webapp.queries.operations import OperationsQuery
+
+    script = tmp_path / "private-script.py"
+    if failure != "missing":
+        script.write_text("# approved")
+    client = WindowsDataTransport("private-host", "/private/key", component="tushare-sync",
+                                  known_hosts="/private/known_hosts")
+    day = date(2026, 12, 16)
+    calls = []
+
+    def execute(command, **kwargs):
+        calls.append(command)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(command, 900, stderr=b"private-output")
+        if failure == "local":
+            raise OSError("private-path")
+        stderr = {
+            "empty": b"",
+            "traceback": b"Traceback (most recent call last):\r\n  private-path\r\nPermissionError: private-output\r\n",
+            "gateway": b"data gateway refused: ValueError: private-output",
+            "disconnect": b"Connection to private-host closed",
+        }.get(failure, b"\xffprivate-output: PermissionError")
+        raise subprocess.CalledProcessError(255 if failure == "disconnect" else 1, command,
+                                            output=b"private-stdout", stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    with pytest.raises(RuntimeError) as caught:
+        with ServiceRun.open(tmp_path, "tushare-sync") as run:
+            with run.step("QMT送配完整快照"):
+                client.run_snapshot("job", script, run.run_id, day, day, timeout=900)
+
+    assert len(calls) == (0 if failure == "missing" else 1)
+    record = json.loads(next(tmp_path.rglob("*.json")).read_text())
+    item = OperationsQuery._run_item(record, datetime.now())
+    assert item.run_id == run.run_id
+    assert item.state == item.steps[0].state == "failed"
+    assert item.error == item.steps[0].detail == f"RuntimeError: QMT 送配快照执行失败：{expected}"
+    assert caught.value.__context__ is None
+    output = "".join(traceback.format_exception(caught.value)) + json.dumps(record)
+    assert "private-" not in output and "/private/key" not in output and "qsys-data " not in output
+
+
+def test_snapshot_success_after_preauth_reset(monkeypatch, tmp_path):
+    from datetime import date
+
+    from qsys.data import windows_data_transport
+
+    script = tmp_path / "approved.py"
+    script.write_text("# approved")
+    client = WindowsDataTransport("host", "key", component="tushare-sync", known_hosts="pinned")
+    day = date(2026, 12, 16)
+    calls = []
+
+    def execute(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(255, command, stderr=PREAUTH)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    monkeypatch.setattr(windows_data_transport.time, "sleep", lambda _: None)
+    assert client.run_snapshot("job", script, "run", day, day, timeout=900) is None
+    assert calls == [client.download_command("job", script, "run", day, day)] * 2
+
+
+@pytest.mark.parametrize("first_kex,output,stderr", [
+    (False, b"", b""),
+    (False, b"", b" \r\n"),
+    (False, b"progress", PREAUTH),
+    (True, b"", b""),
+])
+def test_snapshot_stops_on_uncertain_255(monkeypatch, tmp_path, first_kex, output, stderr):
+    from datetime import date
+    from qsys.data import windows_data_transport as module
+
+    client = WindowsDataTransport("host", "key", component="tushare-sync", known_hosts="pinned")
+    script = tmp_path / "approved.py"
+    script.write_text("# approved")
+    day = date(2026, 12, 16)
+    calls, sleeps = [], []
+
+    def execute(command, **kwargs):
+        calls.append(command)
+        if first_kex and len(calls) == 1:
+            raise subprocess.CalledProcessError(255, command, stderr=CLOSED)
+        raise subprocess.CalledProcessError(255, command, output=output, stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="SSH 执行状态未知（退出码 255）"):
+        client.run_snapshot("job", script, "run", day, day, timeout=900)
+    assert len(calls) == (2 if first_kex else 1)
+    assert sleeps == ([2] if first_kex else [])
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_get_retries_silent_255_only_before_first_byte(monkeypatch, tmp_path, partial):
+    from qsys.data import windows_data_transport as module
+
+    client = transport(monkeypatch, b"complete")
+    calls, sleeps = [], []
+
+    def execute(command, *, stdout, stderr, timeout, check):
+        calls.append(command)
+        if len(calls) == 1:
+            if partial:
+                stdout.write(b"partial")
+            raise subprocess.CalledProcessError(255, command, stderr=b"")
+        stdout.write(b"complete")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    if partial:
+        with pytest.raises(subprocess.CalledProcessError):
+            client.receive("minute_20261021", tmp_path)
+        assert len(calls) == 1 and not sleeps
+        assert not list(tmp_path.iterdir())
+    else:
+        assert client.receive("minute_20261021", tmp_path) == 1
+        assert (tmp_path / "minutes_00000.parquet").read_bytes() == b"complete"
+        assert len(calls) == 2 and sleeps == [2]
