@@ -202,6 +202,8 @@ def observation(
     assessment = row.get("heartbeat_assessment")
     last_beat = None
     if assessment is not None:
+        now = row.get("heartbeat_observed_at", now)
+        phase = assessment.phase
         state, reason, policy = assessment.state, assessment.reason_code, assessment.policy
         last_beat = row["heartbeat"].get("last_beat")
         source = "redis_heartbeat"
@@ -291,7 +293,7 @@ def ops_sinks(deploy) -> list:
 REDIS_RTT_WARN_S = 1.0  # 小键往返超过 1 秒即视为隧道拥塞（#666 时期 1.2–1.9 秒）
 
 
-def link_rows(transport, prefix: str, now: datetime) -> list[LinkSample]:
+def link_rows(transport, prefix: str, now: datetime | Callable[[], datetime]) -> list[LinkSample]:
     """一轮链路采样（#662 计划 03b）：只读 agent、market 两个小心跳键，派生执行器一行。
 
     读不到的来源也记一行（年龄、新鲜度为 None），缺行会被误读为没有采样。
@@ -302,6 +304,7 @@ def link_rows(transport, prefix: str, now: datetime) -> list[LinkSample]:
     from qsys.live.preflight_cli import heartbeat_freshness
 
     beats: dict[str, Heartbeat | None] = {}
+    sampled: dict[str, datetime] = {}
     rtt: float | None = None
     try:
         for source in ("agent", "market"):
@@ -310,34 +313,35 @@ def link_rows(transport, prefix: str, now: datetime) -> list[LinkSample]:
             if source == "agent":
                 # 一次小键 GET 的往返（只读代理 + Linux⇄Windows 隧道 + Redis），#697 链路延迟
                 rtt = time.monotonic() - started
+            sampled[source] = now() if callable(now) else now
             beats[source] = Heartbeat.model_validate_json(raw) if raw else None
     except Exception as exc:  # noqa: BLE001 —— 采样失败不能影响观察循环
         error = {"error": type(exc).__name__}
         return [LinkSample(s, None, None, None, None, dict(error))
                 for s in ("agent", "market", "executor", "redis_rtt")]
-    rows = [LinkSample("redis_rtt", None, round(rtt, 4), REDIS_RTT_WARN_S, rtt <= REDIS_RTT_WARN_S, {})]
+    rows = [LinkSample("redis_rtt", None, round(rtt, 4), REDIS_RTT_WARN_S, rtt <= REDIS_RTT_WARN_S, {}, sampled["agent"])]
     for source in ("agent", "market"):
         beat = beats[source]
         if beat is None:
-            rows.append(LinkSample(source, None, None, None, None, {}))
+            rows.append(LinkSample(source, None, None, None, None, {}, sampled[source]))
             continue
-        fresh, age, threshold = heartbeat_freshness(beat, now)
+        fresh, age, threshold = heartbeat_freshness(beat, sampled[source])
         details = ({"trading_mode": beat.trading_mode, "local_kill_engaged": beat.local_kill_engaged}
                    if source == "agent" else {"order_book_ratio": beat.order_book_ratio})
         if source == "agent" and beat.host is not None:
             # Windows 主机资源与 QMT / Redis 进程（#697）：随链路采样留存，供运维快照画 Windows 节点
             details["host"] = beat.host.model_dump(mode="json")
-        rows.append(LinkSample(source, beat.at, round(age, 3), threshold, fresh, details))
+        rows.append(LinkSample(source, beat.at, round(age, 3), threshold, fresh, details, sampled[source]))
     agent = beats["agent"]
     if agent is None or agent.executor_heartbeat_at is None:
-        rows.append(LinkSample("executor", None, None, None, None, {}))
+        rows.append(LinkSample("executor", None, None, None, None, {}, sampled["agent"]))
     else:
         age = (agent.at - agent.executor_heartbeat_at).total_seconds()
         threshold = EXECUTOR_FRESH_MS / 1000
         rows.append(LinkSample("executor", agent.executor_heartbeat_at, round(age, 3), threshold,
                                -1 <= age <= threshold,
                                {"epoch": agent.executor_epoch, "latest_seq": agent.executor_latest_seq,
-                                "ring_full": agent.executor_ring_full}))
+                                "ring_full": agent.executor_ring_full}, sampled["agent"]))
     return rows
 
 
@@ -770,14 +774,15 @@ def main(argv: list[str] | None = None) -> int:
     index_watch = MarketIndexWatch(store, key=deploy.streams.market_snapshot)
     log.info("health_observer.started", state=args.state)
     active_core = active_core_service(deploy.safety.mode)
+    now = datetime.now
     while True:
         started = time.monotonic()
-        now = datetime.now()
+        cycle_at = now()
         current_calendar = calendar()
         sessions = None if current_calendar is None else set(
-            current_calendar.sessions_in_range(now.date(), now.date())
+            current_calendar.sessions_in_range(cycle_at.date(), cycle_at.date())
         )
-        phase = trading_phase(now, sessions)
+        phase = trading_phase(cycle_at, sessions)
         try:
             for row in console.process_status():
                 service_id = row["spec"].id
@@ -785,7 +790,7 @@ def main(argv: list[str] | None = None) -> int:
                     # Overwrite any observation left by the previous mode.  An
                     # intentionally stopped core is N/A, never DOWN.
                     store.record(HealthObservation(
-                        service_id=service_id, observed_at_utc=now, phase=phase,
+                        service_id=service_id, observed_at_utc=cycle_at, phase=phase,
                         expected_interval_s=30, warn_after_s=60, down_after_s=90,
                         state=UNKNOWN, process_state=UNKNOWN, business_state=UNKNOWN,
                         reason_code="inactive_by_mode", source="deploy_config",
@@ -793,9 +798,11 @@ def main(argv: list[str] | None = None) -> int:
                     ))
                     continue
                 business = None
-                if sessions is not None and now.date() in sessions:
+                observed_at = row.get("heartbeat_observed_at", cycle_at)
+                # 心跳与业务共用读取时的日历结果，跨午夜加载失败时保留未知。
+                if row.get("heartbeat_is_session", sessions is not None and cycle_at.date() in sessions):
                     if service_id == "paper":
-                        business = assess_paper(Path(args.workbench), now)
+                        business = assess_paper(Path(args.workbench), observed_at)
                     elif service_id in CORE_SERVICE_IDS:
                         state_path = (
                             Path(args.live_state) if service_id == "live-core"
@@ -810,9 +817,9 @@ def main(argv: list[str] | None = None) -> int:
                                 args.config, Path(args.workbench)
                             )
                         business = assess_shadow(
-                            state_path, now, auction_at=auction_at,
+                            state_path, observed_at, auction_at=auction_at,
                         )
-                item = observation(row, now, phase, business)
+                item = observation(row, cycle_at, phase, business)
                 alert_tracker.update(item)
                 process_tracker.update(item)
                 store.record(item)
@@ -823,9 +830,9 @@ def main(argv: list[str] | None = None) -> int:
             # 链路时间序列（#662 计划 03b）：每轮两个小心跳键，读不到也记未知行
             store.record_link_samples(link_rows(transport, deploy.streams.heartbeat, now), now=now)
         # 急停事件与账户分时留存（#709 B1/B2）：内部吞掉异常，不影响其他观测
-        watch.run(transport, now, sessions)
+        watch.run(transport, cycle_at, sessions)
         # 指数分时留存（#675）：60 秒一次、只读小键，内部吞掉异常
-        index_watch.run(transport, now, sessions)
+        index_watch.run(transport, cycle_at, sessions)
         if infra_alerts.due(started):
             infra_alerts.run(started, transport)
         active = phase in (PREPARE, MORNING, AFTERNOON, CALENDAR_UNKNOWN)

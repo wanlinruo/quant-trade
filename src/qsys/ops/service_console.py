@@ -21,7 +21,7 @@ import structlog
 from qsys.core.calendar import AShareCalendar
 from qsys.ops.infra import systemctl_show
 from qsys.ops.service_checks import parse_step_name
-from qsys.ops.health import DEGRADED, DOWN, HEALTHY, SHANGHAI, HealthStore, assess_heartbeat
+from qsys.ops.health import DEGRADED, DOWN, HEALTHY, SHANGHAI, HealthStore, _local, assess_heartbeat
 from qsys.ops.services import (
     FAILED,
     REPAIRED,
@@ -466,8 +466,8 @@ class ServiceConsole:
             # including before the observer has produced its first sample.
             return rows
         rows = []
-        now = self._now()
-        trading = self._trading_days(now.date(), now.date())
+        trading_day = _local(self._now()).date()
+        trading = self._trading_days(trading_day, trading_day)
         for spec in SERVICES:
             row: dict = {"spec": spec, "systemd": {}, "heartbeat": None,
                          "heartbeat_assessment": None, "windows_task": {}}
@@ -479,9 +479,17 @@ class ServiceConsole:
             if spec.heartbeat and self._heartbeat is not None:
                 try:
                     row["heartbeat"] = self._heartbeat(spec.heartbeat)
+                    # 串行探针可能跨过心跳周期，按每次读取完成时间判定。
+                    observed_at = self._now()
+                    row["heartbeat_observed_at"] = observed_at
+                    observed_day = _local(observed_at).date()
+                    if observed_day != trading_day:
+                        trading_day = observed_day
+                        trading = self._trading_days(trading_day, trading_day)
+                    row["heartbeat_is_session"] = None if trading is None else trading_day in trading
                     advertised = row["heartbeat"].get("expected_interval_s")
                     row["heartbeat_assessment"] = assess_heartbeat(
-                        spec.heartbeat, row["heartbeat"].get("last_beat"), now, trading,
+                        spec.heartbeat, row["heartbeat"].get("last_beat"), observed_at, trading,
                         active=advertised is not None and advertised <= 2,
                         advertised_interval_s=advertised,
                         advertised_phase=row["heartbeat"].get("phase"),

@@ -112,3 +112,30 @@ def test_agent_host_status_is_kept_in_details():
                       processes=[HostProcess(name="QMT 客户端", pid=972, memory_bytes=1)])
     a = by_source(link_rows(transport(host=host), PREFIX, NOW))["agent"]
     assert a.details["host"]["cpu_ratio"] == 0.2 and a.details["host"]["processes"][0]["pid"] == 972
+
+
+def test_slow_link_reads_use_individual_completion_times(tmp_path):
+    clock = [NOW]
+    data = transport(agent_age=-9, market_age=-24)
+
+    class SlowReads:
+        def get_key(self, key):
+            clock[0] += timedelta(seconds=10 if key.endswith(":agent") else 15)
+            return data.get_key(key)
+
+    rows = link_rows(SlowReads(), PREFIX, lambda: clock[0])
+    samples = by_source(rows)
+    for source in ("agent", "market"):
+        assert (samples[source].age_s, samples[source].fresh) == (1, True)
+    assert samples["executor"].age_s == 1.5
+    store = HealthStore(tmp_path / "links.sqlite3")
+    store.record_link_samples(rows, now=lambda: clock[0])
+    times = {r["source"]: r["sampled_at_utc"] for r in store.link_samples(NOW)}
+    assert times["agent"] == times["redis_rtt"] == times["executor"] == "2026-11-18T02:00:10+00:00"
+    assert times["market"] == "2026-11-18T02:00:25+00:00"
+
+
+def test_link_read_clock_preserves_real_skew_and_stale():
+    rows = by_source(link_rows(transport(agent_age=-2, market_age=46), PREFIX, lambda: NOW))
+    assert (rows["agent"].age_s, rows["agent"].fresh) == (-2, False)
+    assert (rows["market"].age_s, rows["market"].fresh) == (46, False)

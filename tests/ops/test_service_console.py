@@ -61,3 +61,58 @@ def test_unparseable_output_fails_unknown_and_timeout_allows_busy_node():
     assert parse_schtasks_csv("错误: 系统找不到指定的文件。") == {}
     assert parse_schtasks_csv(ZH_TASK_CSV.replace('"0","admin"', '"—","admin"')) == {}
     assert WINDOWS_TASK_TIMEOUT >= 15.0
+
+
+def test_heartbeat_read_time_controls_age_phase_and_recorded_time(tmp_path):
+    from datetime import datetime, timedelta
+
+    from qsys.ops.health import MORNING, PREPARE
+    from qsys.ops.health_observer_cli import observation
+    from qsys.ops.service_console import ServiceConsole
+
+    class Calendar:
+        def sessions_in_range(self, start, end):
+            return [start]
+
+    for start in (datetime(2026, 12, 17, 8, 59, 55), datetime(2026, 12, 16, 23, 59, 55)):
+        clock = [start]
+        finished = datetime(2026, 12, 17, 9, 0, 5)
+
+        def read(source):
+            if source == "market":
+                clock[0] = finished
+            return {"last_beat": clock[0] + timedelta(seconds=3 if source == "agent" else 0)}
+
+        console = ServiceConsole(tmp_path, calendar=Calendar, heartbeat=read,
+                                 now=lambda: clock[0], systemd=lambda unit: {})
+        rows = {row["spec"].id: row for row in console.process_status()}
+        item = observation(rows["market-gateway"], start, PREPARE)
+        assert (item.reason_code, item.phase, item.observed_at_utc) == ("heartbeat_fresh", MORNING, finished)
+        assert rows["shadow-agent"]["heartbeat_assessment"].reason_code == "clock_skew"
+        assert rows["live-core"]["heartbeat_assessment"].age_s == 0
+
+
+def test_midnight_calendar_failure_does_not_reuse_previous_session(tmp_path):
+    from datetime import datetime
+
+    from qsys.ops.service_console import ServiceConsole
+
+    start = datetime(2026, 12, 16, 23, 59, 59)
+    finish = datetime(2026, 12, 17, 0, 0, 1)
+    clock = [start]
+
+    class Calendar:
+        def sessions_in_range(self, first, last):
+            return [first]
+
+    def read(source):
+        if source == "core":
+            clock[0] = finish
+        return {"last_beat": clock[0]}
+
+    console = ServiceConsole(tmp_path, calendar=lambda: Calendar() if clock[0] == start else None,
+                             heartbeat=read, now=lambda: clock[0], systemd=lambda unit: {})
+    rows = {row["spec"].id: row for row in console.process_status()}
+    assert rows["paper"]["heartbeat_is_session"] is True
+    assert rows["live-core"]["heartbeat_is_session"] is None
+    assert rows["live-core"]["heartbeat_assessment"].reason_code == "calendar_unavailable"
