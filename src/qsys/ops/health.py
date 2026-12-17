@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import logging
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -241,6 +242,7 @@ class LinkSample:
     threshold_s: float | None
     fresh: bool | None
     details: dict
+    sampled_at: datetime | None = None
 
 
 def _utc_iso(at: datetime) -> str:
@@ -367,16 +369,17 @@ class HealthStore:
             "details",
         ))
 
-    def record_link_samples(self, rows: list[LinkSample], *, now: datetime) -> None:
+    def record_link_samples(self, rows: list[LinkSample], *, now: datetime | Callable[[], datetime]) -> None:
         """写入一轮链路采样并清理 48 小时前的采样（同一事务）；失败只记日志，不影响采样循环。"""
         if self.read_only:
             raise RuntimeError("cannot record into a read-only health store")
+        now = now() if callable(now) else now
         try:
             with self._connect() as con:
                 con.executemany(
                     "INSERT INTO link_samples (sampled_at_utc, source, beat_at_utc, age_s, threshold_s, fresh, details)"
                     " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [(_utc_iso(now), r.source, _utc_iso(r.beat_at) if r.beat_at else None, r.age_s, r.threshold_s,
+                    [(_utc_iso(r.sampled_at or now), r.source, _utc_iso(r.beat_at) if r.beat_at else None, r.age_s, r.threshold_s,
                       None if r.fresh is None else int(r.fresh), json.dumps(r.details, ensure_ascii=False, sort_keys=True))
                      for r in rows])
                 con.execute("DELETE FROM link_samples WHERE sampled_at_utc < ?", (_utc_iso(now - LINK_RETENTION),))
