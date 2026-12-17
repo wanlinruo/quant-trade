@@ -54,3 +54,8 @@ def test_snapshot_sha_is_order_independent():
     b = build_snapshot(DAY, _index().reverse(),
                        {k: v.reverse() for k, v in reversed(list(MEMBERS.items()))}, FETCHED)
     assert a.source_sha == b.source_sha and len(a.source_sha) == 64
+
+
+def test_snapshot_sha_matches_pre_evidence_format():
+    snap = build_snapshot(DAY, _index(), MEMBERS, FETCHED)
+    assert snap.source_sha == "6c61d166a078f40e437e38042116742362e665cfb4cd6b87fc79bf361df83c1f"

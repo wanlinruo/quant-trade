@@ -22,7 +22,7 @@ from dataclasses import astuple
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from qsys.data.board.concepts import ConceptSnapshot
+from qsys.data.board.concepts import EVIDENCE_VERSION, ConceptSnapshot, evidence_sha
 from qsys.data.board.live import BoardDay, Event, Sentiment, Tracked
 from qsys.live.messages import MarketQuote
 
@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS prev_heights (
   day TEXT NOT NULL, symbol TEXT NOT NULL, height INTEGER, PRIMARY KEY (day, symbol));
 CREATE TABLE IF NOT EXISTS st_symbols (
   day TEXT NOT NULL, symbol TEXT NOT NULL, PRIMARY KEY (day, symbol));
+CREATE TABLE IF NOT EXISTS concept_evidence (
+  day TEXT PRIMARY KEY, version INTEGER NOT NULL, index_rows TEXT NOT NULL,
+  binding_sha TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS concepts (
   day TEXT NOT NULL, code TEXT NOT NULL, name TEXT, index_count INTEGER,
   member_rows INTEGER NOT NULL, PRIMARY KEY (day, code));
@@ -129,6 +132,9 @@ class BoardStore:
                          st_symbols: Iterable[str] | None,
                          concepts: ConceptSnapshot | None, concept_names: Mapping[str, str],
                          concept_error: str | None, prepared_at: datetime) -> None:
+        """证据与准备数据同事务，证据写失败时整日准备回滚，避免留下已准备标记。"""
+        if concepts is not None and concepts.day != day:
+            raise ValueError("概念快照与准备日期不一致")
         d = day.isoformat()
         with _connect(self.path, BOARD_SCHEMA) as con:
             con.execute(
@@ -155,6 +161,12 @@ class BoardStore:
                     "INSERT INTO concept_members VALUES (?,?,?)",
                     [(d, code, s) for code, m in sorted(concepts.members.items())
                      for s in sorted(m)])
+                if concepts.index_rows is not None:
+                    con.execute(
+                        "INSERT INTO concept_evidence (day, version, index_rows, binding_sha) "
+                        "VALUES (?,?,?,?)",
+                        (d, EVIDENCE_VERSION, json.dumps(concepts.index_rows),
+                         evidence_sha(day, concepts.fetched_at, concepts.source_sha)))
 
     def load_board_day(self, day: date) -> BoardDay:
         """从看板库还原当日输入（重启续跑与收盘重放都用它，保证同一输入）。"""

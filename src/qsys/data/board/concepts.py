@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 
 import polars as pl
@@ -33,6 +33,7 @@ class ConceptSnapshot:
     members: Mapping[str, frozenset[str]]
     index_count: Mapping[str, int]
     source_sha: str
+    index_rows: tuple[str, ...] | None = field(default=None, compare=False, repr=False)
 
     def concepts_of(self, symbol: str) -> frozenset[str]:
         return frozenset(code for code, symbols in self.members.items()
@@ -48,11 +49,24 @@ def build_snapshot(day: date, index: pl.DataFrame, members: Mapping[str, pl.Data
         for code, frame in members.items() if code in codes
     }
     counts = dict(zip(concepts["ts_code"].to_list(), concepts["count"].to_list(), strict=True))
+    rows = tuple(sorted(json.dumps(row, sort_keys=True, default=str)
+                        for row in concepts.to_dicts()))
+    return ConceptSnapshot(day, fetched_at, member_sets, counts,
+                           snapshot_sha(rows, member_sets), rows)
+
+
+def snapshot_sha(rows: tuple[str, ...], members: Mapping[str, frozenset[str]]) -> str:
+    """沿用 #648 的完整索引行与唯一成员哈希，包含排除概念和空集合。"""
     canonical = {
-        "index": sorted(json.dumps(row, sort_keys=True, default=str)
-                        for row in concepts.to_dicts()),
-        "members": {code: sorted(syms) for code, syms in sorted(member_sets.items())},
+        "index": rows,
+        "members": {code: sorted(syms) for code, syms in sorted(members.items())},
     }
-    sha = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
-    return ConceptSnapshot(day=day, fetched_at=fetched_at, members=member_sets,
-                           index_count=counts, source_sha=sha)
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
+
+
+EVIDENCE_VERSION = 1
+
+
+def evidence_sha(day: date, fetched_at: datetime, source_sha: str) -> str:
+    payload = [EVIDENCE_VERSION, day.isoformat(), fetched_at.isoformat(), source_sha]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
