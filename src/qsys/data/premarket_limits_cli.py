@@ -98,9 +98,14 @@ def main() -> int:
             code = run_premarket_limits(
                 TushareProvider(client), warehouse,
                 transport, deploy.streams, day,
-                deadline=datetime.combine(day, DEADLINE),
+                deadline=datetime.combine(day, DEADLINE), progress=step.progress,
             )
             step.rows = WarehouseQuery(warehouse).price_limits(None, day, day).height
+            if excluded := step.progress.get("excluded_bj_listings"):
+                step.detail = (
+                    f"当日源数据 {step.progress['source_rows']} 行，发布 {step.rows} 行，"
+                    f"隔离北交所上市首日特殊限价 {excluded}"
+                )
             if code != 0:
                 step.fail(
                     f"{DEADLINE:%H:%M} 仍未取到完整数据；"

@@ -246,3 +246,71 @@ def test_suspension_query_failure_is_not_written_as_an_empty_snapshot(warehouse)
             SuspensionProvider(error=TimeoutError("slow source")), warehouse, DAY,
         )
     assert WarehouseQuery(warehouse).suspensions(None, DAY, DAY).height == 0
+
+
+class ListingProvider(Provider):
+    def __init__(self, codes, *, dates=("20260917",), upper=99999.99, lower=0.0):
+        raw = _limits(codes, pre_close=[9.10] * len(codes)).with_columns(
+            pl.Series("up_limit", [10.01] * (len(codes) - 1) + [upper]),
+            pl.Series("down_limit", [8.19] * (len(codes) - 1) + [lower]),
+        )
+        super().__init__(raw)
+        self.basic = pl.DataFrame({"ts_code": [codes[-1]] * len(dates), "list_date": dates})
+
+    def stock_basic(self, list_status):
+        assert list_status == "L"
+        return self.basic
+
+
+def test_bj_listing_excludes_only_verified_sentinel(warehouse):
+    from qsys.data.pipeline.canonical_publish import publish_premarket
+
+    _seed_previous(warehouse, 1)
+    transport, streams = MemoryTransport(), StreamConfig()
+    progress = {}
+    code = run_premarket_limits(
+        ListingProvider(["000001.SZ", "920097.BJ"]), warehouse, transport, streams, DAY,
+        deadline=datetime.combine(DAY, datetime.min.time()), progress=progress,
+    )
+    assert code == 0
+    assert progress == {"source_rows": 2, "excluded_bj_listings": ["920097.BJ"]}
+    assert json.loads(transport.get_key(publish_key(streams, DAY))) == {"000001.SZ": [10.01, 8.19]}
+    assert publish_premarket(warehouse, DAY).counts["price_limit_daily"] == 1
+    query = WarehouseQuery(warehouse)
+    for read in (query.price_limits, query.price_limit_daily):
+        assert read(None, DAY, DAY).select("symbol", "limit_up", "limit_down").rows() == [
+            ("000001.SZ", 10.01, 8.19)
+        ]
+
+
+@pytest.mark.parametrize(("codes", "kwargs", "previous"), [
+    (["000001.SZ", None, "920097.BJ"], {}, 1),
+    (["000001.SZ", "123.BJ", "920097.BJ"], {}, 1),
+    (["000001.SZ", "920097.SH"], {}, 1),
+    (["000001.SZ", "920097.BJ"], {"upper": 99999.98}, 1),
+    (["000001.SZ", "920097.BJ"], {"lower": -0.01}, 1),
+    (["000001.SZ", "920097.BJ"], {"dates": ()}, 1),
+    (["000001.SZ", "920097.BJ"], {"dates": ("20260916",)}, 1),
+    (["000001.SZ", "920097.BJ"], {"dates": ("20260917", "20260917")}, 1),
+    (["920097.BJ"], {}, 0),
+    (["000001.SZ", "920097.BJ"], {}, 2),
+    (["920097.BJ", "920097.BJ"], {}, 1),
+])
+def test_unverified_or_incomplete_bands_never_publish(warehouse, codes, kwargs, previous):
+    if previous:
+        _seed_previous(warehouse, previous)
+    transport, streams = MemoryTransport(), StreamConfig()
+    provider = ListingProvider(codes, **kwargs)
+    assert not sync_premarket_limits(provider, warehouse, transport, streams, DAY)
+    assert WarehouseQuery(warehouse).price_limits(None, DAY, DAY).height == 0
+    assert transport.get_key(publish_key(streams, DAY)) is None
+
+
+def test_bj_exclusion_cannot_remove_existing_valid_band(warehouse):
+    transport, streams = MemoryTransport(), StreamConfig()
+    codes = ["000001.SZ", "920097.BJ"]
+    assert sync_premarket_limits(Provider(_limits(codes)), warehouse, transport, streams, DAY)
+    before = transport.get_key(publish_key(streams, DAY))
+    assert not sync_premarket_limits(ListingProvider(codes), warehouse, transport, streams, DAY)
+    assert WarehouseQuery(warehouse).price_limits(None, DAY, DAY).height == 2
+    assert transport.get_key(publish_key(streams, DAY)) == before

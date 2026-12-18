@@ -12,13 +12,29 @@ from __future__ import annotations
 import json
 import time
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import structlog
 
 log = structlog.get_logger(__name__)
 
 API = "https://api.tushare.pro"
+
+
+_Observer = Callable[[dict, dict], None]
+_limit_observer: ContextVar[_Observer | None] = ContextVar("limit_observer", default=None)
+
+
+@contextmanager
+def observe_limit_list(observer: _Observer) -> Iterator[None]:
+    """只在当前同步上下文观察解码前的列与行，不传请求体或凭证。"""
+    token = _limit_observer.set(observer)
+    try:
+        yield
+    finally:
+        _limit_observer.reset(token)
 
 
 class TushareError(RuntimeError):
@@ -74,6 +90,12 @@ class TushareClient:
                 raise TushareError(f"{api_name} 返回 code={code}: {msg}")
 
             data = payload.get("data") or {}
+            if api_name == "limit_list_d" and (observer := _limit_observer.get()):
+                try:
+                    observer(params, data)
+                except Exception:
+                    # 观察失败时缺少该请求的证据，不改变解析、重试或原异常。
+                    log.warning("limit_list.observation_failed")
             names = data.get("fields") or []
             return [dict(zip(names, row)) for row in (data.get("items") or [])]
 
