@@ -9,6 +9,7 @@ QMT `get_full_tick` 不给涨跌停价，所以模拟盘、影子盘、实盘的
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
@@ -43,8 +44,27 @@ def sanitize_pre_close_expr(column: str = "pre_close", *, alias: str = "pre_clos
     )
 
 
+def _confirmed_bj_listings(provider, invalid: pl.DataFrame, day: date) -> bool:
+    """只隔离已实测的首日特殊值，不能将任意零跌停价解释为无限价。"""
+    for row in invalid.iter_rows(named=True):
+        if (not re.fullmatch(r"[0-9]{6}\.BJ", row["symbol"] or "")
+                or (row["limit_up"], row["limit_down"]) != (99999.99, 0.0)):
+            return False
+    basic = provider.stock_basic("L")
+    if basic.is_empty():
+        return False
+    symbols = invalid["symbol"].to_list()
+    matches = basic.filter(pl.col("ts_code").is_in(symbols))
+    return (
+        matches.height == len(symbols)
+        and matches["ts_code"].n_unique() == len(symbols)
+        and all(value == day.strftime("%Y%m%d") for value in matches["list_date"])
+    )
+
+
 def sync_premarket_limits(
     provider, warehouse: Warehouse, transport: Transport, streams: StreamConfig, day: date,
+    *, progress: dict[str, object] | None = None,
 ) -> bool:
     """取一次当日 stk_limit；完整则写仓库并发布，返回 True。"""
     raw = provider.stk_limit(day)
@@ -70,6 +90,10 @@ def sync_premarket_limits(
         log.warning("premarket_limits.empty_for_day", day=str(day), raw_rows=raw.height)
         return False
 
+    if any(not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", symbol or "") for symbol in frame["symbol"]):
+        log.warning("premarket_limits.invalid_symbol", day=str(day))
+        return False
+
     if frame["symbol"].n_unique() != frame.height:
         dup_syms = (
             frame.group_by("symbol").len().filter(pl.col("len") > 1)["symbol"].to_list()[:5]
@@ -87,11 +111,6 @@ def sync_premarket_limits(
     previous = query.price_limits(None, day - timedelta(days=30), day - timedelta(days=1))
     expected = (previous.filter(pl.col("dt") == previous["dt"].max()).height
                 if previous.height else 0)
-    if frame.height < expected * COMPLETE_RATIO:
-        log.warning("premarket_limits.incomplete", day=str(day), rows=frame.height,
-                    previous_rows=expected)
-        return False
-
     invalid_limits = frame.filter(
         pl.col("limit_up").is_null()
         | ~pl.col("limit_up").is_finite()
@@ -100,13 +119,19 @@ def sync_premarket_limits(
         | (pl.col("limit_down") <= 0.0)
         | (pl.col("limit_down") >= pl.col("limit_up"))
     )
-    if invalid_limits.height > 0:
-        log.warning(
-            "premarket_limits.invalid_limit_bands",
-            day=str(day),
-            invalid_rows=invalid_limits.height,
-            sample=invalid_limits["symbol"].to_list()[:5],
-        )
+    excluded = invalid_limits["symbol"].to_list()
+    if excluded:
+        if not _confirmed_bj_listings(provider, invalid_limits, day):
+            log.warning("premarket_limits.invalid_limit_bands", day=str(day),
+                        invalid_rows=len(excluded), sample=excluded[:5])
+            return False
+        log.warning("premarket_limits.excluded_bj_listings", day=str(day),
+                    source_rows=frame.height, symbols=excluded)
+        frame = frame.filter(~pl.col("symbol").is_in(excluded))
+
+    if frame.is_empty() or frame.height < expected * COMPLETE_RATIO:
+        log.warning("premarket_limits.incomplete", day=str(day), rows=frame.height,
+                    previous_rows=expected)
         return False
 
     pc_nulls = frame["pre_close"].null_count()
@@ -118,6 +143,10 @@ def sync_premarket_limits(
             total_rows=frame.height,
         )
     existing = query.price_limits(None, date(day.year, 1, 1), date(day.year, 12, 31))
+    current = existing.filter(pl.col("dt") == day)
+    if not set(current["symbol"]).issubset(frame["symbol"]):
+        log.warning("premarket_limits.would_drop_symbols", day=str(day))
+        return False
     merged = (
         pl.concat([existing.filter(pl.col("dt") != day), frame], how="vertical_relaxed")
         .sort(["symbol", "dt"]).select(schema.PRICE_LIMITS_DAILY.names)
@@ -128,6 +157,8 @@ def sync_premarket_limits(
         row["symbol"]: [row["limit_up"], row["limit_down"]]
         for row in frame.iter_rows(named=True)
     }))
+    if progress is not None and excluded:
+        progress.update(source_rows=frame.height + len(excluded), excluded_bj_listings=excluded)
     log.info("premarket_limits.synced", day=str(day), rows=frame.height)
     return True
 
@@ -135,13 +166,16 @@ def sync_premarket_limits(
 def run_premarket_limits(
     provider, warehouse: Warehouse, transport: Transport, streams: StreamConfig, day: date,
     *, deadline: datetime, interval: timedelta = timedelta(minutes=1),
+    progress: dict[str, object] | None = None,
     now: Callable[[], datetime] = datetime.now,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """重试到 `deadline`；成功返回 0，到点仍未取到完整数据返回 1。"""
     while True:
         try:
-            if sync_premarket_limits(provider, warehouse, transport, streams, day):
+            if sync_premarket_limits(
+                provider, warehouse, transport, streams, day, progress=progress,
+            ):
                 return 0
         except Exception as exc:  # 单次接口失败继续重试，到点仍失败再报错
             log.warning("premarket_limits.attempt_failed", day=str(day), error=str(exc))
