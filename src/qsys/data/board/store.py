@@ -198,14 +198,20 @@ class BoardStore:
 
     # ---- 盘中 ----
     def append_raw(self, day: date, published_at: datetime,
-                   quotes: Mapping[str, MarketQuote]) -> None:
+                   quotes: Mapping[str, MarketQuote]) -> bool:
         self.raw_dir.mkdir(parents=True, exist_ok=True)
         p = _iso(published_at)
         rows = [(p, s, _iso(qt.at), qt.price, qt.open, qt.high, qt.low, qt.prev_close,
                  qt.volume, qt.amount, qt.bid1, qt.ask1, qt.bid1_volume, qt.ask1_volume,
                  int(qt.suspended)) for s, qt in sorted(quotes.items())]
         with _connect(self.raw_path(day), RAW_SCHEMA) as con:
-            con.executemany(f"INSERT OR IGNORE INTO raw VALUES ({','.join('?' * 15)})", rows)
+            # 未准备时没有 BoardDay，重启后也必须按整帧拒绝重复和乱序数据。
+            con.execute("BEGIN IMMEDIATE")
+            last = con.execute("SELECT MAX(published_at) FROM raw").fetchone()[0]
+            if last is not None and published_at <= datetime.fromisoformat(last):
+                return False
+            con.executemany(f"INSERT INTO raw VALUES ({','.join('?' * 15)})", rows)
+        return True
 
     def save_step(self, day: date, published_at: datetime, events: list[Event],
                   sentiment: Sentiment, tracked: Mapping[str, Tracked]) -> None:

@@ -37,6 +37,7 @@ from qsys.data.board.live import BoardDay
 from qsys.data.board.reconcile import Observed, reconcile
 from qsys.data.board.store import BoardStore
 from qsys.live.messages import QuoteSnapshot
+from qsys.ops.storage import FREE_FAIL_BYTES, GIB, disk_status
 
 log = structlog.get_logger("limit-up-board")
 TZ = ZoneInfo("Asia/Shanghai")
@@ -56,6 +57,10 @@ SLOW_FETCH_S = 3.0
 FETCH_BACKOFF_S, FETCH_BACKOFF_MAX_S = 30.0, 120.0
 
 
+class _WarehouseBusy(TimeoutError):
+    """共享锁未取得，区别于已经持锁后的查询超时。"""
+
+
 @contextmanager
 def shared_lock(path: Path | None, timeout_s: float = 120.0) -> Iterator[None]:
     """读 warehouse 时短暂持有共享锁，避免读到写入中的分区；不长期占锁阻塞写入方。"""
@@ -71,7 +76,7 @@ def shared_lock(path: Path | None, timeout_s: float = 120.0) -> Iterator[None]:
         first = True
         while True:
             if not first and time_mod.monotonic() >= deadline:
-                raise TimeoutError("warehouse 写锁长时间被占用")
+                raise _WarehouseBusy("warehouse 写锁长时间被占用")
             first = False
             try:
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -79,7 +84,7 @@ def shared_lock(path: Path | None, timeout_s: float = 120.0) -> Iterator[None]:
             except BlockingIOError:
                 remaining = deadline - time_mod.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("warehouse 写锁长时间被占用") from None
+                    raise _WarehouseBusy("warehouse 写锁长时间被占用") from None
                 time_mod.sleep(min(step_s, remaining))
         yield
     finally:
@@ -269,7 +274,8 @@ class Collector:
                 self.st[day] = set(frame["ts_code"].to_list()) if not frame.is_empty() else None
             except Exception:
                 self.st[day] = None
-        with shared_lock(self.lock, timeout_s=self.lock_timeout_s):
+        # 不在准备阶段排队等盘前写锁，下一轮重试期间仍要采集原始帧。
+        with shared_lock(self.lock, timeout_s=0):
             limits_frame = self.query.price_limits(None, day, day)
             locked_ver = self._read_calendar_version(day)
             if (locked_ver is not None
@@ -347,23 +353,33 @@ class Collector:
             fetch_seconds=None if elapsed is None else round(elapsed, 3),
             fetch_backoff_s=self.fetch_backoff_s)
 
-    def collect(self, day: date, now: datetime) -> bool:
+    def collect(self, day: date, now: datetime, *, raw_only: bool = False) -> bool:
         if self.next_fetch is not None and now < self.next_fetch:
             return False
+        if raw_only:
+            # 限价全天未到会留下无法压缩的跨日原始库，额外采集须保护数据盘。
+            self.store.raw_dir.mkdir(parents=True, exist_ok=True)
+            if disk_status(self.store.raw_dir).free < FREE_FAIL_BYTES + GIB:
+                raise OSError("原始行情盘不足 11 GiB，暂停限价就绪前的额外采集")
         raw = self.fetch(now)
         if not raw:
             return False
         snapshot = QuoteSnapshot.model_validate_json(raw)
-        board = self.board
-        assert board is not None
         published = snapshot.published_at.replace(tzinfo=None)
-        if published.date() != day or (board.last_published is not None
-                                        and published <= board.last_published):
+        if published.date() != day or not snapshot.quotes:
             return False
+        board = None if raw_only else self.board
+        if not raw_only:
+            assert board is not None and board.day == day
+            if board.last_published is not None and published <= board.last_published:
+                return False
         if not self._calendar_still_open(day):
             self.status["phase"] = "closed"
             return False
-        self.store.append_raw(day, published, snapshot.quotes)
+        if not self.store.append_raw(day, published, snapshot.quotes):
+            return False
+        if board is None:
+            return True
         got = board.ingest(published, snapshot.quotes)
         if got is None:
             return False
@@ -404,23 +420,31 @@ class Collector:
             self._prepare_retry_after = None
             self.status["phase"] = "closed"
             return
+        collecting = COLLECT_FROM <= clock <= COLLECT_UNTIL
         if not self.store.prepared(day):
             self.status["phase"] = "preparing"
-            if (self._prepare_retry_after is not None
-                    and self.monotonic() < self._prepare_retry_after[1]):
-                return
-            if not self.prepare(day, sessions):
+            if self._prepare_retry_after is None or self.monotonic() >= self._prepare_retry_after[1]:
+                try:
+                    ready = self.prepare(day, sessions)
+                except _WarehouseBusy:
+                    ready = False
                 if self._sessions_retry_after is not None and self._sessions_retry_after[0] == day:
                     self._prepare_retry_after = None
                     self.status["phase"] = "closed"
-                else:
-                    self._prepare_retry_after = (day, self.monotonic() + self.prepare_retry_s)
+                    return
+                self._prepare_retry_after = None if ready else (
+                    day, self.monotonic() + self.prepare_retry_s)
+            if self._prepare_retry_after is not None:
+                if collecting:
+                    if not self._calendar_still_open(day):
+                        self.status["phase"] = "closed"
+                        return
+                    self.collect(day, now, raw_only=True)
                 return
-            self._prepare_retry_after = None
         if self.board is None or self.board.day != day:
             self.board = self.restore(day)
             self.next_reconcile = None
-        if COLLECT_FROM <= clock <= COLLECT_UNTIL:
+        if collecting:
             if not self._calendar_still_open(day):
                 self.status["phase"] = "closed"
                 return
