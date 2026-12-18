@@ -24,8 +24,16 @@ class _Budget:
 _CURRENT: ContextVar[_Budget | None] = ContextVar("qsys_query_budget", default=None)
 
 
-def connect_warehouse_query():
+class QueryTempRequired(RuntimeError):
+    """当前预算要求专属临时目录，不能用于禁止落盘的查询。"""
+
+
+def connect_warehouse_query(*, allow_temp: bool = True):
     budget = _CURRENT.get()
+    if not allow_temp:
+        if budget is not None or os.environ.get("QSYS_QUERY_TEMP_ROOT"):
+            raise QueryTempRequired
+        return duckdb.connect(config={"temp_directory": ""})
     if budget is None and os.environ.get("QSYS_QUERY_TEMP_ROOT"):
         budget = _Budget(
             memory_limit_mb=int(os.environ["QSYS_QUERY_MEMORY_MB"]),

@@ -15,6 +15,12 @@ from qsys.ops.services import FAILED, SKIPPED, SUCCEEDED, WARNING
 
 
 @dataclass(frozen=True)
+class LimitBinding:
+    rows: int
+    sha256: str
+
+
+@dataclass(frozen=True)
 class AttemptCheck:
     status: Literal["candidate_consistent", "rejected"]
     sources: tuple[str, ...]
@@ -23,6 +29,9 @@ class AttemptCheck:
     started_at: str | None = None
     session: date | None = None
     verification_run_id: str | None = None
+    finished_at: datetime | None = None
+    up: LimitBinding | None = None
+    broken: LimitBinding | None = None
 
 
 # v1 按 CLI 实际执行顺序。可选步骤存在时也必须核验，不能用缺步骤的成功摘要替代。
@@ -295,6 +304,9 @@ def check_attempts(
             reason = "malformed_evidence"
         if reason:
             return AttemptCheck("rejected", tuple(sources + paths), reason)
+    # 只从已核验的同一份原文投影。下游不再按路径或 run_id 重取记录。
+    limits = latest["steps"][-1]["progress"]["sync_consistency"]["limits"]
     return AttemptCheck("candidate_consistent", tuple(paths), run_id=latest["run_id"],
                         started_at=latest["started_at"], session=session,
-                        verification_run_id=vid)
+                        verification_run_id=vid, finished_at=_time(latest["finished_at"]),
+                        up=LimitBinding(**limits["U"]), broken=LimitBinding(**limits["Z"]))
