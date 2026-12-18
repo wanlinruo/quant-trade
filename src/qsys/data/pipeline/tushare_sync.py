@@ -17,6 +17,8 @@ from datetime import date, datetime, time, timedelta
 
 import structlog
 
+from qsys.data.pipeline.limit_list_evidence import LimitListEvidence
+from qsys.data.providers.tushare_client import observe_limit_list
 from qsys.data.pipeline.index_bars import CSI300
 from qsys.data.pipeline.tushare_daily import compose_daily, write_year
 from qsys.data.pipeline import tushare_reference as reference
@@ -30,7 +32,7 @@ from qsys.data.pipeline.first_board_inputs import (
     verify_first_board_asset_health,
 )
 from qsys.data.storage import Warehouse
-from qsys.ops.services import ServiceRun, record_step
+from qsys.ops.services import ServiceRun, Step, record_step
 
 log = structlog.get_logger(__name__)
 
@@ -52,7 +54,8 @@ def _sync_name_history(provider, warehouse: Warehouse, _days: list[date]) -> int
     return reference.ingest_name_history(provider, warehouse)
 
 
-def _sync_limit_list(provider, warehouse: Warehouse, days: list[date]) -> int:
+def _sync_limit_list(provider, warehouse: Warehouse, days: list[date], *,
+                     run: ServiceRun | None = None, step: Step | None = None) -> int:
     """当日名单 + 最近几个交易日里仍为空的名单（D-12）。
 
     `limit_list_d` 实测晚于 17:00 发布，19:00 那次若也没取到，下一次同步
@@ -66,7 +69,19 @@ def _sync_limit_list(provider, warehouse: Warehouse, days: list[date]) -> int:
     if retry:
         log.warning("limit_list.refetch_empty_sessions",
                     days=[str(day) for day in retry])
-    return reference.ingest_limit_list(provider, warehouse, sorted({*retry, *days}))
+    requested = sorted({*retry, *days})
+    if run is None or step is None:
+        return reference.ingest_limit_list(provider, warehouse, requested)
+
+    evidence = LimitListEvidence(requested)
+    with observe_limit_list(evidence.observe):
+        written = reference.ingest_limit_list(provider, warehouse, requested)
+    # 仍在生产同步的外层独占锁内。不能将回读异常变成同步失败。
+    try:
+        step.progress = evidence.progress(run, query)
+    except Exception:
+        step.progress = {"limit_list_evidence": {"version": 1, "error": "observation_failed"}}
+    return written
 
 
 def _recent_sessions_without_rows(query, days: list[date], reader) -> list[date]:
@@ -208,7 +223,9 @@ def sync(provider, warehouse: Warehouse, day: date, *,
             continue
         label, interface, table = STEP_SOURCES.get(name, (name, None, name))
         with record_step(run, label, interface=interface, table=table) as step:
-            if ingest is reference.ingest_suspensions:
+            if ingest is _sync_limit_list:
+                counts[name] = step.rows = ingest(provider, warehouse, [day], run=run, step=step)
+            elif ingest is reference.ingest_suspensions:
                 def observed(audit):
                     step.progress = audit.progress
                     step.detail = audit.detail
