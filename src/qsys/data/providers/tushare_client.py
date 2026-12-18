@@ -23,6 +23,20 @@ log = structlog.get_logger(__name__)
 API = "https://api.tushare.pro"
 
 
+_FactObserver = Callable[[str, dict, dict], None]
+_fact_observer: ContextVar[_FactObserver | None] = ContextVar("fact_observer", default=None)
+
+
+@contextmanager
+def observe_daily_facts(observer: _FactObserver) -> Iterator[None]:
+    """观察日线、ST 和日历的原始响应，避免 zip 丢失分页、重复列和行宽证据。"""
+    token = _fact_observer.set(observer)
+    try:
+        yield
+    finally:
+        _fact_observer.reset(token)
+
+
 _Observer = Callable[[dict, dict], None]
 _limit_observer: ContextVar[_Observer | None] = ContextVar("limit_observer", default=None)
 
@@ -96,6 +110,11 @@ class TushareClient:
                 except Exception:
                     # 观察失败时缺少该请求的证据，不改变解析、重试或原异常。
                     log.warning("limit_list.observation_failed")
+            if api_name in ("daily", "stock_st", "trade_cal") and (fact := _fact_observer.get()):
+                try:
+                    fact(api_name, params, data)
+                except Exception:
+                    log.warning("daily_facts.observation_failed")
             names = data.get("fields") or []
             return [dict(zip(names, row)) for row in (data.get("items") or [])]
 

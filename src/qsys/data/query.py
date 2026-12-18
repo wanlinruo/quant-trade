@@ -1054,7 +1054,8 @@ class WarehouseQuery:
         return self._con.execute(sql + " ORDER BY dt", params).pl()
 
     def metric_checks(
-        self, metric_id: str | None = None, check_id: str | None = None
+        self, metric_id: str | None = None, check_id: str | None = None, *,
+        run_id: str | None = None,
     ) -> pl.DataFrame:
         """自动验证结果；空仓库也返回带完整 schema 的空表。"""
         glob = self._glob("metric_checks", partitioned=True)
@@ -1070,6 +1071,9 @@ class WarehouseQuery:
         if check_id is not None:
             clauses.append("check_id = ?")
             params.append(check_id)
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            params.append(run_id)
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         return self._con.execute(sql + " ORDER BY checked_at DESC", params).pl()

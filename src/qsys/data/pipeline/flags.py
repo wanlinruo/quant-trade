@@ -39,6 +39,7 @@ import polars as pl
 import structlog
 
 from qsys.data import schema
+from qsys.data.pipeline.sync_evidence import capture
 from qsys.data.query import WarehouseQuery
 from qsys.data.storage import Warehouse
 from qsys.markets.ashare import board_of
@@ -153,6 +154,8 @@ def build_daily_flags(
         # 退市整理期池来自独立的 namechange 区间；公告不晚于当日时优先级
         # 高于 stock_st，避免把「退市中昌」重新判成 *ST中昌。
         delisting = query.delisting_pool(back, hi)
+        if hi == end:
+            capture("delisting", delisting)
         if delisting.height:
             delisting = delisting.filter(
                 pl.col("ann_date").is_null() | (pl.col("ann_date") <= pl.col("dt"))

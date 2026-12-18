@@ -17,6 +17,7 @@ from datetime import date, datetime, time, timedelta
 
 import structlog
 
+from qsys.data.pipeline.sync_evidence import capture
 from qsys.data.pipeline.limit_list_evidence import LimitListEvidence
 from qsys.data.providers.tushare_client import observe_limit_list
 from qsys.data.pipeline.index_bars import CSI300
@@ -215,6 +216,7 @@ def sync(provider, warehouse: Warehouse, day: date, *,
             )
 
         frame = compose_daily(daily, provider.daily_basic(day), provider.adj_factor(day))
+        capture("composed", frame)
         counts = {"tushare_daily": write_year(warehouse, frame, day.year)}
         step.rows = counts["tushare_daily"]
     for name, ingest in _REFERENCE_STEPS:
