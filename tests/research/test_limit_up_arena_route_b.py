@@ -965,6 +965,56 @@ def test_pr1b_score_auction_daily_end_to_end_idempotent_holiday_and_deadline(tmp
         )
     assert ArenaReader(state_path).get_snapshot(p_day, "rb_daily_top2") is None
 
+    # 限价迟到时，保存可验证的竞价证据，但不能写入正式评分。
+    from qsys.research.limit_up_v2 import daily_score
+
+    quote_path = cache_dir / f"quotes_0925_{t_day.isoformat()}.parquet"
+    before = datetime(2026, 12, 11, 9, 25, 25, tzinfo=SHANGHAI)
+    cutoff = datetime(2026, 12, 11, 9, 29, 15, tzinfo=SHANGHAI)
+    current = before
+
+    def late_limits(*args, **kwargs):
+        nonlocal current
+        current = cutoff
+        raise ArenaInputsNotReady("missing limits")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(daily_score, "load_warehouse_premarket_limits", late_limits)
+        with pytest.raises(TimeoutError, match="limits_ready=False, quotes_ready=True"):
+            score_auction_daily(wh_dir, state_path, svc_runs, lock_file, board_root,
+                                cache_dir=cache_dir, clock=lambda: current)
+    assert ArenaReader(state_path).get_snapshot(p_day, "rb_daily_top2") is None
+    assert verify_quotes_provenance(
+        quote_path, pl.read_parquet(quote_path), t_day,
+        datetime(2026, 12, 11, 9, 25, 19, tzinfo=SHANGHAI),
+    )["rows"] == len(syms)
+
+    # 限价读完时触及等待截止，即使两个输入齐全也不能启动推理。
+    current = before
+
+    def slow_limits(*args, **kwargs):
+        nonlocal current
+        result = load_warehouse_premarket_limits(*args, **kwargs)
+        current = cutoff
+        return result
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(daily_score, "load_warehouse_premarket_limits", slow_limits)
+        with pytest.raises(TimeoutError, match="截止"):
+            score_auction_daily(wh_dir, state_path, svc_runs, lock_file, board_root,
+                                cache_dir=cache_dir, clock=lambda: current)
+    assert ArenaReader(state_path).get_snapshot(p_day, "rb_daily_top2") is None
+
+    def failed_archive(*args, **kwargs):
+        raise OSError("quote archive unavailable")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(daily_score, "write_verified_quotes_snapshot", failed_archive)
+        with pytest.raises(OSError, match="quote archive unavailable"):
+            score_auction_daily(wh_dir, state_path, svc_runs, lock_file, board_root,
+                                cache_dir=cache_dir, clock=lambda: before)
+    assert ArenaReader(state_path).get_snapshot(p_day, "rb_daily_top2") is None
+
     # Normal 09:25:25 run publishes atomically + writes verified quotes sidecar & archive
     pub = score_auction_daily(
         wh_dir, state_path, svc_runs, lock_file, board_root,

@@ -314,16 +314,6 @@ def score_auction_daily(
                         f"在截止 {wait_cutoff.isoformat()} 前未就绪当日涨跌停或 09:25 完整快照 "
                         f"(limits_ready={limits_df is not None}, quotes_ready={quotes_df is not None})"
                     )
-                if limits_df is None:
-                    try:
-                        with shared_warehouse_lock(warehouse_lock, timeout_s=max(0.5, min(5.0, rem))):
-                            limits_df = load_warehouse_premarket_limits(
-                                warehouse,
-                                target_day,
-                                min_pre_close_coverage=min_market_coverage,
-                            )
-                    except (ArenaInputsNotReady, TimeoutError):
-                        limits_df = None
                 if quotes_df is None:
                     extracted = extract_board_raw_0925_quotes(
                         board_state_root,
@@ -333,6 +323,33 @@ def score_auction_daily(
                     )
                     if extracted is not None:
                         quotes_df, quote_published_at = extracted
+                        # 原始库盘后会压缩；限价未到也应保留首个合格帧，供隔离复盘。
+                        run_id = f"{target_day:%Y%m%d}-{os.getpid()}"
+                        write_verified_quotes_snapshot(
+                            resolved_cache_dir,
+                            target_day,
+                            quotes_df,
+                            quote_published_at,
+                            source="limit_up_board_raw_sqlite",
+                            run_id=run_id,
+                        )
+                rem = _remaining_wait_s()
+                if rem <= 0:
+                    continue
+                if limits_df is None:
+                    try:
+                        with shared_warehouse_lock(warehouse_lock, timeout_s=max(0.5, min(5.0, rem))):
+                            if _remaining_wait_s() <= 0:
+                                continue
+                            limits_df = load_warehouse_premarket_limits(
+                                warehouse,
+                                target_day,
+                                min_pre_close_coverage=min_market_coverage,
+                            )
+                    except (ArenaInputsNotReady, TimeoutError):
+                        limits_df = None
+                if _remaining_wait_s() <= 0:
+                    continue
                 if limits_df is not None and quotes_df is not None and quote_published_at is not None:
                     break
                 sleep_s = min(max(poll_interval_s, 0.05), max(0.0, _remaining_wait_s()))
@@ -340,15 +357,6 @@ def score_auction_daily(
                     continue
                 time.sleep(sleep_s)
 
-            run_id = f"{target_day:%Y%m%d}-{os.getpid()}"
-            write_verified_quotes_snapshot(
-                resolved_cache_dir,
-                target_day,
-                quotes_df,
-                quote_published_at,
-                source="limit_up_board_raw_sqlite",
-                run_id=run_id,
-            )
             step.rows = quotes_df.height
             step.detail = f"快照时刻 {quote_published_at.isoformat()}，限价行数 {limits_df.height}"
 

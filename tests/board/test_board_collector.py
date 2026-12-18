@@ -1094,3 +1094,115 @@ def test_cached_trading_day_collects_and_persists_under_exclusive_warehouse_lock
             assert c.store.last_published(DAY) == datetime(2026, 11, 13, 9, 24, 0)
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@pytest.fixture
+def raw_disk_available(monkeypatch):
+    from qsys.data.board import collector_cli
+    from qsys.ops.storage import DiskStatus, GIB
+
+    monkeypatch.setattr(collector_cli, "disk_status", lambda path: DiskStatus(32 * GIB, 16 * GIB, 16 * GIB))
+
+
+def test_missing_limits_collects_through_backoff_and_replays_once(tmp_path, raw_disk_available):
+    from qsys.research.limit_up_v2.arena_route_b import extract_board_raw_0925_quotes
+
+    q = FakeQuery(limits=False)
+    c, clock, _ = make(tmp_path, query=q)
+    c.transport, c.monotonic = CountingTransport(), Monotonic()
+    c.transport.mono = c.monotonic
+    c.step()
+    c.transport.value = snapshot("09:25:10", {"A.SH": quote("A.SH", "09:25:00", 11, 10, bidv=10)})
+    steps(c, clock, "09:25:10", "09:25:15")
+    assert c.transport.calls == 1 and q.price_limits_calls == 1
+    assert not c.store.prepared(DAY) and c.board is None
+    frame, published = extract_board_raw_0925_quotes(tmp_path, DAY)
+    assert frame["symbol"].to_list() == ["A.SH"] and published.second == 10
+
+    # 重启后同一发布时间换了证券集合也不能混帧，更旧的快照不能倒灌。
+    c, clock, transport = make(tmp_path, query=q)
+    c.monotonic = Monotonic()
+    for now, ts in [("09:25:11", "09:25:10"), ("09:25:26", "09:25:05"),
+                    ("09:25:41", "09:25:41")]:
+        clock.at(now)
+        transport.value = snapshot(ts, {"B.SZ": quote("B.SZ", ts, 21, 20)})
+        c.step()
+    assert [(ts.second, list(rows)) for ts, rows in c.store.raw_snapshots(DAY)] == [
+        (10, ["A.SH"]), (41, ["B.SZ"])]
+    q.limits = True
+    c.monotonic.now = PREPARE_RETRY_S
+    clock.at("09:25:56")
+    c.step()
+    assert c.store.prepared(DAY) and c.board.last_published.second == 41
+    with sqlite3.connect(c.store.path) as con:
+        assert con.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0] == 2
+    clock.at("15:11:00")
+    c.step()
+    assert c.store.compacted(DAY) and not c.store.raw_path(DAY).exists()
+
+
+def test_prepare_lock_busy_keeps_verified_calendar_raw_only(tmp_path, raw_disk_available):
+    c, clock, transport = make(tmp_path, query=FakeQuery(limits=False))
+    c.lock = tmp_path / "warehouse.lock"
+    c.lock.touch()
+    c.calendar_version = lambda day: ("v1",)
+    c.monotonic = Monotonic()
+    c.step()
+    c.monotonic.now = PREPARE_RETRY_S
+    c.lock_timeout_s = 0.1
+    clock.at("09:25:15")
+    transport.value = snapshot("09:25:15", {"A.SH": quote("A.SH", "09:25:00", 11, 10)})
+    with c.lock.open("r") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        c.step()
+    assert not c.store.prepared(DAY) and c.board is None
+    assert [ts for ts, _ in c.store.raw_snapshots(DAY)] == [clock()]
+    c.query.limits = True
+    c.monotonic.now += PREPARE_RETRY_S
+    clock.at("15:11:00")
+    c.step()
+    assert c.store.last_published(DAY) == datetime(2026, 11, 13, 9, 25, 15)
+    assert c.store.compacted(DAY)
+
+
+def test_waiting_for_limits_rechecks_calendar_after_fetch(tmp_path, raw_disk_available):
+    c, clock, transport = make(tmp_path, query=FakeQuery(limits=False))
+    c.monotonic = Monotonic()
+    c.step()
+    clock.at("09:25:15")
+
+    def revoke(key):
+        c.query.calendar_days = [PREV]
+        return snapshot("09:25:15", {"A.SH": quote("A.SH", "09:25:00", 11, 10)})
+
+    transport.get_key = revoke
+    c.step()
+    assert c.status["phase"] == "closed"
+    assert not c.store.raw_path(DAY).exists()
+
+
+def test_unprepared_raw_respects_disk_reserve_and_keeps_prior_day(tmp_path, monkeypatch):
+    from qsys.data.board import collector_cli
+    from qsys.ops.storage import DiskStatus, FREE_FAIL_BYTES, GIB
+
+    c, clock, transport = make(tmp_path, query=FakeQuery(limits=False))
+    c.monotonic = Monotonic()
+    old = c.store.raw_path(PREV)
+    old.parent.mkdir()
+    old.write_bytes(b"prior evidence")
+    free = FREE_FAIL_BYTES + GIB - 1
+
+    def usage(path):
+        assert path == old.parent
+        return DiskStatus(20 * GIB, 20 * GIB - free, free)
+
+    monkeypatch.setattr(collector_cli, "disk_status", usage)
+    clock.at("09:25:15")
+    transport.value = snapshot("09:25:15", {"A.SH": quote("A.SH", "09:25:00", 11, 10)})
+    with pytest.raises(OSError, match="原始行情盘不足"):
+        c.step()
+    assert not c.store.raw_path(DAY).exists() and not c.store.prepared(DAY)
+    free += 1
+    c.step()
+    assert [ts for ts, _ in c.store.raw_snapshots(DAY)] == [clock()]
+    assert old.read_bytes() == b"prior evidence"
