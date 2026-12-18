@@ -7,8 +7,10 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 if __package__:
@@ -22,6 +24,7 @@ else:
         load_component_releases, load_component_releases_file,
     )
 
+SWITCH_PROTOCOL = "component-pair-v1"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -42,8 +45,96 @@ def _writable_by_group_or_other(root: Path) -> Path | None:
     return None
 
 
+def _identity(path: Path) -> tuple | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        content = path.readlink()
+    elif stat.S_ISREG(info.st_mode):
+        content = path.read_bytes()
+    else:
+        raise ValueError(f"unexpected component object: {path}")
+    acl = None
+    if hasattr(os, "listxattr") and "system.posix_acl_access" in os.listxattr(path, follow_symlinks=False):
+        acl = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_mtime_ns, content, acl)
+
+
+def _standalone_idle(unit: str) -> None:
+    triggers = _run(["systemctl", "show", unit, "--all", "--property=TriggeredBy"])
+    if triggers.returncode or not triggers.stdout.startswith("TriggeredBy="):
+        raise ValueError("component triggers unknown")
+    for name in (unit, *triggers.stdout.partition("=")[2].split()):
+        state = _run(["systemctl", "is-active", name], check=False)
+        jobs = _run(["systemctl", "list-jobs", "--no-legend", "--no-pager", name])
+        allowed = {"inactive", "failed"} if name == unit else {"inactive"}
+        if state.returncode != 3 or state.stdout.strip() not in allowed or jobs.returncode or jobs.stdout.strip():
+            raise ValueError(f"component or trigger is not idle: {name}")
+
+
+def _standalone_switch(spec: dict, release: Path, current: Path, dropin: Path) -> None:
+    """Preserve both original inodes. Never overwrite a destination during recovery."""
+    prefix = f".component-{uuid.uuid4().hex}"
+    old_link, old_file = (path.with_name(prefix + ".original") for path in (current, dropin))
+    link, config = (path.with_name(prefix + ".pending") for path in (current, dropin))
+    expected = {path: _identity(path) for path in (current, dropin, old_link, old_file, link, config)}
+    if any(expected[path] for path in (old_link, old_file, link, config)):
+        raise ValueError("component temporary path already exists")
+    history = []
+
+    def check() -> None:
+        _standalone_idle(spec["unit"])
+        if any(_identity(path) != identity for path, identity in expected.items()):
+            raise ValueError("unrecognized state during pointer recovery or activation")
+
+    def move(source: Path, target: Path, *, undo: bool = False) -> None:
+        check()
+        if not expected[source] or expected[target]:
+            raise ValueError("invalid component move")
+        after = {**expected, source: None, target: expected[source]}
+        try:
+            _sudo("mv", "-Tn", "--", str(source), str(target))
+        finally:
+            if _identity(target) == after[target] and _identity(source) is None:
+                expected.update(after)
+                if not undo:
+                    history.append((source, target))
+        check()
+        if expected != after:
+            raise ValueError("incomplete component move")
+
+    payload = ("\n".join(spec["dropin_lines"]) + "\n").encode()
+    with tempfile.NamedTemporaryFile() as stream:
+        stream.write(payload)
+        stream.flush()
+        _sudo("install", "-o", "root", "-g", "root", "-m", "0644", stream.name, str(config))
+    _sudo("ln", "-sT", "--", str(release), str(link))
+    expected[config], expected[link] = _identity(config), _identity(link)
+    if config.read_bytes() != payload or link.readlink() != release:
+        raise ValueError("invalid staged component pair")
+    try:
+        if expected[current]:
+            move(current, old_link)
+            move(dropin, old_file)
+        move(link, current)
+        move(config, dropin)
+        _sudo("systemctl", "daemon-reload")
+        check()
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        if spec["unit"] == "qsys-reboot-drill.service":
+            _require_idle_reboot_drill(spec["unit"])
+        for source, target in reversed(history):
+            move(target, source, undo=True)
+        _sudo("systemctl", "daemon-reload")
+        check()
+        raise
+
+
+# Only the separately fenced premarket installer uses this legacy inner step.
 def _install_file(source: Path, target: Path, mode: str = "0644") -> None:
-    temporary = target.parent / f".{target.name}.new-{os.getpid()}"
+    temporary = target.parent / f".{target.name}.new-{uuid.uuid4().hex}"
     try:
         _sudo(
             "install", "-o", "root", "-g", "root", "-m", mode,
@@ -51,16 +142,16 @@ def _install_file(source: Path, target: Path, mode: str = "0644") -> None:
         )
         _sudo("mv", "-Tf", str(temporary), str(target))
     finally:
-        _sudo("rm", "-f", "--", str(temporary), check=False)
+        _sudo("rm", "-f", "--", str(temporary))
 
 
 def _switch_current(current: Path, target: Path, label: str) -> None:
-    temporary = current.parent / f".{current.name}.{label}-{os.getpid()}"
+    temporary = current.parent / f".{current.name}.{label}-{uuid.uuid4().hex}"
     try:
         _sudo("ln", "-sfn", str(target), str(temporary))
         _sudo("mv", "-Tf", str(temporary), str(current))
     finally:
-        _sudo("rm", "-f", "--", str(temporary), check=False)
+        _sudo("rm", "-f", "--", str(temporary))
 
 
 def _restore(
@@ -68,17 +159,17 @@ def _restore(
     previous_dropin: bytes | None,
 ) -> None:
     if previous is None:
-        _sudo("rm", "-f", "--", str(current), check=False)
+        _sudo("rm", "-f", "--", str(current))
     else:
         _switch_current(current, Path(previous), "rollback")
     if previous_dropin is None:
-        _sudo("rm", "-f", "--", str(dropin), check=False)
+        _sudo("rm", "-f", "--", str(dropin))
     else:
         with tempfile.NamedTemporaryFile() as stream:
             stream.write(previous_dropin)
             stream.flush()
             _install_file(Path(stream.name), dropin)
-    _sudo("systemctl", "daemon-reload", check=False)
+    _sudo("systemctl", "daemon-reload")
 
 
 def _require_idle_reboot_drill(service: str) -> None:
@@ -110,8 +201,34 @@ def _require_no_later_component_override(spec: dict) -> None:
                                      "migrate conflicting drop-in before activation")
 
 
+def _check_paths(spec: dict, release: Path, current: Path, dropin: Path, *, trusted: bool) -> None:
+    for directory in (release, current.parent, dropin.parent):
+        for path in (*reversed(directory.parents), directory):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                break
+            if (not stat.S_ISDIR(info.st_mode) or (trusted and path != release
+                    and (info.st_uid != 0 or info.st_mode & 0o022))):
+                raise ValueError(f"unsafe component directory: {path}")
+    if not os.path.lexists(current) and not os.path.lexists(dropin):
+        return
+    if not current.is_symlink() or not os.path.lexists(dropin):
+        raise ValueError("incomplete current/drop-in pair")
+    previous = current.readlink()
+    if (previous.parent != Path(spec["release_root"]) or not SHA.fullmatch(previous.name)
+            or not stat.S_ISDIR(previous.lstat().st_mode)):
+        raise ValueError("invalid previous release")
+    if trusted and (current.lstat().st_uid or previous.lstat().st_uid or previous.lstat().st_mode & 0o022):
+        raise ValueError("untrusted previous release")
+    info = dropin.lstat()
+    if (not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_nlink != 1
+            or info.st_mode & 0o7022 or (trusted and (info.st_uid or info.st_gid))):
+        raise ValueError("unsafe component drop-in")
+
+
 def activate(
-    repo: Path, sha: str, component: str, *, trusted_spec: Path | None = None,
+    repo: Path, sha: str, component: str, *, trusted_spec: Path | None = None, prepare_only: bool = False,
 ) -> Path:
     repo = repo.resolve(strict=True)
     if not SHA.fullmatch(sha):
@@ -130,6 +247,11 @@ def activate(
     dropin = Path(str(spec["dropin"]))
     if not executable.is_file() or not os.access(executable, os.X_OK):
         raise ValueError(f"versioned component release is incomplete: {release_root}")
+    seed = spec["seed"]
+    if (component == "catalog-verify" and seed and current.is_symlink()
+            and not Path(seed["target"]).is_file()):
+        raise ValueError("refusing to recreate missing frozen baseline during catalog upgrade")
+    _check_paths(spec, release_root, current, dropin, trusted=trusted_spec is not None)
     if not (release_root / "release.json").is_file():
         raise ValueError(f"versioned component release is incomplete: {release_root}")
     verify(repo, sha, component, release_root)
@@ -137,14 +259,18 @@ def activate(
     if writable is not None:
         raise ValueError(f"component release must not be writable by group or other: {writable}")
     active = _run(
-        ["systemctl", "is-active", "--quiet", str(spec["unit"])], check=False,
+        ["systemctl", "is-active", str(spec["unit"])], check=False,
     )
     if active.returncode == 0:
         raise ValueError(f"refusing to switch component while its unit is active: {spec['unit']}")
 
+    if active.returncode != 3 or (active.stdout or "").strip() not in {"inactive", "failed"}:
+        raise ValueError("component unit running or unknown")
     if component == "reboot-drill":
         _require_idle_reboot_drill(str(spec["unit"]))
 
+    if not prepare_only and component != "premarket-limits":
+        _standalone_idle(spec["unit"])
     _require_no_later_component_override(spec)
     _sudo("chown", "-R", "root:root", str(release_root))
     for path in {release_root.parent, current.parent, dropin.parent}:
@@ -155,7 +281,6 @@ def activate(
             "-g", str(directory["group"]), "-m", str(directory["mode"]),
             str(directory["path"]),
         )
-    seed = spec["seed"]
     if seed is not None and not Path(str(seed["target"])).is_file():
         if component == "catalog-verify" and current.is_symlink():
             raise ValueError("refusing to recreate missing frozen baseline during catalog upgrade")
@@ -168,6 +293,14 @@ def activate(
             "install", "-o", str(seed["owner"]), "-g", str(seed["group"]),
             "-m", str(seed["mode"]), str(source), str(seed["target"]),
         )
+
+    _check_paths(spec, release_root, current, dropin, trusted=trusted_spec is not None)
+    if prepare_only:
+        return release_root
+
+    if component != "premarket-limits":
+        _standalone_switch(spec, release_root, current, dropin)
+        return release_root
 
     previous = os.readlink(current) if current.is_symlink() else None
     previous_dropin = dropin.read_bytes() if dropin.is_file() else None
@@ -184,8 +317,6 @@ def activate(
             raise ValueError("component current pointer does not match the target release")
     except (OSError, ValueError, subprocess.CalledProcessError):
         if activated:
-            if component == "reboot-drill":
-                _require_idle_reboot_drill(str(spec["unit"]))
             _restore(current, previous, dropin, previous_dropin)
         raise
     return release_root
@@ -200,12 +331,26 @@ def main(argv: list[str] | None = None) -> int:
         "--trusted-spec", type=Path,
         default=Path("/etc/qsys/component-releases.json"),
     )
+    parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args(argv)
     try:
-        release = activate(
-            args.repo, args.sha, args.component, trusted_spec=args.trusted_spec,
-        )
-        print(f"activated isolated {args.component} release: {release.name}")
+        # Managed preparation and the fenced premarket installer run under
+        # the gateway lock. A standalone activation must acquire it itself.
+        lock = None
+        try:
+            if not args.prepare_only and args.component != "premarket-limits":
+                import fcntl
+                lock = os.open("/etc/systemd/system", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            release = activate(
+                args.repo, args.sha, args.component, trusted_spec=args.trusted_spec,
+                prepare_only=args.prepare_only,
+            )
+        finally:
+            if lock is not None:
+                os.close(lock)
+        action = "prepared" if args.prepare_only else "activated"
+        print(f"{action} isolated {args.component} release: {release.name}")
         return 0
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(str(exc), file=os.sys.stderr)

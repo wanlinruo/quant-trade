@@ -1658,6 +1658,13 @@ def test_component_stage_installs_wheel_with_its_standard_filename(
     pip_command = commands[pip_index]
     assert pip_command[-1] == str(release / "dist" / wheel_name)
     assert command_environments[pip_index] is command_environments[sync_index]
+    seal = ["sudo", "-n", "chown", "-R", "root:root", str(release)]
+    assert commands.index(seal) > pip_index
+    count = len(commands)
+    assert entrypoint._stage_component_release(
+        {"uv_bin": "/usr/bin/uv"}, tmp_path, sha, "catalog-verify", extracted,
+    ) == release
+    assert len(commands) == count
 
 
 def test_production_failure_detail_keeps_captured_stderr() -> None:
@@ -1708,9 +1715,10 @@ def test_live_identity_binds_pid_start_time_and_checkout(monkeypatch, tmp_path) 
 
 
 def test_component_deploy_dry_run_proves_live_without_reading_artifact(
-    monkeypatch, tmp_path, capsys,
+    simulated_component, monkeypatch, tmp_path, capsys,
 ) -> None:
     entrypoint = _production_entrypoint_module()
+    simulated_component(entrypoint)
     sha = "a" * 40
     monkeypatch.setattr(entrypoint, "_branch", lambda repo: "main")
     monkeypatch.setattr(entrypoint, "_dirty", lambda repo: False)
@@ -1778,9 +1786,10 @@ def test_paper_and_shadow_protect_each_other_and_non_trading_peers() -> None:
                                             ("live-state-reader", False),
                                             ("tushare-sync", False), ("tushare-sync", True)])
 def test_component_record_preserves_state_and_matches_contract(
-    monkeypatch, tmp_path, capsys, component, active,
+    simulated_component, monkeypatch, tmp_path, capsys, component, active,
 ) -> None:
     entrypoint = _production_entrypoint_module()
+    simulated_component(entrypoint)
     target = "a" * 40
     production = "b" * 40
     previous = "c" * 40 if active else "uninstalled"
@@ -1883,9 +1892,10 @@ def test_component_record_preserves_state_and_matches_contract(
     ("reboot-drill", False, False, True),
 ])
 def test_component_health_and_peer_identity_gate(
-    monkeypatch, tmp_path, capsys, component, active, peer_drift, busy_after_stage,
+    simulated_component, monkeypatch, tmp_path, capsys, component, active, peer_drift, busy_after_stage,
 ) -> None:
     entrypoint = _production_entrypoint_module()
+    simulated_component(entrypoint)
     target = "a" * 40
     production = "b" * 40
     previous = "c" * 40
@@ -1917,7 +1927,7 @@ def test_component_health_and_peer_identity_gate(
     })
     monkeypatch.setattr(entrypoint, "_backup_tushare_dropin", lambda *a: tmp_path / "old-dropin")
     restored_dropins = []
-    monkeypatch.setattr(entrypoint, "_restore_tushare_dropin", lambda *a:
+    monkeypatch.setattr(entrypoint, "_restore_tushare_dropin", lambda *a, **kw:
                         restored_dropins.append(a[-1]) is None)
     monkeypatch.setattr(entrypoint, "_live_preflight", lambda repo: None)
     monkeypatch.setattr(entrypoint, "_fingerprints", lambda config, repo: {"linux": "f"})
@@ -2012,9 +2022,10 @@ def test_component_health_and_peer_identity_gate(
 
 
 def test_component_activation_failure_rolls_back_and_preserves_live_identity(
-    monkeypatch, tmp_path, capsys,
+    simulated_component, monkeypatch, tmp_path, capsys,
 ) -> None:
     entrypoint = _production_entrypoint_module()
+    simulated_component(entrypoint)
     target = "a" * 40
     production = "b" * 40
     previous = "c" * 40
@@ -3715,8 +3726,9 @@ def test_reboot_component_has_private_dry_only_baseline_transport():
 
 
 @pytest.mark.parametrize('failure', [None, 'binding', 'activation', 'peer'])
-def test_live_target_record_uses_latest_binding_and_preserves_other_peers(monkeypatch, tmp_path, capsys, failure):
+def test_live_target_record_uses_latest_binding_and_preserves_other_peers(simulated_component, monkeypatch, tmp_path, capsys, failure):
     entrypoint = _production_entrypoint_module()
+    simulated_component(entrypoint)
     target, production = 'a'*40, 'b'*40
     state = {'active': True, 'current': 'uninstalled', 'pid': '42', 'started': '99', 'bound': False, 'latest': 0}
     records, calls = [], []
@@ -4343,6 +4355,7 @@ def test_systemd_batch_retire_unit_with_planned_dropin_and_partial_install_rollb
 @pytest.fixture
 def premarket_node(tmp_path, monkeypatch):
     gateway = _production_entrypoint_module()
+    monkeypatch.setattr(gateway, "_require_switch_protocol", lambda *a: None)
     root = tmp_path / "premarket"
     systemd = tmp_path / "systemd"
     unit = gateway._PREMARKET_UNIT
@@ -4372,7 +4385,8 @@ def premarket_node(tmp_path, monkeypatch):
         if path in tmp_path.parents:
             return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
         return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=0, st_size=info.st_size,
-                               st_nlink=info.st_nlink, st_mtime_ns=info.st_mtime_ns)
+                               st_nlink=info.st_nlink, st_mtime_ns=info.st_mtime_ns,
+                               st_dev=info.st_dev, st_ino=info.st_ino)
 
     monkeypatch.setattr(Path, "lstat", owned)
 
@@ -4710,7 +4724,7 @@ def test_premarket_real_installer(premarket_node, tmp_path, monkeypatch, fail_in
 
     def run(cmd, **kwargs):
         if cmd[:2] == ["systemctl", "is-active"]:
-            return subprocess.CompletedProcess(cmd, 3)
+            return subprocess.CompletedProcess(cmd, 3, "inactive\n")
         assert cmd[:2] == ["sudo", "-n"]
         if cmd[2] == "chown" or cmd[2:4] == ["install", "-d"]:
             return subprocess.CompletedProcess(cmd, 0)
@@ -4779,3 +4793,344 @@ def test_premarket_all_guard_reloads_fail(premarket_node, tmp_path, monkeypatch)
         switch.release(n.old, restored=True)
     assert attempts == [False, True, True]
     assert n.guard.exists() and not n.fenced
+
+
+@pytest.fixture
+def component_pair(monkeypatch, tmp_path):
+    g = _production_entrypoint_module()
+    unit = "qsys-monitor.service"
+    current = tmp_path / "current"
+    releases = tmp_path / "releases"
+    old, new = "a" * 40, "b" * 40
+    for name in (old, new):
+        (releases / name).mkdir(parents=True)
+    current.symlink_to(releases / old)
+    systemd = tmp_path / "systemd"
+    dropin = systemd / (unit + ".d") / "zz-isolated-release.conf"
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text("[Service]\nExecStart=/old\n")
+    dropin.chmod(0o640)
+    os.utime(dropin, (1600000000, 1600000000))
+    spec = g.COMPONENT_RELEASES["web"]
+    spec.update(current=str(current), release_root=str(releases), dropin=str(dropin),
+                dropin_lines=["[Service]", "User=web", "Group=web", "WorkingDirectory=/srv", "ExecStart=/new"])
+    monkeypatch.setattr(g, "SYSTEMD_UNIT_ROOT", systemd)
+    monkeypatch.setattr(g, "SYSTEMD_RUNTIME_ROOT", tmp_path / "run")
+    args = argparse.Namespace(component="web", run_id="run", sha=new, actor="maintainer",
+                              repository="owner/repo", dry_run=False, pr_number=895, artifact_sha256="f" * 64)
+    n = SimpleNamespace(g=g, current=current, previous=releases / old, old=old, new=new, args=args,
+                        dropin=dropin, original=dropin.stat(), active=False, queued=False, loaded="/old",
+                        fault=None, moves=0, starts=[], reloads=0, acl="user::rw-\nuser:1000:r--\n")
+    lstat = Path.lstat
+
+    def owned(path):
+        info = lstat(path)
+        return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755 if path in tmp_path.parents else info.st_mode,
+                               st_uid=0, st_gid=0, st_size=info.st_size, st_nlink=info.st_nlink,
+                               st_mtime_ns=info.st_mtime_ns, st_dev=info.st_dev, st_ino=info.st_ino)
+
+    monkeypatch.setattr(Path, "lstat", owned)
+
+    def props(name, keys, repo):
+        return dict(LoadState="loaded", ActiveState="active" if n.active else "inactive",
+                    TriggeredBy="", InvocationID="a" * 32, Result="exit-code", ExecMainStatus="1",
+                    NeedDaemonReload="no", DropInPaths=str(dropin) if dropin.exists() else "",
+                    User="web", Group="web", WorkingDirectory="/srv", FragmentPath=str(systemd / unit),
+                    ExecStart="{ path=" + n.loaded + " ; argv[]=" + n.loaded + " ; }")
+
+    monkeypatch.setattr(g, "_systemd_show_props", props)
+    monkeypatch.setattr(g, "_systemd_list_jobs", lambda *a: ["job"] if n.queued else [])
+
+    def run(cmd, **kw):
+        ok = subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[0] == "getfacl":
+            return subprocess.CompletedProcess(cmd, 0, n.acl, "")
+        if cmd[0] == "git":
+            return ok
+        if g.GENERIC_COMPONENT_INSTALLER in cmd:
+            assert "--prepare-only" in cmd and not n.active
+            return ok
+        assert cmd[:2] == ["sudo", "-n"]
+        op = cmd[2]
+        if op == "systemctl":
+            if cmd[3] == "daemon-reload":
+                n.reloads += 1
+                if n.fault == "reload" and n.reloads == 2:
+                    raise subprocess.CalledProcessError(1, cmd)
+                if n.fault != "stale" or n.reloads != 2:
+                    n.loaded = dropin.read_text().split("ExecStart=")[-1].strip() if dropin.exists() else "/base"
+            elif cmd[3] == "stop":
+                n.active = False
+            elif cmd[3] == "start":
+                n.active = True
+                n.starts.append((current.readlink().name, n.loaded))
+            else:
+                raise AssertionError(cmd)
+        elif op == "install":
+            shutil.copyfile(cmd[-2], cmd[-1])
+            Path(cmd[-1]).chmod(0o644)
+        elif op == "ln":
+            Path(cmd[-1]).symlink_to(cmd[-2])
+        elif op == "mv":
+            n.moves += 1
+            if n.fault == n.moves:
+                raise OSError("before rename")
+            assert not os.path.lexists(cmd[-1])
+            os.rename(cmd[-2], cmd[-1])
+            if n.fault == -n.moves:
+                raise OSError("after rename")
+        else:
+            raise AssertionError(cmd)
+        return ok
+
+    monkeypatch.setattr(g, "_run", run)
+    return n
+
+
+@pytest.mark.parametrize("fault", [1, 2, 3, 4, -1, -2, -3, -4])
+def test_component_pair_recovers_each_partial_move(component_pair, tmp_path, fault):
+    n = component_pair
+    switch = n.g._ComponentSwitch(tmp_path, n.args, n.old, False)
+    n.fault = fault
+    with pytest.raises(OSError):
+        switch.activate()
+    switch.restore()
+    assert n.current.readlink() == n.previous and n.loaded == "/old"
+    assert n.dropin.stat().st_ino == n.original.st_ino
+    assert n.dropin.stat().st_mode == n.original.st_mode
+    assert n.dropin.stat().st_mtime_ns == n.original.st_mtime_ns
+
+
+@pytest.mark.parametrize("fault", ["file", "link", "acl", "queue", "backup", "mode"])
+def test_component_pair_rejects_unowned_changes(component_pair, tmp_path, fault):
+    n = component_pair
+    switch = n.g._ComponentSwitch(tmp_path, n.args, n.old, False)
+    switch.activate()
+    if fault == "file":
+        n.dropin.write_text("foreign")
+    elif fault == "link":
+        n.current.unlink()
+        n.current.symlink_to(tmp_path)
+    elif fault == "backup":
+        switch.old_file.write_text("invalid")
+    elif fault == "queue":
+        n.queued = True
+    elif fault == "mode":
+        n.dropin.chmod(0o600)
+    else:
+        n.acl = "user::rw-\n"
+    observed = n.current.readlink(), n.dropin.read_bytes()
+    with pytest.raises(ValueError):
+        switch.restore()
+    assert n.moves == 4
+    assert (n.current.readlink(), n.dropin.read_bytes()) == observed
+
+
+@pytest.mark.parametrize("fault", [None, 5, 7, "reload", "stale", "health"])
+@pytest.mark.parametrize("auto_restart", [False, True])
+def test_component_real_outer_recovery(component_pair, tmp_path, monkeypatch, fault, auto_restart):
+    n = component_pair
+    g = n.g
+    n.active = True
+    n.fault = fault
+    live = dict(pid="42", started_monotonic="99", repo_sha="c" * 40)
+    records = []
+    for name, value in {
+        "_branch": "main", "_dirty": False, "_head": live["repo_sha"],
+        "_fetch_and_validate_target": "d" * 40, "_successful_test_run": "test",
+        "_live_identity": live, "_live_preflight": None, "_fingerprints": {},
+        "_unit_identity_token": "stable", "_require_switch_protocol": None,
+        "_receive_component_archive": tmp_path / "archive", "_extract_component_archive": None,
+        "_verify_component_release": None, "_stage_component_release": None,
+    }.items():
+        monkeypatch.setattr(g, name, lambda *args, value=value: value)
+    if auto_restart:
+        run, show = g._run, g._systemd_show_props
+
+        def restart_pending(cmd, **kw):
+            result = run(cmd, **kw)
+            if cmd[2:4] == ["systemctl", "start"] and n.loaded == "/new":
+                n.active = False
+                n.queued = True
+                raise OSError("start failed, auto-restart scheduled")
+            if cmd[2:4] == ["systemctl", "stop"]:
+                n.queued = False
+            return result
+
+        def show_pending(*args):
+            props = show(*args)
+            if n.queued:
+                props["ActiveState"] = "activating"
+            return props
+
+        monkeypatch.setattr(g, "_run", restart_pending)
+        monkeypatch.setattr(g, "_systemd_show_props", show_pending)
+    monkeypatch.setattr(g, "_active", lambda *a: n.active)
+    monkeypatch.setattr(g, "_wait_for_web_healthy", lambda *a: n.loaded == "/old" and fault != "health")
+    monkeypatch.setattr(g, "_write_record", lambda cfg, rid, rec: records.append(rec))
+    assert g.component_deploy(n.args, {"production_repo": tmp_path, "production_record_root": tmp_path}) == 1
+    assert records[0]["status"] == ("failure" if fault else "rolled_back")
+    assert n.starts == [(n.new, "/new")] + ([(n.old, "/old")] if fault in (None, "health") else [])
+    if fault is None:
+        assert n.current.readlink() == n.previous and n.dropin.stat().st_ino == n.original.st_ino
+
+
+@pytest.mark.parametrize("controller,installer", [(False, False), (False, True), (True, False), (True, True)])
+def test_component_workflow_requires_matching_switch_protocol(controller, installer, tmp_path):
+    workflow = Path(".github/workflows/deploy-production-component.yml").read_text()
+    marker = 'SWITCH_PROTOCOL = "component-pair-v1"'
+    assert marker in Path("scripts/install_component_release.py").read_text().splitlines()
+    assert workflow.index(marker) < workflow.index("Download exact immutable artifact")
+    assert workflow.index('state.get("component_switch_protocol")') < workflow.index("Download exact immutable artifact")
+    # Run the actual gateway preflight from the trusted workflow.
+    import textwrap
+    check = workflow.split('          NODE_JSON="$node_json" python3', 1)[1].split("\n", 1)[1].split("\n          PY", 1)[0]
+    state = dict(branch="main", dirty=False, healthy=True, entrypoint_version=43, sha="a" * 40,
+                 capabilities=list(_production_entrypoint_module().ENTRYPOINT_CAPABILITIES))
+    if controller:
+        state["component_switch_protocol"] = "component-pair-v1"
+    result = subprocess.run(
+        ["python3", "-c", textwrap.dedent(check)], capture_output=True,
+        env={**os.environ, "COMPONENT": "web", "NODE_JSON": json.dumps(state)}, cwd=tmp_path,
+    )
+    assert (result.returncode == 0) == controller
+    g = _production_entrypoint_module()
+
+    def run(cmd, **kw):
+        assert cmd[:2] == ["git", "show"]
+        source = marker if installer else "# older installer"
+        if cmd[2].endswith(".json"):
+            source = Path("deploy/component-releases.json").read_text()
+        return subprocess.CompletedProcess(cmd, 0, source, "")
+
+    g._run = run
+    if installer:
+        g._require_switch_protocol(tmp_path, "a" * 40, "web")
+    else:
+        with pytest.raises(ValueError, match="incompatible"):
+            g._require_switch_protocol(tmp_path, "a" * 40, "web")
+
+
+def test_component_first_install_restores_absence(component_pair, tmp_path):
+    n = component_pair
+    n.current.unlink()
+    n.dropin.unlink()
+    n.loaded = "/base"
+    switch = n.g._ComponentSwitch(tmp_path, n.args, "uninstalled", False)
+    switch.activate()
+    switch.restore()
+    assert not os.path.lexists(n.current) and not os.path.lexists(n.dropin)
+    assert n.loaded == "/base"
+
+
+@pytest.mark.parametrize("fault", ["orphan", "mask", "ancestor", "empty", "backup", "target", "unit"])
+def test_component_pair_preflight_rejects_unsafe_state(component_pair, tmp_path, fault):
+    n = component_pair
+    if fault == "orphan":
+        n.current.unlink()
+    elif fault == "mask":
+        n.dropin.unlink()
+        n.dropin.symlink_to("/dev/null")
+    elif fault == "ancestor":
+        n.dropin.parent.rename(tmp_path / "actual")
+        n.dropin.parent.symlink_to(tmp_path / "actual")
+    elif fault == "empty":
+        n.dropin.write_bytes(b"")
+    elif fault == "backup":
+        n.dropin.with_name(".component-run.old").touch()
+    elif fault == "target":
+        (n.previous.parent / n.new).rmdir()
+        (n.previous.parent / n.new).symlink_to(n.previous)
+    else:
+        n.queued = True
+    with pytest.raises(ValueError):
+        n.g._ComponentSwitch(tmp_path, n.args, "uninstalled" if fault == "orphan" else n.old, False)
+    assert n.moves == n.reloads == 0 and n.starts == []
+
+
+@pytest.mark.parametrize("code,output", [(1, ""), (0, ""), (0, "ActiveState=inactive\n")])
+def test_component_peer_requires_complete_observations(tmp_path, code, output):
+    gateway = _production_entrypoint_module()
+    gateway._run = lambda *a, **kw: subprocess.CompletedProcess([], code, output)
+    with pytest.raises(ValueError):
+        gateway._unit_identity_token("qsys-monitor.service", tmp_path)
+
+
+def test_component_preserves_failed_terminal(component_pair, tmp_path, monkeypatch):
+    n = component_pair
+    probe = n.g._systemd_show_props
+    monkeypatch.setattr(n.g, "_systemd_show_props", lambda *a: {**probe(*a), "ActiveState": "failed"})
+    switch = n.g._ComponentSwitch(tmp_path, n.args, n.old, False)
+    monkeypatch.setattr(n.g, "_systemd_show_props", probe)
+    with pytest.raises(ValueError, match="terminal state"):
+        switch.verify_previous(False)
+    assert n.moves == 0
+
+
+@pytest.mark.parametrize("command,after", [("install", True), ("ln", False), ("ln", True)])
+def test_component_partial_preparation_is_recoverable(component_pair, tmp_path, command, after):
+    n = component_pair
+    switch = n.g._ComponentSwitch(tmp_path, n.args, n.old, False)
+    sudo = switch._sudo
+
+    def fail(*cmd):
+        if cmd[0] != command:
+            return sudo(*cmd)
+        if after:
+            sudo(*cmd)
+        raise OSError("preparation interrupted")
+
+    switch._sudo = fail
+    with pytest.raises(OSError, match="interrupted"):
+        switch.activate()
+    switch.restore()
+    assert n.moves == 0 and n.current.readlink() == n.previous
+    assert n.dropin.stat().st_ino == n.original.st_ino
+
+
+def test_component_staged_directory_replacement_blocks_stop(component_pair, tmp_path):
+    n = component_pair
+    switch = n.g._ComponentSwitch(tmp_path, n.args, n.old, False)
+    switch.before_stage(False)
+    switch.target.rename(tmp_path / "displaced")
+    switch.target.mkdir()
+    with pytest.raises(ValueError, match="directory changed"):
+        switch.after_stage(False)
+    assert n.moves == 0
+
+
+@pytest.mark.parametrize("fault", ["timer", "invocation", "status", "result"])
+def test_component_trigger_and_terminal_guard(component_pair, tmp_path, monkeypatch, fault):
+    n = component_pair
+    probe = n.g._systemd_show_props
+    state = {"ActiveState": "failed", "TriggeredBy": "scheduled.timer"}
+    timer = dict(LoadState="loaded", ActiveState="inactive", SubState="dead")
+
+    def show(unit, *args):
+        if unit == "scheduled.timer":
+            return timer
+        return {**probe(unit, *args), **state}
+
+    monkeypatch.setattr(n.g, "_systemd_show_props", show)
+    switch = n.g._ComponentSwitch(tmp_path, n.args, n.old, False)
+    if fault == "timer":
+        timer.update(ActiveState="active", SubState="waiting")
+    elif fault == "invocation":
+        state["InvocationID"] = "b" * 32
+    elif fault == "status":
+        state["ExecMainStatus"] = "2"
+    else:
+        state["Result"] = "timeout"
+    with pytest.raises(ValueError):
+        switch.activate()
+    assert n.moves == n.reloads == 0
+
+
+@pytest.mark.parametrize("pid,started", [(0, 123), (42, 0)])
+def test_component_rejects_unidentified_active_peer(tmp_path, pid, started):
+    gateway = _production_entrypoint_module()
+    output = (f"LoadState=loaded\nActiveState=active\nMainPID={pid}\n"
+              f"ExecMainStartTimestampMonotonic={started}\n")
+    gateway._run = lambda *a, **kw: subprocess.CompletedProcess([], 0, output)
+    with pytest.raises(ValueError, match="identity"):
+        gateway._unit_identity_token("qsys-monitor.service", tmp_path)
