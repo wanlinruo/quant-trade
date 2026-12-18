@@ -90,6 +90,7 @@ ENTRYPOINT_CAPABILITIES = (
     "emergency-restart-authorization-v1",
 )
 FAILURE_POINTS = frozenset({"none", "linux-health", "windows-switch"})
+COMPONENT_SWITCH_PROTOCOL = "component-pair-v1"
 GENERIC_COMPONENT_INSTALLER = "scripts/install_component_release.py"
 COMPONENT_PROTECTED_PEERS = {
     "catalog-verify": {
@@ -380,6 +381,7 @@ def status(config: dict[str, object]) -> dict[str, object]:
         "healthy": _active("qsys-monitor.service", repo) and _web_healthy(config),
         "entrypoint_version": ENTRYPOINT_VERSION,
         "capabilities": list(ENTRYPOINT_CAPABILITIES),
+        "component_switch_protocol": COMPONENT_SWITCH_PROTOCOL,
         "component_spec_sha256": {
             name: hashlib.sha256(json.dumps(
                 spec, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
@@ -914,19 +916,19 @@ def _live_identity(repo: Path) -> dict[str, str]:
 
 def _unit_identity_token(unit: str, repo: Path) -> str:
     """Return a stable, record-safe identity for a protected peer unit."""
-    result = _run([
-        "systemctl", "show", unit,
-        "--property=LoadState", "--property=ActiveState", "--property=MainPID",
-        "--property=ExecMainStartTimestampMonotonic",
-    ], cwd=repo, check=False)
-    values = dict(
-        line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
-    )
+    values = _systemd_show_props(unit, (
+        "LoadState", "ActiveState", "MainPID", "ExecMainStartTimestampMonotonic",
+    ), repo)
+    pid, started = values["MainPID"], values["ExecMainStartTimestampMonotonic"]
+    if (values["LoadState"] not in {"loaded", "not-found", "masked"}
+            or values["ActiveState"] not in {"active", "inactive", "failed"}
+            or not pid.isdecimal() or not started.isdecimal()
+            or (values["ActiveState"] == "active" and (
+                values["LoadState"] != "loaded" or int(pid) <= 0 or int(started) <= 0))):
+        raise ValueError(f"invalid protected unit identity: {unit}")
     return json.dumps({
-        "load": values.get("LoadState", "not-found"),
-        "active": values.get("ActiveState", "inactive"),
-        "pid": values.get("MainPID", "0"),
-        "started": values.get("ExecMainStartTimestampMonotonic", "0"),
+        "load": values["LoadState"], "active": values["ActiveState"],
+        "pid": pid, "started": started,
     }, sort_keys=True, separators=(",", ":"))
 
 
@@ -1238,6 +1240,9 @@ def _stage_component_release(
             raise ValueError("staged component release lacks its executable")
         _verify_component_release(target_repo, sha, component, release)
         _run(["chmod", "-R", "go-w", str(release)], cwd=target_repo)
+        if component != _PREMARKET:
+            _run(["sudo", "-n", "chown", "-R", "root:root", str(release)], cwd=target_repo)
+            _verify_component_release(target_repo, sha, component, release)
         return release
     except (OSError, ValueError, subprocess.CalledProcessError):
         _run(["sudo", "-n", "rm", "-rf", "--", str(release)], cwd=target_repo, check=False)
@@ -1373,7 +1378,7 @@ def _systemd_show_props(
 ) -> dict[str, str]:
     """Fail-closed systemd property query; refuses non-zero exit or missing keys."""
     # A first installation may have no drop-ins. Explicitly request empty fields.
-    show_empty = ["--all"] if unit == _PREMARKET_UNIT and "DropInPaths" in props else []
+    show_empty = ["--all"] if "DropInPaths" in props or "ExecMainStartTimestampMonotonic" in props else []
     result = _run(
         ["systemctl", "show", unit, *show_empty, f"--property={','.join(props)}"],
         cwd=repo, check=False,
@@ -2509,17 +2514,21 @@ def _trusted_directory(path: Path) -> None:
         except FileNotFoundError:
             return
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-            raise ValueError(f"unsafe premarket parent: {parent}")
+            raise ValueError(f"unsafe component parent: {parent}")
 
 
 def _premarket_file(path: Path, repo: Path) -> tuple:
+    return _component_file(path, repo)
+
+
+def _component_file(path: Path, repo: Path) -> tuple:
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_nlink != 1
             or info.st_uid != 0 or info.st_gid != 0 or info.st_mode & 0o7022):
-        raise ValueError(f"unsafe premarket file: {path}")
+        raise ValueError(f"unsafe component file: {path}")
     acl = _run(["getfacl", "-cpn", "--", str(path)], cwd=repo).stdout
     if not acl.strip():
-        raise ValueError("missing premarket ACL")
+        raise ValueError("missing component ACL")
     return (_sha256(path), info.st_uid, info.st_gid, info.st_mode, info.st_mtime_ns, acl)
 
 
@@ -2781,6 +2790,255 @@ class _PremarketSwitch:
             raise
 
 
+def _require_switch_protocol(repo: Path, sha: str, component: str) -> None:
+    # Check the exact Git objects before staging or stopping any unit. The gateway
+    # is installed separately and must never import the target's recovery code.
+    def source(path: str) -> str:
+        return _run(["git", "show", f"{sha}:{path}"], cwd=repo).stdout
+
+    marker = f'SWITCH_PROTOCOL = "{COMPONENT_SWITCH_PROTOCOL}"'
+    if marker not in source(GENERIC_COMPONENT_INSTALLER).splitlines():
+        raise ValueError("incompatible component installer")
+    target = json.loads(source("deploy/component-releases.json"))
+    if (not isinstance(target, dict) or target.get("schema_version") != 1
+            or not isinstance(target.get("components"), dict)
+            or target["components"].get(component) != COMPONENT_RELEASES[component]):
+        raise ValueError("target component specification differs from installed whitelist")
+
+
+class _ComponentSwitch:
+    """Manage one pointer and one systemd drop-in while holding the deployment lock.
+
+    Moves never cross filesystems. Keep old inodes (including ACLs) until the
+    outcome is known. Only reverse a prefix of our own verified moves.
+    """
+
+    def __init__(self, repo: Path, args: argparse.Namespace, previous: str, active: bool):
+        self.repo = repo
+        self.component = args.component
+        self.spec = COMPONENT_RELEASES[args.component]
+        self.unit = self.spec["unit"]
+        self.current = Path(self.spec["current"])
+        self.dropin = Path(self.spec["dropin"])
+        self.releases = Path(self.spec["release_root"])
+        self.target = self.releases / args.sha
+        self.previous = previous
+        if not SHA_PATTERN.fullmatch(args.sha) or not RUN_ID_PATTERN.fullmatch(args.run_id):
+            raise ValueError("unsafe component switch identifier")
+        self.roots: dict[Path, tuple[int, int]] = {}
+        prefix = f".component-{args.run_id}"
+        self.old_link = self.current.with_name(prefix + ".old")
+        self.old_file = self.dropin.with_name(prefix + ".old")
+        self.link = self.current.with_name(prefix + ".new")
+        self.file = self.dropin.with_name(prefix + ".new")
+        self.moves: list[tuple[Path, Path]] = []
+        self._paths()
+        if os.path.lexists(self.target):
+            _trusted_directory(self.target)
+            self._pin(self.target)
+        self.initial = self._snapshot()
+        if any(self.initial[p] for p in (self.link, self.file, self.old_link, self.old_file)):
+            raise ValueError("component recovery artifacts already exist")
+        if previous == "uninstalled":
+            if self.initial[self.current] or self.initial[self.dropin]:
+                raise ValueError("unpaired component installation")
+        else:
+            if (not SHA_PATTERN.fullmatch(previous) or not self.initial[self.dropin]
+                    or not self.initial[self.current] or self.current.readlink() != self.releases / previous):
+                raise ValueError("invalid installed component pair")
+        self.expected = self.initial.copy()
+        self.idle_state = None
+        self.originally_active = active
+        self.baseline = self._effective(active, previous != "uninstalled")
+
+    def _paths(self) -> None:
+        for directory in (self.current.parent, self.dropin.parent, self.releases):
+            _trusted_directory(directory)
+            if directory in self.roots or os.path.lexists(directory):
+                self._pin(directory)
+        if self.previous != "uninstalled":
+            old = self.releases / self.previous
+            _trusted_directory(old)
+            self._pin(old)
+        if self.target in self.roots:
+            self._pin(self.target)
+            _trusted_directory(self.target)
+        _require_no_runtime_mask(SYSTEMD_UNIT_ROOT / self.unit, self.unit)
+
+    def _pin(self, directory: Path) -> None:
+        info = directory.lstat()
+        identity = (info.st_dev, info.st_ino)
+        if not stat.S_ISDIR(info.st_mode) or self.roots.setdefault(directory, identity) != identity:
+            raise ValueError("component directory changed")
+
+    def _snapshot(self) -> dict:
+        self._paths()
+        result = {}
+        for path in (self.current, self.link, self.old_link, self.dropin, self.file, self.old_file):
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                result[path] = None
+                continue
+            identity = (st.st_dev, st.st_ino, st.st_mtime_ns)
+            if path in (self.current, self.link, self.old_link):
+                if not stat.S_ISLNK(st.st_mode) or st.st_nlink != 1 or st.st_uid != 0:
+                    raise ValueError("unsafe current pointer")
+                result[path] = (identity, path.readlink())
+            else:
+                result[path] = (identity, _component_file(path, self.repo))
+        return result
+
+    def _state(self, active: bool, *, partial: bool = False, stopping: bool = False) -> dict:
+        keys = ("LoadState", "ActiveState", "NeedDaemonReload", "DropInPaths",
+                "ExecStart", "User", "Group", "WorkingDirectory", "FragmentPath",
+                "TriggeredBy", "InvocationID", "Result", "ExecMainStatus")
+        props = _systemd_show_props(self.unit, keys, self.repo)
+        allowed = {"active"} if active else {"inactive", "failed"}
+        if stopping:
+            # Only a verified candidate whose start was attempted may have
+            # an automatic restart pending. Never move files in this state.
+            allowed = {"active", "activating", "deactivating", "inactive", "failed", "reloading"}
+        if (props["LoadState"] != "loaded" or not props["FragmentPath"]
+                or props["ActiveState"] not in allowed
+                or props["NeedDaemonReload"] not in ({"yes", "no"} if partial else {"no"})
+                or (not stopping and _systemd_list_jobs(self.unit, self.repo))):
+            raise ValueError("component unit not in expected stable state")
+        for trigger in shlex.split(props["TriggeredBy"]):
+            state = _systemd_show_props(trigger, ("LoadState", "ActiveState", "SubState"), self.repo)
+            if (state != {"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead"}
+                    or _systemd_list_jobs(trigger, self.repo)):
+                raise ValueError(f"pause component trigger before switching: {trigger}")
+        terminal = tuple(props.pop(key) for key in ("InvocationID", "Result", "ExecMainStatus"))
+        if not active and not self.originally_active:
+            if props["ActiveState"] == "failed" and (
+                    not re.fullmatch(r"[0-9a-f]{32}", terminal[0])
+                    or terminal[1] in {"", "success"} or not terminal[2].isdecimal()):
+                raise ValueError("incomplete component failure identity")
+            identity = (props["ActiveState"], terminal)
+            if self.idle_state and identity != self.idle_state:
+                raise ValueError("component terminal state changed")
+            self.idle_state = identity
+        if self.component == "reboot-drill":
+            _require_idle_reboot_drill(self.repo)
+        return props
+
+    def _effective(self, active: bool, installed: bool, *, stopping: bool = False) -> dict:
+        props = self._state(active, stopping=stopping)
+        files = shlex.split(props["DropInPaths"])
+        if (str(self.dropin) in files) != installed:
+            raise ValueError("loaded component drop-in differs from disk")
+        # Exclude only the variable process timestamps and status suffix.
+        command, sep, tail = props["ExecStart"].partition(" ; argv[]=")
+        argv, end, _ = tail.partition(" ;")
+        if not sep or not end or not argv or props["ExecStart"].count("argv[]=") != 1:
+            raise ValueError("ambiguous component ExecStart")
+        props["ExecStart"] = command + sep + argv
+        del props["ActiveState"]
+        return props
+
+    def _sudo(self, *args: str) -> None:
+        _run(["sudo", "-n", *args], cwd=self.repo)
+
+    def _check(self) -> None:
+        if self._snapshot() != self.expected:
+            raise ValueError("component pair or recovery artifacts changed")
+
+    def verify_previous(self, active: bool) -> None:
+        self._check()
+        if (self.moves or self._effective(active, self.previous != "uninstalled") != self.baseline
+                or any(self.expected[p] != self.initial[p] for p in (self.current, self.dropin))):
+            raise ValueError("previous component state not restored")
+
+    def verify_backup(self, backup: Path) -> None:
+        if _component_file(backup, self.repo) != self.initial[self.dropin][1]:
+            raise ValueError("Tushare backup does not match the installed file")
+
+    def before_stage(self, active: bool) -> None:
+        self.verify_previous(active)
+        if os.path.lexists(self.target):
+            _trusted_directory(self.target)
+
+    def after_stage(self, active: bool) -> None:
+        self._pin(self.target)
+        self.verify_previous(active)
+
+    def _move(self, source: Path, dest: Path, *, restoring: bool = False) -> None:
+        self._state(False, partial=True)
+        self._check()
+        if not self.expected[source] or self.expected[dest]:
+            raise ValueError("refusing to replace unknown component state")
+        after = self.expected.copy()
+        after[source], after[dest] = None, after[source]
+        try:
+            self._sudo("mv", "-Tn", "--", str(source), str(dest))
+        finally:
+            # A lost exit status is not evidence that the rename did not occur.
+            if self._snapshot() == after:
+                self.expected = after
+                if restoring:
+                    self.moves.pop()
+                else:
+                    self.moves.append((source, dest))
+        if self.expected != after:
+            raise ValueError("component move incomplete")
+
+    def activate(self) -> None:
+        self.verify_previous(False)
+        _trusted_directory(self.target)
+        self._pin(self.target)
+        payload = ("\n".join(self.spec["dropin_lines"]) + "\n").encode()
+        with tempfile.NamedTemporaryFile() as source:
+            source.write(payload)
+            source.flush()
+            try:
+                self._sudo("install", "-o", "root", "-g", "root", "-m", "0644",
+                           source.name, str(self.file))
+            finally:
+                staged = self._snapshot()
+                if (staged[self.file] and self.file.read_bytes() == payload
+                        and stat.S_IMODE(self.file.stat().st_mode) == 0o644):
+                    self.expected[self.file] = staged[self.file]
+        self._check()
+        if not self.expected[self.file]:
+            raise ValueError("candidate component file missing")
+        try:
+            self._sudo("ln", "-sT", "--", str(self.target), str(self.link))
+        finally:
+            staged = self._snapshot()
+            if staged[self.link] and self.link.readlink() == self.target:
+                self.expected[self.link] = staged[self.link]
+        if not self.expected[self.link]:
+            raise ValueError("candidate component pointer missing")
+        self.verify_previous(False)
+        if self.previous != "uninstalled":
+            self._move(self.current, self.old_link)
+            self._move(self.dropin, self.old_file)
+        self._move(self.link, self.current)
+        self._move(self.file, self.dropin)
+        self._sudo("systemctl", "daemon-reload")
+        self.verify_candidate(False)
+
+    def verify_candidate(self, active: bool, *, stopping: bool = False) -> None:
+        self._check()
+        _trusted_directory(self.target)
+        props = self._effective(active, True, stopping=stopping)
+        directives = dict(line.split("=", 1) for line in self.spec["dropin_lines"] if "=" in line)
+        if (not self.moves or self.current.readlink() != self.target or not self.target.is_dir()
+                or props["ExecStart"].split(" ; argv[]=")[1] != directives["ExecStart"]
+                or any(props[key] != directives[key] for key in ("User", "Group", "WorkingDirectory"))):
+            raise ValueError("effective component configuration mismatch")
+
+    def restore(self) -> None:
+        self._state(False, partial=True)
+        self._check()
+        while self.moves:
+            source, dest = self.moves[-1]
+            self._move(dest, source, restoring=True)
+        self._sudo("systemctl", "daemon-reload")
+        self.verify_previous(False)
+
+
 def _rollback_component(component: str, previous: str, repo: Path) -> bool:
     spec = COMPONENT_RELEASES[component]
     current = Path(str(spec["current"]))
@@ -2815,18 +3073,20 @@ def _backup_tushare_dropin(repo: Path, record_root: Path, previous: str) -> Path
     if not stat.S_ISREG(source.lstat().st_mode):
         raise ValueError("tushare drop-in backup requires a regular file")
     backup = record_root.with_name(record_root.name + "-tushare-dropin")
-    if backup.exists():
+    if os.path.lexists(backup):
         raise ValueError("tushare drop-in backup already exists")
-    _run(["sudo", "-n", "cp", "--archive", "--", str(source), str(backup)], cwd=repo)
+    _run(["sudo", "-n", "cp", "--archive", "-Tn", "--", str(source), str(backup)], cwd=repo)
     return backup
 
 
-def _restore_tushare_dropin(repo: Path, backup: Path | None) -> bool:
+def _restore_tushare_dropin(repo: Path, backup: Path | None, *, verify_only: bool = False) -> bool:
     if backup is None:
         return True  # The uninstalled-component compensation removes its drop-in.
     target = Path(str(COMPONENT_RELEASES["tushare-sync"]["dropin"]))
     temporary = target.with_name(".restore-" + backup.name)
     try:
+        if verify_only:
+            return _component_file(backup, repo) == _component_file(target, repo)
         if temporary.exists():
             return False
         _run(["sudo", "-n", "cp", "--archive", "--", str(backup), str(temporary)], cwd=repo)
@@ -2924,7 +3184,7 @@ print(json.dumps({'ready':bool(b and b.source=='core' and at.timestamp()>=float(
     return False
 
 def component_deploy(args: argparse.Namespace, config: dict[str, object]) -> int:
-    if args.component != _PREMARKET or args.dry_run:
+    if args.dry_run:
         return _component_deploy(args, config)
     import fcntl
 
@@ -2956,6 +3216,7 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
     production_sha = _head(repo)
     tree = _fetch_and_validate_target(repo, args.sha)
     test_run = _successful_test_run(config, tree)
+    _require_switch_protocol(repo, args.sha, args.component)
     before_component = _current_component_sha(args.component)
     component_unit = str(COMPONENT_RELEASES[args.component]["unit"])
     before_component_active = _active(component_unit, repo)
@@ -3013,6 +3274,7 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
             raise ValueError("premarket oneshot must be inactive")
         premarket = _PremarketSwitch(repo, args.run_id, before_component)
         premarket.candidate(args.sha)
+    switch = None if premarket else _ComponentSwitch(repo, args, before_component, before_component_active)
     protected_units = COMPONENT_PROTECTED_PEERS.get(args.component, {})
     if web_evidence_maintenance:
         protected_units = {name: unit for name, unit in COMPONENT_PROTECTED_PEERS["catalog-verify"].items()
@@ -3118,12 +3380,15 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
     rollback_ok = False
     activation_attempted = False
     component_stopped = False
+    candidate_start_attempted = False
     error = ""
     live_ready_after = 0.0
     tushare_dropin_backup = None
     try:
         if args.component == "tushare-sync":
             tushare_dropin_backup = _backup_tushare_dropin(repo, record_root, before_component)
+            if tushare_dropin_backup is not None:
+                switch.verify_backup(tushare_dropin_backup)
         with tempfile.TemporaryDirectory(prefix="qsys-component-deploy-") as temporary:
             root = Path(temporary)
             archive = _receive_component_archive(args.artifact_sha256, root)
@@ -3136,6 +3401,8 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
                 _verify_component_release(worktree, args.sha, args.component, extracted)
                 if premarket:
                     premarket.candidate(args.sha)
+                if switch:
+                    switch.before_stage(before_component_active)
                 _stage_component_release(
                     config, worktree, args.sha, args.component, extracted,
                 )
@@ -3152,9 +3419,15 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
                 if args.component == "live-core":
                     if _require_live_release_ready(repo, args.sha, initial=before_component == "uninstalled") != live_info:
                         raise ValueError("Live preparation changed while staging")
+                if switch:
+                    switch.after_stage(before_component_active)
+                    if any(_unit_identity_token(unit, repo) != before_protected[name]
+                           for name, unit in protected_units.items()):
+                        raise ValueError("protected peer changed during staging")
                 if before_component_active:
-                    _run(["sudo", "-n", "systemctl", "stop", component_unit], cwd=repo)
                     component_stopped = True
+                    _run(["sudo", "-n", "systemctl", "stop", component_unit], cwd=repo)
+                    switch.verify_previous(False)
                     live_ready_after = time.time()
                 if args.component == "live-core":
                     # Stop first, then capture committed WAL facts. The marker
@@ -3172,6 +3445,8 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
                 if premarket:
                     premarket.candidate(args.sha, staged=True)
                     premarket.protect()
+                if switch:
+                    switch.verify_previous(False)
                 activation_attempted = True
                 installer = GENERIC_COMPONENT_INSTALLER
                 installer_environment = dict(os.environ)
@@ -3183,11 +3458,15 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
                 _run(
                     [
                         sys.executable, installer, "--repo", str(worktree),
+                        *(["--prepare-only"] if switch else []),
                         "--sha", args.sha, "--component", args.component,
                     ], cwd=worktree,
                     env=installer_environment,
                 )
+                if switch:
+                    switch.activate()
                 if before_component_active:
+                    candidate_start_attempted = True
                     _run(["sudo", "-n", "systemctl", "start", component_unit], cwd=repo)
                     if not _active(component_unit, repo):
                         raise ValueError("component unit did not return to active state")
@@ -3237,47 +3516,49 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
         checks.extend({
             "name": f"{name}-continuity", "status": "passed", "detail": identity,
         } for name, identity in before_protected.items())
+        if switch:
+            switch.verify_candidate(before_component_active)
         if premarket:
             premarket.verify(args.sha, guarded=True, restored=False)
         success = True
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError,
             json.JSONDecodeError, zipfile.BadZipFile) as exc:
         error = _failure_detail(exc)
-        unit_quiesced = True
-        if component_stopped:
-            try:
-                if _active(component_unit, repo):
-                    _run(
-                        ["sudo", "-n", "systemctl", "stop", component_unit], cwd=repo,
-                    )
-            except (OSError, subprocess.CalledProcessError):
-                unit_quiesced = False
         if activation_attempted and premarket:
             try:
                 premarket.restore(args.sha)
                 rollback_ok = True
-            except (OSError, ValueError, subprocess.CalledProcessError) as failure:
+            except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as failure:
                 error += " | premarket recovery failed: " + _failure_detail(failure)
-        elif activation_attempted:
-            rollback_ok = (
-                unit_quiesced
-                and _rollback_component(args.component, before_component, repo)
-            )
-            if rollback_ok and args.component == "tushare-sync":
-                rollback_ok = _restore_tushare_dropin(repo, tushare_dropin_backup)
-        if args.component == "live-core" and component_stopped and not activation_attempted:
-            rollback_ok = unit_quiesced  # no code switch occurred; binding is forward-only
-        if component_stopped and before_component_active:
+        elif switch and (activation_attempted or component_stopped):
             try:
-                recovery_after = time.time()
-                _run(["sudo", "-n", "systemctl", "start", component_unit], cwd=repo)
-                rollback_ok = rollback_ok and _active(component_unit, repo)
-                if args.component == "live-core":
-                    rollback_ok = rollback_ok and _wait_live_ready(repo, recovery_after)
-            except (OSError, subprocess.CalledProcessError):
-                rollback_ok = False
+                if candidate_start_attempted:
+                    switch.verify_candidate(True, stopping=True)
+                    _run(["sudo", "-n", "systemctl", "stop", component_unit], cwd=repo)
+                elif component_stopped and _active(component_unit, repo):
+                    raise ValueError("stop not confirmed")
+                if activation_attempted:
+                    switch.restore()
+                    if args.component == "tushare-sync":
+                        if not _restore_tushare_dropin(repo, tushare_dropin_backup, verify_only=True):
+                            raise ValueError("Tushare snapshot mismatch")
+                switch.verify_previous(False)
+                if component_stopped:
+                    recovery_after = time.time()
+                    _run(["sudo", "-n", "systemctl", "start", component_unit], cwd=repo)
+                    if not _active(component_unit, repo):
+                        raise ValueError("previous component did not restart")
+                    if args.component == "live-core" and not _wait_live_ready(repo, recovery_after):
+                        raise ValueError("previous Live heartbeat missing")
+                    if args.component == "web" and not _wait_for_web_healthy(config):
+                        raise ValueError("previous Web health check failed")
+                switch.verify_previous(before_component_active)
+                rollback_ok = True
+            except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as failure:
+                error += " | component recovery failed: " + _failure_detail(failure)
         checks.append({"name": "component-deploy", "status": "failed", "detail": error})
 
+    observations_ok = True
     try:
         after_live = live_identity(repo)
         if maintenance and after_live != before_live:
@@ -3285,24 +3566,25 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
             error = "stopped Live state or KILL changed during reader deployment"
             checks.append({"name": "stopped-live-maintenance-after", "status": "failed",
                            "detail": error})
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        observations_ok = False
         after_live = {
             "pid": "unavailable", "started_monotonic": "unavailable",
-            "repo_sha": "unavailable" if premarket else _head(repo),
+            "repo_sha": "unavailable",
         }
         success = False
         checks.append({
             "name": "live-core-identity-after", "status": "failed",
             "detail": str(exc)[:500],
         })
-    observations_ok = True
     try:
         current_component = _current_component_sha(args.component)
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
+        observations_ok = False
         current_component = "unknown"
     try:
         after_component_active = _active(component_unit, repo)
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
         observations_ok = False
         after_component_active = False
     try:
@@ -3310,18 +3592,31 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
             name: _unit_identity_token(unit, repo)
             for name, unit in protected_units.items()
         }
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
         observations_ok = False
         after_protected = {name: "unavailable" for name in protected_units}
     try:
         final_head = _head(repo)
-    except (OSError, subprocess.CalledProcessError) as exc:
-        if not premarket:
-            raise
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        observations_ok = False
         final_head = "unavailable"
-        checks.append({"name": "premarket-head", "status": "failed", "detail": _failure_detail(exc)})
+        checks.append({"name": "component-head", "status": "failed", "detail": _failure_detail(exc)})
+    if switch and (success or rollback_ok):
+        try:
+            if success:
+                switch.verify_candidate(before_component_active)
+            else:
+                switch.verify_previous(before_component_active)
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as failure:
+            observations_ok = False
+            error += " | final component check failed: " + _failure_detail(failure)
+    if success and (not observations_ok or final_head != production_sha or current_component != args.sha
+                    or after_component_active != before_component_active or after_protected != before_protected
+                    or (args.component != "live-core" and after_live != before_live)):
+        success = False
+        error += " | final state unverified"
     fully_rolled_back = (
-        rollback_ok and current_component == before_component
+        observations_ok and rollback_ok and current_component == before_component
         and (args.component == "live-core" or after_live == before_live)
         and final_head == production_sha
         and after_component_active == before_component_active
@@ -3335,7 +3630,7 @@ def _component_deploy(args: argparse.Namespace, config: dict[str, object]) -> in
                     or current_component != (args.sha if success else before_component)):
                 raise ValueError("final state unverified; keep timer paused and inspect premarket guard")
             premarket.release(current_component, restored=fully_rolled_back)
-        except (OSError, ValueError, subprocess.CalledProcessError) as failure:
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as failure:
             success = fully_rolled_back = False
             error += " | premarket guard release failed: " + _failure_detail(failure)
             checks.append({"name": "premarket-guard", "status": "failed", "detail": error})

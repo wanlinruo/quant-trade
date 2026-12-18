@@ -82,8 +82,9 @@ def test_guard_rejects_invalid_binding(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("component", sorted(module().COMPONENT_RELEASES))
-def test_only_reader_and_exact_data_components_use_stopped_live_guard(monkeypatch, tmp_path, component):
+def test_only_reader_and_exact_data_components_use_stopped_live_guard(simulated_component, monkeypatch, tmp_path, component):
     entry = module()
+    simulated_component(entry)
     monkeypatch.setattr(entry, "_branch", lambda repo: "main")
     monkeypatch.setattr(entry, "_dirty", lambda repo: False)
     monkeypatch.setattr(entry, "_head", lambda repo: "a" * 40)
@@ -126,10 +127,11 @@ def test_only_reader_and_exact_data_components_use_stopped_live_guard(monkeypatc
 
 
 @pytest.mark.parametrize("component", ["live-state-reader", "tushare-sync", "catalog-verify"])
-def test_reader_staging_drift_prevents_install_and_actual_record_is_valid(monkeypatch, tmp_path, component):
+def test_reader_staging_drift_prevents_install_and_actual_record_is_valid(simulated_component, monkeypatch, tmp_path, component):
     from qsys.ops.deployment import validate_record
 
     entry = module()
+    simulated_component(entry)
     target = "c" * 40
     facts = {"pid": "0", "started_monotonic": "0", "repo_sha": "a" * 40,
              "maintenance_facts": "initial facts", "tushare_terminal": "fixture-inactive", "catalog_terminal": "fixture-inactive"}
@@ -258,10 +260,11 @@ def test_tushare_compensation_restores_previous_arguments_and_metadata(monkeypat
         entry._backup_tushare_dropin(tmp_path, tmp_path / "release", "a" * 40)
 
 
-def test_catalog_maintenance_records_preserved_failed_terminal_without_starting_any_unit(monkeypatch, tmp_path):
+def test_catalog_maintenance_records_preserved_failed_terminal_without_starting_any_unit(simulated_component, monkeypatch, tmp_path):
     from qsys.ops.deployment import validate_record
 
     entry = module()
+    simulated_component(entry)
     target = "c" * 40
     current = ["b" * 40]
     facts = {"pid": "0", "started_monotonic": "0", "repo_sha": "a" * 40,
@@ -320,9 +323,10 @@ def test_quiescent_data_guard_rejects_other_component_before_inspecting_live(mon
 
 
 @pytest.mark.parametrize('installed,active', [(False, False), (False, True), (True, False), (True, True)])
-def test_web_evidence_maintenance_is_upgrade_only_and_protects_eight_peers(monkeypatch, tmp_path, installed, active):
+def test_web_evidence_maintenance_is_upgrade_only_and_protects_eight_peers(simulated_component, monkeypatch, tmp_path, installed, active):
     from qsys.ops.deployment import validate_record
     entry = module()
+    simulated_component(entry)
     old = 'b'*40
     target = 'c'*40
     current = [old if installed else 'uninstalled']
@@ -385,10 +389,11 @@ def test_web_evidence_maintenance_is_upgrade_only_and_protects_eight_peers(monke
     ("daily-archive", "daily_archive", "_daily_archive_maintenance_identity"),
 ])
 @pytest.mark.parametrize("installed", [True, False])
-def test_service_checks_maintenance_preserves_terminal_and_never_starts_units(monkeypatch, tmp_path, component, label, guard_name, installed):
+def test_service_checks_maintenance_preserves_terminal_and_never_starts_units(simulated_component, monkeypatch, tmp_path, component, label, guard_name, installed):
     from qsys.ops.deployment import validate_record
 
     entry = module()
+    simulated_component(entry)
     target = "c" * 40
     current = ["b" * 40 if installed else "uninstalled"]
     facts = {"pid": "0", "started_monotonic": "0", "repo_sha": "a" * 40,
@@ -450,9 +455,10 @@ def test_service_checks_maintenance_preserves_terminal_and_never_starts_units(mo
 
 
 @pytest.mark.parametrize('installed,active', [(False, False), (False, True), (True, False), (True, True)])
-def test_observer_maintenance_is_upgrade_only_and_protects_nine_peers(monkeypatch, tmp_path, installed, active):
+def test_observer_maintenance_is_upgrade_only_and_protects_nine_peers(simulated_component, monkeypatch, tmp_path, installed, active):
     from qsys.ops.deployment import validate_record
     entry = module()
+    simulated_component(entry)
     old = 'b'*40
     target = 'c'*40
     current = [old if installed else 'uninstalled']
@@ -512,9 +518,10 @@ def test_observer_maintenance_is_upgrade_only_and_protects_nine_peers(monkeypatc
 
 
 @pytest.mark.parametrize('installed,active', [(False, False), (False, True), (True, False), (True, True)])
-def test_idle_paper_maintenance_is_upgrade_only_and_protects_nine_peers(monkeypatch, tmp_path, installed, active):
+def test_idle_paper_maintenance_is_upgrade_only_and_protects_nine_peers(simulated_component, monkeypatch, tmp_path, installed, active):
     from qsys.ops.deployment import validate_record
     entry = module()
+    simulated_component(entry)
     old = 'b'*40
     target = 'c'*40
     current = [old if installed else 'uninstalled']

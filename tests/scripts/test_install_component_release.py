@@ -49,7 +49,7 @@ def _fake_sudo(*command: str, check: bool = True):
     elif command[0] == "ln":
         target = Path(command[-1])
         target.parent.mkdir(parents=True, exist_ok=True)
-        if "-sfn" in command:
+        if "-sfn" in command or "-sT" in command:
             target.unlink(missing_ok=True)
             target.symlink_to(command[-2])
         else:
@@ -63,6 +63,14 @@ def _fake_sudo(*command: str, check: bool = True):
     return subprocess.CompletedProcess(command, 0, "", "")
 
 
+def _idle_unit(command, **kwargs):
+    if "list-jobs" in command:
+        return subprocess.CompletedProcess(command, 0, "", "")
+    if "--property=TriggeredBy" in command:
+        return subprocess.CompletedProcess(command, 0, "TriggeredBy=\n", "")
+    return subprocess.CompletedProcess(command, 3, "inactive\n", "")
+
+
 def _prepare(monkeypatch, tmp_path: Path, sha: str):
     spec, release, current, dropin = _spec(tmp_path, sha)
     monkeypatch.setattr(
@@ -72,7 +80,7 @@ def _prepare(monkeypatch, tmp_path: Path, sha: str):
     monkeypatch.setattr(installer, "_sudo", _fake_sudo)
     monkeypatch.setattr(
         installer, "_run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 3, "", ""),
+        _idle_unit,
     )
     return spec, release, current, dropin
 
@@ -188,7 +196,7 @@ def test_reboot_installer_final_idle_gate_prevents_switch(monkeypatch, tmp_path,
         if "show" in command:
             value = state if unit in command else "inactive"
             return subprocess.CompletedProcess(command, 0, value + "\n", "")
-        return subprocess.CompletedProcess(command, 3, "", "")
+        return subprocess.CompletedProcess(command, 3, "inactive\n", "")
     monkeypatch.setattr(installer, "_run", probe)
     with pytest.raises(ValueError, match="running or unknown"):
         installer.activate(tmp_path, sha, "reboot-drill")
@@ -203,8 +211,10 @@ def test_reboot_switch_and_restore_never_start_or_stop_units(monkeypatch, tmp_pa
     spec["unit"] = "qsys-reboot-drill.service"
     monkeypatch.setattr(installer, "load_component_releases", lambda repo: {"reboot-drill": spec})
     def probe(command, **kwargs):
+        if "list-jobs" in command or "--property=TriggeredBy" in command:
+            return _idle_unit(command)
         return subprocess.CompletedProcess(command, 0 if "show" in command else 3,
-                                           "inactive\n" if "show" in command else "", "")
+                                           "inactive\n", "")
     monkeypatch.setattr(installer, "_run", probe)
     commands = []
     def sudo(*command, check=True):
@@ -278,3 +288,101 @@ def test_tushare_failed_activation_restores_code_but_preserves_cash_policy(monke
     assert not (policy.parent / 'last-imported.json').exists()
     with pytest.raises(ValueError, match='silently revert'):
         prepare_cash_source(state, cash_source='qmt', cash_client=None, run_id='compensated-default')
+
+
+@pytest.mark.parametrize("fault", ["ancestor", "mask", "empty", "orphan", "outside", "unknown"])
+def test_unsafe_pair_rejected_before_privileged_writes(monkeypatch, tmp_path, fault):
+    sha = "d" * 40
+    spec, _, current, dropin = _prepare(monkeypatch, tmp_path, sha)
+    current.parent.mkdir()
+    if fault == "ancestor":
+        (tmp_path / "other").mkdir()
+        dropin.parent.parent.symlink_to(tmp_path / "other")
+    dropin.parent.mkdir(parents=True)
+    if fault in {"mask", "empty", "outside", "orphan"}:
+        old = (tmp_path / ("external" if fault == "outside" else "releases")) / ("a" * 40)
+        old.mkdir(parents=True)
+        if fault != "orphan":
+            current.symlink_to(old)
+        if fault == "mask":
+            dropin.symlink_to("/dev/null")
+        else:
+            dropin.write_bytes(b"" if fault == "empty" else b"old")
+    if fault == "unknown":
+        monkeypatch.setattr(installer, "_run", lambda *a, **kw: subprocess.CompletedProcess([], 4))
+    monkeypatch.setattr(installer, "_sudo", lambda *a, **kw: pytest.fail("unsafe write"))
+    with pytest.raises(ValueError):
+        installer.activate(tmp_path, sha, "example")
+
+
+def test_failed_upgrade_preserves_original_inode_and_metadata(monkeypatch, tmp_path):
+    sha = "e" * 40
+    _, _, current, dropin = _prepare(monkeypatch, tmp_path, sha)
+    old = tmp_path / "releases" / ("a" * 40)
+    old.mkdir()
+    current.parent.mkdir()
+    current.symlink_to(old)
+    dropin.parent.mkdir(parents=True)
+    dropin.write_bytes(b"original")
+    dropin.chmod(0o640)
+    os.utime(dropin, (1600000000, 1600000000))
+    original = dropin.stat()
+    def fail_reload(*cmd, check=True):
+        if cmd[0] == "systemctl" and current.resolve() != old:
+            raise OSError("reload")
+        return _fake_sudo(*cmd, check=check)
+    monkeypatch.setattr(installer, "_sudo", fail_reload)
+    with pytest.raises(OSError, match="reload"):
+        installer.activate(tmp_path, sha, "example")
+    assert current.resolve() == old
+    assert dropin.read_bytes() == b"original"
+    assert dropin.stat().st_ino == original.st_ino
+    assert dropin.stat().st_mode == original.st_mode
+    assert dropin.stat().st_mtime_ns == original.st_mtime_ns
+
+
+def test_standalone_reload_failure_preserves_foreign_dropin(monkeypatch, tmp_path):
+    sha = "b" * 40
+    _, _, current, dropin = _prepare(monkeypatch, tmp_path, sha)
+    previous = tmp_path / "releases" / ("a" * 40)
+    previous.mkdir()
+    current.parent.mkdir()
+    current.symlink_to(previous)
+    dropin.parent.mkdir(parents=True)
+    dropin.write_bytes(b"original")
+
+    def replace_then_fail(*cmd, check=True):
+        if cmd[0] == "systemctl":
+            dropin.write_bytes(b"foreign")
+            raise OSError("reload")
+        return _fake_sudo(*cmd, check=check)
+
+    monkeypatch.setattr(installer, "_sudo", replace_then_fail)
+    with pytest.raises(ValueError, match="unrecognized"):
+        installer.activate(tmp_path, sha, "example")
+    assert dropin.read_bytes() == b"foreign"
+    assert next(dropin.parent.glob(".component-*.original")).read_bytes() == b"original"
+
+
+def test_pointer_recovery_detects_concurrent_configuration_change(monkeypatch, tmp_path):
+    sha = "b" * 40
+    _, _, current, dropin = _prepare(monkeypatch, tmp_path, sha)
+    previous = tmp_path / "releases" / ("a" * 40)
+    previous.mkdir()
+    current.parent.mkdir()
+    current.symlink_to(previous)
+    dropin.parent.mkdir(parents=True)
+    dropin.write_bytes(b"original")
+
+    def concurrent_change(*cmd, check=True):
+        if cmd[0] == "systemctl":
+            raise OSError("reload")
+        result = _fake_sudo(*cmd, check=check)
+        if cmd[0] == "mv" and cmd[-1] == str(current) and current.readlink() == previous:
+            dropin.write_bytes(b"foreign")
+        return result
+
+    monkeypatch.setattr(installer, "_sudo", concurrent_change)
+    with pytest.raises(ValueError, match="during pointer recovery"):
+        installer.activate(tmp_path, sha, "example")
+    assert dropin.read_bytes() == b"foreign"

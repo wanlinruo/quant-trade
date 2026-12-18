@@ -110,6 +110,7 @@ jobs:
           git fetch --no-tags origin main test
           git cat-file -e "$TARGET_SHA^{commit}"
           git merge-base --is-ancestor "$TARGET_SHA" origin/main
+          git show "$TARGET_SHA:scripts/install_component_release.py" | grep -Fx 'SWITCH_PROTOCOL = "component-pair-v1"'
 
           pr_json=$(python3 .github/scripts/github_api_read.py -H 'Accept: application/vnd.github+json' \
             "repos/$GITHUB_REPOSITORY/commits/$TARGET_SHA/pulls" \
@@ -140,6 +141,8 @@ jobs:
           state = json.loads(os.environ["NODE_JSON"])
           if state["branch"] != "main" or state["dirty"] or not state["healthy"]:
               raise SystemExit(f"production node is not deployable: {state}")
+          if state.get("component_switch_protocol") != "component-pair-v1":
+              raise SystemExit("upgrade the trusted component gateway first")
           required = {"component-release-v15", "systemd-component-boundary-v1", "component-web-readiness-v1"}
           if os.environ["COMPONENT"] == "live-core":
               required.add("component-live-continuity-v1")
