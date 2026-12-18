@@ -100,9 +100,9 @@ def minute_partition_files(base: Path, start: date | None, end: date | None) -> 
 
 
 class WarehouseQuery:
-    def __init__(self, warehouse: Warehouse) -> None:
+    def __init__(self, warehouse: Warehouse, *, allow_temp: bool = True) -> None:
         self._wh = warehouse
-        self._con = connect_warehouse_query()
+        self._con = connect_warehouse_query(allow_temp=allow_temp)
 
     def _glob(self, dataset: str, partitioned: bool) -> str | None:
         base = self._wh.root / dataset
