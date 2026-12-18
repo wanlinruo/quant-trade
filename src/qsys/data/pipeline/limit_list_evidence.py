@@ -37,6 +37,19 @@ def _valid_values(symbol, height, opens, first) -> bool:
         r"0|(?:[01]?[0-9]|2[0-3])[0-5][0-9][0-5][0-9]", first) is not None)
 
 
+def read_limit_rows(day: date, query: WarehouseQuery) -> dict[str, list[tuple]] | None:
+    """2A 写后与 2B 同步尾部使用完全相同的键、列和分组。"""
+    frame = query.limit_list(None, day, day)
+    rows: dict[str, list[tuple]] = {k: [] for k in _TYPES}
+    symbols = set()
+    for dt, symbol, kind, height, opens, first in frame.select(_COLUMNS).iter_rows():
+        if dt != day or kind not in rows or symbol in symbols:
+            return None
+        symbols.add(symbol)
+        rows[kind].append((dt.isoformat(), symbol, kind, height, opens, first))
+    return rows
+
+
 @dataclass(frozen=True)
 class _Receipt:
     rows: int
@@ -112,14 +125,9 @@ class LimitListEvidence:
         return _Receipt(count, error, None if error else _digest(rows))
 
     def _readback(self, day: date, query: WarehouseQuery) -> str | None:
-        frame = query.limit_list(None, day, day)
-        rows: dict[str, list[tuple]] = {k: [] for k in _TYPES}
-        symbols = set()
-        for dt, symbol, kind, height, opens, first in frame.select(_COLUMNS).iter_rows():
-            if dt != day or kind not in rows or symbol in symbols:
-                return "unexpected_or_duplicate_key"
-            symbols.add(symbol)
-            rows[kind].append((dt.isoformat(), symbol, kind, height, opens, first))
+        rows = read_limit_rows(day, query)
+        if rows is None:
+            return "unexpected_or_duplicate_key"
         for kind, values in rows.items():
             expected = self.receipts[day, kind]
             if expected.rows != len(values) or expected.sha256 != _digest(values):

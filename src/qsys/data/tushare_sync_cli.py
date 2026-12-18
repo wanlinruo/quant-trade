@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 import polars as pl
 import structlog
 
+from qsys.data.pipeline.sync_evidence import capture, observe_sync, record_consistency
 from qsys.data.pipeline.tushare_sync import (
     completed_calendar_end,
     last_open_day,
@@ -165,13 +166,15 @@ def run_incremental_verification(warehouse: Warehouse, day: date, *,
     context = catalog_checks.CheckContext(
         WarehouseQuery(warehouse), warehouse, day, day
     )
+    verification_id = now.strftime("%Y%m%dT%H%M%S%f")
     frame = catalog_checks.run_checks(
         context,
-        now.strftime("%Y%m%dT%H%M%S%f"),
+        verification_id,
         now,
         scope=catalog_checks.Scope.INCREMENTAL,
         artifacts=artifacts,
     )
+    capture("checks", frame, verification_id=verification_id, query=context.query)
     catalog_checks.write_results(warehouse, frame)
     if step is not None:
         step.progress = incremental_verification_summary(frame)
@@ -225,7 +228,9 @@ def publish_canonical_after_sync(
         run, "canonical 收盘发布", interface="legacy → canonical",
         table="bar_daily / state / reference",
     ) as step:
+        capture("calendar", raw_calendar)
         result = publish_postclose(warehouse, raw_calendar, day)
+        capture("reconciled", result.reconciled)
         step.rows = sum(result.counts.values())
         step.detail = f"{len(result.reconciled)} 张表写后对账通过"
     return result.counts
@@ -311,7 +316,7 @@ def main() -> int:
                               or args.late_minute_win_transport != "gateway"):
         parser.error("--dividend-sync requires explicit initial start, script and gateway credentials")
 
-    with ServiceRun.open(args.service_runs, "tushare-sync") as run:
+    with ServiceRun.open(args.service_runs, "tushare-sync") as run, observe_sync() as inputs:
         tushare_config = load_tushare_config(args.config)
         client = TushareClient(tushare_config.token)
         cash_client = (TushareClient(tushare_config.token, max_retries=1, timeout=10.0)
@@ -408,6 +413,7 @@ def main() -> int:
             after_sync(warehouse, day, ok=True, run=run, artifacts=args.artifacts)
             raise
         after_sync(warehouse, day, ok=True, run=run, artifacts=args.artifacts)
+        record_consistency(inputs, run, day)
     print(f"=== {day} ===")
     for name, rows in counts.items():
         print(f"  {name:22s} {rows:>9,} 行")
