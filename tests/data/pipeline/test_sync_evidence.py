@@ -328,3 +328,25 @@ def test_nonempty_incomplete_source_is_not_evidence(execute, monkeypatch, api, f
     progress = record["steps"][-1]["progress"]
     assert progress["field_results"] > 0
     assert "sync_consistency" not in progress
+
+
+def test_offline_check_accepts_serialized_cli_record(execute, monkeypatch):
+    from qsys.data.pipeline.sync_attempts import check_attempts
+
+    # 补足精简夹具省略的外围步骤，仍走真实 CLI、ServiceRun 和同轮证据生成。
+    ingests = dict(tushare_sync._REFERENCE_STEPS)
+    monkeypatch.setattr(tushare_sync, "_REFERENCE_STEPS", [
+        (name, ingests.get(name, lambda *_: 0))
+        for name in tushare_sync.STEP_SOURCES if name != "tushare_daily"
+    ])
+    monkeypatch.setattr(tushare_sync, "verify_first_board_asset_health", lambda *_: 0)
+    record = execute()
+    start = datetime.fromisoformat(record["started_at"])
+    path = f"tushare-sync/{start:%Y/%m/%d}/{record['run_id']}.json"
+    result = check_attempts(
+        DAY, first_day=DAY, cutoff=datetime.now(),
+        inventory=(path,), records={path: json.dumps(record).encode()},
+    )
+    assert result.status == "candidate_consistent"
+    assert result.run_id == record["run_id"]
+    assert result.verification_run_id == record["steps"][-1]["progress"]["verification_run_id"]
