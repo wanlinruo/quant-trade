@@ -109,6 +109,23 @@ def test_normal_cli_commits_only_same_run_inputs(execute, warehouse):
     ]
 
 
+def test_integer_prices_use_stored_representation_after_exact_comparison(execute, warehouse):
+    expected = execute()["steps"][-1]["progress"]["sync_consistency"]
+    raw = pl.DataFrame({
+        "ts_code": SYMBOLS, "trade_date": ["20260105"] * 3, "close": [11, 10, 10],
+        "pre_close": [10] * 3, "amount": [50., 0., None],
+    })
+    query = WarehouseQuery(warehouse, allow_temp=False)
+    try:
+        inputs = {"daily": raw, "composed": query.bar_daily(None, DAY, DAY)}
+        daily = evidence._daily(inputs, query, DAY)
+        assert evidence._hash(daily) == expected["daily_sha256"]
+        inputs["daily"] = raw.with_columns(pl.lit(12).alias("close"))
+        assert evidence._daily(inputs, query, DAY) is None
+    finally:
+        query._con.close()
+
+
 def test_rejects_changed_sources_without_changing_sync(execute, monkeypatch, warehouse):
     def check(inputs, run, day):
         original = run.steps[-1].progress
@@ -330,7 +347,9 @@ def test_nonempty_incomplete_source_is_not_evidence(execute, monkeypatch, api, f
     assert "sync_consistency" not in progress
 
 
-def test_offline_check_accepts_serialized_cli_record(execute, monkeypatch):
+def test_offline_check_accepts_serialized_cli_record(execute, monkeypatch, warehouse):
+    from qsys.data.board.close_readback import _readback_error
+    from qsys.data.pipeline import limit_list_evidence
     from qsys.data.pipeline.sync_attempts import check_attempts
 
     # 补足精简夹具省略的外围步骤，仍走真实 CLI、ServiceRun 和同轮证据生成。
@@ -350,3 +369,9 @@ def test_offline_check_accepts_serialized_cli_record(execute, monkeypatch):
     assert result.status == "candidate_consistent"
     assert result.run_id == record["run_id"]
     assert result.verification_run_id == record["steps"][-1]["progress"]["verification_run_id"]
+    query = WarehouseQuery(warehouse, allow_temp=False)
+    try:
+        groups = limit_list_evidence.read_limit_rows(DAY, query)
+        assert _readback_error(query, DAY, result, groups) == ""
+    finally:
+        query._con.close()

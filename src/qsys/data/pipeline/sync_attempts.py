@@ -21,6 +21,18 @@ class LimitBinding:
 
 
 @dataclass(frozen=True)
+class CloseBinding:
+    daily_rows: int
+    daily_sha256: str
+    st_sha256: str
+    valid_prices: int
+    valid_amounts: int
+    verification_rows: int
+    rules_sha256: str
+    results_sha256: str
+
+
+@dataclass(frozen=True)
 class AttemptCheck:
     status: Literal["candidate_consistent", "rejected"]
     sources: tuple[str, ...]
@@ -32,6 +44,7 @@ class AttemptCheck:
     finished_at: datetime | None = None
     up: LimitBinding | None = None
     broken: LimitBinding | None = None
+    close: CloseBinding | None = None
 
 
 # v1 按 CLI 实际执行顺序。可选步骤存在时也必须核验，不能用缺步骤的成功摘要替代。
@@ -173,22 +186,27 @@ def _verification_time(step, vid, cutoff):
     return _time(step["started_at"]) <= checked <= _time(step["finished_at"])
 
 
-def _verification(step, summary, cutoff):
+def _verification_error(step, summary, cutoff):
     progress = step["progress"]
     vid = progress["verification_run_id"]
     if vid != summary["verification_run_id"] or not _verification_time(step, vid, cutoff):
-        return False
+        return "invalid_verification"
     registered = {c.id: c for c in checks.CHECKS.values() if c.scope is checks.Scope.INCREMENTAL}
     keys = sorted({(c.id, m) for c in registered.values() for m in c.metrics})
     verified = summary["verification"]
-    return (sync_evidence._REQUIRED <= registered.keys()
-            and _count(verified["rows"], 1) and _count(progress["field_results"], 1)
-            and verified["rows"] == progress["field_results"] == len(keys)
-            and verified["rules_sha256"] == sync_evidence._hash(keys)
-            and _digest(verified["results_sha256"])
-            and all(_count(progress[k]) and progress[k] == 0
-                    for k in ("blocking_field_results", "blocking_rule_count"))
-            and progress["blocking_rules"] == [])
+    if not sync_evidence._REQUIRED <= registered.keys():
+        return "incompatible_verification_rules"
+    if (not _count(verified["rows"], 1) or not _count(progress["field_results"], 1)
+            or not verified["rows"] == progress["field_results"] == len(keys)):
+        return "invalid_verification"
+    if verified["rules_sha256"] != sync_evidence._hash(keys):
+        return "incompatible_verification_rules"
+    if (not _digest(verified["results_sha256"])
+            or not all(_count(progress[k]) and progress[k] == 0
+                       for k in ("blocking_field_results", "blocking_rule_count"))
+            or progress["blocking_rules"] != []):
+        return "invalid_verification"
+    return ""
 
 
 def _candidate_error(run, cutoff):
@@ -208,8 +226,9 @@ def _candidate_error(run, cutoff):
                        for k in ("valid_prices", "valid_amounts"))
             or not _digest(summary["daily_sha256"]) or not _digest(summary["st_sha256"])):
         return "invalid_summary"
-    if not _verification(steps[-1], summary, cutoff):
-        return "invalid_verification"
+    error = _verification_error(steps[-1], summary, cutoff)
+    if error:
+        return error
     if not _limits(run, steps[tables.index("limit_list_daily")], summary):
         return "invalid_limits"
     return ""
@@ -241,7 +260,7 @@ def _history_error(run, latest_id, cutoff):
 
 def check_attempts(
     session: date, *, first_day: date, cutoff: datetime, inventory: tuple[str, ...],
-    records: Mapping[str, bytes | OSError],
+    records: Mapping[str, bytes | OSError], distinguish_rules: bool = False,
 ) -> AttemptCheck:
     """按上海本地启动日与观察截止时间核验。清单为两种布局下的相对路径。
 
@@ -295,6 +314,8 @@ def check_attempts(
     except (KeyError, TypeError, ValueError, AttributeError):
         reason = "malformed_evidence"
     if reason:
+        if reason == "incompatible_verification_rules" and not distinguish_rules:
+            reason = "invalid_verification"
         return AttemptCheck("rejected", tuple(paths), reason)
     vid = latest["steps"][-1]["progress"]["verification_run_id"]
     for earlier, sources in ordered[:-1]:
@@ -305,8 +326,16 @@ def check_attempts(
         if reason:
             return AttemptCheck("rejected", tuple(sources + paths), reason)
     # 只从已核验的同一份原文投影。下游不再按路径或 run_id 重取记录。
-    limits = latest["steps"][-1]["progress"]["sync_consistency"]["limits"]
+    summary = latest["steps"][-1]["progress"]["sync_consistency"]
+    limits = summary["limits"]
+    verified = summary["verification"]
+    close = CloseBinding(
+        summary["daily_rows"], summary["daily_sha256"], summary["st_sha256"],
+        summary["valid_prices"], summary["valid_amounts"], verified["rows"],
+        verified["rules_sha256"], verified["results_sha256"],
+    )
     return AttemptCheck("candidate_consistent", tuple(paths), run_id=latest["run_id"],
                         started_at=latest["started_at"], session=session,
                         verification_run_id=vid, finished_at=_time(latest["finished_at"]),
-                        up=LimitBinding(**limits["U"]), broken=LimitBinding(**limits["Z"]))
+                        up=LimitBinding(**limits["U"]), broken=LimitBinding(**limits["Z"]),
+                        close=close)

@@ -3,20 +3,32 @@
 ## 2026-12-19 上海时间 · 产品主线交接
 
 **维护者已确认先做 [#881 盘后概念广度](https://github.com/wanlinruo/quant-trade/issues/881#issuecomment-7846697833)。**
-以 [#877 最新决策](https://github.com/wanlinruo/quant-trade/issues/877#issuecomment-7846690799) 为准，
+以 [#877 主线顺序](https://github.com/wanlinruo/quant-trade/issues/877#issuecomment-7846690799) 和
+[#877 仿真确认](https://github.com/wanlinruo/quant-trade/issues/877#issuecomment-7862054589) 为准，
 此前交接中优先做 #879 或继续扩展写入核验的顺序已调整。沿用现有数据权限，暂不采购。
 
 1. 先按 [#878 首期口径](https://github.com/wanlinruo/quant-trade/issues/878#issuecomment-7812089866)
    离线计算上涨占比、涨停和炸板家数、最高板、相邻交易日共同有效成员的成交额变化，分别排名。
    用[三日样本](https://github.com/wanlinruo/quant-trade/issues/881#issuecomment-7810616862)核对 12-15 并列第一、
    12-17 机器人 675/1157 上涨、17 涨停、11 炸板、最高 2 板及三概念 45 次归属去重为 29 只。
-   随后做板块内个股下钻。只用各日实际成分，缺失说明原因，历史研究结果不得转作正式榜单。
-2. **Web 接入前重新评估页面。** 比较打板看板、市场总览和独立页的盘后复盘、下钻返回与缺证提示，
-   先给维护者仿真预览，再定入口。保留现有页面结构，不把盘后事实回填到盘中。
+   [#912](https://github.com/wanlinruo/quant-trade/pull/912) 离线排名和
+   [#913](https://github.com/wanlinruo/quant-trade/issues/881#issuecomment-7862111301) 离线个股下钻与去重已合并，
+   12-19 14:08 后 main 与 test 对齐至 `0a25d403`，未发布生产。
+   只用各日实际成分，缺失说明原因，历史研究结果不得转作正式榜单。
+2. **[维护者已认可方案 C 的视觉与交互](https://github.com/wanlinruo/quant-trade/issues/881#issuecomment-7862052884)**。
+   以本机 `~/Downloads/qsys-881-preview/qsys-sector.html` 为参考，文件指纹见上方记录。
+   沿用 qsys 顶栏、明暗主题、四项指标栏及个股和重叠名单抽屉。离线提示与固定日期仅用于仿真。
+   「行情」下独立设置「板块复盘」页，打板看板和市场总览保持原状。桌面并排展示排行与个股明细，
+   窄屏可返回列表，保留筛选、全榜名次与滚动位置。涨停与炸板分别去重。切日清除旧结果，盘中回放
+   不展示盘后事实。正式数据资格与页面结构仍待验收，正式 Web 尚未接入或发布。
 3. #909 已发布，仍需核对新版自然运行。#910、[#911](https://github.com/wanlinruo/quant-trade/issues/881#issuecomment-7846540553)
    仅合入离线核验。全量写入口失效、失败及恢复验证暂缓至正式上线前。正式排名须核实最终批次及版本、
    当日盘前概念指纹、日线、ST、质检和涨停炸板对账，缺证不排名。保留 11-13 晚取、11-16 缺对账、
    12-16 对账早于补跑等反例。未授权生产变更、交易或新采购。
+4. [临时仓库回读实验](https://github.com/wanlinruo/quant-trade/issues/881#issuecomment-7862175236)确认，名单未变时，
+   成交额或有效 ST 改动仍会改变复盘结果。按原同步批次核对日线、有效 ST 和质检，质检绑定原
+   `verification_run_id`，不能改用最新一轮。实验尚未接入正式核验。新盘前快照还需按
+   [原观察条件](https://github.com/wanlinruo/quant-trade/issues/881#issuecomment-7846882333)复核 .NQ 成员与指纹。
 
 以下按日期保留历史记录。接手先查看对应 Issue 最新进度，生产操作前重新核实现场和授权。
 
