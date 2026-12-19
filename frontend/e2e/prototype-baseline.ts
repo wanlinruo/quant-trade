@@ -20,6 +20,15 @@ export type PageBaseline = { path: string; hero: number | null; strips?: string[
 const T = 2 / 3, O = 1 / 3, F3 = 3 / 5, F2 = 2 / 5
 
 export const BASELINE: Record<string, PageBaseline> = {
+  // #881 方案 C。第二行只有右侧个股明细，span 按该行唯一面板计算。
+  sector: {
+    path: 'http://127.0.0.1:4174/app/e2e/sector.html', hero: 4,
+    rows: [
+      [{ title: '哪些概念涨停最多？', span: 1.19 / 2.19, el: ['table:对比|排名|概念|涨停|炸板|最高板|上涨占比|成交额变化'] },
+        { title: /^精密制造 TEST01$/, span: 1 / 2.19, el: ['region:history', 'region:leaders'] }],
+      [{ title: '精密制造 · 个股明细', span: 1, el: ['seg:涨停/炸板', 'table:股票|首封时间|开板次数|高度|成交额 / 亿'] }],
+    ],
+  },
   today: {
     path: '/app/today', hero: 4, strips: ['phases'],
     rows: [
