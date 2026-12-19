@@ -16,6 +16,7 @@ from typing import Literal
 
 import polars as pl
 
+from qsys.data.board.close_readback import _readback_error
 from qsys.data.board.collector_cli import shared_lock
 from qsys.data.board.ladder import today_height
 from qsys.data.board.reconcile import Observed, reconcile
@@ -35,6 +36,7 @@ class ReconcileCheck:
     differences: int | None = None
     attempt: AttemptCheck | None = None
     reconciled_at: datetime | None = None
+    close_checked: bool = False
 
 
 def _local(raw: str, day: date) -> datetime:
@@ -71,7 +73,8 @@ def _observations(con: sqlite3.Connection, day: date, compacted: datetime):
 
 
 def _check_snapshot(con: sqlite3.Connection, warehouse: Warehouse, day: date,
-                    cutoff: datetime, attempt: AttemptCheck) -> ReconcileCheck:
+                    cutoff: datetime, attempt: AttemptCheck, *,
+                    check_close: bool) -> ReconcileCheck:
     key = (day.isoformat(),)
     rows = con.execute(
         "SELECT prepared_at, compacted_at, reconciled_at, compact_error, reconcile_error, "
@@ -96,14 +99,18 @@ def _check_snapshot(con: sqlite3.Connection, warehouse: Warehouse, day: date,
         return ReconcileCheck("rejected", "query_temp_required")
     with closing(query._con):
         groups = limits.read_limit_rows(day, query)
-    if groups is None:
-        return ReconcileCheck("rejected", "invalid_limit_keys")
-    for kind, binding in (("U", attempt.up), ("Z", attempt.broken)):
-        group = groups[kind]
-        if (not group or binding is None or len(group) != binding.rows
-                or not all(limits._valid_values(s, h, n, t) for _, s, _, h, n, t in group)
-                or limits._digest(group) != binding.sha256):
-            return ReconcileCheck("rejected", "limit_mismatch_" + kind)
+        if groups is None:
+            return ReconcileCheck("rejected", "invalid_limit_keys")
+        for kind, binding in (("U", attempt.up), ("Z", attempt.broken)):
+            group = groups[kind]
+            if (not group or binding is None or len(group) != binding.rows
+                    or not all(limits._valid_values(s, h, n, t) for _, s, _, h, n, t in group)
+                    or limits._digest(group) != binding.sha256):
+                return ReconcileCheck("rejected", "limit_mismatch_" + kind)
+        if check_close:
+            error = _readback_error(query, day, attempt, groups)
+            if error:
+                return ReconcileCheck("rejected", error)
     missing_up, missing_broken = (
         sum(symbol not in observed for _, symbol, *_ in groups[k]) for k in ("U", "Z")
     )
@@ -121,7 +128,7 @@ def _check_snapshot(con: sqlite3.Connection, warehouse: Warehouse, day: date,
     if len(actual) != len(stored) or actual != expected:
         return ReconcileCheck("rejected", "stored_differences_changed")
     return ReconcileCheck("consistent", missing_up=0, missing_broken=0, differences=len(expected),
-                          attempt=attempt, reconciled_at=recorded)
+                          attempt=attempt, reconciled_at=recorded, close_checked=check_close)
 
 
 def _readable_database(path: Path) -> bool:
@@ -142,9 +149,26 @@ def check_reconciliation(
     records: Mapping[str, bytes | OSError], warehouse: Warehouse, board_path: Path, lock: Path,
 ) -> ReconcileCheck:
     """仅用于显式提供的离线输入。调用者保证清单完整、路径和日志模式稳定，仓库与锁对应。"""
+    return _check(session, first_day, cutoff, inventory, records, warehouse, board_path, lock,
+                  check_close=False)
+
+
+def check_close_inputs(
+    session: date, *, first_day: date, cutoff: datetime, inventory: tuple[str, ...],
+    records: Mapping[str, bytes | OSError], warehouse: Warehouse, board_path: Path, lock: Path,
+) -> ReconcileCheck:
+    """在原对账范围内另核日线、有效 ST 和原轮质检。与 check_reconciliation 同样要求
+    调用方提供完整清单、稳定路径与日志模式、对应仓库锁。仅报告这次读取时的投影一致性。
+    """
+    return _check(session, first_day, cutoff, inventory, records, warehouse, board_path, lock,
+                  check_close=True)
+
+
+def _check(session, first_day, cutoff, inventory, records, warehouse, board_path, lock, *,
+           check_close: bool) -> ReconcileCheck:
     try:
         attempt = check_attempts(session, first_day=first_day, cutoff=cutoff,
-                                 inventory=inventory, records=records)
+                                 inventory=inventory, records=records, distinguish_rules=check_close)
         if attempt.status != "candidate_consistent":
             return ReconcileCheck("rejected", attempt.reason)
         if lock is None or not stat.S_ISREG(lock.lstat().st_mode) or lock.samefile(board_path):
@@ -156,7 +180,8 @@ def check_reconciliation(
             with closing(sqlite3.connect(uri, uri=True, timeout=0)) as con:
                 con.execute("PRAGMA query_only=ON")
                 con.execute("BEGIN")
-                return _check_snapshot(con, warehouse, session, cutoff, attempt)
+                return _check_snapshot(con, warehouse, session, cutoff, attempt,
+                                       check_close=check_close)
     except TimeoutError:
         return ReconcileCheck("rejected", "warehouse_busy")
     except Exception:

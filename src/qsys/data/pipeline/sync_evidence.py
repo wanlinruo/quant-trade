@@ -143,11 +143,14 @@ def _daily(inputs, query, day):
         pl.col("ts_code").alias("symbol"), pl.lit(day).alias("dt"),
         "close", "pre_close", (pl.col("amount") * 1000.0).alias("amount"),
     ).sort("symbol").rows()
-    for frame in (inputs["composed"], query.tushare_daily(None, day, day, columns=_DAILY),
-                  query.bar_daily(None, day, day, columns=_DAILY)):
-        if frame.select(_DAILY).sort("symbol").rows() != expected:
-            return None
-    return {symbol: (close, previous, amount) for symbol, _, close, previous, amount in expected}
+    if inputs["composed"].select(_DAILY).sort("symbol").rows() != expected:
+        return None
+    # 原值先逐行精确比对，再按落库的 Float64 生成摘要，避免整数价格与回读表示不同。
+    stored = query.bar_daily(None, day, day, columns=_DAILY).select(_DAILY).sort("symbol").rows()
+    source = query.tushare_daily(None, day, day, columns=_DAILY).select(_DAILY).sort("symbol").rows()
+    if stored != expected or source != expected:
+        return None
+    return {symbol: (close, previous, amount) for symbol, _, close, previous, amount in stored}
 
 
 def _states(inputs, query, day, daily):
@@ -161,6 +164,10 @@ def _states(inputs, query, day, daily):
     truth = query.stock_st(None, day, day).select("symbol", "dt", "is_st").rows()
     if sorted(truth) != [(s, day, s in positives) for s in daily]:
         return None
+    return _effective_states(query, day, daily, positives, removed)
+
+
+def _effective_states(query, day, daily, positives, removed):
     states = {
         s: (False, "delisting_pool_override") if s in removed else (s in positives, "stock_st")
         for s in daily
@@ -170,7 +177,8 @@ def _states(inputs, query, day, daily):
     for frame in (query.daily_flags(day, day), query.market_flags_daily(None, day, day),
                   status.filter(pl.col("symbol").is_in(list(daily)))):
         rows = frame.select("symbol", "dt", "is_st", "st_source").sort("symbol").rows()
-        if rows != [(s, day, *state) for s, state in states.items()]:
+        if (frame.schema["is_st"] != pl.Boolean
+                or rows != [(s, day, *state) for s, state in states.items()]):
             return None
     return states
 
@@ -200,6 +208,13 @@ def _limits(receipt, identity, query, day, states):
 
 
 def _verification(frame, query, day, verification_id, size):
+    if query is None:
+        return None
+    return _verification_summary(frame, day, verification_id, size, compare_with=query)
+
+
+def _verification_summary(frame, day, verification_id, size, *, compare_with=None):
+    """写入时另与落盘记录逐行比对。后续只读核验直接使用按原轮 ID 查询的结果。"""
     from qsys.data.catalog.checks import CHECKS, Scope
 
     registered = {c.id: c for c in CHECKS.values() if c.scope is Scope.INCREMENTAL}
@@ -210,9 +225,10 @@ def _verification(frame, query, day, verification_id, size):
         return None
     order = ["check_id", "metric_id"]
     frame = frame.sort(order)
-    stored = query.metric_checks(run_id=verification_id).sort(order)
-    if frame.columns != stored.columns or frame.rows() != stored.rows():
-        return None
+    if compare_with is not None:
+        stored = compare_with.metric_checks(run_id=verification_id).sort(order)
+        if frame.columns != stored.columns or frame.rows() != stored.rows():
+            return None
     denominators = {"B1.calendar": 1, "B3.null_rate": size,
                     "B4.zero_limit_up": 1, "A3.limit_list_vs_selfcalc": size}
     for row in frame.iter_rows(named=True):
@@ -232,6 +248,14 @@ def _verification(frame, query, day, verification_id, size):
             return None
     return {"rows": len(keys), "rules_sha256": _hash(sorted(keys)),
             "results_sha256": hashlib.sha256(frame.write_json().encode()).hexdigest()}
+
+
+def _valid_counts(daily):
+    return {
+        "valid_prices": sum(c is not None and c > 0 and p is not None and p > 0
+                            for c, p, _ in daily.values()),
+        "valid_amounts": sum(a is not None and a >= 0 for _, _, a in daily.values()),
+    }
 
 
 def _summary(inputs, run, query, day, step):
@@ -269,9 +293,7 @@ def _summary(inputs, run, query, day, step):
     return {
         "version": 1, **identity, "verification_run_id": verification_id,
         "daily_rows": len(daily), "daily_sha256": _hash(daily), "st_sha256": _hash(states),
-        "valid_prices": sum(c is not None and c > 0 and p is not None and p > 0
-                            for c, p, _ in daily.values()),
-        "valid_amounts": sum(a is not None and a >= 0 for _, _, a in daily.values()),
+        **_valid_counts(daily),
         "limits": limits, "verification": verified,
     }
 
