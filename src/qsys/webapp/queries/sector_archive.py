@@ -160,7 +160,8 @@ def _before_sync(run: dict) -> bool:
             and not run["error"] and not step["error"] and step["detail"] == run["note"] == "最近 30 天没有交易日")
 
 
-def _runs(root: Path, days: tuple[date, ...], cutoff: date, deadline: float):
+def _runs(root: Path, days: tuple[date, ...], cutoff: date, deadline: float, *,
+          observed: dict | None = None):
     # ServiceRun 按启动日落盘，跨日补跑也必须使旧版本失效。
     # 同一次枚举覆盖所有目标交易日，不跳过损坏记录或自动去重。
     records: dict[date, dict[str, bytes]] = {d: {} for d in days}
@@ -187,6 +188,8 @@ def _runs(root: Path, days: tuple[date, ...], cutoff: date, deadline: float):
                         raise ValueError("unexpected run file")
                     raw = path.read_bytes()
                     run = _completed_run(path, started, raw)
+                    if observed is not None:
+                        observed[path] = raw
                     if run["service"] == "daily-archive":
                         continue
                     key = path.relative_to(root).as_posix()
@@ -203,6 +206,8 @@ def _runs(root: Path, days: tuple[date, ...], cutoff: date, deadline: float):
         _budget(deadline)
         if _identity(path, directory=directory) != identity:
             raise ValueError("sync inventory changed")
+    if observed is not None:
+        observed.update(versions)
     return records
 
 
