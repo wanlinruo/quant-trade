@@ -64,6 +64,7 @@ class _Sample:
     st: set[str]
     up: dict[str, int | None]
     broken: set[str]
+    first_times: dict[str, str | None]
 
 
 def _symbol(value: str, *, member: bool = False) -> bool:
@@ -118,8 +119,11 @@ def _sample(inputs: BreadthInputs) -> _Sample:
 
     up = {}
     broken = set()
-    for s, kind, height in _rows(inputs.limits, snap.day, "limit_type", "limit_times"):
+    first_times = {}
+    optional = ("first_time",) if "first_time" in inputs.limits.columns else ()
+    for s, kind, height, *first in _rows(inputs.limits, snap.day, "limit_type", "limit_times", *optional):
         if kind == "U":
+            first_times[s] = first[0] if first and isinstance(first[0], str) else None
             up[s] = height if type(height) is int and height > 0 else None
         elif kind == "Z":
             broken.add(s)
@@ -127,7 +131,7 @@ def _sample(inputs: BreadthInputs) -> _Sample:
             raise ValueError("只接受涨停和炸板名单")
     if not up or not broken:
         raise ValueError("涨停或炸板名单缺失")
-    return _Sample(members, valid, advancing, st, up, broken)
+    return _Sample(members, valid, advancing, st, up, broken, first_times)
 
 
 def _turnover(code: str, valid: frozenset[str], today: _Sample,
@@ -169,21 +173,26 @@ def _breadth(code: str, today: _Sample, previous: _Sample | None) -> ConceptBrea
                           comparable, up, broken, ratio, count_up, count_broken, highest, change)
 
 
+def _current_sample(day: date, inputs: BreadthInputs,
+                    sessions: Sequence[date]) -> tuple[_Sample, date | None]:
+    calendar = tuple(sessions)
+    if (type(day) is not date or inputs.snapshot.day != day or day not in calendar
+            or any(type(d) is not date for d in calendar)
+            or any(a >= b for a, b in zip(calendar, calendar[1:]))):
+        raise ValueError("目标日或交易日历无效")
+    pos = calendar.index(day)
+    return _sample(inputs), calendar[pos - 1] if pos else None
+
+
 def offline_breadth(day: date, inputs: BreadthInputs, *, sessions: Sequence[date],
                     previous: BreadthInputs | None = None) -> OfflineBreadth:
     """调用方提供实际成分、完整 SSE 开市日序列与收盘输入。比例为小数，按原值排名。
 
     历史样本可无新版指纹。本函数不验证来源、批次最终性或质检，结果限离线研究。
     """
-    calendar = tuple(sessions)
-    if (type(day) is not date or inputs.snapshot.day != day or day not in calendar
-            or any(type(d) is not date for d in calendar)
-            or any(a >= b for a, b in zip(calendar, calendar[1:]))):
-        raise ValueError("目标日或交易日历无效")
-    today = _sample(inputs)
-    pos = calendar.index(day)
+    today, prior_day = _current_sample(day, inputs, sessions)
     prior = None
-    if previous is not None and pos and previous.snapshot.day == calendar[pos - 1]:
+    if previous is not None and prior_day is not None and previous.snapshot.day == prior_day:
         prior = _sample(previous)
     rows = [_breadth(code, today, prior) for code in sorted(today.members)]
     # 每项独立计算竞争名次。初始代码顺序仅用于稳定展示，不参与打破并列。
