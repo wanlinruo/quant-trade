@@ -110,6 +110,7 @@ def build_app(
             )
         research_console = ResearchJobConsole(research_jobs_path, profile=profile)
     from qsys.webapp.live_kill_status import LiveKillReader
+    from qsys.webapp.queries.sector import SectorQuery
     from qsys.webapp.queries.market import MarketQuery
 
     names = HistoricalSecurityNameLookup(warehouse_root)
@@ -158,6 +159,8 @@ def build_app(
             names=names,
             arena=arena_reader,
         ),
+        sector=SectorQuery(warehouse, limit_up_board_root / "board.sqlite3", service_runs_dir)
+        if limit_up_board_root and service_runs_dir else None,
         board_relay=_warehouse_relay(warehouse),
         workbench=workbench,
         runs=backtests,

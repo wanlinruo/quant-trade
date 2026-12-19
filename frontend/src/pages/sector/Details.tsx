@@ -23,6 +23,13 @@ function StockName({ stock }: { stock: Stock }) {
 
 type PickStock = (symbol: string) => void
 
+function ResearchNote({ review }: { review: Review }) {
+  const p = usePalette()
+  return review.researchNote ? <div className="sector-research" style={{ color: p.muted, fontSize: 12, marginBottom: 8 }}>
+    <StatusTag s="warn" text="盘后研究 · 未定版" /> {review.researchNote}
+  </div> : null
+}
+
 function Overview({ concept: c, review, openStock }: { concept: Concept; review: Review; openStock: PickStock }) {
   const p = usePalette()
   const { advance, change } = c.metrics
@@ -31,6 +38,7 @@ function Overview({ concept: c, review, openStock }: { concept: Concept; review:
   return <Panel region="detail" title={<>{c.name} <Num color={p.muted} size={12}>{c.code}</Num></>}
     info="首封和高度仅比较涨停股，成交额第一覆盖全部有效成员。"
     extra={<span style={{ color: p.muted }}>有效 {int(c.valid)} / {int(c.members)} 家</span>}>
+    <ResearchNote review={review} />
     <div className="sector-stats" style={{ color: p.muted }}>
       <div>上涨占比<div>{advance.value === null ? <Missing why={advance.missing} /> :
         <Num size={18} color={p.head}>{pct(advance.value, 2)}</Num>}</div>{int(c.advancing)} / {int(c.valid)} 家上涨</div>
@@ -93,6 +101,7 @@ export function ConceptDetails({ concept, review, openStock }: { concept: Concep
       extra={<Segmented<Kind> size="small" value={tab} onChange={setTab} options={[
         { value: 'U', label: '涨停 ' + (up.value ?? '缺失') }, { value: 'Z', label: '炸板 ' + (broken.value ?? '缺失') },
       ]} />}>
+      <ResearchNote review={review} />
       {count.value === null ? <p>{count.missing}</p> :
         <Table<Stock> key={tab} size="small" className="qs-click sector-stocks" pagination={false} rowKey="symbol"
           onRow={s => ({ onClick: () => openStock(s.symbol) })} scroll={{ y: 408, x: 505 }}
@@ -154,13 +163,16 @@ function Comparison({ review, picked, openStock, kind, shared }:
 
 export function ReviewDrawers(props: DrawerProps) {
   const { review, picked, symbol, overlap, openStock, closeOverlap, jump } = props
+  const notice = review.researchNote && <p><StatusTag s="warn" text="盘后研究 · 未定版" /> {review.researchNote}</p>
   const stock = review.stocks.find(s => s.symbol === symbol)
   const p = usePalette()
   return <>
     <Drawer open={overlap} destroyOnHidden size="min(620px, 100vw)" onClose={closeOverlap} title="跨概念重叠" extra={review.day}>
+      {notice}
       <Overlap {...props} />
     </Drawer>
     <Drawer open={!!stock} destroyOnHidden size="min(500px, 100vw)" onClose={() => openStock()} title="个股详情" extra={review.day}>
+      {notice}
       {stock && <>
         <div className="sector-line" style={{ marginBottom: 14 }}>
           <b style={{ fontSize: 20 }}>{stock.name || stock.symbol}</b>{stock.name && stock.symbol}

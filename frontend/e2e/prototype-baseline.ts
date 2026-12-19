@@ -29,6 +29,14 @@ export const BASELINE: Record<string, PageBaseline> = {
       [{ title: '精密制造 · 个股明细', span: 1, el: ['seg:涨停/炸板', 'table:股票|首封时间|开板次数|高度|成交额 / 亿'] }],
     ],
   },
+  sectorPage: {
+    path: '/app/sector', hero: 4,
+    rows: [
+      [{ title: '哪些概念涨停最多？', span: 1.19 / 2.19, el: ['table:对比|排名|概念|涨停|炸板|最高板|上涨占比|成交额变化'] },
+        { title: /^精密制造 TEST01$/, span: 1 / 2.19, el: ['region:history', 'region:leaders'] }],
+      [{ title: '精密制造 · 个股明细', span: 1, el: ['seg:涨停/炸板', 'table:股票|首封时间|开板次数|高度|成交额 / 亿'] }],
+    ],
+  },
   today: {
     path: '/app/today', hero: 4, strips: ['phases'],
     rows: [

@@ -50,6 +50,7 @@ class WebappDeps:
     paper_activation: Any | None = None  # 恢复模拟账户时计算下一生效交易日
     operations: Any | None = None    # queries.operations.OperationsQuery
     health: Any | None = None        # HealthStoreReader（06b 链路采样）
+    sector: Any | None = None     # queries.sector.SectorQuery
     spa_root: Path | None = None
 
 
@@ -75,6 +76,7 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     from qsys.webapp.queries.board import BoardQuery
     from qsys.webapp.routes.ailu import ailu_router
     from qsys.webapp.queries.research import ResearchQuery
+    from qsys.webapp.routes.sector import sector_router
     from qsys.webapp.routes.board import board_router
     from qsys.webapp.routes.data import data_router
     from qsys.webapp.routes.research import research_router
@@ -101,6 +103,7 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     app.include_router(alerts_router(alerts))
     app.include_router(market_router(deps.market))
     app.include_router(ailu_router(arena=deps.arena, name_lookup=deps.name_lookup))
+    app.include_router(sector_router(deps.sector))
     app.include_router(board_router(BoardQuery(deps.board, deps.market, relay=deps.board_relay)))
     minute_coverage = None
     if deps.data_assets is not None:
