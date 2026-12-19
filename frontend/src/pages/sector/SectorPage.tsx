@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button, Select } from 'antd'
-import { getJson } from '../../api/client'
+import { ApiError, getJson } from '../../api/client'
+import { fetchPreviewInfo } from '../../api/preview'
 import type { SectorHistory, SectorResearch, SectorUnavailable } from '../../api/contracts.gen'
 import { PageHead } from '../../page/PageHead'
 import { registerPageRefresh } from '../../shell/refresh'
@@ -31,19 +32,30 @@ export function SectorPage() {
 function Session({ day, invalid, replay }: { day: string; invalid: boolean; replay: boolean }) {
   const seq = useRef(0)
   const cancel = useRef<(() => void) | null>(null)
+  // 仅在预览网关确认旧接口后，允许本次页面内主动点选旧日。URL 不能启用它。
+  const [preview, setPreview] = useState(false)
+  const [manual, setManual] = useState<string>()
   const [days, setDays] = useState<string[]>(invalid || replay ? legacyDays : [])
   const [result, setResult] = useState<Visible>()
   const [revision, setRevision] = useState(0)
-  function refresh() {
+  function clearSession() {
     seq.current++
+    cancel.current?.()
     setResult(undefined)
+    setManual(undefined)
+    setPreview(false)
+    setDays([])
+  }
+
+  function refresh() {
+    clearSession()
     setRevision(n => n + 1)
   }
 
   useEffect(() => {
     if (invalid || replay) return
     const unregister = registerPageRefresh(refresh)
-    const hide = () => { seq.current++; cancel.current?.(); setResult(undefined) }
+    const hide = clearSession
     const visibility = () => document.hidden ? hide() : refresh()
     const restore = (e: PageTransitionEvent) => { if (e.persisted) refresh() }
     document.addEventListener('visibilitychange', visibility)
@@ -73,7 +85,13 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
     const start = window.setTimeout(async () => {
       if (seq.current !== id || document.hidden) return
       try {
-        const page = await getJson<Result | SectorHistory>('/api/app/sector?view=review&day=' + day, controller.signal)
+        let page: Result | SectorHistory
+        if (manual && preview && day === 'latest' && legacyDays.includes(manual)) {
+          const result = await getJson<Result>('/api/app/sector?day=' + manual, controller.signal)
+          page = { schema_version: 2, requested: manual, days: legacyDays, selected_day: manual, result }
+        } else {
+          page = await getJson<Result | SectorHistory>('/api/app/sector?view=review&day=' + day, controller.signal)
+        }
         if (seq.current !== id) return
         const mismatch = '日期、版本或核验状态不一致'
         if (page.schema_version !== 2) {
@@ -83,12 +101,13 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
         if (!Array.isArray(options) || !options.length ||
           !options.every((d, i) => validDate(d) && (legacyDays.includes(d) || d >= '2026-12-21')
             && (i === 0 || options[i - 1] > d))) return reject(mismatch)
-        const selected = day === 'latest' ? options[0] : day
-        if (page.requested !== day || page.selected_day !== selected || !options.includes(selected))
+        const selected = manual ?? (day === 'latest' ? options[0] : day)
+        if (page.requested !== (manual ?? day) || page.selected_day !== selected || !options.includes(selected))
           return reject(mismatch)
         const data = page.result
         if (data.schema_version !== 1) return reject(mismatch)
         if (data.scope === 'unavailable') {
+          if (!manual) setPreview(false)
           setDays(options)
           return reject(data.reason)
         }
@@ -102,6 +121,7 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
           dateTime(data.review.reconciled_at).slice(0, 10) !== selected ||
           dateTime(data.review.checked_at) === '未知'
         ) return reject(mismatch)
+        if (!manual) setPreview(false)
         setDays(options)
         const now = Date.now()
         const checked = Date.parse(data.review.checked_at)
@@ -109,7 +129,17 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
         if (now - requested >= 20_000 || checked > now + 30_000 || now >= expires) return reject(expired)
         expiry = window.setTimeout(() => reject(expired), expires - now)
         setResult({ ...data, expires })
-      } catch {
+      } catch (err) {
+        if (seq.current !== id) return
+        if (!manual && day === 'latest' && err instanceof ApiError && err.status === 422) {
+          const info = await fetchPreviewInfo(controller.signal).catch(() => null)
+          if (seq.current !== id) return
+          if (info) {
+            setPreview(true)
+            setDays(legacyDays)
+            return reject('只读预览连接的接口暂不支持最新日，请手动选择历史研究日期')
+          }
+        }
         reject('无法读取复盘结果，请稍后刷新')
       } finally {
         window.clearTimeout(timeout)
@@ -126,9 +156,16 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
       cancel.current?.()
       cancel.current = null
     }
-  }, [day, invalid, replay, revision])
+  }, [day, invalid, replay, revision, manual])
 
   function choose(value: string) {
+    if (preview && day === 'latest' && legacyDays.includes(value)) {
+      seq.current++
+      cancel.current?.()
+      setResult(undefined)
+      setManual(value)
+      return
+    }
     const changes: Record<string, string | null> = { day: value }
     for (const key of new URLSearchParams(location.search).keys()) {
       if (key !== 'day') changes[key] = null
@@ -136,7 +173,7 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
     setSearch(changes)
   }
   const ready = result?.scope === 'research' && Date.now() < result.expires ? result : null
-  const selected = day === 'latest' ? days[0] : day
+  const selected = manual ?? (day === 'latest' ? (preview ? '' : days[0]) : day)
   const r = ready?.review
   const reason = invalid ? '所选交易日没有经过核验的历史研究快照'
     : result?.scope === 'unavailable' ? result.reason : result ? expired : '正在核验历史数据'
@@ -147,7 +184,7 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
         onChange={choose} />
       <Button size="small" disabled={invalid || replay || !result} onClick={refresh}>刷新</Button>
     </PageHead>
-    <SectorReview day={selected} phase={replay ? 'intraday' : 'close'}
+    <SectorReview key={selected} day={selected} phase={replay ? 'intraday' : 'close'}
       eligibility={ready ? { available: true, version: ready.version } : { available: false, reason }}
       review={r ? { ...r, researchNote: [
         selected + ' · 沪深非 ST · 当日成分',

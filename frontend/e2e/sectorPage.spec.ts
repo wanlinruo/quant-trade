@@ -58,3 +58,35 @@ test('新增收盘日缺证不回退，手动选择历史日仍可看研究榜',
   await page.locator('.ant-select-item-option-content').filter({ hasText: '2026-12-17' }).click()
   await expect(page.getByTestId('hero-subtitle')).toContainText('2026-12-17')
 })
+
+test('旧接口只读预览必须在手动选择历史日后才请求旧榜', async ({ page }) => {
+  await mockApi(page)
+  const paths: string[] = []
+  page.on('request', r => {
+    if (r.url().includes('/api/app/sector?')) paths.push(new URL(r.url()).search)
+  })
+  await page.route('**/healthz', r => r.fulfill({ json: {
+    mode: 'production-read-only-preview', candidate_sha: 'a'.repeat(40),
+  } }))
+  await page.route('**/api/app/sector?view=review&day=latest', r => r.fulfill({ status: 422, json: {} }))
+  await page.goto('/app/sector')
+  await expect(page.getByTestId('hero-subtitle')).toContainText('手动选择历史研究日期')
+  await expect(page.getByText('精密制造')).toHaveCount(0)
+  expect(paths).toEqual(['?view=review&day=latest'])
+  await page.getByRole('combobox', { name: '复盘交易日' }).click()
+  await page.locator('.ant-select-item-option-content').filter({ hasText: '2026-12-18' }).click()
+  await expect(page.getByTestId('hero-subtitle')).toContainText('2026-12-18')
+  expect(paths).toEqual(['?view=review&day=latest', '?day=2026-12-18'])
+  await page.getByRole('button', { name: '刷新', exact: true }).last().click()
+  await expect(page.getByTestId('hero-subtitle')).toContainText('手动选择历史研究日期')
+  expect(paths.slice(2)).toEqual(['?view=review&day=latest'])
+  await page.getByRole('combobox', { name: '复盘交易日' }).click()
+  await page.locator('.ant-select-item-option-content').filter({ hasText: '2026-12-17' }).click()
+  await expect(page.getByTestId('hero-subtitle')).toContainText('2026-12-17')
+  await page.evaluate(() => {
+    dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+    dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+  })
+  await expect(page.getByTestId('hero-subtitle')).toContainText('手动选择历史研究日期')
+  expect(paths.slice(3)).toEqual(['?day=2026-12-17', '?view=review&day=latest'])
+})

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -20,7 +22,7 @@ from qsys.webapp.contracts.sector import (
     SectorConcept, SectorHistory, SectorMetrics, SectorMissing, SectorPoint, SectorResearch,
     SectorReviewData, SectorStock, SectorSummary, SectorUnavailable, SectorValue,
 )
-from qsys.webapp.queries.sector_archive import APPROVED, REVIEWED_AT, ArchiveDay, _digest, read_archive
+from qsys.webapp.queries.sector_archive import APPROVED, REVIEWED_AT, ArchiveDay, _digest, _identity, read_archive
 from qsys.webapp.queries.sector_sessions import FIRST_SESSION, _versions_at, read_candidates
 
 log = structlog.get_logger(__name__)
@@ -124,6 +126,22 @@ def _collector_busy(board: Path, now: datetime) -> bool:
             or not 0 <= age <= 30 or status["error"] is not None or status["phase"] not in ("idle", "closed"))
 
 
+# 生产 Web 使用的受管仓库入口。只对这一对绝对路径接受链接，查询只用实际目标。
+_ENTRY = Path("/home/ubuntu/qsys/warehouse")
+_TARGET = Path("/data/qsys/warehouse")
+
+
+def _binding(root: Path):
+    if root != _ENTRY:
+        return root, _identity(root, directory=True)
+    parents = tuple((_identity(p, directory=True)[:2]) for p in (*_ENTRY.parents, *_TARGET.parents))
+    info = root.lstat()
+    if not stat.S_ISLNK(info.st_mode) or os.readlink(root) != str(_TARGET):
+        raise ValueError("unexpected warehouse entry")
+    return _TARGET, (parents, info.st_dev, info.st_ino, info.st_ctime_ns,
+                     _identity(_TARGET, directory=True))
+
+
 class SectorQuery:
     def __init__(self, warehouse: Warehouse, board: Path, runs: Path):
         self.warehouse = warehouse
@@ -131,13 +149,13 @@ class SectorQuery:
         self.runs = runs
         self._busy = Lock()
 
-    def _days(self, now: datetime) -> list[date]:
+    def _days(self, warehouse: Warehouse, now: datetime) -> list[date]:
         # 直接依据 SSE 日历列出收盘日。采集或对账失败不能使最近一日消失。
         end = now.date() if now.time() >= time(15) else now.date() - timedelta(days=1)
         days = sorted(APPROVED, reverse=True)
         if end < FIRST_SESSION:
             return days
-        query = WarehouseQuery(self.warehouse)
+        query = WarehouseQuery(warehouse)
         with closing(query._con):
             calendar = query.trading_calendar(FIRST_SESSION, end)
         rows = calendar.select("dt", "is_open").rows()
@@ -165,17 +183,19 @@ class SectorQuery:
             deadline = monotonic() + 15
             if _collector_busy(self.board, now):
                 return SectorUnavailable(reason="看板对账或状态待确认，请稍后刷新")
-            before = _versions_at(self.warehouse, self.board) if history else None
-            days = self._days(now) if history else [day]
+            binding = _binding(self.warehouse.root)
+            warehouse = Warehouse(binding[0])
+            before = _versions_at(warehouse, self.board) if history else None
+            days = self._days(warehouse, now) if history else [day]
             selected = day or days[0]
             if selected not in days:
                 return SectorUnavailable(reason="该日期不在盘后复盘范围内")
             try:
                 if selected in APPROVED:
-                    with read_archive(self.warehouse, self.board, self.runs, selected, deadline) as records:
+                    with read_archive(warehouse, self.board, self.runs, selected, deadline) as records:
                         result = _present(records, datetime.now(LOCAL_TZ))
                 else:
-                    with read_candidates(self.warehouse, self.board, self.runs, selected, deadline) as rows:
+                    with read_candidates(warehouse, self.board, self.runs, selected, deadline) as rows:
                         versions = {row.archive.inputs.snapshot.day: row.version for row in rows}
                         result = _present([row.archive for row in rows], datetime.now(LOCAL_TZ),
                                           versions=versions)
@@ -186,7 +206,8 @@ class SectorQuery:
                     raise
                 log.warning("sector.session_unavailable", day=selected.isoformat(), error_type=type(exc).__name__)
                 result = SectorUnavailable(reason=f"{selected} 盘前成分、收盘同步或对账未通过复核，暂无榜单")
-            if history and before != _versions_at(self.warehouse, self.board):
+            if (binding != _binding(self.warehouse.root)
+                    or (history and before != _versions_at(warehouse, self.board))):
                 raise ValueError("history changed")
             end = datetime.now(LOCAL_TZ)
             if (end.date() != now.date() or _write_window(end) or _collector_busy(self.board, end)

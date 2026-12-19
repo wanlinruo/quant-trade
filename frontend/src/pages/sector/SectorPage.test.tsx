@@ -199,3 +199,16 @@ test('数字形式的对账时间不能绕过时间检查', async () => {
   await answer(0, page)
   expect(reason()).toContain('不一致')
 })
+
+test('非预览的 422 不开放旧日兼容入口', async () => {
+  const calls: string[] = []
+  vi.stubGlobal('fetch', async (path: string) => {
+    calls.push(path)
+    return path === '/healthz' ? new Response('{}') : new Response('{}', { status: 422 })
+  })
+  render(<SectorPage />)
+  await advance()
+  expect(reason()).toContain('无法读取')
+  expect(calls).toEqual(['/api/app/sector?view=review&day=latest', '/healthz'])
+  expect(screen.queryByText(ok.review.headline)).toBeNull()
+})

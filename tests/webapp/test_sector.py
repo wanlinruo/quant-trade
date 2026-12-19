@@ -440,3 +440,50 @@ def test_later_receipt_dates_and_recovery(archive):
     del progress["limit_list_evidence"]
     path.write_text(json.dumps(run))
     assert query.review(DAY).scope == "research"
+
+
+def test_managed_entry_bound_for_both_sector_queries(archive, monkeypatch, tmp_path):
+    from qsys.data.storage import Warehouse
+
+    _, query = archive
+    real = query.warehouse.root
+    entry = tmp_path / "managed"
+    entry.symlink_to(real)
+    monkeypatch.setattr(sector, "_ENTRY", entry)
+    monkeypatch.setattr(sector, "_TARGET", real)
+    bound = sector.SectorQuery(Warehouse(entry), query.board, query.runs)
+    assert bound.review(DAY).scope == "research"
+    assert bound.history(None).result.scope == "research"
+    assert bound.warehouse.root == entry
+    other = tmp_path / "other"
+    other.symlink_to(real)
+    assert sector.SectorQuery(Warehouse(other), query.board, query.runs).review(DAY).scope == "unavailable"
+    entry.unlink()
+    entry.symlink_to(other)
+    assert bound.history(None).scope == "unavailable"
+    entry.unlink()
+    entry.symlink_to(real)
+    present = sector._present
+
+    def swapped(*args, **kwargs):
+        entry.unlink()
+        entry.symlink_to(other)
+        return present(*args, **kwargs)
+
+    monkeypatch.setattr(sector, "_present", swapped)
+    assert bound.history(None).scope == "unavailable"
+
+
+def test_managed_entry_rejects_parent_link(tmp_path, monkeypatch):
+    base = tmp_path / "actual"
+    base.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(base)
+    target = alias / "warehouse"
+    target.mkdir()
+    entry = tmp_path / "entry"
+    entry.symlink_to(target)
+    monkeypatch.setattr(sector, "_ENTRY", entry)
+    monkeypatch.setattr(sector, "_TARGET", target)
+    with pytest.raises(ValueError):
+        sector._binding(entry)
