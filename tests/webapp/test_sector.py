@@ -410,3 +410,33 @@ def test_deadline_in_final_status_read(archive, monkeypatch):
     monkeypatch.setattr(sector, "_collector_busy", delayed_status)
     assert "超时" in query.review(DAY).reason
     assert checks == [query.board, query.board]
+
+
+def test_later_receipt_dates_and_recovery(archive):
+    _, query = archive
+    run = later_sync()
+    folder = query.runs / "tushare-sync/2026/12/18"
+    folder.mkdir()
+    path = folder / (run["run_id"] + ".json")
+    progress = run["steps"][8]["progress"]
+    receipt = progress["limit_list_evidence"]
+    target = receipt["days"][run["session"]]
+    history = {f"2026-12-{d}": dict(target, error="request_rejected") for d in range(14, 18)}
+    valid = {**history, run["session"]: target}
+    for days in (None, [], {}, history, {**valid, "2026-12-13": target},
+                 {run["session"]: target, "2026-12-19": target},
+                 {run["session"]: target, "20261217": target},
+                 {run["session"]: target, "2026-02-30": target}):
+        receipt["days"] = days
+        path.write_text(json.dumps(run))
+        result = query.review(DAY)
+        assert result.scope == "unavailable" and "review" not in result.model_dump()
+    receipt.update(days=valid, error="invalid_context")
+    path.write_text(json.dumps(run))
+    assert query.review(DAY).scope == "unavailable"
+    del receipt["error"]
+    path.write_text(json.dumps(run))
+    assert query.review(DAY).scope == "research"
+    del progress["limit_list_evidence"]
+    path.write_text(json.dumps(run))
+    assert query.review(DAY).scope == "research"

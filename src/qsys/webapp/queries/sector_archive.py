@@ -20,7 +20,7 @@ from qsys.data.board.concept_breadth import BreadthInputs
 from qsys.data.board.concepts import ConceptSnapshot
 from qsys.data.board.reconcile_evidence import _readable_database
 from qsys.data.pipeline.limit_list_evidence import _COLUMNS
-from qsys.data.pipeline.sync_attempts import _bound, _invalid_number, _time, _unique
+from qsys.data.pipeline.sync_attempts import _bound, _invalid_number, _time, _unique, valid_limit_dates
 from qsys.data.pipeline.sync_evidence import _DAILY, _verification_summary
 from qsys.data.query import WarehouseQuery
 from qsys.data.storage import Warehouse
@@ -132,6 +132,8 @@ def _completed_run(path: Path, started: date, raw: bytes) -> dict:
                         continue
                     if not _bound(evidence, run):
                         raise ValueError("conflicting evidence")
+                    if key == "limit_list_evidence" and not valid_limit_dates(evidence, run["session"]):
+                        raise ValueError("conflicting evidence dates")
     return run
 
 
