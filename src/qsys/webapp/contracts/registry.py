@@ -22,6 +22,7 @@ from qsys.webapp.contracts.research import (
     BacktestList, BacktestPending, BacktestReport, Cancelled, Created, ResearchDisabled, ResearchJobList,
     Resubmitted, StrategyDetail, StrategyList,
 )
+from qsys.webapp.contracts.sector import SectorResearch, SectorUnavailable
 from qsys.webapp.contracts.shell import ShellStatus
 from qsys.webapp.contracts.search import SearchIndex
 from qsys.webapp.contracts.today import TodayDisabled, TodayView
@@ -42,6 +43,8 @@ EXPORTED: tuple[type[Contract], ...] = (
     BoardUnavailable,
     BoardSeries,
     BoardSentimentLatest,
+    SectorResearch,
+    SectorUnavailable,
     BoardRelay,
     ResearchDisabled,
     StrategyList,

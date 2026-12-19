@@ -1,0 +1,318 @@
+"""#881 只读复核两个已审定历史切片。不能从缺少新版凭据推断历史资格。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import stat
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from time import monotonic
+
+import polars as pl
+
+from qsys.data.board.close_readback import _states
+from qsys.data.board.concept_breadth import BreadthInputs
+from qsys.data.board.concepts import ConceptSnapshot
+from qsys.data.board.reconcile_evidence import _readable_database
+from qsys.data.pipeline.limit_list_evidence import _COLUMNS
+from qsys.data.pipeline.sync_attempts import _bound, _invalid_number, _time, _unique
+from qsys.data.pipeline.sync_evidence import _DAILY, _verification_summary
+from qsys.data.query import WarehouseQuery
+from qsys.data.storage import Warehouse
+from qsys.ops.services import FAILED, REPAIRED, SKIPPED, SUCCEEDED, WARNING
+from qsys.webapp.contracts.base import LOCAL_TZ
+
+# #881 在 eac081b5 上独立复核。不得在请求中补签、更新或扩大日期范围。
+REVIEWED_AT = datetime(2026, 12, 19, 19, 44, 15)
+APPROVED = {
+    date(2026, 12, 17): "ad1fd054d44c0c646a13faf2a41e74c7934ed324d06cf3ddd14b436184e07ee2",
+    date(2026, 12, 18): "56978d6147c24beeea2d6f5c84d823e8409baae74f105bbfc139e2c9d6f6f344",
+}
+_TABLES = {
+    "day_meta": ("day,prepared_at,prev_day,concept_fetched_at,concept_sha,concept_error,"
+                 "st_published,heights_error,compacted_at,compact_error,reconciled_at,reconcile_error", "day"),
+    "concept_evidence": ("day,version,index_rows,binding_sha", "day"),
+    "concepts": ("day,code,name,index_count,member_rows", "code"),
+    "concept_members": ("day,code,symbol", "code,symbol"),
+    "board": ("day,symbol,entered_at,reason,first_seal,open_times,state,concept,ever_sealed,touched", "symbol"),
+    "prev_heights": ("day,symbol,height", "symbol"),
+    "mismatches": ("day,symbol,field,observed,direct", "symbol,field"),
+}
+_DATASETS = (
+    "bar_daily", "tushare_daily", "stock_st_daily", "daily_flags", "delisting_pool",
+    "security_status_daily", "market_flags_daily", "limit_list_daily",
+    "trading_calendar", "metric_checks", "security_name_history",
+)
+
+
+@dataclass(frozen=True)
+class ArchiveDay:
+    inputs: BreadthInputs
+    names: dict[str, str]
+    concepts: dict[str, str]
+    reconciled_at: datetime
+    differences: int
+
+
+def _digest(values: dict) -> str:
+    def iso(value):
+        if type(value) is not date:
+            raise TypeError("unexpected archive value")
+        return value.isoformat()
+
+    raw = json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False, default=iso)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _identity(path: Path, *, directory: bool = False):
+    info = path.lstat()
+    if not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
+        raise ValueError("invalid archive path")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _versions(warehouse: Warehouse, board: Path):
+    # 覆盖 WarehouseQuery 的实际 glob，包括其他年份中新出现的文件。
+    files = {board: _identity(board)}
+    for name in _DATASETS:
+        folder = warehouse.root / name
+        files[folder] = _identity(folder, directory=True)
+        if name == "security_name_history":
+            paths = [folder / "part.parquet"]
+        else:
+            paths = []
+            for year in folder.iterdir():
+                if year.name.startswith("year="):
+                    files[year] = _identity(year, directory=True)
+                    paths.append(year / "part.parquet")
+        for path in paths:
+            files[path] = _identity(path)
+    return files
+
+
+def _budget(deadline: float):
+    if monotonic() >= deadline:
+        raise TimeoutError("archive read deadline")
+
+
+def _completed_run(path: Path, started: date, raw: bytes) -> dict:
+    # 晚到分钟补采共用同步目录，必须验证服务、文件和内部身份一致后才能区分。
+    run = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_invalid_number)
+    service, pid = run["service"], run["pid"]
+    stamp = _time(run["started_at"])
+    if (service not in {"tushare-sync", "daily-archive"} or type(pid) is not int or pid <= 0
+            or stamp.date() != started or run["run_id"] != f"{service}-{stamp:%H%M%S}-{pid}"
+            or path.stem != run["run_id"] or run["status"] not in {SUCCEEDED, SKIPPED, WARNING, FAILED, REPAIRED}
+            or not run["finished_at"] or _time(run["finished_at"]) < stamp
+            or not isinstance(run["steps"], list)):
+        raise ValueError("unresolved service run")
+    if run["session"] is not None:
+        session = date.fromisoformat(run["session"])
+        if session.isoformat() != run["session"] or session > started:
+            raise ValueError("invalid session")
+        if service == "tushare-sync":
+            selection = run["steps"][0]
+            if selection["name"] != "确定交易日" or selection["detail"] != run["session"]:
+                raise ValueError("conflicting session")
+            # 旧版可没有凭据，已声明的身份不得自相矛盾。
+            for step in run["steps"]:
+                progress = step["progress"]
+                for key in ("limit_list_evidence", "sync_consistency"):
+                    if key not in progress:
+                        continue
+                    evidence = progress[key]
+                    if (key == "limit_list_evidence" and type(evidence["version"]) is int
+                            and evidence in ({"version": 1, "error": "invalid_context"},
+                                             {"version": 1, "error": "observation_failed"})):
+                        continue
+                    if not _bound(evidence, run):
+                        raise ValueError("conflicting evidence")
+    return run
+
+
+def _before_sync(run: dict) -> bool:
+    # 仅识别 ServiceRun.open 后、run.session 赋值前的终态。出现同步步骤即拒绝。
+    steps = run["steps"]
+    if not isinstance(run["host"], str) or not run["host"] or not isinstance(run["error"], str):
+        return False
+    failed = run["status"] == FAILED and bool(run["error"])
+    if not steps:
+        return failed
+    if len(steps) != 1:
+        return False
+    step = steps[0]
+    if (step["name"] != "确定交易日" or step["interface"] != "Tushare trade_cal"
+            or step["table"] is not None or step["rows"] is not None or step["progress"] != {}
+            or step["affects_run"] is not True
+            or not (_time(run["started_at"]) <= _time(step["started_at"])
+                    <= _time(step["finished_at"]) <= _time(run["finished_at"]))):
+        return False
+    if failed:
+        return step["status"] == FAILED and step["error"] == run["error"] and step["detail"] == ""
+    return (run["status"] == SKIPPED and step["status"] == SUCCEEDED
+            and not run["error"] and not step["error"] and step["detail"] == run["note"] == "最近 30 天没有交易日")
+
+
+def _runs(root: Path, days: tuple[date, ...], cutoff: date, deadline: float):
+    # ServiceRun 按启动日落盘，跨日补跑也必须使旧版本失效。
+    # 同一次枚举覆盖所有目标交易日，不跳过损坏记录或自动去重。
+    records: dict[date, dict[str, bytes]] = {d: {} for d in days}
+    versions = {}
+    for base in (root, root / "tushare-sync"):
+        versions[base, True] = _identity(base, directory=True)
+        for offset in range((cutoff - days[0]).days + 1):
+            _budget(deadline)
+            started = days[0] + timedelta(days=offset)
+            folder = base / started.strftime("%Y/%m/%d")
+            for parent in (folder.parent.parent, folder.parent, folder):
+                try:
+                    if (parent, True) not in versions:
+                        versions[parent, True] = _identity(parent, directory=True)
+                except FileNotFoundError:
+                    break
+            else:
+                for path in folder.iterdir():
+                    _budget(deadline)
+                    if base == root and not path.name.startswith(("tushare-sync-", "daily-archive-")):
+                        continue
+                    versions[path, False] = _identity(path)
+                    if path.suffix != ".json" or versions[path, False][2] > 8 * 1024 * 1024:
+                        raise ValueError("unexpected run file")
+                    raw = path.read_bytes()
+                    run = _completed_run(path, started, raw)
+                    if run["service"] == "daily-archive":
+                        continue
+                    key = path.relative_to(root).as_posix()
+                    if started in records:
+                        records[started][key] = raw
+                    if offset:
+                        if run["session"] is None and _before_sync(run):
+                            continue
+                        session = date.fromisoformat(run["session"])
+                        if session in records and session < started:
+                            records[session][key] = raw
+    # 同时捕获枚举过程中追加、原地覆盖和替换的记录（包括原先缺少的日期目录）。
+    for (path, directory), identity in versions.items():
+        _budget(deadline)
+        if _identity(path, directory=directory) != identity:
+            raise ValueError("sync inventory changed")
+    return records
+
+
+def _board_rows(path: Path, days: tuple[date, ...], deadline: float):
+    if not _readable_database(path):
+        raise ValueError("invalid board database")
+    # 写者最多等 10 秒。只在复制材料期间持读事务，SQL 执行中也检查 2 秒预算。
+    stop = min(deadline, monotonic() + 2)
+    _budget(stop)
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as con:
+        con.set_progress_handler(lambda: int(monotonic() >= stop), 1000)
+        con.execute("PRAGMA query_only=ON")
+        con.execute("BEGIN")
+        if con.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+            raise ValueError("unexpected journal mode")
+        result: dict[date, dict] = {}
+        for day in days:
+            result[day] = {}
+            for table, (columns, order) in _TABLES.items():
+                _budget(stop)
+                rows = con.execute(f"SELECT {columns} FROM {table} WHERE day=? ORDER BY {order}",
+                                   (day.isoformat(),)).fetchall()
+                result[day][table] = rows
+        _budget(stop)
+        return result
+
+
+def _names(history: pl.DataFrame, day: date, symbols: dict):
+    # 同日可有多条不同起始日的同名记录。全量绑定，禁止用覆盖顺序消除歧义。
+    names = {}
+    rows = []
+    for symbol, name, start, end in history.select("symbol", "name", "start_date", "end_date").iter_rows():
+        if symbol in symbols and start <= day and (end is None or day <= end):
+            if not name or not name.strip() or names.setdefault(symbol, name) != name:
+                raise ValueError("ambiguous historical name")
+            rows.append((symbol, name, start, end))
+    if names.keys() != symbols.keys() or len(set(rows)) != len(rows):
+        raise ValueError("invalid name coverage")
+    return names, sorted(rows, key=lambda r: (*r[:3], r[3] or date.max))
+
+
+def _read_day(query: WarehouseQuery, day: date, board: dict, runs: dict[str, bytes],
+              deadline: float) -> ArchiveDay:
+    meta, = board["day_meta"]
+    _, _, _, stamp, sha, error, _, heights_error, _, compact_error, recorded, reconcile_error = meta
+    if board["concept_evidence"] or any((error, heights_error, compact_error, reconcile_error)):
+        raise ValueError("unexpected board evidence")
+    latest = max((json.loads(raw) for raw in runs.values()), key=lambda r: r["started_at"])
+    if (latest["session"] != day.isoformat() or latest["status"] != "succeeded"
+            or not latest["finished_at"] < recorded):
+        raise ValueError("stale board")
+    vid = latest["steps"][-1]["progress"]["verification_run_id"]
+    _budget(deadline)
+    daily = query.bar_daily(None, day, day, columns=_DAILY).select(_DAILY).sort("symbol")
+    _budget(deadline)
+    raw = query.tushare_daily(None, day, day, columns=_DAILY).select(_DAILY).sort("symbol")
+    if not daily.equals(raw) or daily.schema != raw.schema:
+        raise ValueError("daily mismatch")
+    symbols = dict.fromkeys(daily["symbol"].to_list())
+    _budget(deadline)
+    states = _states(query, day, symbols)
+    _budget(deadline)
+    qc = _verification_summary(query.metric_checks(run_id=vid), day, vid, daily.height)
+    if not states or not qc or len(states) != daily.height:
+        raise ValueError("missing daily evidence")
+    _budget(deadline)
+    limits = query.limit_list(None, day, day).select(_COLUMNS).sort("symbol")
+    calendar = query.trading_calendar(day, day).select("market", "dt", "is_open").rows()
+    _budget(deadline)
+    names, name_rows = _names(query.security_name_history(), day, symbols)
+    material = dict(board, runs={k: hashlib.sha256(v).hexdigest() for k, v in runs.items()},
+                    qc=qc, states=states, daily=daily.rows(), limits=limits.rows(),
+                    names=name_rows, calendar=calendar)
+    if _digest(material) != APPROVED[day]:
+        raise ValueError("archive changed")
+
+    # 只从摘要所覆盖的材料构造输入。保留排除名单中零成分的概念。
+    concepts = {code: name for _, code, name, _, _ in board["concepts"]}
+    groups = {code: set() for code in concepts}
+    for _, code, symbol in board["concept_members"]:
+        groups[code].add(symbol)
+    snapshot = ConceptSnapshot(
+        day, datetime.fromisoformat(stamp), {k: frozenset(v) for k, v in groups.items()},
+        {code: count for _, code, _, count, _ in board["concepts"]}, sha,
+    )
+    flags = pl.DataFrame({"symbol": list(states), "dt": [day] * len(states),
+                          "is_st": [v[0] for v in states.values()]})
+    return ArchiveDay(BreadthInputs(snapshot, daily, flags, limits), names, concepts,
+                      datetime.fromisoformat(recorded), len(board["mismatches"]))
+
+
+@contextmanager
+def read_archive(warehouse: Warehouse, board: Path, root: Path, day: date,
+                 deadline: float) -> Iterator[list[ArchiveDay]]:
+    if day not in APPROVED:
+        raise ValueError("unsupported session")
+    days = tuple(d for d in sorted(APPROVED) if d <= day)
+    before = _versions(warehouse, board)
+    cutoff = datetime.now(LOCAL_TZ).date()
+    records = _runs(root, days, cutoff, deadline)
+    _budget(deadline)
+    boards = _board_rows(board, days, deadline)
+    _budget(deadline)
+    query = WarehouseQuery(warehouse)
+    with closing(query._con):
+        result = []
+        for d in days:
+            _budget(deadline)
+            result.append(_read_day(query, d, boards[d], records[d], deadline))
+    _budget(deadline)
+    yield result
+    _budget(deadline)
+    if (records != _runs(root, days, cutoff, deadline) or before != _versions(warehouse, board)
+            or datetime.now(LOCAL_TZ).date() != cutoff):
+        raise ValueError("inputs changed during read")

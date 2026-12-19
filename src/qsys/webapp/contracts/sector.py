@@ -1,0 +1,100 @@
+"""#881 历史研究快照。此接口没有正式榜单状态。"""
+
+from datetime import date
+from typing import Literal
+
+from qsys.webapp.contracts.base import Contract, Timestamp
+
+
+class SectorValue(Contract):
+    value: int | float
+    rank: int
+
+
+class SectorMissing(Contract):
+    value: None = None
+    rank: None = None
+    missing: str
+
+
+class SectorMetrics(Contract):
+    up: SectorValue | SectorMissing
+    broken: SectorValue | SectorMissing
+    highest: SectorValue | SectorMissing
+    advance: SectorValue | SectorMissing
+    change: SectorValue | SectorMissing
+
+
+class SectorLeaders(Contract):
+    symbols: list[str]
+    missing: str | None
+
+
+class SectorPoint(Contract):
+    day: date
+    ratio: float | None
+    available: Literal[True] = True
+
+
+class SectorConcept(Contract):
+    code: str
+    name: str
+    members: int
+    valid: int
+    excluded: int
+    missing: int
+    advancing: int
+    comparable: int | None
+    metrics: SectorMetrics
+    history: list[SectorPoint]
+    earliest: SectorLeaders
+    highest: SectorLeaders
+    largest: SectorLeaders
+
+
+class SectorStock(Contract):
+    symbol: str
+    name: str | None
+    kind: Literal["U", "Z"] | None
+    firstSeal: str | None
+    height: int | None
+    opens: int | None
+    amount: float | None
+    concepts: list[str]
+
+
+class SectorSummary(Contract):
+    withUp: int | None
+    majority: int
+    advancing: int
+    valid: int
+    ratio: float | None
+    up: int
+    broken: int
+
+
+class SectorReviewData(Contract):
+    day: date
+    version: str
+    headline: str
+    summary: SectorSummary
+    concepts: list[SectorConcept]
+    stocks: list[SectorStock]
+    reconciled_at: Timestamp
+    reviewed_at: Timestamp
+    checked_at: Timestamp
+    differences: int
+
+
+class SectorResearch(Contract):
+    schema_version: Literal[1] = 1
+    scope: Literal["research"] = "research"
+    day: date
+    version: str
+    review: SectorReviewData
+
+
+class SectorUnavailable(Contract):
+    schema_version: Literal[1] = 1
+    scope: Literal["unavailable"] = "unavailable"
+    reason: str

@@ -9,7 +9,7 @@ export const metrics = [
 export type SortKey = typeof metrics[number][0]
 export type Kind = 'U' | 'Z'
 export type Metric = { value: number; rank: number } | { value: null; rank: null; missing: string }
-type Leaders = { symbols: string[]; missing?: string }
+type Leaders = { symbols: string[]; missing?: string | null }
 
 export interface Concept {
   code: string
@@ -42,6 +42,7 @@ export interface Review {
   day: string
   version: string
   headline: string
+  researchNote?: string
   summary: {
     withUp: number | null; majority: number; advancing: number; valid: number
     ratio: number | null; up: number; broken: number

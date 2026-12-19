@@ -1562,6 +1562,100 @@ export interface SearchItem {
   params: Record<string, string>
 }
 
+export interface SectorConcept {
+  code: string
+  name: string
+  members: number
+  valid: number
+  excluded: number
+  missing: number
+  advancing: number
+  comparable: number | null
+  metrics: SectorMetrics
+  history: SectorPoint[]
+  earliest: SectorLeaders
+  highest: SectorLeaders
+  largest: SectorLeaders
+}
+
+export interface SectorLeaders {
+  symbols: string[]
+  missing: string | null
+}
+
+export interface SectorMetrics {
+  up: SectorValue | SectorMissing
+  broken: SectorValue | SectorMissing
+  highest: SectorValue | SectorMissing
+  advance: SectorValue | SectorMissing
+  change: SectorValue | SectorMissing
+}
+
+export interface SectorMissing {
+  value: null
+  rank: null
+  missing: string
+}
+
+export interface SectorPoint {
+  day: string
+  ratio: number | null
+  available: true
+}
+
+export interface SectorResearch {
+  schema_version: 1
+  scope: "research"
+  day: string
+  version: string
+  review: SectorReviewData
+}
+
+export interface SectorReviewData {
+  day: string
+  version: string
+  headline: string
+  summary: SectorSummary
+  concepts: SectorConcept[]
+  stocks: SectorStock[]
+  reconciled_at: string
+  reviewed_at: string
+  checked_at: string
+  differences: number
+}
+
+export interface SectorStock {
+  symbol: string
+  name: string | null
+  kind: "U" | "Z" | null
+  firstSeal: string | null
+  height: number | null
+  opens: number | null
+  amount: number | null
+  concepts: string[]
+}
+
+export interface SectorSummary {
+  withUp: number | null
+  majority: number
+  advancing: number
+  valid: number
+  ratio: number | null
+  up: number
+  broken: number
+}
+
+export interface SectorUnavailable {
+  schema_version: 1
+  scope: "unavailable"
+  reason: string
+}
+
+export interface SectorValue {
+  value: number
+  rank: number
+}
+
 export interface SecurityCheck {
   id: string
   label: string

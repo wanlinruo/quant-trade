@@ -1,3 +1,4 @@
+import { sectorResponse } from './sectorFixture'
 import type { Page } from '@playwright/test'
 import market from './fixtures/market.json' with { type: 'json' }
 import ailuArena from './fixtures/ailu-arena.json' with { type: 'json' }
@@ -35,6 +36,9 @@ const CLEAR = {
 export async function mockApi(page: Page) {
   await page.route('**/healthz', (r) => r.fulfill({ json: { status: 'ok' } }))
   await page.route('**/api/app/shell/status', (r) => r.fulfill({ json: CLEAR }))
+  await page.route('**/api/app/sector?*', r => r.fulfill({
+    json: sectorResponse(new URL(r.request().url()).searchParams.get('day')!),
+  }))
   await page.route('**/api/app/market', (r) => r.fulfill({ json: market }))
   await page.route('**/api/app/ailu/arena/briefing*', (r) => r.fulfill({ json: ailuArena }))
   await page.route('**/api/app/ailu/arena/error-ledger*', (r) => r.fulfill({

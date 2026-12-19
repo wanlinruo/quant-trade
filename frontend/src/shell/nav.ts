@@ -1,4 +1,4 @@
-/** 6 组 19 页（设计文档 §4）；phase 为上线期次（§12）。legacy 为现有页面路径，新增页面为 null。 */
+/** 6 组 20 页（设计文档 §4）；phase 为上线期次（§12）。legacy 为现有页面路径，新增页面为 null。 */
 export interface NavPage { key: string; label: string; legacy: string | null; phase: 1 | 2 | 3 | 4; kw: string }
 export interface NavGroup { group: string; pages: NavPage[] }
 
@@ -16,6 +16,7 @@ export const NAV: NavGroup[] = [
   ] },
   { group: '行情', pages: [
     { key: 'market', label: '市场总览', legacy: '/market', phase: 3, kw: '大盘 情绪 指数' },
+    { key: 'sector', label: '板块复盘', legacy: null, phase: 3, kw: '概念 排名 上涨占比 炸板 成交额' },
     { key: 'board', label: '打板看板', legacy: '/market/limit-up-board', phase: 3, kw: '涨停 连板 炸板 梯队' },
   ] },
   { group: '研究', pages: [

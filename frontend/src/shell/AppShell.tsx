@@ -18,7 +18,7 @@ import { useTheme } from './ThemeProvider'
 import { TopBar } from './TopBar'
 import './shell.css'
 import {
-  AlertOutlined, BookOutlined, CheckSquareOutlined, CloudServerOutlined, ClusterOutlined, CodeOutlined, DashboardOutlined,
+  AlertOutlined, AppstoreOutlined, BookOutlined, CheckSquareOutlined, CloudServerOutlined, ClusterOutlined, CodeOutlined, DashboardOutlined,
   DatabaseOutlined, ExperimentOutlined, FileTextOutlined, FireOutlined, FundOutlined, HistoryOutlined, RobotOutlined,
   RocketOutlined, SafetyOutlined, SwapOutlined, TableOutlined, WalletOutlined,
 } from '@ant-design/icons'
@@ -27,7 +27,7 @@ import {
 const NAV_ICON: Record<string, React.ReactNode> = {
   today: <DashboardOutlined />, alerts: <AlertOutlined />, live: <WalletOutlined />, orders: <SwapOutlined />,
   recon: <SafetyOutlined />, runs: <FileTextOutlined />, paper: <ExperimentOutlined />, market: <FundOutlined />,
-  board: <FireOutlined />, strategies: <CodeOutlined />, backtest: <HistoryOutlined />, ailu: <RobotOutlined />,
+  sector: <AppstoreOutlined />, board: <FireOutlined />, strategies: <CodeOutlined />, backtest: <HistoryOutlined />, ailu: <RobotOutlined />,
   dataov: <DatabaseOutlined />, tables: <TableOutlined />, catalog: <BookOutlined />, quality: <CheckSquareOutlined />,
   services: <CloudServerOutlined />, nodes: <ClusterOutlined />, releases: <RocketOutlined />,
 }
@@ -71,7 +71,8 @@ export function AppShell() {
   const theme = useTheme()
   const route = useRoute()
   const rawDay = useSearch().get('day')
-  const day = rawDay && /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : null
+  // 板块复盘只显示审定历史日期，没有可切回的今日榜。
+  const day = route !== 'sector' && rawDay && /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : null
   const page = pageByKey(route) ?? pageByKey(DEFAULT_PAGE)!
   const PageComponent = PAGE_COMPONENTS[page.key]
   const status = useShellStatus()
