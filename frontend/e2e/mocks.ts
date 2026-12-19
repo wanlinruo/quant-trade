@@ -36,9 +36,15 @@ const CLEAR = {
 export async function mockApi(page: Page) {
   await page.route('**/healthz', (r) => r.fulfill({ json: { status: 'ok' } }))
   await page.route('**/api/app/shell/status', (r) => r.fulfill({ json: CLEAR }))
-  await page.route('**/api/app/sector?*', r => r.fulfill({
-    json: sectorResponse(new URL(r.request().url()).searchParams.get('day')!),
-  }))
+  await page.route('**/api/app/sector?*', r => {
+    const params = new URL(r.request().url()).searchParams
+    const requested = params.get('day')!
+    const days = ['2026-12-18', '2026-12-17']
+    const selected = requested === 'latest' ? days[0] : requested
+    const result = sectorResponse(selected)
+    return r.fulfill({ json: params.get('view') === 'review'
+      ? { schema_version: 2, days, requested, selected_day: selected, result } : result })
+  })
   await page.route('**/api/app/market', (r) => r.fulfill({ json: market }))
   await page.route('**/api/app/ailu/arena/briefing*', (r) => r.fulfill({ json: ailuArena }))
   await page.route('**/api/app/ailu/arena/error-ledger*', (r) => r.fulfill({

@@ -43,3 +43,18 @@ test('窄屏进入明细仍展示所选日、未定版与复核时间', async ({
   await expect(stocks).toContainText('2026-12-18')
   await expect(stocks).toContainText('复核')
 })
+
+test('新增收盘日缺证不回退，手动选择历史日仍可看研究榜', async ({ page }) => {
+  await mockApi(page)
+  await page.route('**/api/app/sector?view=review&day=latest', r => r.fulfill({
+    json: { schema_version: 2, requested: 'latest', selected_day: '2026-12-21',
+      days: ['2026-12-21', '2026-12-18', '2026-12-17'],
+      result: { schema_version: 1, scope: 'unavailable', reason: '12-21 对账待复核' } },
+  }))
+  await page.goto('/app/sector')
+  await expect(page.getByTestId('hero-subtitle')).toContainText('12-21 对账待复核')
+  await expect(page.getByText('精密制造')).toHaveCount(0)
+  await page.getByRole('combobox', { name: '复盘交易日' }).click()
+  await page.locator('.ant-select-item-option-content').filter({ hasText: '2026-12-17' }).click()
+  await expect(page.getByTestId('hero-subtitle')).toContainText('2026-12-17')
+})

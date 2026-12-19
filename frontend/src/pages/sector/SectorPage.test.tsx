@@ -18,7 +18,16 @@ beforeEach(() => {
   // 模拟即使取消也会迟到的响应。
   vi.stubGlobal('fetch', (_url: string, init: { signal: AbortSignal }) => new Promise(resolve => {
     signals.push(init.signal)
-    requests.push(body => resolve(new Response(JSON.stringify(body))))
+    const requested = new URL(_url, location.href).searchParams.get('day')
+    const days = ['2026-12-18', '2026-12-17']
+    const selected = requested === 'latest' ? days[0] : requested
+    // 原有单日样本放入本次请求的历史列表响应，内层日期和版本原样交给页面。
+    requests.push(body => {
+      const payload = body && typeof body === 'object' && 'schema_version' in body && body.schema_version === 1
+        ? { schema_version: 2, requested, selected_day: selected, days, result: body }
+        : body
+      resolve(new Response(JSON.stringify(payload)))
+    })
   }))
 })
 
@@ -119,4 +128,74 @@ test('页面隐藏取消排队及进行中的请求，恢复时重新核验', as
   } finally {
     hidden.mockRestore()
   }
+})
+
+function currentPage() {
+  const selected = '2026-12-21'
+  const result = sectorResponse(selected)
+  result.review.reviewed_at = null
+  result.review.checked_at = '2026-12-21T20:15:00+08:00'
+  vi.setSystemTime(new Date(result.review.checked_at))
+  return { schema_version: 2, requested: 'latest', days: [selected, '2026-12-18', '2026-12-17'],
+    selected_day: selected, result }
+}
+
+test('自动选中最新交易日，复核失败不回退到历史榜', async () => {
+  const page = currentPage()
+  render(<SectorPage />)
+  await advance()
+  await answer(0, page)
+  expect(title()).toBe(page.result.review.headline)
+  expect(reason()).toContain('2026-12-21')
+  expect(reason()).not.toContain('审定')
+  act(() => refreshPage())
+  await advance()
+  await answer(1, { ...page, result: blocked })
+  expect(reason()).toBe(blocked.reason)
+  expect(requests).toHaveLength(2)
+  expect(screen.queryByText(page.result.review.headline)).toBeNull()
+})
+
+test.each(['order', 'duplicate', 'selected', 'requested', 'inner', 'scope'])(
+  '动态交易日拒绝不一致响应 %s', async fault => {
+    const page = currentPage()
+    render(<SectorPage />)
+    await advance()
+    if (fault === 'order') page.days.reverse()
+    if (fault === 'duplicate') page.days.push('2026-12-17')
+    if (fault === 'selected') page.selected_day = '2026-12-18'
+    if (fault === 'requested') page.requested = '2026-12-18'
+    if (fault === 'inner') page.result.review.day = '2026-12-18'
+    if (fault === 'scope') Object.assign(page.result, { scope: 'final' })
+    await answer(0, page)
+    expect(reason()).toContain('不一致')
+    expect(requests).toHaveLength(1)
+  },
+)
+
+
+test('最新日请求不接受旧版裸榜单', async () => {
+  vi.stubGlobal('fetch', async () => new Response(JSON.stringify(ok)))
+  render(<SectorPage />)
+  await advance()
+  expect(reason()).toContain('不一致')
+  expect(screen.queryByText(ok.review.headline)).toBeNull()
+})
+
+test('新增交易日不能沿用旧审定时间', async () => {
+  const page = currentPage()
+  page.result.review.reviewed_at = ok.review.reviewed_at
+  render(<SectorPage />)
+  await advance()
+  await answer(0, page)
+  expect(reason()).toContain('不一致')
+})
+
+test('数字形式的对账时间不能绕过时间检查', async () => {
+  const page = currentPage()
+  Object.assign(page.result.review, { reconciled_at: Date.parse(page.result.review.reconciled_at) })
+  render(<SectorPage />)
+  await advance()
+  await answer(0, page)
+  expect(reason()).toContain('不一致')
 })

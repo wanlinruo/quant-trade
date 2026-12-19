@@ -81,7 +81,7 @@ class SectorReviewData(Contract):
     concepts: list[SectorConcept]
     stocks: list[SectorStock]
     reconciled_at: Timestamp
-    reviewed_at: Timestamp
+    reviewed_at: Timestamp | None
     checked_at: Timestamp
     differences: int
 
@@ -98,3 +98,11 @@ class SectorUnavailable(Contract):
     schema_version: Literal[1] = 1
     scope: Literal["unavailable"] = "unavailable"
     reason: str
+
+
+class SectorHistory(Contract):
+    schema_version: Literal[2] = 2
+    requested: str
+    days: list[date]
+    selected_day: date
+    result: SectorResearch | SectorUnavailable
