@@ -131,3 +131,128 @@ def test_load_specs_rejects_unknown_shape(tmp_path):
     path.write_text(json.dumps({"web": {"release_root": "/x", "current": "/y"}}))
     with pytest.raises(ValueError):
         P.load_specs(path)
+
+
+def _selected(layout):
+    root, specs = layout
+    other = root / "components" / "worker"
+    for sha in (A, B, C):
+        (other / "releases" / sha).mkdir(parents=True)
+    (other / "current").symlink_to(other / "releases" / C)
+    specs.append(P.Spec("worker", other / "releases", other / "current"))
+    out = root / "selected.json"
+    args = Namespace(out=out, component=["worker"])
+    return specs, out, args
+
+
+def test_component_selection_keeps_excluded_releases_even_with_same_sha(layout, quiet_refs):
+    specs, out, args = _selected(layout)
+    targets = {"web": B, "worker": B}
+    assert P.cmd_plan(args, specs, targets) == 0
+    result = json.loads(out.read_bytes())
+    assert result["components"] == ["worker"] and _cands(result) == [A]
+    apply = _apply_args(out.parent, out, hashlib.sha256(out.read_bytes()).hexdigest())
+    assert P.cmd_apply(apply, specs, targets) == 0
+    assert sorted(p.name for p in specs[0].release_root.iterdir()) == [A, B, C]
+    assert sorted(p.name for p in specs[1].release_root.iterdir()) == [B, C]
+
+
+@pytest.mark.parametrize("names", [None, [], [""], ["web", "web"], ["*"], ["web", "missing"], "web"])
+def test_invalid_scope_is_never_all(layout, names):
+    with pytest.raises(ValueError):
+        P.scoped_plan(layout[1], {"web": B}, names)
+
+
+def test_selected_rejects_swapped_current_and_rollback(layout, quiet_refs):
+    specs, out, args = _selected(layout)
+    assert P.cmd_plan(args, specs, {"worker": B}) == 0
+    worker = specs[1]
+    worker.current.unlink()
+    worker.current.symlink_to(worker.release_root / B)
+    apply = _apply_args(out.parent, out, hashlib.sha256(out.read_bytes()).hexdigest())
+    assert P.cmd_apply(apply, specs, {"worker": C}) == 2
+    assert (worker.release_root / A).is_dir()
+
+
+def test_excluded_component_link_still_blocks_selected(layout, monkeypatch):
+    specs, out, args = _selected(layout)
+    scan = P.references
+    monkeypatch.setattr(P, "references", lambda paths: scan(
+        paths, proc=out.parent / "noproc", config_roots=(), link_roots=(out.parent,)))
+    link = specs[0].current.parent / ".old"
+    link.symlink_to(specs[1].release_root / A)
+    assert P.cmd_plan(args, specs, {"worker": B}) == 1
+    assert json.loads(out.read_bytes())["references"]["symlink"] == [str(link)]
+    link.unlink()
+    apply = _apply_args(out.parent, out, hashlib.sha256(out.read_bytes()).hexdigest())
+    assert P.cmd_apply(apply, specs, {"worker": B}) == 2
+    assert (specs[1].release_root / A).is_dir()
+
+
+def test_scoped_rejects_missing_binding_and_alias_root(layout):
+    specs, out, args = _selected(layout)
+    with pytest.raises(ValueError):
+        P.cmd_plan(args, specs, {})
+    specs.append(P.Spec("alias", specs[1].release_root, specs[1].current))
+    with pytest.raises(ValueError):
+        P.cmd_plan(args, specs, {"worker": B})
+    assert not out.exists()
+
+
+def test_scoped_rejects_replaced_directory(layout, quiet_refs):
+    specs, out, args = _selected(layout)
+    assert P.cmd_plan(args, specs, {"worker": B}) == 0
+    old = specs[1].release_root / A
+    old.rename(old.with_name("replaced"))
+    old.mkdir()
+    apply = _apply_args(out.parent, out, hashlib.sha256(out.read_bytes()).hexdigest())
+    assert P.cmd_apply(apply, specs, {"worker": B}) == 2
+    assert old.exists()
+
+
+def test_scoped_rechecks_reference_after_manifest(layout, quiet_refs, monkeypatch):
+    specs, out, args = _selected(layout)
+    assert P.cmd_plan(args, specs, {"worker": B}) == 0
+    scans = iter([{"process": []}, {"process": ["123"]}])
+    monkeypatch.setattr(P, "references", lambda paths: next(scans))
+    apply = _apply_args(out.parent, out, hashlib.sha256(out.read_bytes()).hexdigest())
+    assert P.cmd_apply(apply, specs, {"worker": B}) == 2
+    assert (specs[1].release_root / A).exists()
+
+
+def test_unreadable_reference_root_stops_scan(layout):
+    root, specs = layout
+    target = str(specs[0].release_root / A)
+    with pytest.raises(FileNotFoundError):
+        P.references([target], proc=root / "noproc", config_roots=(root / "missing",), link_roots=())
+    with pytest.raises(FileNotFoundError):
+        P.references([target], proc=root / "noproc", config_roots=(), link_roots=(root / "missing",))
+
+
+def test_denied_process_read_stops_scan(layout, monkeypatch):
+    root, specs = layout
+    (root / "proc" / "123").mkdir(parents=True)
+
+    def denied(*args):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(P.os, "readlink", denied)
+    with pytest.raises(PermissionError):
+        P.references([str(specs[0].release_root / A)], root / "proc", (), ())
+
+
+def test_failed_systemctl_prevents_deletion(layout, monkeypatch):
+    specs, out, args = _selected(layout)
+    monkeypatch.setattr(P, "references", lambda paths: {"config": [], "process": [], "symlink": []})
+    assert P.cmd_plan(args, specs, {"worker": B}) == 0
+
+    def failed(command, **kwargs):
+        if kwargs["check"]:
+            raise P.subprocess.CalledProcessError(1, command)
+        return P.subprocess.CompletedProcess(command, 1, stdout="")
+
+    monkeypatch.setattr(P.subprocess, "run", failed)
+    apply = _apply_args(out.parent, out, hashlib.sha256(out.read_bytes()).hexdigest())
+    with pytest.raises(P.subprocess.CalledProcessError):
+        P.cmd_apply(apply, specs, {"worker": B})
+    assert (specs[1].release_root / A).exists()
