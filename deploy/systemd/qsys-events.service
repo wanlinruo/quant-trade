@@ -1,0 +1,22 @@
+[Unit]
+Description=Collect qsys public company events
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=qsys-events
+Group=qsys-events
+UMask=0027
+LoadCredential=tushare.toml:/etc/qsys/components/tushare-sync/deploy.toml
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+InaccessiblePaths=/etc/qsys /data/qsys
+ReadWritePaths=/var/lib/qsys-events
+MemoryMax=640M
+CPUQuota=40%
+Nice=15
+TimeoutStartSec=20min
+ExecStart=/bin/sh -ec 'release=$$(readlink -e /opt/qsys/components/web/current); echo "$$release" | /usr/bin/grep -Eq "^/opt/qsys/components/web/releases/[0-9a-f]{40}$$"; cd "$$release"; exec ./venv/bin/python -I -B -m qsys.data.events'

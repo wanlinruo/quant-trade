@@ -1,0 +1,21 @@
+.event-hub { overflow-wrap: anywhere; line-height: 1.65; font-size: 13px; }
+.event-tabs, .event-brief { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin-bottom: 10px; }
+.event-tabs { border-bottom: 1px solid; }
+.event-brief { border: 1px solid; border-radius: 4px; padding: 8px 12px; }
+.event-tabs button, .event-brief button {
+  font: inherit; color: inherit; background: transparent; border: 0; padding: 0; cursor: pointer;
+}
+.event-tabs button { font-weight: 600; padding: 8px 4px; border-bottom: 2px solid transparent; }
+.event-brief button:hover { text-decoration: underline; }
+.event-brief small { margin-left: auto; }
+.event-status, .event-sources { margin: 8px 0 12px; font-size: 12px; }
+.event-sources { max-height: 240px; overflow: auto; }
+.event-hub summary { cursor: pointer; }
+.event-hub p { margin: 5px 0 9px; }
+.event-line { padding: 10px 0; border-top: 1px solid #8883; margin-top: 4px; }
+.event-hub small { font-size: 12px; opacity: .84; }
+@media (max-width: 640px) {
+  .event-tabs { gap: 4px; justify-content: space-between; }
+  .event-tabs button { padding: 8px 1px; font-size: 12px; }
+  .event-brief small { margin-left: 0; }
+}

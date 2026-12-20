@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh qsys company events before open and after close
+
+[Timer]
+OnCalendar=*-*-* 06,19,22:52:00 Asia/Shanghai
+AccuracySec=30s
+Persistent=true
+Unit=qsys-events.service
+
+[Install]
+WantedBy=timers.target
