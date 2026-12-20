@@ -218,3 +218,41 @@ def test_scoped_rechecks_reference_after_manifest(layout, quiet_refs, monkeypatc
     apply = _apply_args(out.parent, out, hashlib.sha256(out.read_bytes()).hexdigest())
     assert P.cmd_apply(apply, specs, {"worker": B}) == 2
     assert (specs[1].release_root / A).exists()
+
+
+def test_unreadable_reference_root_stops_scan(layout):
+    root, specs = layout
+    target = str(specs[0].release_root / A)
+    with pytest.raises(FileNotFoundError):
+        P.references([target], proc=root / "noproc", config_roots=(root / "missing",), link_roots=())
+    with pytest.raises(FileNotFoundError):
+        P.references([target], proc=root / "noproc", config_roots=(), link_roots=(root / "missing",))
+
+
+def test_denied_process_read_stops_scan(layout, monkeypatch):
+    root, specs = layout
+    (root / "proc" / "123").mkdir(parents=True)
+
+    def denied(*args):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(P.os, "readlink", denied)
+    with pytest.raises(PermissionError):
+        P.references([str(specs[0].release_root / A)], root / "proc", (), ())
+
+
+def test_failed_systemctl_prevents_deletion(layout, monkeypatch):
+    specs, out, args = _selected(layout)
+    monkeypatch.setattr(P, "references", lambda paths: {"config": [], "process": [], "symlink": []})
+    assert P.cmd_plan(args, specs, {"worker": B}) == 0
+
+    def failed(command, **kwargs):
+        if kwargs["check"]:
+            raise P.subprocess.CalledProcessError(1, command)
+        return P.subprocess.CompletedProcess(command, 1, stdout="")
+
+    monkeypatch.setattr(P.subprocess, "run", failed)
+    apply = _apply_args(out.parent, out, hashlib.sha256(out.read_bytes()).hexdigest())
+    with pytest.raises(P.subprocess.CalledProcessError):
+        P.cmd_apply(apply, specs, {"worker": B})
+    assert (specs[1].release_root / A).exists()

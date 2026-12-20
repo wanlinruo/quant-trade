@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -150,52 +151,58 @@ def _inside(path: str, roots: list[str]) -> bool:
     return any(path == root or path.startswith(root + "/") for root in roots)
 
 
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
 def references(paths: list[str], proc: Path = Path("/proc"),
                config_roots: tuple[Path, ...] = CONFIG_ROOTS,
                link_roots: tuple[Path, ...] = LINK_ROOTS) -> dict[str, list]:
     found: dict[str, list] = {"process": [], "config": [], "symlink": []}
     if not paths:
         return found
+    if not proc.is_dir() and proc == Path("/proc"):
+        raise OSError("无法枚举进程")
     for pid in (p for p in proc.iterdir() if p.name.isdigit()) if proc.is_dir() else ():
         seen: list[str] = []
         for link in ("exe", "cwd", "root"):
             try:
                 seen.append(os.readlink(pid / link))
-            except OSError:
-                pass
+            except (FileNotFoundError, ProcessLookupError):
+                # 内核线程没有 exe，进程也可能刚好退出。
+                continue
         try:
-            seen += [os.readlink(fd) for fd in (pid / "fd").iterdir()]
-        except OSError:
-            pass
-        try:
-            seen += [line.split()[-1] for line in (pid / "maps").read_text().splitlines()
-                     if "/" in line]
-        except OSError:
-            pass
+            for fd in (pid / "fd").iterdir():
+                try:
+                    seen.append(os.readlink(fd))
+                except FileNotFoundError:
+                    continue  # 单个 fd 已关闭，其余 fd 仍需扫描。
+            for line in (pid / "maps").read_text(errors="surrogateescape").splitlines():
+                fields = line.split(maxsplit=5)
+                if len(fields) == 6 and fields[5].startswith("/"):
+                    seen.append(fields[5])
+        except (FileNotFoundError, ProcessLookupError):
+            if pid.exists():
+                raise
         if any(_inside(item, paths) for item in seen):
             found["process"].append(pid.name)
     names = {Path(p).name for p in paths}
     for root in config_roots:
-        if not root.is_dir():
-            continue
-        for file in root.rglob("*"):
-            if file.is_file() and not file.is_symlink():
-                try:
+        for directory, _, files in os.walk(root, onerror=_raise_walk_error):
+            for name in files:
+                file = Path(directory) / name
+                if stat.S_ISREG(file.lstat().st_mode):
                     text = file.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
-                    continue
-                if any(name in text for name in names):
-                    found["config"].append(str(file))
+                    if any(sha in text for sha in names):
+                        found["config"].append(str(file))
     for root in link_roots:
-        if not root.is_dir():
-            continue
-        for dirpath, dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
             if _inside(dirpath, paths):
                 dirnames[:] = []
                 continue
             for name in dirnames + filenames:
                 full = os.path.join(dirpath, name)
-                if os.path.islink(full) and _inside(os.path.realpath(full), paths):
+                if stat.S_ISLNK(os.lstat(full).st_mode) and _inside(os.path.realpath(full), paths):
                     found["symlink"].append(full)
     return found
 
@@ -203,12 +210,9 @@ def references(paths: list[str], proc: Path = Path("/proc"),
 def inode_estimate(paths: list[str]) -> dict[str, int]:
     inodes: dict[tuple[int, int], list[int]] = {}
     for root in paths:
-        for dirpath, _, filenames in os.walk(root):
+        for dirpath, _, filenames in os.walk(root, onerror=_raise_walk_error):
             for name in filenames:
-                try:
-                    st = os.lstat(os.path.join(dirpath, name))
-                except OSError:
-                    continue
+                st = os.lstat(os.path.join(dirpath, name))
                 entry = inodes.setdefault((st.st_dev, st.st_ino), [st.st_blocks * 512, st.st_nlink, 0])
                 entry[2] += 1
     union = sum(v[0] for v in inodes.values())
@@ -221,14 +225,16 @@ def identity(specs: list[Spec]) -> list[str]:
     lines = [f"{s.component} {s.current.resolve() if s.current.exists() else '-'}" for s in specs]
     units = subprocess.run(
         ["systemctl", "list-units", "qsys-*", "--type=service", "--state=active",
-         "--no-legend", "--plain"], capture_output=True, text=True, check=False,
+         "--no-legend", "--plain"], capture_output=True, text=True, check=True,
     ).stdout.split()
     for unit in sorted(u for u in units if u.endswith(".service")):
         props = subprocess.run(
             ["systemctl", "show", unit, "-p", "MainPID", "-p",
              "ExecMainStartTimestampMonotonic", "-p", "NRestarts", "--value"],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, check=True,
         ).stdout.split()
+        if len(props) != 3 or not all(value.isdecimal() for value in props):
+            raise ValueError("服务身份信息不完整")
         lines.append(f"{unit} {' '.join(props)}")
     return lines
 
@@ -294,7 +300,7 @@ def cmd_apply(args, specs=None, rollbacks=None) -> int:
     disk_before = {p: shutil.disk_usage(p).free for p in paths}
     with (run / "manifest-inodes.tsv").open("w", encoding="utf-8") as manifest:
         for root in paths:
-            for dirpath, _, filenames in os.walk(root):
+            for dirpath, _, filenames in os.walk(root, onerror=_raise_walk_error):
                 for name in filenames:
                     full = os.path.join(dirpath, name)
                     st = os.lstat(full)
