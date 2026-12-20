@@ -21,10 +21,13 @@ FEEDS = {
     "release": "https://www.stats.gov.cn/sj/zxfb/rss.xml",
     "analysis": "https://www.stats.gov.cn/sj/sjjd/rss.xml",
     "fed": "https://www.federalreserve.gov/feeds/press_monetary.xml",
+    "gov": "https://www.gov.cn/zhengce/index.htm",
+    "bcreg": "https://www.federalreserve.gov/feeds/press_bcreg.xml",
+    "enforcement": "https://www.federalreserve.gov/feeds/press_enforcement.xml",
 }
 Short = Annotated[str, Field(min_length=1, max_length=80)]
 Symbol = Annotated[str, Field(pattern=r"^[0-9]{6}\.(SH|SZ|BJ)$")]
-Channel = Literal["release", "analysis", "fed", "manual"]
+Channel = Literal["release", "analysis", "fed", "gov", "bcreg", "enforcement", "manual"]
 
 
 def check_link(link: str) -> str:
@@ -42,7 +45,7 @@ class Article(BaseModel):
     link: Annotated[str, Field(max_length=512)]
     title: Annotated[str, Field(min_length=1, max_length=320)]
     category: Literal["政策", "监管", "产业", "公司", "机构", "宏观", "海外", "公共事件"]
-    stage: Literal["传闻", "官方回应", "征求意见", "正式发布", "细则", "执行", "数据发布", "解读", "日程"]
+    stage: Literal["传闻", "官方回应", "征求意见", "正式发布", "细则", "执行", "数据发布", "解读", "日程", "政策索引"]
     published: Short
     revised: Short | None = None
     scheduled: Short | None = None

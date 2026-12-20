@@ -102,7 +102,22 @@ if [ -f "$unit_target" ]; then
     cp -- "$unit_target" "$unit_backup_dir/qsys-web-test.service"
     unit_was_present=true
 fi
-systemd-analyze verify "$repo/deploy/systemd/qsys-web-test.service"
+# #126 测试仓库只读挂载依赖 fstab 生成的父挂载。离线 verify 默认不加载该目录。
+data_mount=/run/systemd/generator/data-qsys.mount
+if [ -L "$data_mount" ]; then
+    echo "unexpected symlink: $data_mount" >&2
+    exit 1
+fi
+if [ -e "$data_mount" ]; then
+    if [ ! -f "$data_mount" ] || [ ! -s "$data_mount" ]; then
+        echo "invalid generated mount: $data_mount" >&2
+        exit 1
+    fi
+    systemctl is-active --quiet data-qsys.mount
+    systemd-analyze verify "$repo/deploy/systemd/qsys-web-test.service" "$data_mount"
+else
+    systemd-analyze verify "$repo/deploy/systemd/qsys-web-test.service"
+fi
 unit_changed=true
 sudo -n install -o root -g root -m 0644 \
     "$repo/deploy/systemd/qsys-web-test.service" "$unit_target"

@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from io import StringIO
+import re
 import signal
 import xml.etree.ElementTree as ET
 
@@ -52,6 +53,9 @@ def parse(channel: str, body: bytes) -> list[tuple[Article, str]]:
     if len(body) > MAX_BYTES:
         raise ValueError("超长")
     text = body.decode("utf-8-sig")
+    if channel == "gov":
+        from .policy import parse_policy
+        return parse_policy(text)
     if "<!DOCTYPE" in text or "<!ENTITY" in text or "\0" in text:
         raise ValueError("禁止 DTD")
     depth = nodes = 0
@@ -74,13 +78,18 @@ def parse(channel: str, body: bytes) -> list[tuple[Article, str]]:
         raw = item.findtext("pubDate").strip()
         if len(raw) > 80:
             raise ValueError("无效时间")
-        if channel == "fed":
-            if not link.startswith("https://www.federalreserve.gov/newsevents/pressreleases/monetary"):
+        if channel in ("fed", "bcreg", "enforcement"):
+            section = "monetary" if channel == "fed" else channel
+            if not re.fullmatch(r"https://www\.federalreserve\.gov/newsevents/pressreleases/"
+                                + section + r"[0-9]{8}[a-z]\.htm", link):
                 raise ValueError("跨源")
-            if not raw.endswith(" GMT"):
+            if not re.fullmatch(r"[A-Z][a-z]{2}, [0-9]{1,2} [A-Z][a-z]{2} [0-9]{4} "
+                                r"[0-9]{2}:[0-9]{2}:[0-9]{2} GMT", raw):
                 raise ValueError("时区未知")
             published = parsedate_to_datetime(raw).isoformat()
-            category, stage, reason = "海外", "正式发布", "美联储货币政策公告"
+            category = "海外" if channel == "fed" else "监管"
+            stage = "正式发布"
+            reason = "美联储货币政策公告" if channel == "fed" else None
         else:
             if not link.startswith(prefix):
                 raise ValueError("跨栏目")

@@ -19,7 +19,7 @@ test.beforeEach(async ({ page }) => {
   await page.route('**/api/app/news*', r => {
     const day = new URL(r.request().url()).searchParams.get('day')
     const json: NewsView = { schema_version: 1, day, as_of: stamp, items, calendar: [items[1]], truncated: false,
-      health: day ? [] : [{ channel: 'manual', attempted: stamp, success: stamp, state: 'stale' }] }
+      health: day ? [] : [{ channel: 'manual', seven_days: null, attempted: stamp, success: stamp, state: 'stale' }] }
     return r.fulfill({ json })
   })
 })

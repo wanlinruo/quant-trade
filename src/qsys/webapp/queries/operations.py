@@ -13,6 +13,7 @@ from pathlib import Path
 from qsys.ops.health import SHANGHAI
 from qsys.ops.services import ARENA_SCORING_SERVICE, SERVICES, effective_status, load_runs, run_session
 from qsys.webapp.cache import SingleFlightCache
+from .news_monitor import NEWS
 from qsys.webapp.contracts.operations import (
     NodesView, OperationsDisabled, OpsState, ReleasesView,
     ServiceCell, ServiceDurationPoint, ServiceRow, ServiceRunItem, ServicesView, ServiceStep,
@@ -56,7 +57,8 @@ def _last_closed_day(open_days: TradingDays, year: int, month: int) -> date | No
 class OperationsQuery:
     def __init__(self, runs_root: Path, health_store=None, snapshot_root: Path | None = None,
                  *, now=lambda: datetime.now(SHANGHAI), arena_scoring_enabled: bool = False,
-                 trading_days: Callable[[date, date], TradingDays] | None = None) -> None:
+                 trading_days: Callable[[date, date], TradingDays] | None = None, news_monitor=None) -> None:
+        self.news_monitor = news_monitor
         self.runs_root = Path(runs_root)
         self.health_store = health_store
         # 只读 warehouse 规范交易日历（直取 Tushare trade_cal）；请求路径不调用外部接口。
@@ -141,6 +143,18 @@ class OperationsQuery:
                                   versions.get(spec.id), open_days)
                 for spec in specs]
         run_items = [self._run_item(run, now) for run in runs]
+        if self.news_monitor:
+            cutoff = min(now, datetime.combine(selected, time.max, SHANGHAI))
+            extra, events = self.news_monitor.snapshot(datetime.combine(start, time.min, SHANGHAI), cutoff)
+            news = self._service_row(NEWS, days, extra, [], cutoff, None, open_days)
+            current = {e.subject: e for e in sorted(events, key=lambda e: e.occurred_at)}
+            faults = [e for e in current.values() if e.state == "firing"]
+            if faults:
+                news.cells[-1] = news.cells[-1].model_copy(update={
+                    "state": "failed", "detail": "；".join(e.title + " " + e.detail for e in faults)})
+                news = news.model_copy(update={"latest_state": "failed", "completion_ratio_30d": None})
+            rows.append(news)
+            run_items.extend(self._run_item(run, cutoff) for run in extra[-48:])
         missing = {}
         if self.trading_days is None:
             missing["calendar"] = "交易日历未配置，休市日保持未知"

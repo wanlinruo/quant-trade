@@ -13,7 +13,8 @@ import './news.css'
 
 const when = (s?: string | null) => s?.length === 10 ? s : dateTime(s)
 const published = (e: NewsEdition) => when(e.article?.published ?? e.available)
-const channels = { manual: '人工核验', release: '统计局发布', analysis: '统计局解读', fed: '美联储' }
+const channels = { manual: '人工核验', release: '统计局发布', analysis: '统计局解读', fed: '美联储货币政策', gov: '中国政府网最新政策',
+  bcreg: '美联储银行监管', enforcement: '美联储执法公告' }
 const health = { ok: '正常', error: '采集失败', stale: '已过期' }
 const categories = ['政策', '监管', '产业', '公司', '机构', '宏观', '海外', '公共事件']
 const narrow = '(max-width: 960px)'
@@ -176,7 +177,12 @@ function Center({ data, reason, historyMode, version }: { version: number; data?
       {drawer === '资讯详情' ? detail : drawer === '财经日历' ? calendar.map(e =>
         <p key={e.article?.link}>{when(e.article?.scheduled)} · {e.source}<br />{e.article?.title} <Original event={e} /></p>
       ) : data?.health.map(h => <p key={h.channel}><b>{channels[h.channel]} · {health[h.state]}</b>
-        <br />上次尝试 {when(h.attempted)} · 成功 {when(h.success)}</p>)}
+        <br />上次尝试 {when(h.attempted)} · 成功 {when(h.success)}
+        {h.seven_days && <><br />近 7 天 · 成功 {h.seven_days.succeeded} / {h.seven_days.completed} 个已结束批次
+          <br />新增 {h.seven_days.added} · 重复 {h.seven_days.duplicates} · 重试 {h.seven_days.retries}
+          <br />成功批次耗时中位数 {h.seven_days.median_cycle_ms === null ? '暂无' : h.seven_days.median_cycle_ms + ' ms'}</>}
+      </p>)}
+      {drawer === '采集健康' && <p>距上次成功超过两小时标为过期。耗时含下载、解析与重试，不能代表原文发布至到达的延迟。</p>}
       {drawer !== '资讯详情' && !(drawer === '财经日历' ? calendar.length : data?.health.length) && (reason || '暂无记录')}
     </Drawer>
   </div>

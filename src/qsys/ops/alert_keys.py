@@ -30,6 +30,8 @@ def _k(id: str, source: str, kind: str, severities: set[Severity], title: str, d
 
 
 _ALL = (
+    _k("news.poll.failed", "news", "incident", {W, I}, "官方资讯采集异常",
+       "官方订阅读取失败、采集中断或超过两小时无成功记录"),
     # ---- 实盘 / 影子核心 ----
     _k("live.reconcile.drift", "live-core", "incident", {W}, "影子盘与券商账户不一致（不停机）",
        "影子模式下账户与券商快照不一致，只告警不停机"),

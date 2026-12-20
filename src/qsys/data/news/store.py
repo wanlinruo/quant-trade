@@ -34,6 +34,25 @@ def database(root: Path, *, writing: bool) -> Path:
 
 
 @contextmanager
+def collector(root: Path):
+    """整个采集周期互斥。下载时不持有 Web 共用的目录锁。"""
+    import fcntl
+
+    database(root, writing=True)
+    path = root / ".collector.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1
+                or st.st_mode & 0o077 or not os.path.samestat(st, path.lstat())):
+            raise ValueError("采集锁不安全")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
 def writer(root: Path):
     import fcntl
 
@@ -58,6 +77,12 @@ def writer(root: Path):
                 CREATE INDEX IF NOT EXISTS by_available ON editions(available);
                 CREATE TABLE IF NOT EXISTS checks(
                     channel TEXT PRIMARY KEY, attempted TEXT NOT NULL, success TEXT, error TEXT);
+                CREATE TABLE IF NOT EXISTS polls(
+                    started TEXT NOT NULL, channel TEXT NOT NULL, finished TEXT,
+                    seen INTEGER, added INTEGER, retries INTEGER, elapsed_ms INTEGER,
+                    error TEXT, PRIMARY KEY(started, channel));
+                CREATE INDEX IF NOT EXISTS unfinished_polls ON polls(channel,started)
+                    WHERE finished IS NULL;
                 PRAGMA user_version=87901;
                 COMMIT;
             """)
@@ -70,14 +95,27 @@ def clock() -> str:
     return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
-def failed(db, channel: Channel, error: str):
+def complete(db, channel, poll, finished, seen=None, added=None, error=None):
+    if poll is None:
+        return
+    started, retries, elapsed = poll
+    result = db.execute("""UPDATE polls SET finished=?,seen=?,added=?,retries=?,elapsed_ms=?,error=?
+                           WHERE started=? AND channel=? AND finished IS NULL AND started<=?""",
+                        (finished, seen, added, retries, elapsed, error, started, channel, finished))
+    if result.rowcount != 1:
+        raise ValueError("轮询身份或时钟异常")
+
+
+def failed(db, channel: Channel, error: str, *, poll=None):
     with db:
+        at = clock()
+        complete(db, channel, poll, at, error=error)
         db.execute("""INSERT INTO checks VALUES(?,?,NULL,?) ON CONFLICT(channel)
                       DO UPDATE SET attempted=max(attempted,excluded.attempted),error=excluded.error""",
-                   (channel, clock(), error))
+                   (channel, at, error))
 
 
-def publish(db, channel: Channel, batch: list[tuple[Article, str]], received: str) -> int:
+def publish(db, channel: Channel, batch: list[tuple[Article, str]], received: str, *, poll=None) -> int:
     if not batch or len({item.link for item, _ in batch}) != len(batch):
         raise ValueError("空批次或原文重复")
     receipt = datetime.fromisoformat(received)
@@ -98,7 +136,7 @@ def publish(db, channel: Channel, batch: list[tuple[Article, str]], received: st
                 previous = Article.model_validate_json(row[2])
                 # 原始时分只用于发现同一源序列倒退，不能赋予公告盘中可见性。
                 if not manual and (item.published < previous.published or (
-                    channel != "fed" and datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+                    channel in ("release", "analysis") and datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
                     < datetime.strptime(row[3], "%Y-%m-%d %H:%M:%S")
                 )):
                     raise ValueError("来源发布时间回退")
@@ -125,4 +163,5 @@ def publish(db, channel: Channel, batch: list[tuple[Article, str]], received: st
                         first_received,received,available) VALUES(?,?,?,?,?,?,?,?)""",
                        [(*values, available) for values in pending])
         db.execute("INSERT OR REPLACE INTO checks VALUES(?,?,?,NULL)", (channel, available, available))
+        complete(db, channel, poll, available, len(batch), len(pending))
     return len(pending)

@@ -6,7 +6,18 @@ from qsys.data.news.models import Article, Channel
 from qsys.webapp.contracts.base import Contract, Timestamp
 
 
+class NewsStats(Contract):
+    cycles: int
+    completed: int
+    succeeded: int
+    retries: int
+    added: int
+    duplicates: int
+    median_cycle_ms: float | None
+
+
 class NewsHealth(Contract):
+    seven_days: NewsStats | None = None
     channel: Channel
     attempted: Timestamp
     success: Timestamp | None
