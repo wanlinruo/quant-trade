@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Select } from 'antd'
 import { ApiError, getJson } from '../../api/client'
 import { fetchPreviewInfo } from '../../api/preview'
@@ -174,9 +174,19 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
   }
   const ready = result?.scope === 'research' && Date.now() < result.expires ? result : null
   const selected = manual ?? (day === 'latest' ? (preview ? '' : days[0]) : day)
-  const r = ready?.review
   const reason = invalid ? '所选交易日没有经过核验的历史研究快照'
     : result?.scope === 'unavailable' ? result.reason : result ? expired : '正在核验历史数据'
+  // 外壳每 5 秒刷新。有效期仍逐次判断，仅复用同一次核验的展示树。
+  const view = useMemo(() => {
+    const r = ready?.review
+    return <SectorReview key={selected} day={selected} phase={replay ? 'intraday' : 'close'}
+      eligibility={ready ? { available: true, version: ready.version } : { available: false, reason }}
+      review={r ? { ...r, researchNote: [
+        selected + ' · 沪深非 ST · 当日成分',
+        '涨停直取与盘中观测差异 ' + r.differences + ' 处',
+        '对账 ' + dateTime(r.reconciled_at).slice(11), r.reviewed_at ? '审定 ' + dateTime(r.reviewed_at) : '按当日同步凭据复核', '复核 ' + dateTime(r.checked_at),
+      ].join(' · ') } : null} />
+  }, [ready, selected, replay, reason])
   return <>
     <PageHead>
       <Select size="small" aria-label="复盘交易日" value={invalid || !days.includes(selected) ? undefined : selected} placeholder="选择日期"
@@ -184,12 +194,6 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
         onChange={choose} />
       <Button size="small" disabled={invalid || replay || !result} onClick={refresh}>刷新</Button>
     </PageHead>
-    <SectorReview key={selected} day={selected} phase={replay ? 'intraday' : 'close'}
-      eligibility={ready ? { available: true, version: ready.version } : { available: false, reason }}
-      review={r ? { ...r, researchNote: [
-        selected + ' · 沪深非 ST · 当日成分',
-        '涨停直取与盘中观测差异 ' + r.differences + ' 处',
-        '对账 ' + dateTime(r.reconciled_at).slice(11), r.reviewed_at ? '审定 ' + dateTime(r.reviewed_at) : '按当日同步凭据复核', '复核 ' + dateTime(r.checked_at),
-      ].join(' · ') } : null} />
+    {view}
   </>
 }

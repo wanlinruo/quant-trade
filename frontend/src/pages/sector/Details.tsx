@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useDeferredValue, useState } from 'react'
 import { Button, Drawer, Segmented, Switch, Table, type TableColumnsType } from 'antd'
 import { RightOutlined } from '@ant-design/icons'
 import { Panel } from '../../page/Panel'
@@ -79,7 +79,11 @@ function Overview({ concept: c, review, openStock }: { concept: Concept; review:
   </Panel>
 }
 
-export function ConceptDetails({ concept, review, openStock }: { concept: Concept; review: Review; openStock: PickStock }) {
+export const ConceptDetails = memo(function ConceptDetails({ concept, review, openStock, mobile }: {
+  concept: Concept; review: Review; openStock: PickStock; mobile: boolean
+}) {
+  // 窄屏先展示概况。只延后新表格的挂载，不延后日期、概念或名单的切换。
+  const renderTable = useDeferredValue(true, !mobile)
   const p = usePalette()
   const { up, broken } = concept.metrics
   const [tab, setTab] = useState<Kind>(up.value === 0 && broken.value ? 'Z' : 'U')
@@ -102,7 +106,7 @@ export function ConceptDetails({ concept, review, openStock }: { concept: Concep
         { value: 'U', label: '涨停 ' + (up.value ?? '缺失') }, { value: 'Z', label: '炸板 ' + (broken.value ?? '缺失') },
       ]} />}>
       <ResearchNote review={review} />
-      {count.value === null ? <p>{count.missing}</p> :
+      {count.value === null ? <p>{count.missing}</p> : !renderTable ? <p>正在加载个股明细…</p> :
         <Table<Stock> key={tab} size="small" className="qs-click sector-stocks" pagination={false} rowKey="symbol"
           onRow={s => ({ onClick: () => openStock(s.symbol) })} scroll={{ y: 408, x: 505 }}
           columns={tab === 'U' ? columns : columns.filter(x => x.key !== 'first' && x.key !== 'height')} dataSource={rows} />}
@@ -111,7 +115,7 @@ export function ConceptDetails({ concept, review, openStock }: { concept: Concep
       </div>
     </Panel>
   </>
-}
+})
 
 interface DrawerProps {
   review: Review
