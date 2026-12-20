@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import datetime, time
 
 import structlog
@@ -90,8 +91,12 @@ class SimBroker(Broker):
         """
         at = at if at is not None else datetime.combine(snapshot.session, _OPEN_TIME)
         queued, self._pending = self._pending, []
+        if not queued:
+            return
+        # 同一批次内逐笔结算，真实组合仍由引擎在回调前逐笔记账。
+        available = deepcopy(self._portfolio)
         for order in queued:
-            self._match(order, snapshot, at, pricer)
+            self._match(order, snapshot, at, available, pricer)
 
     def _reject(self, order: Order, qty: int, reason: str, at: datetime) -> None:
         self._rejects.append(
@@ -100,7 +105,7 @@ class SimBroker(Broker):
 
     def _match(
         self, order: Order, snapshot: MarketSnapshot, at: datetime,
-        pricer: Pricer | None = None,
+        available: Portfolio, pricer: Pricer | None = None,
     ) -> None:
         bar = snapshot.bar_of(order.symbol)
         if bar is None:
@@ -118,7 +123,7 @@ class SimBroker(Broker):
             price = override
         limit_up, limit_down = snapshot.limit_of(order.symbol) or (None, None)
         ctx = ConstraintContext(
-            portfolio=self._portfolio,
+            portfolio=available,
             reference_price=price,
             limit_up=limit_up,
             limit_down=limit_down,
@@ -135,6 +140,8 @@ class SimBroker(Broker):
             return
 
         qty = result.allowed_qty
+        if qty < order.qty:
+            self._reject(order, order.qty - qty, result.binding_reason, at)
         cap = int(bar.volume * LOT * self._volume_cap)
         if qty > cap:
             dropped = qty - cap
@@ -160,13 +167,18 @@ class SimBroker(Broker):
                         order.limit_price),
             ctx,
         )
-        qty = min(qty, recheck.allowed_qty)
+        if recheck.allowed_qty < qty:
+            self._reject(order, qty - recheck.allowed_qty, recheck.binding_reason, at)
+            qty = recheck.allowed_qty
         if qty <= 0:
-            self._reject(order, order.qty, recheck.binding_reason or "no fillable quantity", at)
             return
 
         gross = to_cents(price * qty)
         fee = self._fees.fee_for(order.side, gross, symbol=str(order.symbol))
-        self._fills.append(
-            Fill(order.order_id, order.symbol, order.side, qty, price, fee, at)
-        )
+        fill = Fill(order.order_id, order.symbol, order.side, qty, price, fee, at)
+        # 预留比例可能覆盖不了最低佣金，以实际扣款为准。
+        if to_cents(available.cash + fill.cash_delta) < 0:
+            self._reject(order, qty, "cash: insufficient cash after fees", at)
+            return
+        available.apply_fill(fill)
+        self._fills.append(fill)

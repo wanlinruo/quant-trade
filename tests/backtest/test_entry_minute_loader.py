@@ -79,3 +79,37 @@ def test_visible_loader_uses_visible_at_instead_of_provider_timestamp():
     )
     assert got[Symbol.parse("600001.SH")] == MinuteBar(10.1, 10.0)
     assert got[Symbol.parse("000001.SZ")] == MinuteBar(5.1, 5.0)
+
+
+def test_canonical_entry_observes_publication_time_and_rejects_ambiguity():
+    import pytest
+    from qsys.backtest.runner import standard_entry_minute_loader
+    from qsys.data.cutover import CutoverConfig, CutoverMarketData, FacadeMode
+
+    moment = datetime.combine(DAY, time(9, 31))
+    rows = [
+        ("600001.SH", time(9, 30), 10.03, time(9, 31)),
+        ("600001.SH", time(9, 31), 11.00, time(9, 32)),
+        ("000001.SZ", time(9, 31), 5.00, time(9, 31)),
+        ("600002.SH", time(9, 31), 8.00, time(9, 32)),
+    ]
+
+    class Query:
+        def historical_minute_bars(self, symbols, start, end, *, columns):
+            assert start == datetime.combine(DAY, time(9, 30)) and end == moment
+            return pl.DataFrame([
+                dict(symbol=s, ts=datetime.combine(DAY, ts), open=p, low=p,
+                     visible_at=datetime.combine(DAY, visible))
+                for s, ts, p, visible in rows
+            ]).select(columns)
+
+    query = Query()
+    data = CutoverMarketData(query, CutoverConfig(FacadeMode.CANONICAL))
+    load = standard_entry_minute_loader(query, data)
+    symbols = [Symbol.parse(s) for s in ("600001.SH", "000001.SZ", "600002.SH")]
+    assert load(DAY, moment.time(), symbols) == {
+        symbols[0]: MinuteBar(10.03, 10.03), symbols[1]: MinuteBar(5.0, 5.0),
+    }
+    rows.append(("600001.SH", time(9, 31), float("nan"), time(9, 31)))
+    with pytest.raises(ValueError, match="重复"):
+        load(DAY, moment.time(), symbols)
