@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Button, Drawer, Input } from 'antd'
 import { getJson } from '../../api/client'
-import type { HoldingSymbols, NewsEdition, NewsUnavailable, NewsView, TradingDisabled } from '../../api/contracts.gen'
+import type { NewsEdition, NewsUnavailable, NewsView } from '../../api/contracts.gen'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { registerPageRefresh } from '../../shell/refresh'
@@ -9,6 +9,8 @@ import { hrefFor, useSearch } from '../../shell/router'
 import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { MissingBlock } from '../../ui/Missing'
+import { EventHub } from './EventHub'
+import { useHoldings } from './useHoldings'
 import './news.css'
 
 const when = (s?: string | null) => s?.length === 10 ? s : dateTime(s)
@@ -18,7 +20,8 @@ const channels = { manual: '人工核验', release: '统计局发布', analysis:
 const health = { ok: '正常', error: '采集失败', stale: '已过期' }
 const categories = ['政策', '监管', '产业', '公司', '机构', '宏观', '海外', '公共事件']
 const narrow = '(max-width: 960px)'
-const missing = (why: string) => <MissingBlock why={why} issue={879} height={106} />
+const missing = (why: string, privateMode = false) =>
+  <MissingBlock why={privateMode ? why + ' · #879' : why} issue={privateMode ? undefined : 879} height={106} />
 
 export function NewsPage() {
   const params = useSearch()
@@ -65,49 +68,36 @@ function Session({ query, day }: { query: string; day: string | null }) {
     return () => { controller.abort(); clearTimeout(timeout); clearTimeout(timer) }
   }, [query, day, version, hidden])
   const reason = !result ? '正在读取资讯' : 'reason' in result ? result.reason : ''
-  return hidden ? null : <Center data={result && 'items' in result ? result : undefined}
-    version={version} key={reason || 'ready'} reason={reason} historyMode={!!query} />
+  const data = result && 'items' in result ? result : undefined
+  return hidden ? null : <EventHub news={data} historyMode={!!query} version={version}>
+    {merged => <Center data={data} version={version} key={reason || 'ready'} reason={reason} historyMode={!!query} merged={merged} />}
+  </EventHub>
 }
 
-function useHoldings(active: boolean) {
-  const [value, set] = useState<HoldingSymbols | null>()
-  useEffect(() => {
-    set(undefined)
-    if (!active) return
-    const c = new AbortController()
-    const expire = () => { c.abort(); set(null) }
-    const start = performance.now()
-    let timer = setTimeout(expire, 10000)
-    getJson<HoldingSymbols | TradingDisabled>('/api/app/trading/holding-symbols', c.signal).then(r => {
-      if (c.signal.aborted || document.hidden) return
-      clearTimeout(timer)
-      if (r.schema_version !== 1 || !r.enabled || !Array.isArray(r.symbols)) return expire()
-      const now = Date.now()
-      const at = Date.parse(r.at)
-      const midnight = Date.parse(dateTime(r.at).slice(0, 10) + 'T00:00:00+08:00') + 86400000
-      const budget = r.valid_for_ms - (performance.now() - start)
-      const remaining = Math.min(at + 300000 - now, midnight - now, budget)
-      if (!(at <= now && remaining > 0)) return expire()
-      set(r)
-      timer = setTimeout(expire, remaining)
-    }).catch(() => { if (!c.signal.aborted) expire() })
-    return () => { c.abort(); clearTimeout(timer) }
-  }, [active])
-  return active ? value : undefined
-}
+type CenterProps = { version: number; data?: NewsView; reason: string; historyMode: boolean; merged: boolean }
 
-function Center({ data, reason, historyMode, version }: { version: number; data?: NewsView; reason: string; historyMode: boolean }) {
-  const p = usePalette()
+function Center(props: CenterProps) {
+  const { version, data, historyMode } = props
   const [choice, change] = useState({ mode: '全部', version })
   const mode = choice.mode === '我的持仓' && choice.version !== version ? '全部' : choice.mode
   const filter = (mode: string) => change({ mode, version })
+  const mine = mode === '我的持仓'
+  const holdings = useHoldings(mine && !historyMode && !!data)
+  // 切换范围、超时或刷新时销毁私有的搜索、选择、抽屉状态。
+  return <Feed key={mine ? holdings ? 'private' : 'locked' : 'public'} {...props}
+    mode={mode} filter={filter} holdings={holdings} />
+}
+
+function Feed({ data, reason, historyMode, mode, filter, holdings, merged }: CenterProps & {
+  mode: string; filter: (mode: string) => void; holdings: ReturnType<typeof useHoldings>
+}) {
+  const p = usePalette()
   const [category, categorize] = useState('')
   const [date, chooseDate] = useState('')
   const [term, search] = useState('')
   const [selected, pick] = useState<string>()
   const [drawer, open] = useState('')
   const mine = mode === '我的持仓'
-  const holdings = useHoldings(mine && !historyMode && !!data)
   const items = data?.items ?? []
   const calendar = data?.calendar ?? []
   const important = items.filter(e => e.article?.important_reason)
@@ -126,7 +116,7 @@ function Center({ data, reason, historyMode, version }: { version: number; data?
   })
   const warning = !historyMode && (!data?.health.length || data.health.some(h => h.state !== 'ok'))
   const why = reason || (mine && !holdings ? holdings === null ? '持仓未启用、过期或不可用' : '正在核验持仓' : '')
-  const detail = <Details event={current} why={why} historyMode={historyMode} />
+  const detail = <Details event={current} privateMode={mine} why={why} historyMode={historyMode} />
   return <div className="news-center" style={{ color: p.head, borderColor: p.border }}>
     <Hero s={reason || warning ? 'warn' : historyMode ? 'idle' : 'ok'} title={reason || (historyMode ? '历史资讯 · 只读' : '官方资讯')}
       subtitle={reason ? '不影响行情与交易 · #879' : (warning ? '采集异常或已过期 · ' : '') + '截至 ' + when(data?.as_of) + (data?.truncated ? ' · 列表已截断' : '')}
@@ -147,13 +137,13 @@ function Center({ data, reason, historyMode, version }: { version: number; data?
       </select>
       <Input aria-label="搜索资讯" placeholder="搜索资讯、来源、股票代码" value={term} onChange={e => search(e.target.value)} allowClear />
       <Button onClick={() => { filter('全部'); categorize(''); chooseDate(''); search(''); pick(undefined) }}>重置</Button>
-      <Button style={{ marginLeft: 'auto' }} onClick={() => open('财经日历')}>财经日历</Button>
+      <Button style={{ marginLeft: 'auto' }} onClick={() => open('财经日历')}>{merged ? '日程速览' : '财经日历'}</Button>
       <Button disabled={historyMode} onClick={() => open('采集健康')}>采集健康</Button>
     </div>
     <div className="news-grid">
       <Panel title="资讯流" flush extra={why || rows.length + ' 条 · 北京时间'}>
         <div data-region="feed" className="news-feed" style={{ borderColor: p.border }}>
-          {why ? missing(why) : !rows.length ? '暂无匹配资讯' : rows.map((e, i) => {
+          {why ? missing(why, mine) : !rows.length ? '暂无匹配资讯' : rows.map((e, i) => {
             const a = e.article
             const stamp = published(e)
             const d = stamp.slice(0, 10)
@@ -175,7 +165,7 @@ function Center({ data, reason, historyMode, version }: { version: number; data?
     </div>
     <Drawer open={!!drawer} title={drawer} size="min(540px, 100vw)" onClose={() => open('')} destroyOnHidden>
       {drawer === '资讯详情' ? detail : drawer === '财经日历' ? calendar.map(e =>
-        <p key={e.article?.link}>{when(e.article?.scheduled)} · {e.source}<br />{e.article?.title} <Original event={e} /></p>
+        <p key={e.article?.link}>{when(e.article?.scheduled)} · {e.source}<br />{e.article?.title} {!mine && <Original event={e} />}</p>
       ) : data?.health.map(h => <p key={h.channel}><b>{channels[h.channel]} · {health[h.state]}</b>
         <br />上次尝试 {when(h.attempted)} · 成功 {when(h.success)}
         {h.seven_days && <><br />近 7 天 · 成功 {h.seven_days.succeeded} / {h.seven_days.completed} 个已结束批次
@@ -193,29 +183,29 @@ function Original({ event }: { event: NewsEdition }) {
   return url?.startsWith('https://') ? <a target="_blank" rel="noopener noreferrer" href={url}>查看原文 ↗</a> : null
 }
 
-function Details({ event, why, historyMode }: { event?: NewsEdition; why: string; historyMode: boolean }) {
+function Details({ event, why, historyMode, privateMode }: { privateMode: boolean; event?: NewsEdition; why: string; historyMode: boolean }) {
   const a = event?.article
   const reason = why || (event && !a ? '已撤稿' : '暂无匹配资讯')
   return <>
     <Panel title="资讯详情" extra={event?.source}>
       <div data-region="evidence">{a && event ? <>
         <b>{a.title}</b>
-        <p>{a.category} · {a.stage} · {channels[event.channel]} · v{event.revision}　<Original event={event} /></p>
+        <p>{a.category} · {a.stage} · {channels[event.channel]} · v{event.revision}　{!privateMode && <Original event={event} />}</p>
         <p>重要性依据　{a.important_reason ?? '未标记'}</p>
         <details><summary>发布 {when(a.published)} · 可用 {when(event.available)}</summary>
           原始时间 {event.raw_time} · 首收 {when(event.first_received)} · 本版收到 {when(event.received)} · 修订 {when(a.revised)}
         </details>
-      </> : missing(reason)}</div>
+      </> : missing(reason, privateMode)}</div>
     </Panel>
     <Panel title="关联题材">
-      {a?.topics.map(t => <Button key={t} disabled={historyMode} onClick={() => {
+      {a?.topics.map(t => <Button key={t} disabled={historyMode || privateMode} onClick={() => {
         history.pushState({ newsTopic: t }, '', hrefFor('sector'))
         window.dispatchEvent(new PopStateEvent('popstate'))
       }}>{t} · 查板块全榜 →</Button>)}
       {a?.upstream && <p>上游假说　{a.upstream}</p>}
       {a?.downstream && <p>下游假说　{a.downstream}</p>}
-      {missing(!a ? reason : a.topics.length ? '缺少经核验的板块区间行情序列' : '原文暂无已核验的题材映射')}
+      {missing(!a ? reason : a.topics.length ? '缺少经核验的板块区间行情序列' : '原文暂无已核验的题材映射', privateMode)}
     </Panel>
-    <Panel title="关联个股"><div data-region="symbols">{a?.symbols.length ? a.symbols.join('、') : missing(a ? '暂无已核验的股票代码' : reason)}</div></Panel>
+    <Panel title="关联个股"><div data-region="symbols">{a?.symbols.length ? a.symbols.join('、') : missing(a ? '暂无已核验的股票代码' : reason, privateMode)}</div></Panel>
   </>
 }

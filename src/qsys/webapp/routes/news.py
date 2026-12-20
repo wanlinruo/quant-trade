@@ -1,8 +1,10 @@
 from datetime import date
+import os
 from pathlib import Path
 
 from fastapi import APIRouter, Request
 
+from qsys.data.events.snapshot import CompanyEvents, read
 from qsys.webapp.contracts.news import NewsUnavailable, NewsView
 from qsys.webapp.queries.news import read_news
 
@@ -24,5 +26,17 @@ def news_router(root: Path | None) -> APIRouter:
         if params.multi_items() != [("day", day.isoformat())]:
             return no_store(NewsUnavailable(reason="仅支持单一回看日期"))
         return no_store(read_news(root, day))
+
+    @router.get("/api/app/company-events", response_model=CompanyEvents | NewsUnavailable)
+    def events(request: Request):
+        if request.query_params:
+            return no_store(NewsUnavailable(reason="公司事件不支持回看或筛选参数"))
+        location = os.environ.get("QSYS_EVENTS_ROOT")
+        if not location:
+            return no_store(NewsUnavailable(reason="公司事件未配置"))
+        try:
+            return no_store(read(Path(location)))
+        except (OSError, ValueError, RuntimeError, OverflowError):
+            return no_store(NewsUnavailable(reason="公司事件快照缺失、过期或校验失败"))
 
     return router

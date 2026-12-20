@@ -554,6 +554,14 @@ export interface CatalogSummary {
   latest_run: string | null
 }
 
+export interface CompanyEvents {
+  schema_version: 1
+  created: string
+  batches: EventBatch[]
+  scan: MoveScan | null
+  scan_error: string | null
+}
+
 export interface CompareGroup {
   level: number
   items: CompareItem[]
@@ -762,6 +770,40 @@ export interface ErrorBody {
 export interface ErrorDetail {
   code: string
   message: string
+}
+
+export interface EventBatch {
+  source: "stk_holdertrade" | "share_float" | "repurchase" | "forecast" | "express"
+  label: string
+  announced: string
+  error: string | null
+  received: string | null
+  changed: string | null
+  revision: number
+  fingerprint: string | null
+  rejected: number
+  items: EventGroup[]
+}
+
+export interface EventGroup {
+  symbol: string
+  kind: string
+  stage: string
+  action: string | null
+  period: string | null
+  count: number
+  fingerprint: string
+}
+
+export interface EventWatch {
+  symbol: string
+  benchmark: string
+  windows: Window[]
+  usable: number
+  clues: string[]
+  up: number
+  down: number
+  required: number
 }
 
 export interface ExchangeCoverage {
@@ -1141,6 +1183,13 @@ export interface MoneyObservation {
 export interface MonthReturn {
   month: string
   value: number | null
+}
+
+export interface MoveScan {
+  session: string
+  covered: number
+  incomplete: number
+  watches: EventWatch[]
 }
 
 export interface NewsEdition {
@@ -2142,4 +2191,12 @@ export interface WarningSource {
   issue: string | null
   count: number
   samples: WarningSample[]
+}
+
+export interface Window {
+  span: number
+  start: string
+  points: number
+  threshold: number
+  hit: boolean
 }
