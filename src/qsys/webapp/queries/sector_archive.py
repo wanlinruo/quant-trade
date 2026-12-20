@@ -20,7 +20,7 @@ from qsys.data.board.concept_breadth import BreadthInputs
 from qsys.data.board.concepts import ConceptSnapshot
 from qsys.data.board.reconcile_evidence import _readable_database
 from qsys.data.pipeline.limit_list_evidence import _COLUMNS
-from qsys.data.pipeline.sync_attempts import _bound, _invalid_number, _time, _unique
+from qsys.data.pipeline.sync_attempts import _bound, _invalid_number, _time, _unique, valid_limit_dates
 from qsys.data.pipeline.sync_evidence import _DAILY, _verification_summary
 from qsys.data.query import WarehouseQuery
 from qsys.data.storage import Warehouse
@@ -132,6 +132,8 @@ def _completed_run(path: Path, started: date, raw: bytes) -> dict:
                         continue
                     if not _bound(evidence, run):
                         raise ValueError("conflicting evidence")
+                    if key == "limit_list_evidence" and not valid_limit_dates(evidence, run["session"]):
+                        raise ValueError("conflicting evidence dates")
     return run
 
 
@@ -158,7 +160,8 @@ def _before_sync(run: dict) -> bool:
             and not run["error"] and not step["error"] and step["detail"] == run["note"] == "最近 30 天没有交易日")
 
 
-def _runs(root: Path, days: tuple[date, ...], cutoff: date, deadline: float):
+def _runs(root: Path, days: tuple[date, ...], cutoff: date, deadline: float, *,
+          observed: dict | None = None):
     # ServiceRun 按启动日落盘，跨日补跑也必须使旧版本失效。
     # 同一次枚举覆盖所有目标交易日，不跳过损坏记录或自动去重。
     records: dict[date, dict[str, bytes]] = {d: {} for d in days}
@@ -185,6 +188,8 @@ def _runs(root: Path, days: tuple[date, ...], cutoff: date, deadline: float):
                         raise ValueError("unexpected run file")
                     raw = path.read_bytes()
                     run = _completed_run(path, started, raw)
+                    if observed is not None:
+                        observed[path] = raw
                     if run["service"] == "daily-archive":
                         continue
                     key = path.relative_to(root).as_posix()
@@ -201,6 +206,8 @@ def _runs(root: Path, days: tuple[date, ...], cutoff: date, deadline: float):
         _budget(deadline)
         if _identity(path, directory=directory) != identity:
             raise ValueError("sync inventory changed")
+    if observed is not None:
+        observed.update(versions)
     return records
 
 

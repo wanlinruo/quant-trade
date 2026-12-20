@@ -1578,6 +1578,14 @@ export interface SectorConcept {
   largest: SectorLeaders
 }
 
+export interface SectorHistory {
+  schema_version: 2
+  requested: string
+  days: string[]
+  selected_day: string
+  result: SectorResearch | SectorUnavailable
+}
+
 export interface SectorLeaders {
   symbols: string[]
   missing: string | null
@@ -1619,7 +1627,7 @@ export interface SectorReviewData {
   concepts: SectorConcept[]
   stocks: SectorStock[]
   reconciled_at: string
-  reviewed_at: string
+  reviewed_at: string | null
   checked_at: string
   differences: number
 }

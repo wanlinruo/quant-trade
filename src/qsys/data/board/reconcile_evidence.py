@@ -8,7 +8,7 @@ import stat
 import subprocess
 import sys
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -16,7 +16,7 @@ from typing import Literal
 
 import polars as pl
 
-from qsys.data.board.close_readback import _readback_error
+from qsys.data.board.close_readback import CloseProjection, read_projection
 from qsys.data.board.collector_cli import shared_lock
 from qsys.data.board.ladder import today_height
 from qsys.data.board.reconcile import Observed, reconcile
@@ -37,6 +37,7 @@ class ReconcileCheck:
     attempt: AttemptCheck | None = None
     reconciled_at: datetime | None = None
     close_checked: bool = False
+    projection: CloseProjection | None = None
 
 
 def _local(raw: str, day: date) -> datetime:
@@ -74,7 +75,7 @@ def _observations(con: sqlite3.Connection, day: date, compacted: datetime):
 
 def _check_snapshot(con: sqlite3.Connection, warehouse: Warehouse, day: date,
                     cutoff: datetime, attempt: AttemptCheck, *,
-                    check_close: bool) -> ReconcileCheck:
+                    check_close: bool, query: WarehouseQuery | None = None) -> ReconcileCheck:
     key = (day.isoformat(),)
     rows = con.execute(
         "SELECT prepared_at, compacted_at, reconciled_at, compact_error, reconcile_error, "
@@ -93,11 +94,14 @@ def _check_snapshot(con: sqlite3.Connection, warehouse: Warehouse, day: date,
     observed = _observations(con, day, compacted)
     if not observed:
         return ReconcileCheck("rejected", "invalid_observations")
+    external = query is not None
+    projection = None
     try:
-        query = WarehouseQuery(warehouse, allow_temp=False)
+        if query is None:
+            query = WarehouseQuery(warehouse, allow_temp=False)
     except QueryTempRequired:
         return ReconcileCheck("rejected", "query_temp_required")
-    with closing(query._con):
+    with nullcontext() if external else closing(query._con):
         groups = limits.read_limit_rows(day, query)
         if groups is None:
             return ReconcileCheck("rejected", "invalid_limit_keys")
@@ -108,9 +112,9 @@ def _check_snapshot(con: sqlite3.Connection, warehouse: Warehouse, day: date,
                     or limits._digest(group) != binding.sha256):
                 return ReconcileCheck("rejected", "limit_mismatch_" + kind)
         if check_close:
-            error = _readback_error(query, day, attempt, groups)
-            if error:
-                return ReconcileCheck("rejected", error)
+            projection = read_projection(query, day, attempt, groups)
+            if isinstance(projection, str):
+                return ReconcileCheck("rejected", projection)
     missing_up, missing_broken = (
         sum(symbol not in observed for _, symbol, *_ in groups[k]) for k in ("U", "Z")
     )
@@ -128,7 +132,8 @@ def _check_snapshot(con: sqlite3.Connection, warehouse: Warehouse, day: date,
     if len(actual) != len(stored) or actual != expected:
         return ReconcileCheck("rejected", "stored_differences_changed")
     return ReconcileCheck("consistent", missing_up=0, missing_broken=0, differences=len(expected),
-                          attempt=attempt, reconciled_at=recorded, close_checked=check_close)
+                          attempt=attempt, reconciled_at=recorded, close_checked=check_close,
+                          projection=projection if external else None)
 
 
 def _readable_database(path: Path) -> bool:

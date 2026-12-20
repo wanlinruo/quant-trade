@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import date
 
 import polars as pl
@@ -42,9 +43,23 @@ def _states(query: WarehouseQuery, day: date, daily):
     return evidence._effective_states(query, day, daily, positives, removed)
 
 
+@dataclass(frozen=True)
+class CloseProjection:
+    daily: dict
+    states: dict
+    groups: dict[str, list[tuple]]
+    verification: dict
+
+
 def _readback_error(query: WarehouseQuery, day: date, attempt: AttemptCheck,
                     groups: dict[str, list[tuple]]) -> str:
-    """仅供同一锁内的对账入口调用。groups 是已读取的同一份 U/Z 名单。"""
+    result = read_projection(query, day, attempt, groups)
+    return result if isinstance(result, str) else ""
+
+
+def read_projection(query: WarehouseQuery, day: date, attempt: AttemptCheck,
+                    groups: dict[str, list[tuple]]) -> CloseProjection | str:
+    """只交付经过同轮校验的投影，调用方仍须保障读取期间输入稳定。"""
     binding, vid = attempt.close, attempt.verification_run_id
     if not binding or not vid or attempt.session != day:
         return "missing_close_binding"
@@ -76,4 +91,4 @@ def _readback_error(query: WarehouseQuery, day: date, attempt: AttemptCheck,
         return "incompatible_verification_rules"
     if verified["results_sha256"] != binding.results_sha256:
         return "verification_digest_mismatch"
-    return ""
+    return CloseProjection(daily, states, groups, verified)

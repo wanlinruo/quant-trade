@@ -1,0 +1,89 @@
+"""单日候选必须来自同一轮真实存储投影。"""
+
+import json
+from contextlib import closing
+from datetime import datetime, timedelta
+from time import monotonic
+
+import polars as pl
+import pyarrow as pa
+import pytest
+
+from qsys.data import schema
+from qsys.data.board.concept_breadth import offline_breadth
+from qsys.data.board.concepts import EVIDENCE_VERSION, build_snapshot, evidence_sha
+from qsys.data.query import WarehouseQuery
+from qsys.webapp.queries.sector_archive import _board_rows
+from qsys.webapp.queries.sector_candidate import candidate
+from tests.board.test_close_readback import populate, write
+from tests.board.test_concept_evidence import INDEX
+from tests.board.test_reconcile_evidence import DAY, EXTRA, U, Z, arguments, change
+from tests.webapp.test_sector import later_sync
+
+
+@pytest.fixture
+def material(tmp_path, warehouse):
+    args = populate(arguments(tmp_path, warehouse))
+    stamp = datetime.combine(DAY, datetime.min.time()).replace(hour=8, minute=30)
+    snap = build_snapshot(DAY, INDEX.head(1), {
+        "885517.TI": pl.DataFrame({"con_code": [U, Z, "430001.NQ"]})}, stamp)
+    change(args, "UPDATE day_meta SET concept_fetched_at=?, concept_sha=?",
+           (stamp.isoformat(), snap.source_sha))
+    change(args, "INSERT INTO concept_evidence VALUES (?,?,?,?)",
+           (str(DAY), EVIDENCE_VERSION, json.dumps(snap.index_rows),
+            evidence_sha(DAY, stamp, snap.source_sha)))
+    change(args, "INSERT INTO concepts VALUES (?, '885517.TI', '机器人', 99, 3)", (str(DAY),))
+    for symbol in snap.members["885517.TI"]:
+        change(args, "INSERT INTO concept_members VALUES (?, '885517.TI', ?)", (str(DAY), symbol))
+    write(warehouse, "trading_calendar", [dict(market="SSE", dt=d, is_open=True)
+                                         for d in (DAY - timedelta(days=1), DAY)])
+    warehouse.write("security_name_history", pa.Table.from_pylist(
+        [dict(symbol=s, name="股票"+s, start_date=DAY) for s in (U, Z, EXTRA)],
+        schema=schema.SECURITY_NAME_HISTORY))
+    return args
+
+
+def check(args):
+    board = _board_rows(args["board_path"], (DAY,), monotonic()+10)[DAY]
+    query = WarehouseQuery(args["warehouse"])
+    with closing(query._con):
+        return candidate(args["warehouse"], query, DAY, board, args["records"], args["cutoff"])
+
+
+def test_candidate_projection(material, monkeypatch):
+    for method in ("bar_daily", "tushare_daily", "metric_checks", "stock_st", "limit_list"):
+        def once(fn):
+            calls = 0
+
+            def read(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                assert calls == 1
+                return fn(*args, **kwargs)
+            return read
+        monkeypatch.setattr(WarehouseQuery, method, once(getattr(WarehouseQuery, method)))
+    result = check(material)
+    row, = offline_breadth(DAY, result.archive.inputs, sessions=[DAY]).rows
+    assert (row.members, row.excluded, row.valid) == (3, 1, 2)
+    assert row.up_symbols == {U} and row.broken_symbols == {Z}
+    assert len(result.version) == 64 and result.previous == DAY - timedelta(days=1)
+
+
+@pytest.mark.parametrize("fault", ["calendar", "mixed", "binding", "member", "qc", "order"])
+def test_incomplete_candidate(material, fault):
+    if fault == "calendar":
+        write(material["warehouse"], "trading_calendar", [dict(market="SSE", dt=DAY, is_open=True)])
+    elif fault == "mixed":
+        run = later_sync()
+        material["records"]["2026/12/18/" + run["run_id"] + ".json"] = json.dumps(run).encode()
+        material["cutoff"] += timedelta(days=3)
+    elif fault == "binding":
+        change(material, "UPDATE concept_evidence SET binding_sha='wrong'")
+    elif fault == "member":
+        change(material, "UPDATE concept_members SET symbol='430002.NQ' WHERE symbol='430001.NQ'")
+    elif fault == "qc":
+        write(material["warehouse"], "metric_checks", [])
+    else:
+        change(material, "UPDATE day_meta SET prepared_at=?", (f"{DAY}T09:15:00",))
+    with pytest.raises(ValueError):
+        check(material)

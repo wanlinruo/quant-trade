@@ -1,14 +1,20 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button, Select } from 'antd'
-import { getJson } from '../../api/client'
-import type { SectorResearch, SectorUnavailable } from '../../api/contracts.gen'
+import { ApiError, getJson } from '../../api/client'
+import { fetchPreviewInfo } from '../../api/preview'
+import type { SectorHistory, SectorResearch, SectorUnavailable } from '../../api/contracts.gen'
 import { PageHead } from '../../page/PageHead'
 import { registerPageRefresh } from '../../shell/refresh'
 import { setSearch, useSearch } from '../../shell/router'
 import { dateTime } from '../../shell/time'
 import { SectorReview } from './SectorReview'
 
-const days = ['2026-12-18', '2026-12-17']
+const legacyDays = ['2026-12-18', '2026-12-17']
+const validDate = (day: string) => {
+  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false
+  const stamp = Date.parse(day)
+  return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0, 10) === day
+}
 const lifetime = 5 * 60_000
 type Result = SectorResearch | SectorUnavailable
 type Visible = (SectorResearch & { expires: number }) | SectorUnavailable
@@ -16,8 +22,8 @@ const expired = '复核结果已过期，请刷新重新核验'
 
 export function SectorPage() {
   const params = useSearch()
-  const day = params.get('day') ?? days[0]
-  const invalid = params.getAll('day').length > 1 || !days.includes(day)
+  const day = params.get('day') ?? 'latest'
+  const invalid = params.getAll('day').length > 1 || (day !== 'latest' && !validDate(day))
   const replay = [...params.keys()].some(k => k !== 'day')
   // key 变化立刻卸载表格及抽屉，旧响应即便晚于下一次切回也不能复用。
   return <Session key={params.toString()} day={day} invalid={invalid} replay={replay} />
@@ -26,18 +32,30 @@ export function SectorPage() {
 function Session({ day, invalid, replay }: { day: string; invalid: boolean; replay: boolean }) {
   const seq = useRef(0)
   const cancel = useRef<(() => void) | null>(null)
+  // 仅在预览网关确认旧接口后，允许本次页面内主动点选旧日。URL 不能启用它。
+  const [preview, setPreview] = useState(false)
+  const [manual, setManual] = useState<string>()
+  const [days, setDays] = useState<string[]>(invalid || replay ? legacyDays : [])
   const [result, setResult] = useState<Visible>()
   const [revision, setRevision] = useState(0)
-  function refresh() {
+  function clearSession() {
     seq.current++
+    cancel.current?.()
     setResult(undefined)
+    setManual(undefined)
+    setPreview(false)
+    setDays([])
+  }
+
+  function refresh() {
+    clearSession()
     setRevision(n => n + 1)
   }
 
   useEffect(() => {
     if (invalid || replay) return
     const unregister = registerPageRefresh(refresh)
-    const hide = () => { seq.current++; cancel.current?.(); setResult(undefined) }
+    const hide = clearSession
     const visibility = () => document.hidden ? hide() : refresh()
     const restore = (e: PageTransitionEvent) => { if (e.persisted) refresh() }
     document.addEventListener('visibilitychange', visibility)
@@ -67,21 +85,61 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
     const start = window.setTimeout(async () => {
       if (seq.current !== id || document.hidden) return
       try {
-        const data = await getJson<Result>('/api/app/sector?day=' + day, controller.signal)
+        let page: Result | SectorHistory
+        if (manual && preview && day === 'latest' && legacyDays.includes(manual)) {
+          const result = await getJson<Result>('/api/app/sector?day=' + manual, controller.signal)
+          page = { schema_version: 2, requested: manual, days: legacyDays, selected_day: manual, result }
+        } else {
+          page = await getJson<Result | SectorHistory>('/api/app/sector?view=review&day=' + day, controller.signal)
+        }
         if (seq.current !== id) return
-        if (data.schema_version !== 1 || (data.scope !== 'unavailable' && (
-          data.scope !== 'research' || data.day !== day || data.review.day !== day ||
-          !data.version || data.review.version !== data.version ||
-          dateTime(data.review.reviewed_at) === '未知' || dateTime(data.review.reconciled_at).slice(0, 10) !== day || dateTime(data.review.checked_at) === '未知'
-        ))) return reject('日期、版本或核验状态不一致')
-        if (data.scope === 'unavailable') return reject(data.reason)
+        const mismatch = '日期、版本或核验状态不一致'
+        if (page.schema_version !== 2) {
+          return reject(page.schema_version === 1 && page.scope === 'unavailable' ? page.reason : mismatch)
+        }
+        const options = page.days
+        if (!Array.isArray(options) || !options.length ||
+          !options.every((d, i) => validDate(d) && (legacyDays.includes(d) || d >= '2026-12-21')
+            && (i === 0 || options[i - 1] > d))) return reject(mismatch)
+        const selected = manual ?? (day === 'latest' ? options[0] : day)
+        if (page.requested !== (manual ?? day) || page.selected_day !== selected || !options.includes(selected))
+          return reject(mismatch)
+        const data = page.result
+        if (data.schema_version !== 1) return reject(mismatch)
+        if (data.scope === 'unavailable') {
+          if (!manual) setPreview(false)
+          setDays(options)
+          return reject(data.reason)
+        }
+        if (data.scope !== 'research' ||
+          typeof data.review.reconciled_at !== 'string' || !Number.isFinite(Date.parse(data.review.reconciled_at)) ||
+          typeof data.review.checked_at !== 'string' || !Number.isFinite(Date.parse(data.review.checked_at)) ||
+          data.day !== selected || data.review.day !== selected ||
+          typeof data.version !== 'string' || !data.version.trim() || data.review.version !== data.version ||
+          (legacyDays.includes(selected) ? dateTime(data.review.reviewed_at) === '未知'
+            : data.review.reviewed_at !== null || Date.parse(data.review.reconciled_at) > Date.parse(data.review.checked_at)) ||
+          dateTime(data.review.reconciled_at).slice(0, 10) !== selected ||
+          dateTime(data.review.checked_at) === '未知'
+        ) return reject(mismatch)
+        if (!manual) setPreview(false)
+        setDays(options)
         const now = Date.now()
         const checked = Date.parse(data.review.checked_at)
         const expires = Math.min(requested, checked) + lifetime
         if (now - requested >= 20_000 || checked > now + 30_000 || now >= expires) return reject(expired)
         expiry = window.setTimeout(() => reject(expired), expires - now)
         setResult({ ...data, expires })
-      } catch {
+      } catch (err) {
+        if (seq.current !== id) return
+        if (!manual && day === 'latest' && err instanceof ApiError && err.status === 422) {
+          const info = await fetchPreviewInfo(controller.signal).catch(() => null)
+          if (seq.current !== id) return
+          if (info) {
+            setPreview(true)
+            setDays(legacyDays)
+            return reject('只读预览连接的接口暂不支持最新日，请手动选择历史研究日期')
+          }
+        }
         reject('无法读取复盘结果，请稍后刷新')
       } finally {
         window.clearTimeout(timeout)
@@ -98,9 +156,16 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
       cancel.current?.()
       cancel.current = null
     }
-  }, [day, invalid, replay, revision])
+  }, [day, invalid, replay, revision, manual])
 
   function choose(value: string) {
+    if (preview && day === 'latest' && legacyDays.includes(value)) {
+      seq.current++
+      cancel.current?.()
+      setResult(undefined)
+      setManual(value)
+      return
+    }
     const changes: Record<string, string | null> = { day: value }
     for (const key of new URLSearchParams(location.search).keys()) {
       if (key !== 'day') changes[key] = null
@@ -108,22 +173,23 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
     setSearch(changes)
   }
   const ready = result?.scope === 'research' && Date.now() < result.expires ? result : null
+  const selected = manual ?? (day === 'latest' ? (preview ? '' : days[0]) : day)
   const r = ready?.review
   const reason = invalid ? '所选交易日没有经过核验的历史研究快照'
     : result?.scope === 'unavailable' ? result.reason : result ? expired : '正在核验历史数据'
   return <>
     <PageHead>
-      <Select size="small" aria-label="复盘交易日" value={invalid ? undefined : day} placeholder="选择日期"
+      <Select size="small" aria-label="复盘交易日" value={invalid || !days.includes(selected) ? undefined : selected} placeholder="选择日期"
         style={{ width: 124, marginRight: 6 }} options={days.map(value => ({ value, label: value }))}
         onChange={choose} />
       <Button size="small" disabled={invalid || replay || !result} onClick={refresh}>刷新</Button>
     </PageHead>
-    <SectorReview day={day} phase={replay ? 'intraday' : 'close'}
+    <SectorReview key={selected} day={selected} phase={replay ? 'intraday' : 'close'}
       eligibility={ready ? { available: true, version: ready.version } : { available: false, reason }}
       review={r ? { ...r, researchNote: [
-        day + ' · 沪深非 ST · 当日成分',
+        selected + ' · 沪深非 ST · 当日成分',
         '涨停直取与盘中观测差异 ' + r.differences + ' 处',
-        '对账 ' + dateTime(r.reconciled_at).slice(11), '审定 ' + dateTime(r.reviewed_at), '复核 ' + dateTime(r.checked_at),
+        '对账 ' + dateTime(r.reconciled_at).slice(11), r.reviewed_at ? '审定 ' + dateTime(r.reviewed_at) : '按当日同步凭据复核', '复核 ' + dateTime(r.checked_at),
       ].join(' · ') } : null} />
   </>
 }

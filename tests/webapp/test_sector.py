@@ -410,3 +410,80 @@ def test_deadline_in_final_status_read(archive, monkeypatch):
     monkeypatch.setattr(sector, "_collector_busy", delayed_status)
     assert "超时" in query.review(DAY).reason
     assert checks == [query.board, query.board]
+
+
+def test_later_receipt_dates_and_recovery(archive):
+    _, query = archive
+    run = later_sync()
+    folder = query.runs / "tushare-sync/2026/12/18"
+    folder.mkdir()
+    path = folder / (run["run_id"] + ".json")
+    progress = run["steps"][8]["progress"]
+    receipt = progress["limit_list_evidence"]
+    target = receipt["days"][run["session"]]
+    history = {f"2026-12-{d}": dict(target, error="request_rejected") for d in range(14, 18)}
+    valid = {**history, run["session"]: target}
+    for days in (None, [], {}, history, {**valid, "2026-12-13": target},
+                 {run["session"]: target, "2026-12-19": target},
+                 {run["session"]: target, "20261217": target},
+                 {run["session"]: target, "2026-02-30": target}):
+        receipt["days"] = days
+        path.write_text(json.dumps(run))
+        result = query.review(DAY)
+        assert result.scope == "unavailable" and "review" not in result.model_dump()
+    receipt.update(days=valid, error="invalid_context")
+    path.write_text(json.dumps(run))
+    assert query.review(DAY).scope == "unavailable"
+    del receipt["error"]
+    path.write_text(json.dumps(run))
+    assert query.review(DAY).scope == "research"
+    del progress["limit_list_evidence"]
+    path.write_text(json.dumps(run))
+    assert query.review(DAY).scope == "research"
+
+
+def test_managed_entry_bound_for_both_sector_queries(archive, monkeypatch, tmp_path):
+    from qsys.data.storage import Warehouse
+
+    _, query = archive
+    real = query.warehouse.root
+    entry = tmp_path / "managed"
+    entry.symlink_to(real)
+    monkeypatch.setattr(sector, "_ENTRY", entry)
+    monkeypatch.setattr(sector, "_TARGET", real)
+    bound = sector.SectorQuery(Warehouse(entry), query.board, query.runs)
+    assert bound.review(DAY).scope == "research"
+    assert bound.history(None).result.scope == "research"
+    assert bound.warehouse.root == entry
+    other = tmp_path / "other"
+    other.symlink_to(real)
+    assert sector.SectorQuery(Warehouse(other), query.board, query.runs).review(DAY).scope == "unavailable"
+    entry.unlink()
+    entry.symlink_to(other)
+    assert bound.history(None).scope == "unavailable"
+    entry.unlink()
+    entry.symlink_to(real)
+    present = sector._present
+
+    def swapped(*args, **kwargs):
+        entry.unlink()
+        entry.symlink_to(other)
+        return present(*args, **kwargs)
+
+    monkeypatch.setattr(sector, "_present", swapped)
+    assert bound.history(None).scope == "unavailable"
+
+
+def test_managed_entry_rejects_parent_link(tmp_path, monkeypatch):
+    base = tmp_path / "actual"
+    base.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(base)
+    target = alias / "warehouse"
+    target.mkdir()
+    entry = tmp_path / "entry"
+    entry.symlink_to(target)
+    monkeypatch.setattr(sector, "_ENTRY", entry)
+    monkeypatch.setattr(sector, "_TARGET", target)
+    with pytest.raises(ValueError):
+        sector._binding(entry)

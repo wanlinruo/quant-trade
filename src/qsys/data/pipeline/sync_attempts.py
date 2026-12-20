@@ -147,15 +147,25 @@ def _valid_day(day):
     return day["error"] in (None, "unexpected_or_duplicate_key", "readback_mismatch")
 
 
+def valid_limit_dates(receipt, session: str) -> bool:
+    """历史补采可包含更早的日期，但必须包含本轮目标日。"""
+    days = receipt.get("days")
+    if (receipt.get("error") is not None or not isinstance(days, dict)
+            or not 1 <= len(days) <= 5 or session not in days):
+        return False
+    try:
+        return all(isinstance(key, str) and date.fromisoformat(key).isoformat() == key
+                   and key <= session for key in days)
+    except ValueError:
+        return False
+
+
 def _limits(run, step, summary):
     receipt = step["progress"]["limit_list_evidence"]
-    if (not _bound(receipt, run) or receipt.get("error") is not None
-            or not isinstance(receipt["days"], dict) or not 1 <= len(receipt["days"]) <= 5):
+    if not _bound(receipt, run) or not valid_limit_dates(receipt, run["session"]):
         return False
     written = 0
-    for stamp, day in receipt["days"].items():
-        if date.fromisoformat(stamp).isoformat() != stamp or stamp > run["session"]:
-            return False
+    for day in receipt["days"].values():
         if not _valid_day(day):
             return False
         written += sum(r["rows"] for r in day["requests"].values())

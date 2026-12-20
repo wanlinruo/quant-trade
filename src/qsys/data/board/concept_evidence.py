@@ -88,7 +88,7 @@ def _verify(con: sqlite3.Connection, day: date) -> ConceptSnapshot | Unavailable
     groups: dict[str, set[str]] = {code: set() for code in index}
     for code, symbol in con.execute("SELECT code, symbol FROM concept_members WHERE day=?", key):
         if (code not in groups or symbol in groups[code]
-                or not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", symbol)):
+                or not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ|NQ)", symbol)):
             return Unavailable("概念成员归属或证券代码无效")
         groups[code].add(symbol)
     if any(len(groups[code]) != size for code, size in sizes.items()):
