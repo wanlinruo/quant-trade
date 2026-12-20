@@ -260,6 +260,8 @@ class TodayQuery:
             target_id = "system"
         elif key_low == "infra.disk.data" or key_low.endswith(".disk.data"):
             target_id = "data"
+        elif key_low == "infra.disk.extra":
+            target_id = "extra"
 
         chosen = None
         if target_id is not None:

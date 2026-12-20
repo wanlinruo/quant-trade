@@ -298,3 +298,20 @@ def test_releases_include_failures_steps_attestation_and_prune_count(tmp_path):
     failed = next(e for e in view.events if e.run_id == "r1")
     assert failed.state == "failed" and failed.current is False and failed.steps[0].state == "failed"
     assert "main_sha" not in view.missing and "three_way" not in view.missing
+
+
+def test_production_nodes_extra_disk_unavailable_during_data_warning(tmp_path, monkeypatch):
+    from qsys.ops import storage
+
+    def unavailable():
+        raise PermissionError("研究盘不可读")
+
+    monkeypatch.setattr(storage, "extra_disk_status", unavailable)
+    write = proc_fixture(tmp_path / "proc")
+    payload = snap.build_nodes(NOW, proc=tmp_path / "proc", health=None, previous=None,
+                               statvfs=statvfs(15), show=show, sleep=lambda _: write(1), include_extra=True)
+    view = NodesView.model_validate(payload)
+    linux = view.nodes[0]
+    assert [d.id for d in linux.disks] == ["system", "data", "extra"]
+    assert linux.state == "unknown" and linux.disks[-1].free_bytes is None
+    assert "disk_extra" in view.missing

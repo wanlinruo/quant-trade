@@ -61,6 +61,16 @@ def survey(reading: dict) -> list[Finding]:
             f"{(FREE_FAIL_BYTES if critical else FREE_WARN_BYTES) // GIB} GiB",
         ))
 
+    extra = reading.get("extra_disk_free_bytes")
+    if reading.get("extra_disk_error"):
+        out.append(Finding("disk:extra_mount", Severity.CRITICAL, "研究盘挂载核验失败",
+                           reading["extra_disk_error"]))
+    elif extra is not None and extra < FREE_WARN_BYTES:
+        critical = extra < FREE_FAIL_BYTES
+        out.append(Finding("disk:extra", Severity.CRITICAL if critical else Severity.WARNING,
+                           "研究盘即将写满" if critical else "研究盘余量偏低",
+                           f"/data/qsys-extra 剩余 {extra / GIB:.1f} GiB"))
+
     days = reading.get("cert_days")
     if days is not None:
         if days < CERT_FAIL_DAYS:
@@ -118,6 +128,7 @@ class Notice:
 
 # Finding.key（或其冒号前缀）→ 受管事件键（qsys.ops.alert_keys）
 _EVENT_KEYS = {
+    "disk:extra": "infra.disk.extra", "disk:extra_mount": "infra.disk.extra_mount",
     "disk": "infra.disk.data", "disk:system": "infra.disk.system", "cert": "infra.cert.expiry",
     "unit": "infra.unit.failed", "kill": "infra.kill.engaged", "gateway_kill": "infra.gateway_kill.engaged",
     "order_book": "infra.order_book.empty", "redis": "infra.redis.unreachable",
@@ -137,12 +148,12 @@ _EVENT_TO_FINDING = {
     event_k: finding_k for finding_k, event_k in _EVENT_KEYS.items() if finding_k != "unit"
 }
 # 允许 WARNING 与 CRITICAL 两级 firing 的 finding_key；其余 5 类仅允许 CRITICAL firing
-_TWO_LEVEL_FINDINGS = frozenset({"disk", "disk:system", "cert"})
+_TWO_LEVEL_FINDINGS = frozenset({"disk:extra", "disk", "disk:system", "cert"})
 _SAFE_UNIT_SUBJECT_RE = re.compile(r"^[A-Za-z0-9@._:-]+$")
 
 
 def finding_key_from_event(key: str, subject: str = "") -> str | None:
-    """以受管 8 类基础设施事件键与合法 subject 为唯一真值还原 ``Finding.key``（#717）。
+    """以受管基础设施事件键与合法 subject 为唯一真值还原 ``Finding.key``（#717）。
 
     不信任任意 ``evidence["finding"]``，防止非 ``infra.*`` 事件或畸形字段伪造/覆盖身份。
     """
@@ -175,6 +186,10 @@ def unobserved_keys(reading: Mapping) -> set[str]:
         unobs.add("disk")
     if reading.get("system_disk_free_bytes") is None:
         unobs.add("disk:system")
+    if reading.get("extra_disk_free_bytes") is None:
+        unobs.add("disk:extra")
+        if not reading.get("extra_disk_error"):
+            unobs.add("disk:extra_mount")
     if reading.get("cert_days") is None:
         unobs.add("cert")
     if reading.get("failed_units") is None:

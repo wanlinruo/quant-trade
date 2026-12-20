@@ -89,6 +89,18 @@ def classified_usage(base: Path) -> list[dict[str, object]]:
     ]
 
 
+def _extra_report() -> dict:
+    from qsys.ops.storage import EXTRA_MOUNT, extra_disk_status
+
+    try:
+        disk = extra_disk_status()
+    except OSError as exc:
+        return {"path": str(EXTRA_MOUNT), "level": "unknown", "error": exc.strerror or str(exc),
+                "free": None, "total": None, "used": None, "expansion_review_required": None}
+    return {"path": str(EXTRA_MOUNT), "total": disk.total, "used": disk.used, "free": disk.free,
+            "level": disk.level, "expansion_review_required": disk.free < EXPANSION_REVIEW_BYTES}
+
+
 def build_payload(base: Path, scratch: Path | None, now: datetime) -> dict[str, object]:
     items = inventory(base, scratch, now)
     disk = disk_status(base)
@@ -106,6 +118,7 @@ def build_payload(base: Path, scratch: Path | None, now: datetime) -> dict[str, 
         "generated_at": now.isoformat(timespec="seconds"),
         "base": str(base),
         "system_disk": system,
+        "extra_disk": _extra_report() if base == Path("/data/qsys") else None,
         "disk": {
             "total": disk.total,
             "used": disk.used,
@@ -166,6 +179,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"盘点时间 {now:%F %T}；磁盘 共 {disk['total'] / GIB:.1f} GiB，"
           f"已用 {disk['used'] / GIB:.1f} GiB，剩余 {disk['free'] / GIB:.1f} GiB"
           f"（{disk['level']}）")
+    extra = payload.get("extra_disk")
+    if extra:
+        if extra["level"] == "unknown":
+            print(f"研究盘核验失败：{extra['error']}")
+        else:
+            print(f"研究盘剩余 {extra['free'] / GIB:.1f} GiB（{extra['level']}）")
     system = payload["system_disk"]
     if system is None:
         print("系统盘 /：容量不可读，快照记为null")

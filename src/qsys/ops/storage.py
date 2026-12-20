@@ -16,7 +16,9 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import stat
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -126,6 +128,46 @@ class DiskStatus:
 def disk_status(path: Path) -> DiskStatus:
     usage = shutil.disk_usage(path)
     return DiskStatus(usage.total, usage.used, usage.free)
+
+
+EXTRA_MOUNT = Path("/data/qsys-extra")
+
+
+def _extra_identity() -> tuple[int, str]:
+    """从受管 fstab 取得预期 UUID，以宿主挂载视图判断 rw，忽略 unit 的只读重挂。"""
+    entries = [line.partition("#")[0].split() for line in Path("/etc/fstab").read_text().splitlines()]
+    sources = [row[0] for row in entries if len(row) >= 2 and row[1] == str(EXTRA_MOUNT)]
+    if len(sources) != 1 or not re.fullmatch(r"UUID=[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", sources[0]):
+        raise OSError("研究盘 UUID 配置缺失或不唯一")
+    device = (Path("/dev/disk/by-uuid") / sources[0][5:]).stat()
+    if not stat.S_ISBLK(device.st_mode):
+        raise OSError("研究盘 UUID 未指向块设备")
+    dev = device.st_rdev
+    if dev in (Path("/").stat().st_dev, Path("/data/qsys").stat().st_dev):
+        raise OSError("研究盘与已有磁盘重合")
+    rows = [line.split() for line in Path("/proc/1/mountinfo").read_text().splitlines()]
+    matches = [row for row in rows if len(row) >= 6 and row[4] == str(EXTRA_MOUNT)]
+    if len(matches) != 1:
+        raise OSError("研究盘未挂载或存在重复挂载")
+    row = matches[0]
+    if row[2:4] != [f"{os.major(dev)}:{os.minor(dev)}", "/"] or row[-4:-2] != ["-", "ext4"]:
+        raise OSError("研究盘挂载设备或文件系统不符")
+    if any("rw" not in options.split(",") for options in (row[5], row[-1])):
+        raise OSError("宿主研究盘只读或挂载状态未知")
+    return dev, row[0]
+
+
+def extra_disk_status() -> DiskStatus:
+    try:
+        dev, mount_id = _extra_identity()
+        if EXTRA_MOUNT.resolve(strict=True) != EXTRA_MOUNT or EXTRA_MOUNT.stat().st_dev != dev:
+            raise OSError("研究盘采集路径与宿主挂载不符")
+        usage = disk_status(EXTRA_MOUNT)
+        if EXTRA_MOUNT.stat().st_dev != dev or _extra_identity() != (dev, mount_id):
+            raise OSError("研究盘采样期间挂载发生变化")
+        return usage
+    except (UnicodeError, RuntimeError) as exc:
+        raise OSError("研究盘挂载信息不可读") from exc
 
 
 def _walk(path: Path) -> Iterable[os.stat_result]:
