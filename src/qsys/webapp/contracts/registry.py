@@ -23,15 +23,17 @@ from qsys.webapp.contracts.research import (
     Resubmitted, StrategyDetail, StrategyList,
 )
 from qsys.webapp.contracts.sector import SectorHistory, SectorResearch, SectorUnavailable
+from qsys.webapp.contracts.news import NewsUnavailable, NewsView
 from qsys.webapp.contracts.shell import ShellStatus
 from qsys.webapp.contracts.search import SearchIndex
 from qsys.webapp.contracts.today import TodayDisabled, TodayView
 from qsys.webapp.contracts.trading import (
     LiveTradingOverview, PaperAccountDetail, PaperAccounts, PaperActionResult,
-    TradingDisabled, TradingOrders, TradingReconciliation, TradingRuns,
+    HoldingSymbols, TradingDisabled, TradingOrders, TradingReconciliation, TradingRuns,
 )
 
 EXPORTED: tuple[type[Contract], ...] = (
+    NewsView, NewsUnavailable,
     ErrorBody,
     ShellStatus,
     SearchIndex,
@@ -71,6 +73,7 @@ EXPORTED: tuple[type[Contract], ...] = (
     AlertCenter,
     AlertDetail,
     AckResult,
+    HoldingSymbols,
     TradingDisabled,
     LiveTradingOverview,
     TradingOrders,

@@ -52,6 +52,7 @@ class WebappDeps:
     health: Any | None = None        # HealthStoreReader（06b 链路采样）
     sector: Any | None = None     # queries.sector.SectorQuery
     spa_root: Path | None = None
+    news_root: Path | None = None
 
 
 def create_app(deps: WebappDeps, config: WebConfig | None = None) -> FastAPI:
@@ -77,6 +78,7 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     from qsys.webapp.routes.ailu import ailu_router
     from qsys.webapp.queries.research import ResearchQuery
     from qsys.webapp.routes.sector import sector_router
+    from qsys.webapp.routes.news import news_router
     from qsys.webapp.routes.board import board_router
     from qsys.webapp.routes.data import data_router
     from qsys.webapp.routes.research import research_router
@@ -104,6 +106,7 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     app.include_router(market_router(deps.market))
     app.include_router(ailu_router(arena=deps.arena, name_lookup=deps.name_lookup))
     app.include_router(sector_router(deps.sector))
+    app.include_router(news_router(deps.news_root))
     app.include_router(board_router(BoardQuery(deps.board, deps.market, relay=deps.board_relay)))
     minute_coverage = None
     if deps.data_assets is not None:

@@ -36,6 +36,7 @@ const CLEAR = {
 export async function mockApi(page: Page) {
   await page.route('**/healthz', (r) => r.fulfill({ json: { status: 'ok' } }))
   await page.route('**/api/app/shell/status', (r) => r.fulfill({ json: CLEAR }))
+  await page.route('**/api/app/news*', r => r.fulfill({ json: { schema_version: 1, reason: '资讯源尚未配置' } }))
   await page.route('**/api/app/sector?*', r => {
     const params = new URL(r.request().url()).searchParams
     const requested = params.get('day')!

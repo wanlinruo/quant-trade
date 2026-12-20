@@ -29,13 +29,15 @@ function Unavailable({ why }: { why: string }) {
 }
 
 // 先判断视图资格再挂载交互。撤证、回放或换批次时同步销毁旧表格和两个抽屉。
-export function SectorReview({ day, phase, eligibility, review }: ReviewProps) {
+export function SectorReview({ day, phase, eligibility, review, focus }: ReviewProps & { focus?: string }) {
   if (phase !== 'close') return <Unavailable why="盘中回放不展示盘后结果" />
   if (!eligibility.available) return <Unavailable why={eligibility.reason} />
   if (!review || !day.trim() || review.day !== day || !eligibility.version.trim() || review.version !== eligibility.version)
     return <Unavailable why="缺少所选交易日及批次的盘后结果" />
   if (!completeLists(review)) return <Unavailable why="概念或个股名单缺失、重复或与明细不符" />
-  return <Results key={JSON.stringify([day, review.version])} review={review} />
+  const matches = review.concepts.filter(c => c.name === focus)
+  const initial = matches.length === 1 ? matches[0].code : undefined
+  return <Results initial={initial} key={JSON.stringify([day, review.version, initial])} review={review} />
 }
 
 function Summary({ review }: { review: Review }) {
@@ -57,12 +59,12 @@ const RankTable = memo(function RankTable({ covered, tableRef, ...props }: Table
   return <Table<Concept> ref={tableRef} {...props} />
 }, (prev, next) => next.covered && prev.dataSource === next.dataSource)
 
-function Results({ review }: { review: Review }) {
+function Results({ review, initial }: { review: Review; initial?: string }) {
   const p = usePalette()
   const { concepts } = review
   const [by, sort] = useState<SortKey>('up')
   const [query, search] = useState('')
-  const [code, select] = useState<string>()
+  const [code, select] = useState(initial)
   const [picked, pick] = useState<string[]>([])
   const [mobile, showDetail] = useState(false)
   const [overlap, showOverlap] = useState(false)
@@ -92,6 +94,15 @@ function Results({ review }: { review: Review }) {
       window.removeEventListener('resize', resize)
     }
   }, [])
+
+  useEffect(() => {
+    if (!initial) return
+    const frame = requestAnimationFrame(() => {
+      table.current?.scrollTo({ key: initial })
+      choose(initial)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [initial])
 
   function choose(id: string) {
     select(id)

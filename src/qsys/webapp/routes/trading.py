@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from datetime import date
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
 from qsys.webapp.contracts.trading import (
     LiveTradingOverview, PaperAccountDetail, PaperAccounts, PaperActionRequest,
-    PaperActionResult, PaperNotifyRequest, TradingDisabled, TradingOrders,
+    PaperActionResult, PaperNotifyRequest, HoldingSymbols, TradingDisabled, TradingOrders,
     TradingReconciliation, TradingRuns,
 )
 from qsys.webapp.queries.trading import TradingQuery, TradingWrites, _mask
@@ -19,6 +19,10 @@ def trading_router(query: TradingQuery | None, *, activation=None) -> APIRouter:
     from qsys.webapp.app import no_store
 
     router = APIRouter()
+
+    @router.get("/api/app/trading/holding-symbols", response_model=HoldingSymbols | TradingDisabled)
+    def holding_symbols(request: Request):
+        return no_store(query.holding_symbols() if query and not request.query_params else TradingDisabled())
 
     @router.get("/api/app/trading/live", response_model=LiveTradingOverview | TradingDisabled)
     def live(day: date | None = None):

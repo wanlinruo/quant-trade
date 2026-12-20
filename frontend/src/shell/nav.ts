@@ -39,8 +39,15 @@ export const NAV: NavGroup[] = [
 
 export const PAGES: (NavPage & { group: string })[] = NAV.flatMap((g) => g.pages.map((p) => ({ ...p, group: g.group })))
 
+// 原迁移清单保持独立，后续原生功能在应用导航中注册。
+const news: NavPage = { key: 'news', label: '资讯中心', legacy: null, phase: 3, kw: '财经 日历 政策 资讯' }
+export const APP_NAV = NAV.map(g => ({
+  ...g, pages: g.pages.flatMap(page => page.key === 'sector' ? [news, page] : [page]),
+}))
+export const APP_PAGES = APP_NAV.flatMap(g => g.pages.map(page => ({ ...page, group: g.group })))
+
 export const DEFAULT_PAGE = 'today'
 
 export function pageByKey(key: string) {
-  return PAGES.find((p) => p.key === key)
+  return APP_PAGES.find((p) => p.key === key)
 }
