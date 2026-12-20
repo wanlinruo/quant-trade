@@ -33,7 +33,7 @@ from qsys.backtest.fees import (
     AShareFeeModel,
 )
 from qsys.backtest.metrics import compute_metrics
-from qsys.backtest.runner import entry_minute_loader, price_limit_loader
+from qsys.backtest.runner import price_limit_loader, standard_entry_minute_loader
 from qsys.backtest.slippage import FixedRateSlippage
 from qsys.core.calendar import AShareCalendar
 from qsys.core.types import Symbol
@@ -251,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         boards={Symbol.parse(k): v for k, v in boards.items()},
         params=params,
         entry_fill=entry_fill,
-        entry_minutes=entry_minute_loader(market_data) if entry_fill is not None else None,
+        entry_minutes=standard_entry_minute_loader(query, market_data) if entry_fill is not None else None,
     )
     result = engine.run(start, end)
 

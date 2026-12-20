@@ -173,11 +173,18 @@ class BoundMarket:
         if not self._open_is_visible(day):
             return {}
         moment = datetime.combine(day, AUCTION_AT)
-        bars = self._market_data.minute_bars(list(symbols), moment, moment)
+        # 竞价量独立取 QMT 集合撮合结果。paid 的 09:30 是首根连续竞价。
+        bars = self._query.minute_bars(list(symbols), moment, moment)
+        if bars["symbol"].is_duplicated().any():
+            raise ValueError(f"{day} QMT 竞价量重复")
         out = dict(zip(bars["symbol"].to_list(), bars["volume"].to_list()))
         rest = [symbol for symbol in symbols if symbol not in out]
         if rest:
-            ticks = self._query.auction_ticks(rest, day, day).filter(pl.col("volume") > 0)
+            ticks = self._query.auction_ticks(rest, day, day).filter(
+                (pl.col("volume") > 0)
+                & (pl.col("ts") >= datetime.combine(day, time(9, 25)))
+                & (pl.col("ts") <= datetime.combine(day, AUCTION_RESULT_VISIBLE_AT))
+            )
             if ticks.height:
                 first = ticks.sort("ts").group_by("symbol", maintain_order=True).first()
                 out.update(zip(first["symbol"].to_list(), first["volume"].to_list()))

@@ -302,3 +302,31 @@ def test_limit_up_price_is_invisible_before_the_auction_match(market):
 def test_limit_up_price_is_absent_without_a_prior_close(market):
     """首个 bar 没有前收，涨停价为 null——不能编一个出来。"""
     assert market.bind(at(D[0], 9, 30)).limit_up_price(["600001.SH"], D[0]) == {}
+
+
+def test_auction_volume_never_uses_paid_continuous_bars_or_late_ticks():
+    from qsys.data.cutover import CutoverConfig, CutoverMarketData, FacadeMode
+
+    day = D[2]
+
+    class Query:
+        def minute_bars(self, symbols, start, end):
+            assert start == end == at(day, 9, 30)
+            return pl.DataFrame({"symbol": ["600001.SH"], "volume": [50]})
+
+        def historical_minute_bars(self, *args, **kwargs):
+            raise AssertionError("付费 09:30 分钟线不能代替竞价量")
+
+        def auction_ticks(self, symbols, start, end):
+            return pl.DataFrame({
+                "symbol": ["600002.SH", "600003.SH", "600003.SH"],
+                "ts": [at(day, 9, 25), at(day, 9, 24), at(day, 9, 26)],
+                "volume": [20, 30, 40],
+            })
+
+    query = Query()
+    data = CutoverMarketData(query, CutoverConfig(FacadeMode.CANONICAL))
+    feed = MarketFeed(query, AShareCalendar(SESSIONS), data)
+    assert feed.bind(at(day, 9, 30)).auction_volume(
+        ["600001.SH", "600002.SH", "600003.SH"], day
+    ) == {"600001.SH": 50, "600002.SH": 20}

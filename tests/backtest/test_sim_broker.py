@@ -225,3 +225,61 @@ def test_broker_does_not_mutate_the_portfolio():
     b.poll_fills()
     assert p.cash == 100_000.0
     assert p.positions == {}
+
+
+def test_batch_reserves_fills_in_order_and_reports_unfunded_lots():
+    p = Portfolio(3050.0)
+    b = broker(p)
+    for oid in ("a", "b", "c"):
+        b.submit(order(Side.BUY, 200, oid))
+    b.on_market_data(snapshot(10.0))
+    fills = b.poll_fills()
+    assert [(f.order_id, f.qty) for f in fills] == [("a", 200), ("b", 100)]
+    assert [(r.order_id, r.qty) for r in b.poll_rejects()] == [("b", 100), ("c", 200)]
+    assert p.cash == 3050 and not p.positions
+    for fill in fills:
+        p.apply_fill(fill)
+    assert p.cash == 50 and p.position(CMB).total_qty == 300
+
+
+def test_minimum_commission_cannot_overdraw_or_double_count_volume_cap():
+    from qsys.backtest.fees import AShareFeeModel
+
+    p = Portfolio(2002.0)
+    b = broker(p, fees=AShareFeeModel(min_commission=6.0))
+    b.submit(order(Side.BUY, 200))
+    b.on_market_data(snapshot(10.0, volume=20))
+    assert b.poll_fills()[0].qty == 100
+    assert [r.qty for r in b.poll_rejects()] == [100]
+
+    b = broker(Portfolio(1004.0), fees=AShareFeeModel())
+    b.submit(order(Side.BUY, 100))
+    b.on_market_data(snapshot(10.0))
+    assert b.poll_fills() == ()
+    assert "cash" in b.poll_rejects()[0].reason
+
+
+def test_batch_sell_proceeds_available_once_without_mutating_real_positions():
+    p = Portfolio(1010.0)
+    p.apply_fill(Fill("old", CMB, Side.BUY, 100, 10.0, 0.0, T))
+    p.unfreeze()
+    b = broker(p)
+    b.submit(order(Side.SELL, 100, "sell"))
+    b.submit(order(Side.SELL, 100, "duplicate"))
+    b.submit(order(Side.BUY, 100, "buy"))
+    b.on_market_data(snapshot(10.0))
+    assert [f.order_id for f in b.poll_fills()] == ["sell", "buy"]
+    assert [r.order_id for r in b.poll_rejects()] == ["duplicate"]
+    assert p.cash == 10 and p.position(CMB).available_qty == 100
+
+
+def test_fee_failure_after_cap_only_rejects_the_remaining_shares():
+    from qsys.backtest.fees import AShareFeeModel
+
+    b = broker(Portfolio(2005.0), fees=AShareFeeModel(min_commission=1010.0))
+    b.submit(order(Side.BUY, 200))
+    b.on_market_data(snapshot(10.0, volume=20))
+    assert not b.poll_fills()
+    assert [(r.qty, r.reason.split()[0]) for r in b.poll_rejects()] == [
+        (100, "volume"), (100, "cash:"),
+    ]

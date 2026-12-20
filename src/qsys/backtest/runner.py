@@ -23,7 +23,7 @@ from qsys.backtest.fees import (
 from qsys.backtest.metrics import compute_metrics
 from qsys.backtest.slippage import FixedRateSlippage
 from qsys.core.types import Symbol
-from qsys.data.cutover import CutoverConfig, CutoverMarketData
+from qsys.data.cutover import CutoverConfig, CutoverMarketData, FacadeMode
 from qsys.markets.ashare import ashare_pipeline
 from qsys.strategy.deps import build_deps, intraday_quotes
 from qsys.strategy.loader import load_strategy
@@ -109,6 +109,13 @@ def entry_minute_loader(
     return load
 
 
+def standard_entry_minute_loader(query, market_data: CutoverMarketData):
+    """工作台和 CLI 共用，规范表按可见时间读取，并保留股票分区完整性检查。"""
+    if market_data.config.mode is FacadeMode.CANONICAL:
+        return _visible_loader(query.historical_minute_bars)
+    return entry_minute_loader(market_data)
+
+
 def visible_entry_minute_loader(
     query,
 ) -> Callable[[date, time, Sequence[Symbol]], dict[Symbol, MinuteBar]]:
@@ -119,27 +126,28 @@ def visible_entry_minute_loader(
     Delayed-entry research must therefore key on canonical ``visible_at``.
     """
 
+    return _visible_loader(query.bar_minute_1m)
+
+
+def _visible_loader(read_bars):
     def load(session: date, at: time, symbols: Sequence[Symbol]) -> dict[Symbol, MinuteBar]:
         if not symbols:
             return {}
         moment = datetime.combine(session, at)
-        frame = query.bar_minute_1m(
+        visible = read_bars(
             [str(symbol) for symbol in symbols],
             datetime.combine(session, time(9, 30)), moment,
             columns=("symbol", "ts", "open", "low", "visible_at"),
-        ).filter(
-            (pl.col("visible_at") == moment)
-            & pl.col("open").is_finite() & (pl.col("open") > 0)
+        ).filter((pl.col("visible_at") == moment) & (pl.col("ts") <= moment))
+        if visible["symbol"].is_duplicated().any():
+            raise ValueError(f"{moment} 同一证券存在重复可见分钟线")
+        valid = visible.filter(
+            pl.col("open").is_finite() & (pl.col("open") > 0)
             & pl.col("low").is_finite() & (pl.col("low") > 0)
         )
-        latest = frame.sort("symbol", "ts").group_by(
-            "symbol", maintain_order=True,
-        ).last()
         return {
-            Symbol.parse(row["symbol"]): MinuteBar(
-                float(row["open"]), float(row["low"]),
-            )
-            for row in latest.iter_rows(named=True)
+            Symbol.parse(row["symbol"]): MinuteBar(float(row["open"]), float(row["low"]))
+            for row in valid.iter_rows(named=True)
         }
 
     return load
@@ -203,7 +211,7 @@ def execute_backtest(
         schedule_validator=validate_schedule,
         entry_fill=entry,
         entry_minutes=(
-            entry_minutes or entry_minute_loader(market_data) if entry is not None else None
+            entry_minutes or standard_entry_minute_loader(query, market_data) if entry is not None else None
         ),
     ).run(start, end)
 
