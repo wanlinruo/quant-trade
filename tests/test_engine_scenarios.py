@@ -58,6 +58,7 @@ def build(strategy, sessions, rows, *, cash=100_000.0, fees=None, actions=None,
         strategy, feed=SyntheticFeed(rows), calendar=cal, universe=[CMB],
         initial_cash=cash, pipeline=ashare_pipeline(),
         fees=fees or ZeroFeeModel(), slippage=NoSlippage(),
+        opening_volume=lambda day, symbols: {s: rows[day][-1] for s in symbols if day in rows},
         volume_cap=volume_cap, corporate_actions=actions,
         price_limits=limits_from_closes(
             {d: (o, c) for d, (o, h, l, c, v) in rows.items()}, [CMB]),

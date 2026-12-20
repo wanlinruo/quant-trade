@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import deepcopy
+from math import isfinite
 from datetime import datetime, time
 
 import structlog
@@ -22,7 +23,7 @@ from qsys.core.constraints import ConstraintContext, ConstraintPipeline
 from qsys.core.events import MarketSnapshot, Reject
 from qsys.core.portfolio import Portfolio
 from qsys.core.trading import Fill, Order, OrderIntent, to_cents
-from qsys.core.types import Bar
+from qsys.core.types import Bar, Symbol
 
 # 按单定价：返回 (成交价, 拒单原因)。成交价为 None 即拒单；整个返回 None
 # 表示这一单不归它管，走开盘价 + 通用滑点的默认路径。
@@ -81,7 +82,7 @@ class SimBroker(Broker):
 
     def on_market_data(
         self, snapshot: MarketSnapshot, at: datetime | None = None,
-        *, pricer: Pricer | None = None,
+        *, pricer: Pricer | None = None, consumed: dict[Symbol, int] | None = None,
     ) -> None:
         """撮合排队中的订单。
 
@@ -95,8 +96,10 @@ class SimBroker(Broker):
             return
         # 同一批次内逐笔结算，真实组合仍由引擎在回调前逐笔记账。
         available = deepcopy(self._portfolio)
+        # 单根窗口共享额度；累计报价由引擎传入当日已成交股数。
+        used = {} if consumed is None else consumed
         for order in queued:
-            self._match(order, snapshot, at, available, pricer)
+            self._match(order, snapshot, at, available, used, pricer)
 
     def _reject(self, order: Order, qty: int, reason: str, at: datetime) -> None:
         self._rejects.append(
@@ -105,7 +108,7 @@ class SimBroker(Broker):
 
     def _match(
         self, order: Order, snapshot: MarketSnapshot, at: datetime,
-        available: Portfolio, pricer: Pricer | None = None,
+        available: Portfolio, used: dict[Symbol, int], pricer: Pricer | None = None,
     ) -> None:
         bar = snapshot.bar_of(order.symbol)
         if bar is None:
@@ -142,7 +145,13 @@ class SimBroker(Broker):
         qty = result.allowed_qty
         if qty < order.qty:
             self._reject(order, order.qty - qty, result.binding_reason, at)
-        cap = int(bar.volume * LOT * self._volume_cap)
+        if not isfinite(bar.volume) or bar.volume < 0:
+            self._reject(order, qty, "volume cap: missing or invalid visible volume", at)
+            return
+        if bar.volume == 0:
+            self._reject(order, qty, "volume cap: no executable visible volume", at)
+            return
+        cap = max(0, int(bar.volume * LOT * self._volume_cap) - used.get(order.symbol, 0))
         if qty > cap:
             dropped = qty - cap
             qty = cap
@@ -181,4 +190,5 @@ class SimBroker(Broker):
             self._reject(order, qty, "cash: insufficient cash after fees", at)
             return
         available.apply_fill(fill)
+        used[order.symbol] = used.get(order.symbol, 0) + qty
         self._fills.append(fill)

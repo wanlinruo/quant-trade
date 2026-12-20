@@ -80,3 +80,8 @@ def limits_from_closes(closes_by_session, symbols, tier=0.10):
         return {d: v for d, v in table.items() if start <= d <= end}
 
     return load
+
+
+def auction_lots(day, symbols):
+    """内存撮合夹具独立提供开盘可见手数。"""
+    return {symbol: 1_000_000 for symbol in symbols}

@@ -17,7 +17,7 @@ from qsys.core.types import Symbol
 from qsys.markets.ashare import ashare_pipeline
 from qsys.strategy.base import Strategy
 from qsys.core.trading import OrderType, Side
-from direct_truth import limits_from_closes
+from direct_truth import auction_lots, limits_from_closes
 
 SESSIONS = [date(2024, 1, d) for d in (2, 3, 4, 5)]
 SYMBOL = "600001.SH"
@@ -61,6 +61,7 @@ def engine_for(strategy, *, checkpoints=(), intraday=None):
         pipeline=ashare_pipeline(),
         fees=ZeroFeeModel(),
         slippage=NoSlippage(),
+        opening_volume=auction_lots,
         price_limits=LIMITS,
         checkpoints=checkpoints,
         intraday=intraday,
@@ -231,6 +232,7 @@ def test_configuring_an_auction_phase_changes_the_run_id():
         DoNothing(), feed=StubFeed(), calendar=AShareCalendar(SESSIONS),
         universe=[Symbol.parse(SYMBOL)], initial_cash=1_000_000.0,
         pipeline=ashare_pipeline(), fees=ZeroFeeModel(), slippage=NoSlippage(),
+        opening_volume=auction_lots,
         price_limits=LIMITS, auction_at=time(9, 30),
     ).run(SESSIONS[0], SESSIONS[-1])
     assert plain.run_id != with_auction.run_id
@@ -241,6 +243,7 @@ def auction_engine(strategy):
         strategy, feed=StubFeed(), calendar=AShareCalendar(SESSIONS),
         universe=[Symbol.parse(SYMBOL)], initial_cash=1_000_000.0,
         pipeline=ashare_pipeline(), fees=ZeroFeeModel(), slippage=NoSlippage(),
+        opening_volume=auction_lots,
         price_limits=LIMITS, auction_at=time(9, 30),
     )
 
@@ -278,6 +281,7 @@ def entry_engine(strategy, rule, minutes, *, auction_at=time(9, 30)):
         strategy, feed=StubFeed(), calendar=AShareCalendar(SESSIONS),
         universe=[Symbol.parse(SYMBOL)], initial_cash=1_000_000.0,
         pipeline=ashare_pipeline(), fees=ZeroFeeModel(), slippage=NoSlippage(),
+        opening_volume=auction_lots,
         price_limits=LIMITS, auction_at=auction_at,
         entry_fill=rule, entry_minutes=minutes,
     )
@@ -288,7 +292,7 @@ def test_continuous_entry_fills_at_the_0931_bar():
 
     def minutes(session, at, symbols):
         asked.append((session, at, [str(s) for s in symbols]))
-        return {s: MinuteBar(open=10.04, low=10.0) for s in symbols}
+        return {s: MinuteBar(open=10.04, low=10.0, volume=1000) for s in symbols}
 
     rule = EntryFill(EntryFillMode.CONTINUOUS, slippage=0.005)
     result = entry_engine(BuyAtAuctionWithLimit(10.05), rule, minutes).run(
@@ -343,7 +347,7 @@ def test_early_auction_entry_does_not_delay_next_open_exit_to_entry_minute():
     result = entry_engine(
         BuyAtAuctionSellNextOpen(), rule,
         lambda session, at, symbols: {
-            symbol: MinuteBar(open=10.0, low=10.0) for symbol in symbols
+            symbol: MinuteBar(open=10.0, low=10.0, volume=1000) for symbol in symbols
         },
         auction_at=time(9, 25),
     ).run(SESSIONS[0], SESSIONS[1])
@@ -365,3 +369,185 @@ def test_configuring_an_entry_fill_changes_the_run_id_and_default_keeps_it():
 def test_continuous_entry_requires_a_minute_source():
     with pytest.raises(ValueError, match="entry_minutes"):
         entry_engine(DoNothing(), EntryFill(EntryFillMode.CONTINUOUS), None)
+
+
+def test_match_clock_and_callback_orders_wait_for_a_later_checkpoint():
+    sym = Symbol.parse(SYMBOL)
+    events = []
+
+    class Trace(Strategy):
+        def on_init(self, ctx):
+            ctx.schedule.auction("09:25:10")
+            ctx.schedule.checkpoint("09:29", "09:30", "09:31", "09:32")
+
+        def on_session_start(self, ctx):
+            ctx.order.submit(sym, Side.BUY, 100)
+
+        def on_auction(self, ctx):
+            assert ctx.portfolio.position(sym).total_qty == 0
+            ctx.order.submit(sym, Side.BUY, 200)
+
+        def on_fill(self, ctx, fill):
+            assert ctx.now == fill.filled_at
+            events.append(("fill", ctx.now.time(), fill.qty))
+            if fill.qty == 200:
+                ctx.order.submit(sym, Side.BUY, 300)
+
+        def on_checkpoint(self, ctx, at):
+            events.append(("check", at, ctx.portfolio.position(sym).total_qty))
+
+    result = BacktestEngine(
+        Trace(), feed=StubFeed(), calendar=AShareCalendar(SESSIONS), universe=[sym],
+        initial_cash=100_000, pipeline=ashare_pipeline(), fees=ZeroFeeModel(),
+        slippage=NoSlippage(), price_limits=LIMITS, opening_volume=auction_lots,
+        intraday=lambda d, t, syms: {s: (10., 1000) for s in syms},
+        entry_fill=EntryFill(EntryFillMode.CONTINUOUS),
+        entry_minutes=lambda d, t, syms: {sym: MinuteBar(10., 10., 1000)},
+    ).run(SESSIONS[0], SESSIONS[0])
+    assert events == [
+        ("check", time(9, 29), 0), ("fill", time(9, 30), 100),
+        ("check", time(9, 30), 100), ("fill", time(9, 31), 200),
+        ("check", time(9, 31), 300), ("check", time(9, 32), 300),
+        ("fill", time(9, 32), 300),
+    ]
+    assert result.orders[-1].created_at == result.fills[1].filled_at
+
+
+@pytest.mark.parametrize("lots,expected", [(None, 0), (0, 0), (-1, 0), (float("nan"), 0), (60, 300)])
+def test_delayed_minute_uses_only_visible_lots(lots, expected):
+    rule = EntryFill(EntryFillMode.CONTINUOUS, minute_at=time(9, 32))
+    result = entry_engine(
+        BuyAtAuctionWithLimit(10.5), rule,
+        lambda d, at, syms: {s: MinuteBar(10., 10., lots) for s in syms},
+        auction_at=time(9, 31),
+    ).run(SESSIONS[0], SESSIONS[0])
+    assert sum(f.qty for f in result.fills) == expected
+    assert sum(r.qty for r in result.rejects) == 1000 - expected
+    assert all(r.at.time() == time(9, 32) for r in result.rejects)
+
+
+def test_decision_cannot_trade_an_already_visible_minute():
+    with pytest.raises(ValueError, match="must follow"):
+        entry_engine(DoNothing(), EntryFill(EntryFillMode.CONTINUOUS),
+                     lambda *args: {}, auction_at=time(9, 31)).run(SESSIONS[0], SESSIONS[0])
+
+
+def test_open_orders_share_volume_and_checkpoint_deducts_consumed_shares():
+    sym = Symbol.parse(SYMBOL)
+
+    class Split(Strategy):
+        def on_session_start(self, ctx):
+            ctx.order.submit(sym, Side.BUY, 200)
+
+        def on_auction(self, ctx):
+            ctx.order.submit(sym, Side.BUY, 200)
+
+        def on_checkpoint(self, ctx, at):
+            ctx.order.submit(sym, Side.BUY, 200)
+
+    result = BacktestEngine(
+        Split(), feed=StubFeed(), calendar=AShareCalendar(SESSIONS), universe=[sym],
+        initial_cash=100_000, pipeline=ashare_pipeline(), fees=ZeroFeeModel(),
+        slippage=NoSlippage(), price_limits=LIMITS, auction_at=time(9, 25),
+        opening_volume=lambda day, syms: {sym: 60}, checkpoints=[time(10)],
+        intraday=lambda d, t, syms: {sym: (10., 80)},
+    ).run(SESSIONS[0], SESSIONS[0])
+    assert [f.qty for f in result.fills] == [200, 100, 100]
+    assert [r.qty for r in result.rejects] == [100, 100]
+
+
+@pytest.mark.parametrize("sell_lots,sold", [(None, 0), (60, 300)])
+def test_rotation_spends_only_actual_sale_proceeds(sell_lots, sold):
+    sym = Symbol.parse(SYMBOL)
+
+    class Rotate(Strategy):
+        def on_auction(self, ctx):
+            if ctx.now.date() == SESSIONS[1]:
+                ctx.order.submit(sym, Side.SELL, 1000)
+            ctx.order.submit(sym, Side.BUY, 1000)
+
+    def opening(day, symbols):
+        return {sym: sell_lots} if sell_lots else {}
+
+    result = BacktestEngine(
+        Rotate(), feed=StubFeed(), calendar=AShareCalendar(SESSIONS), universe=[sym],
+        initial_cash=10_050, pipeline=ashare_pipeline(), fees=ZeroFeeModel(),
+        slippage=NoSlippage(), price_limits=LIMITS, opening_volume=opening,
+        auction_at=time(9, 25), entry_fill=EntryFill(EntryFillMode.CONTINUOUS),
+        entry_minutes=lambda d, t, syms: {sym: MinuteBar(10., 10., 1000)},
+    ).run(SESSIONS[0], SESSIONS[1])
+    assert result.fills[0].qty == 1000
+    assert sum(f.qty for f in result.fills if f.side is Side.SELL) == sold
+    assert sum(f.qty for f in result.fills[1:] if f.side is Side.BUY) == sold
+    assert sum(r.qty for r in result.rejects) == 2 * (1000 - sold)
+    assert result.equity["cash"].min() >= 0
+
+
+@pytest.mark.parametrize("source,volume,expected", [
+    ("paid", 100, 300), ("paid", 40, 0), ("paid", 39, 0),
+    ("qmt", 100, 500), ("joinquant", 100, 0),
+])
+def test_first_minute_excludes_auction_liquidity(source, volume, expected):
+    sym = Symbol.parse(SYMBOL)
+    result = BacktestEngine(
+        BuyAtAuctionWithLimit(10.5), feed=StubFeed(), calendar=AShareCalendar(SESSIONS),
+        universe=[sym], initial_cash=100_000, pipeline=ashare_pipeline(), fees=ZeroFeeModel(),
+        slippage=NoSlippage(), price_limits=LIMITS, auction_at=time(9, 25),
+        opening_volume=lambda day, syms: {sym: 40},
+        entry_fill=EntryFill(EntryFillMode.CONTINUOUS),
+        entry_minutes=lambda d, t, syms: {sym: MinuteBar(10., 10., volume, source)},
+    ).run(SESSIONS[0], SESSIONS[0])
+    assert sum(f.qty for f in result.fills) == expected
+    assert sum(r.qty for r in result.rejects) == 1000 - expected
+
+
+def test_missing_auction_evidence_stops_run_but_zero_volume_rejects_order():
+    class Market:
+        lots = {}
+
+        def bind(self, at):
+            assert at.time() == time(9, 30)
+            return self
+
+        def opening_volume(self, symbols, day):
+            return self.lots
+
+    market = Market()
+
+    def run():
+        return BacktestEngine(
+            BuyAtAuctionWithLimit(10.5), feed=StubFeed(), calendar=AShareCalendar(SESSIONS),
+            universe=[Symbol.parse(SYMBOL)], initial_cash=100_000, pipeline=ashare_pipeline(),
+            fees=ZeroFeeModel(), slippage=NoSlippage(), price_limits=LIMITS,
+            auction_at=time(9, 25), market=market,
+        ).run(SESSIONS[0], SESSIONS[0])
+
+    with pytest.raises(ValueError, match="开盘成交量缺失"):
+        run()
+    market.lots = {SYMBOL: 0}
+    result = run()
+    assert not result.fills
+    assert result.rejects[0].qty == 1000
+    assert "no executable" in result.rejects[0].reason
+
+
+@pytest.mark.parametrize("source,lots", [("joinquant", -1), ("qmt", None), ("qmt", -1), ("qmt", float("inf")), ("unknown", 1000)])
+def test_managed_minute_with_unverifiable_volume_fails_closed(source, lots):
+    sym = Symbol.parse(SYMBOL)
+    with pytest.raises(ValueError, match="分钟成交量|分钟来源"):
+        BacktestEngine(
+            BuyAtAuctionWithLimit(10.5), feed=StubFeed(), calendar=AShareCalendar(SESSIONS),
+            universe=[sym], initial_cash=100_000, pipeline=ashare_pipeline(), fees=ZeroFeeModel(),
+            slippage=NoSlippage(), price_limits=LIMITS, auction_at=time(9, 25), market=object(),
+            entry_fill=EntryFill(EntryFillMode.CONTINUOUS),
+            entry_minutes=lambda d, t, syms: {sym: MinuteBar(10., 10., lots, source)},
+        ).run(SESSIONS[0], SESSIONS[0])
+
+
+def test_unusable_volume_is_not_counted_as_continuous_or_missed():
+    result = entry_engine(
+        BuyAtAuctionWithLimit(10.5), EntryFill(EntryFillMode.CONTINUOUS),
+        lambda d, at, syms: {s: MinuteBar(10., 9., 1000., "joinquant") for s in syms},
+    ).run(SESSIONS[0], SESSIONS[0])
+    assert result.diagnostics == {"orders": 1, "unusable_volume": 1}
+    assert not result.fills and result.rejects[0].qty == 1000

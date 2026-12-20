@@ -113,3 +113,48 @@ def test_canonical_entry_observes_publication_time_and_rejects_ambiguity():
     rows.append(("600001.SH", time(9, 31), float("nan"), time(9, 31)))
     with pytest.raises(ValueError, match="重复"):
         load(DAY, moment.time(), symbols)
+
+
+def test_visible_volume_is_from_the_price_row_and_missing_minute_is_rejected():
+    from qsys.backtest.runner import entry_fill_rule, standard_entry_minute_loader
+    from qsys.data.cutover import CutoverConfig, CutoverMarketData, FacadeMode
+
+    sym = Symbol.parse("600001.SH")
+    moment = datetime.combine(DAY, time(9, 31))
+
+    class Query:
+        def historical_minute_bars(self, symbols, start, end, *, columns):
+            return pl.DataFrame([
+                dict(symbol=str(sym), ts=start, open=10., low=9., source="paid", volume=20., visible_at=moment),
+                dict(symbol=str(sym), ts=end, open=11., low=10., source="paid", volume=900.,
+                     visible_at=datetime.combine(DAY, time(9, 32))),
+            ]).select(columns)
+
+    query = Query()
+    data = CutoverMarketData(query, CutoverConfig(FacadeMode.CANONICAL))
+    load = standard_entry_minute_loader(query, data, with_volume=True)
+    assert load(DAY, moment.time(), [sym]) == {sym: MinuteBar(10., 9., 20., "paid")}
+    assert entry_fill_rule("continuous").fallback_on_missing is False
+
+
+def test_legacy_duplicate_is_rejected_before_price_filter():
+    import pytest
+
+    moment = time(9, 31)
+    data = FakeMarketData(pl.DataFrame([
+        _bar("600001.SH", moment, 10., 9.),
+        _bar("600001.SH", moment, float("nan"), 9.),
+    ]))
+    with pytest.raises(ValueError, match="重复"):
+        entry_minute_loader(data, with_volume=True)(DAY, moment, [Symbol.parse("600001.SH")])
+
+
+def test_invalid_price_does_not_hide_corrupt_volume():
+    import pytest
+
+    at = time(9, 31)
+    row = _bar("600001.SH", at, float("nan"), 9.)
+    row["volume"] = -1.
+    data = FakeMarketData(pl.DataFrame([row]))
+    with pytest.raises(ValueError, match="分钟成交量"):
+        entry_minute_loader(data, with_volume=True)(DAY, at, [Symbol.parse("600001.SH")])

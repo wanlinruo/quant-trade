@@ -7,6 +7,8 @@ from datetime import date, datetime, time
 import polars as pl
 import pytest
 
+from direct_truth import auction_lots
+
 from qsys.backtest.engine import BacktestEngine
 from qsys.backtest.fees import AShareFeeModel
 from qsys.backtest.slippage import FixedRateSlippage
@@ -79,7 +81,7 @@ def test_engine_supports_checkpoint_buy_on_fill_and_extra_symbol_valuation():
     # Note: universe only has stock 000001.SZ; 510500.SH is NOT in universe!
     etf_sym = Symbol.parse("510500.SH")
     result = BacktestEngine(
-        strat, feed=feed, calendar=cal, universe=[Symbol.parse("000001.SZ")],
+        strat, opening_volume=auction_lots, feed=feed, calendar=cal, universe=[Symbol.parse("000001.SZ")],
         initial_cash=100_000.0, pipeline=ashare_pipeline(),
         fees=AShareFeeModel(), slippage=FixedRateSlippage(0.0005),
         price_limits=lambda s, e: {
@@ -142,7 +144,7 @@ def test_auction_settles_sell_proceeds_before_matching_buy():
                 ctx.order.submit(stk_sym, Side.BUY, 5_000, order_type=OrderType.MARKET)
 
     result = BacktestEngine(
-        _RotateStrategy(), feed=feed, calendar=cal, universe=[stk_sym],
+        _RotateStrategy(), opening_volume=auction_lots, feed=feed, calendar=cal, universe=[stk_sym],
         initial_cash=100_000.0, pipeline=ashare_pipeline(),
         fees=AShareFeeModel(), slippage=FixedRateSlippage(0.0005),
         price_limits=lambda s, e: {

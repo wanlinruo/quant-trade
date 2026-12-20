@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from math import isfinite
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
@@ -86,6 +87,7 @@ class BacktestEngine:
         slippage: SlippageModel,
         price_limits: Callable[[date, date], Mapping[date, Mapping[Symbol, tuple[float, float]]]],
         volume_cap: float = 0.05,
+        opening_volume: Callable[[date, Sequence[Symbol]], Mapping[Symbol, float]] | None = None,
         corporate_actions: Mapping[date, Sequence[CorporateAction]] | None = None,
         params: Mapping[str, object] | None = None,
         boards: Mapping[Symbol, str] | None = None,
@@ -111,6 +113,7 @@ class BacktestEngine:
         # 当日直取涨跌停价（stk_limit）。必传：漏接会让买单全被「缺价」拒绝（D-19）
         self._price_limits = price_limits
         self._volume_cap = volume_cap
+        self._opening_volume = opening_volume
         self._actions = dict(corporate_actions or {})
         self._params = dict(params or {})
         self._boards = dict(boards or {})
@@ -140,6 +143,7 @@ class BacktestEngine:
                 "end": str(end),
                 "initial_cash": self._initial_cash,
                 "volume_cap": self._volume_cap,
+                **({"matching": "visible-volume-v1"} if self._market is not None else {}),
                 "params": {k: str(v) for k, v in sorted(self._params.items())},
                 # 只在配了检查点时才进入 run_id：不配时哈希必须与扩展前一致，
                 # 否则既有回测的 run_id 全变，可复现性就断了。
@@ -269,57 +273,116 @@ class BacktestEngine:
                            market=self._market, schedule=schedule,
                            calendar=self._calendar), api
 
-        def flush(api, at: datetime) -> None:
+        # 隔夜、竞价与成交回调的委托分别排队，只有到期的委托才交给 broker。
+        opening: list[Order] = []
+        entries: list[Order] = []
+        callbacks: list[Order] = []
+        consumed: dict[Symbol, int] = {}
+
+        def collect(api, at: datetime, *, auction=False) -> list[Order]:
             nonlocal order_seq
-            for intent in api.drain():
+            orders = []
+            intents = api.drain()
+            if auction:
+                intents = sorted(intents, key=lambda i: i.side is Side.BUY)
+            for intent in intents:
                 order_seq += 1
                 order = Order(f"o{order_seq}", intent.symbol, intent.side,
                               intent.qty, intent.order_type, intent.limit_price, at)
                 all_orders.append(order)
-                broker.submit(order)
+                orders.append(order)
+            ensure_bars([o.symbol for o in orders])
+            return orders
 
-        def entry_pricer(session: date, entries: Sequence[Order]):
-            """竞价买单的定价器；未配入场口径或没有竞价买单时返回 None。"""
-            rule = self._entry_fill
-            if rule is None or not entries:
-                return None
+        def settle(at, prices, *, cumulative=False):
+            all_rejects.extend(broker.poll_rejects())
+            for fill in broker.poll_fills():
+                if not cumulative:
+                    consumed[fill.symbol] = consumed.get(fill.symbol, 0) + fill.qty
+                portfolio.apply_fill(fill)
+                all_fills.append(fill)
+                fill_ctx, fill_api = make_ctx(prices)
+                self._strategy.on_fill(fill_ctx, fill)
+                callbacks.extend(collect(fill_api, at))
+
+        def opening_lots(day: date, symbols: list[Symbol]) -> Mapping[Symbol, float]:
+            if not symbols:
+                return {}
+            if self._opening_volume is not None:
+                return self._opening_volume(day, symbols)
+            if self._market is None:
+                raise ValueError("opening volume source required")
+            bound = self._market.bind(datetime.combine(day, open_at))
+            raw = bound.opening_volume([str(s) for s in symbols], day)
+            result = {}
+            for symbol in symbols:
+                lots = raw.get(str(symbol))
+                if lots is None or not isfinite(lots) or lots < 0:
+                    raise ValueError(f"{day} {symbol} 开盘成交量缺失或非法")
+                result[symbol] = lots
+            return result
+
+        def minute_lots(at: datetime, minutes: Mapping[Symbol, MinuteBar]):
+            # paid 首根可能包含竞价。扣除独立可见竞价手数只作保守上限，
+            # 不重建价格。聚宽首根混合量与未经确认的来源不能用于放行。
+            first = at.time() == time(9, 31)
+            paid = [s for s, m in minutes.items() if first and m.source == "paid" and s in bars]
+            auction = opening_lots(at.date(), paid)
+            result = {}
+            for symbol, minute in minutes.items():
+                injected = self._market is None and minute.source is None
+                if not injected and minute.source not in {"paid", "qmt", "joinquant"}:
+                    raise ValueError(f"{at} {symbol} 未验证的分钟来源")
+                lots = minute.volume
+                if lots is None or not isfinite(lots) or lots < 0:
+                    if self._market is not None:
+                        raise ValueError(f"{at} {symbol} 分钟成交量缺失或非法")
+                    continue
+                if first and minute.source == "joinquant":
+                    continue
+                if symbol in paid:
+                    if symbol not in auction:
+                        raise ValueError(f"{at} {symbol} 开盘成交量缺失")
+                    lots = max(0., lots - auction[symbol])
+                result[symbol] = lots
+            return result
+
+        def match(at: datetime, orders: list[Order], buys: list[Order]) -> None:
+            if not orders:
+                return
+            day = at.date()
+            symbols = list(dict.fromkeys(o.symbol for o in orders))
             minutes: Mapping[Symbol, MinuteBar] = {}
-            if rule.mode is EntryFillMode.CONTINUOUS:
-                minutes = self._entry_minutes(  # type: ignore[misc]
-                    session, rule.minute_at, sorted({o.symbol for o in entries}, key=str)
-                ) or {}
-            ids = {o.order_id for o in entries}
+            volumes: Mapping[Symbol, float] = {}
+            if at.time() != open_at:
+                assert self._entry_minutes is not None
+                minutes = self._entry_minutes(day, at.time(), symbols) or {}
+                volumes = minute_lots(at, minutes)
+            else:
+                volumes = opening_lots(day, [s for s in symbols if s in bars])
+
+            ids = {o.order_id for o in buys}
 
             def price(order: Order, bar: Bar):
-                if order.order_id not in ids:
+                if rule is None or order.order_id not in ids:
                     return None
+                entry_stats["orders"] = entry_stats.get("orders", 0) + 1
+                # 统计定价结果。整手、资金与量帽约束后的实际成交以 fills 为准。
                 decision = decide(rule, order, bar.open, minutes.get(order.symbol),
                                   self._slippage)
-                entry_stats["orders"] = entry_stats.get("orders", 0) + 1
+                if decision.price is not None and order.symbol in minutes and order.symbol not in volumes:
+                    entry_stats["unusable_volume"] = entry_stats.get("unusable_volume", 0) + 1
+                    return None, "volume cap: unusable minute volume"
                 entry_stats[decision.outcome] = entry_stats.get(decision.outcome, 0) + 1
                 return decision.price, decision.reason
 
-            return price
-
-        def match_at_open(
-            at: datetime, entries: Sequence[Order] = (), *, record_at: datetime | None = None,
-        ) -> None:
-            session = at.date()
-            snapshot = MarketSnapshot(
-                session=session, bars=bars_by_session.get(session, {}),
-                prev_closes=dict(prev_closes), boards=self._boards,
-                limits=limits_by_session.get(session, {}),
-            )
-            broker.on_market_data(
-                snapshot, record_at, pricer=entry_pricer(session, entries),
-            )
-            all_rejects.extend(broker.poll_rejects())
-            for fill in broker.poll_fills():
-                portfolio.apply_fill(fill)
-                all_fills.append(fill)
-                fill_ctx, fill_api = make_ctx(last_close)
-                self._strategy.on_fill(fill_ctx, fill)
-                flush(fill_api, at)
+            # 只取日线的 open。日内最高、最低、收盘与全天量不进入撮合快照。
+            quotes = {s: (bars[s].open, volumes.get(s, float("nan"))) for s in symbols if s in bars}
+            snapshot = self._checkpoint_snapshot(day, quotes, prev_closes, limits_by_session.get(day, {}))
+            for order in orders:
+                broker.submit(order)
+            broker.on_market_data(snapshot, at, pricer=price)
+            settle(at, last_close)
 
         # 策略可以在 on_init 里自己声明调度（对应聚宽的 run_daily）。
         # 声明了就按它重建时钟；没声明则沿用构造时给的值，老策略不受影响。
@@ -339,7 +402,16 @@ class BacktestEngine:
         if self._schedule_validator is not None:
             self._schedule_validator(clock.checkpoints, clock.auction_at)
 
-        for moment, phase in clock.ticks():
+        open_at = time(9, 30)
+        rule = self._entry_fill
+        continuous = rule is not None and rule.mode is EntryFillMode.CONTINUOUS
+        buy_at = rule.minute_at if continuous else open_at
+        if continuous and (buy_at <= open_at or (clock.auction_at and buy_at <= clock.auction_at)):
+            raise ValueError("continuous minute must follow open and decision")
+        if not continuous and clock.auction_at and clock.auction_at > open_at:
+            raise ValueError("cannot match a late decision at the open")
+
+        for moment, phase in clock.ticks(matches=sorted({open_at, buy_at})):
             session = moment.date()
             bars = bars_by_session.get(session, {})
 
@@ -350,79 +422,26 @@ class BacktestEngine:
 
                 ctx, api = make_ctx(last_close)
                 self._strategy.on_session_start(ctx)
-                flush(api, moment)
-
-                # Overnight/on-session-start orders belong to the open, regardless
-                # of whether today's entry decision hook runs before or after 09:30.
-                # Auction entries are submitted later in Phase.AUCTION and therefore
-                # cannot be matched accidentally by this event.
-                match_at_open(datetime.combine(session, time(9, 30)))
+                consumed.clear()
+                opening.extend(collect(api, moment))
 
             elif phase is Phase.AUCTION:
-                # 竞价已结算，当日 open 已确定；策略在此定量下单，
-                # 随后按开盘价撮合——对应原策略的 run_daily(buy, '09:26')
                 ctx, api = make_ctx(last_close)
                 self._strategy.on_auction(ctx)
-                submitted = len(all_orders)
-                intents = api.drain()
-                sells = [i for i in intents if i.side is Side.SELL]
-                buys = [i for i in intents if i.side is Side.BUY]
-                if sells and buys:
-                    # 同一竞价窗口同时存在卖单（如 ETF 预腾挪）与买单（如 V1.2 建仓）：
-                    # 先按开盘撮合卖单并回款到 portfolio.cash，再撮合买单（保留连续竞价口径）。
-                    for intent in sells:
-                        order_seq += 1
-                        order = Order(
-                            f"o{order_seq}", intent.symbol, intent.side,
-                            intent.qty, intent.order_type, intent.limit_price, moment,
-                        )
-                        all_orders.append(order)
-                        broker.submit(order)
-                    ensure_bars([o.symbol for o in all_orders[submitted:]])
-                    match_at_open(moment)
+                for order in collect(api, moment, auction=True):
+                    if order.side is Side.BUY:
+                        entries.append(order)
+                    elif moment.time() <= open_at:
+                        opening.append(order)
+                    else:
+                        raise ValueError("cannot sell at the open after a late decision")
 
-                    buy_start = len(all_orders)
-                    for intent in buys:
-                        order_seq += 1
-                        order = Order(
-                            f"o{order_seq}", intent.symbol, intent.side,
-                            intent.qty, intent.order_type, intent.limit_price, moment,
-                        )
-                        all_orders.append(order)
-                        broker.submit(order)
-                    entries = all_orders[buy_start:]
-                    ensure_bars([o.symbol for o in entries])
-                    record_at = None
-                    if (
-                        entries
-                        and self._entry_fill is not None
-                        and self._entry_fill.mode is EntryFillMode.CONTINUOUS
-                        and self._entry_fill.minute_at > moment.time()
-                    ):
-                        record_at = datetime.combine(session, self._entry_fill.minute_at)
-                    match_at_open(moment, entries, record_at=record_at)
-                else:
-                    for intent in intents:
-                        order_seq += 1
-                        order = Order(
-                            f"o{order_seq}", intent.symbol, intent.side,
-                            intent.qty, intent.order_type, intent.limit_price, moment,
-                        )
-                        all_orders.append(order)
-                        broker.submit(order)
-                    new_orders = all_orders[submitted:]
-                    if new_orders:
-                        ensure_bars([o.symbol for o in new_orders])
-                    entries = [o for o in new_orders if o.side is Side.BUY]
-                    record_at = None
-                    if (
-                        entries and len(entries) == len(new_orders)
-                        and self._entry_fill is not None
-                        and self._entry_fill.mode is EntryFillMode.CONTINUOUS
-                        and self._entry_fill.minute_at > moment.time()
-                    ):
-                        record_at = datetime.combine(session, self._entry_fill.minute_at)
-                    match_at_open(moment, entries, record_at=record_at)
+            elif phase is Phase.MATCH:
+                due = opening if moment.time() == open_at else []
+                buys = entries if moment.time() == buy_at else []
+                match(moment, due + buys, buys)
+                due.clear()
+                buys.clear()
 
             elif phase is Phase.CHECKPOINT:
                 # 钩子总是触发：「没持仓」与「没分钟线」是两回事，不能混为一谈。
@@ -432,11 +451,12 @@ class BacktestEngine:
                 prices = {s: q[0] for s, q in quotes.items()}
                 ctx, api = make_ctx({**last_close, **prices})
                 self._strategy.on_checkpoint(ctx, moment.time())
-                submitted = len(all_orders)
-                flush(api, moment)
-                new_orders = all_orders[submitted:]
+                new_orders = [o for o in callbacks if o.created_at < moment]
+                callbacks = [o for o in callbacks if o.created_at >= moment]
+                new_orders.extend(collect(api, moment))
                 if new_orders:
-                    ensure_bars([o.symbol for o in new_orders])
+                    for order in new_orders:
+                        broker.submit(order)
                     missing_quote_syms = [
                         o.symbol for o in new_orders if o.symbol not in quotes
                     ]
@@ -450,27 +470,24 @@ class BacktestEngine:
                 broker.on_market_data(
                     self._checkpoint_snapshot(
                         session, quotes, prev_closes, limits_by_session.get(session, {})
-                    ), moment
+                    ), moment, consumed=consumed
                 )
-                all_rejects.extend(broker.poll_rejects())
-                for fill in broker.poll_fills():
-                    portfolio.apply_fill(fill)
-                    all_fills.append(fill)
-                    fill_ctx, fill_api = make_ctx({**last_close, **prices})
-                    self._strategy.on_fill(fill_ctx, fill)
-                    flush(fill_api, moment)
+                settle(moment, {**last_close, **prices}, cumulative=True)
 
             elif phase is Phase.BAR:
+                # 无更晚检查点的回调单沿用隔夜委托语义，次日开盘处理。
+                opening.extend(callbacks)
+                callbacks.clear()
                 for symbol, bar in bars.items():
                     last_close[symbol] = bar.close
                 ctx, api = make_ctx(last_close)
                 self._strategy.on_bar(ctx, bars)
-                flush(api, moment)
+                opening.extend(collect(api, moment))
 
             else:  # SESSION_END
                 ctx, api = make_ctx(last_close)
                 self._strategy.on_session_end(ctx)
-                flush(api, moment)
+                opening.extend(collect(api, moment))
 
                 market = sum(
                     held.total_qty * last_close.get(symbol, 0.0)

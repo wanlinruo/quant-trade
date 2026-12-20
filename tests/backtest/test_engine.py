@@ -12,7 +12,7 @@ from qsys.core.trading import Side
 from qsys.core.types import Market, Symbol
 from qsys.markets.ashare import ashare_pipeline
 from qsys.strategy.base import Strategy
-from direct_truth import limits_from_closes
+from direct_truth import auction_lots, limits_from_closes
 
 CMB = Symbol("600036", Market.SH)
 SESSIONS = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 5)]
@@ -64,6 +64,7 @@ def engine(strategy: Strategy, **kw) -> BacktestEngine:
         pipeline=ashare_pipeline(),
         fees=ZeroFeeModel(),
         slippage=NoSlippage(),
+        opening_volume=auction_lots,
         price_limits=limits_from_closes({d: (o, c) for d, (o, h, l, c) in PRICES.items()}, [CMB]),
     )
     return BacktestEngine(strategy, **{**defaults, **kw})

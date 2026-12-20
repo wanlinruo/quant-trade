@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def intraday(session: date, at: time, symbols):
         quotes = market.bind(datetime.combine(session, at)).intraday(
-            [str(s) for s in symbols], session, at
+            [str(s) for s in symbols], session, at, execution=True
         )
         return {
             s: (quotes[str(s)].price, quotes[str(s)].volume)
@@ -222,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
 
     fees, slippage, cost_label = _cost_model(args.jq_compat)
     entry_fill = (
-        EntryFill(EntryFillMode(args.entry_fill), slippage=args.entry_slippage)
+        EntryFill(EntryFillMode(args.entry_fill), slippage=args.entry_slippage, fallback_on_missing=False)
         if args.entry_fill is not None else None
     )
     params: dict[str, object] = {"strategy": "structural_v1_2"}
@@ -251,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         boards={Symbol.parse(k): v for k, v in boards.items()},
         params=params,
         entry_fill=entry_fill,
-        entry_minutes=standard_entry_minute_loader(query, market_data) if entry_fill is not None else None,
+        entry_minutes=standard_entry_minute_loader(query, market_data, with_volume=True) if entry_fill is not None else None,
     )
     result = engine.run(start, end)
 
