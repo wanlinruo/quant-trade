@@ -3378,6 +3378,46 @@ def test_test_deployment_switches_to_the_verified_exact_sha() -> None:
     assert "git merge --ff-only" not in script
 
 
+@pytest.mark.parametrize("case", [
+    "absent", "active", "inactive", "empty", "directory", "symlink", "dangling", "verify_error",
+])
+def test_test_deployment_checks_generated_mount_before_install(tmp_path, case):
+    script = Path("scripts/deploy_test_linux.sh").read_text(encoding="utf-8")
+    path = "/run/systemd/generator/data-qsys.mount"
+    start = script.index("data_mount=" + path)
+    check = script[start:script.index("unit_changed=true", start)]
+    mount = tmp_path / "data-qsys.mount"
+    if case == "directory":
+        mount.mkdir()
+    elif case in {"symlink", "dangling"}:
+        target = tmp_path / "other"
+        if case == "symlink":
+            target.write_text("[Mount]")
+        mount.symlink_to(target)
+    elif case != "absent":
+        mount.write_text("" if case == "empty" else "[Mount]")
+    for name, status in (("systemctl", 3 if case == "inactive" else 0),
+                         ("systemd-analyze", 4 if case == "verify_error" else 0)):
+        stub = tmp_path / name
+        stub.write_text(f'#!/bin/sh\necho "{name} $*"\nexit {status}\n')
+        stub.chmod(0o700)
+    result = subprocess.run(
+        ["/bin/sh", "-eu", "-c", check.replace(path, '"$mount"')],
+        env={"PATH": str(tmp_path), "repo": "/repo", "mount": str(mount)},
+        capture_output=True, text=True,
+    )
+    verify = "systemd-analyze verify /repo/deploy/systemd/qsys-web-test.service"
+    expected = []
+    if case == "absent":
+        expected.append(verify)
+    elif case in {"active", "inactive", "verify_error"}:
+        expected.append("systemctl is-active --quiet data-qsys.mount")
+        if case != "inactive":
+            expected.append(f"{verify} {mount}")
+    assert result.stdout.splitlines() == expected
+    assert (result.returncode == 0) == (case in {"absent", "active"})
+
+
 def test_test_deployment_installs_and_rolls_back_its_web_unit() -> None:
     script = Path("scripts/deploy_test_linux.sh").read_text(encoding="utf-8")
 
