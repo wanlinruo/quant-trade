@@ -2,6 +2,7 @@ import { act, render, screen } from '@testing-library/react'
 import { sectorResponse } from '../../../e2e/sectorFixture'
 import { refreshPage } from '../../shell/refresh'
 import { setSearch } from '../../shell/router'
+import * as review from './review'
 import { SectorPage } from './SectorPage'
 
 let requests: ((body: unknown) => void)[]
@@ -210,5 +211,24 @@ test('非预览的 422 不开放旧日兼容入口', async () => {
   await advance()
   expect(reason()).toContain('无法读取')
   expect(calls).toEqual(['/api/app/sector?view=review&day=latest', '/healthz'])
+  expect(screen.queryByText(ok.review.headline)).toBeNull()
+})
+
+test('外壳刷新不重复核对同一名单，同日同版本换证仍复核并立即移除失效榜', async () => {
+  const check = vi.spyOn(review, 'completeLists')
+  const { rerender } = render(<SectorPage />)
+  await advance()
+  await answer(0, ok)
+  expect(title()).toBe(ok.review.headline)
+  rerender(<SectorPage />)
+  expect(title()).toBe(ok.review.headline)
+  expect(check).toHaveBeenCalledTimes(1)
+  act(() => refreshPage())
+  expect(screen.queryByText(ok.review.headline)).toBeNull()
+  await advance()
+  await answer(1, { ...ok, review: { ...ok.review, stocks: [] } })
+  expect(check).toHaveBeenCalledTimes(2)
+  check.mockRestore()
+  expect(reason()).toContain('名单缺失')
   expect(screen.queryByText(ok.review.headline)).toBeNull()
 })

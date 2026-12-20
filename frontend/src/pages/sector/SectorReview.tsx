@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Checkbox, Input, Table, type TableColumnsType, type TableRef } from 'antd'
+import { memo, type Ref, useEffect, useMemo, useRef, useState } from 'react'
+import { Button, Checkbox, Input, Table, type TableColumnsType, type TableProps, type TableRef } from 'antd'
 import { ArrowDownOutlined, SearchOutlined, SwapOutlined } from '@ant-design/icons'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -12,6 +12,7 @@ import { compare, completeLists, metrics, ranked, type Concept, type Review, typ
 import './sector.css'
 
 const narrow = '(max-width: 1150px)'
+const rankHeight = () => matchMedia(narrow).matches ? Math.round(window.innerHeight * 0.6) : 0
 const labels = ['有涨停的概念', '过半成员上涨', '有效股上涨占比', '涨停 / 炸板']
 
 function Unavailable({ why }: { why: string }) {
@@ -49,6 +50,13 @@ function Summary({ review }: { review: Review }) {
   ]} />
 }
 
+// 下钻时榜单由 CSS 隐藏，保留滚动容器，返回时再更新选中行。
+const RankTable = memo(function RankTable({ covered, tableRef, ...props }: TableProps<Concept> & {
+  covered: boolean; tableRef: Ref<TableRef>
+}) {
+  return <Table<Concept> ref={tableRef} {...props} />
+}, (prev, next) => next.covered && prev.dataSource === next.dataSource)
+
 function Results({ review }: { review: Review }) {
   const p = usePalette()
   const { concepts } = review
@@ -59,6 +67,11 @@ function Results({ review }: { review: Review }) {
   const [mobile, showDetail] = useState(false)
   const [overlap, showOverlap] = useState(false)
   const [symbol, openStock] = useState<string>()
+  const [height, setHeight] = useState(rankHeight)
+  const [full, setFull] = useState(false)
+  // 按全榜规模选择渲染方式，输入搜索词时不替换表格和焦点。
+  const longList = height > 0 && concepts.length > 50
+  const origin = useRef<HTMLElement | null>(null)
   const table = useRef<TableRef>(null)
   const grid = useRef<HTMLDivElement>(null)
   const scroll = useRef(0)
@@ -70,9 +83,14 @@ function Results({ review }: { review: Review }) {
 
   useEffect(() => {
     const layout = window.matchMedia(narrow)
-    const reset = () => showDetail(false)
+    const resize = () => setHeight(rankHeight())
+    const reset = () => { resize(); showDetail(false) }
     layout.addEventListener('change', reset)
-    return () => layout.removeEventListener('change', reset)
+    window.addEventListener('resize', resize)
+    return () => {
+      layout.removeEventListener('change', reset)
+      window.removeEventListener('resize', resize)
+    }
   }, [])
 
   function choose(id: string) {
@@ -110,7 +128,7 @@ function Results({ review }: { review: Review }) {
       key, width, align: 'right',
       title: <button className="sector-link" aria-pressed={key === by} style={{ color: key === by ? p.accent : p.text }}
         onClick={() => { sort(key); table.current?.scrollTo({ top: 0 }) }}>
-        {label}{key === by && <ArrowDownOutlined style={{ fontSize: 11, marginLeft: 4 }} />}
+        {label}{key === by && <ArrowDownOutlined aria-hidden="true" style={{ fontSize: 11, marginLeft: 4 }} />}
       </button>,
       render: (_, c) => {
         const m = c.metrics[key]
@@ -135,20 +153,25 @@ function Results({ review }: { review: Review }) {
         info="五项指标分别排名，同值并列。按名称或代码筛选，全榜名次不变。"
         extra={<div className="sector-line">
           <span style={{ color: p.muted }}>{rows.length} 个概念</span>
+          {longList && <Checkbox checked={full} onChange={e => setFull(e.target.checked)}>完整表格</Checkbox>}
           <Input size="small" allowClear prefix={<SearchOutlined />} style={{ width: 182 }} aria-label="搜索概念"
             placeholder="概念名称 / 代码" value={query}
             onChange={e => { search(e.target.value); table.current?.scrollTo({ top: 0 }) }} />
         </div>}>
-        <Table ref={table} rowKey="code" className="qs-click sector-rank" size="small" pagination={false}
+        <RankTable tableRef={table} covered={mobile} rowKey="code" className="qs-click sector-rank" size="small" pagination={false}
           columns={columns} dataSource={rows} rowClassName={c => c.code === active?.code ? 'qs-row-sel' : ''}
-          onRow={c => ({ onClick: () => choose(c.code) })} scroll={{ y: 612, x: 610 }} />
+          virtual={longList && !full} scroll={{ y: height || 612, x: 610 }}
+          onRow={c => ({ onClick: e => {
+            origin.current = e.currentTarget.querySelector('button')
+            choose(c.code)
+          } })} />
         <div className="sector-line sector-foot" style={{ background: p.panel2 }}>
           已选 {picked.length} 个概念
           <span style={{ color: p.muted }}>{up.missing !== null ? up.missing :
             <>{up.total} 次涨停归属，去重后 {up.rows.length} 只</>}</span>
           <Button size="small" type="text" style={{ marginLeft: 'auto' }} disabled={!picked.length} onClick={() => pick([])}>清空</Button>
           <Button size="small" type="primary" icon={<SwapOutlined />} disabled={picked.length < 2}
-            onClick={() => showOverlap(true)}>
+            onClick={e => { origin.current = e.currentTarget; showOverlap(true) }}>
             查看重叠{up.missing === null && ` · ${up.shared.length} 只`}
           </Button>
         </div>
@@ -156,9 +179,14 @@ function Results({ review }: { review: Review }) {
       <div className="sector-right">
         <Button size="small" className="sector-back" onClick={() => {
           showDetail(false)
-          requestAnimationFrame(() => window.scrollTo(0, scroll.current))
+          requestAnimationFrame(() => {
+            window.scrollTo(0, scroll.current)
+            if (origin.current?.isConnected) origin.current.focus({ preventScroll: true })
+            else grid.current?.querySelector<HTMLButtonElement>('.sector-rank button[aria-pressed="true"]')?.focus()
+            origin.current = null
+          })
         }}>‹ 返回概念排行</Button>
-        {active ? <ConceptDetails key={active.code} concept={active} review={review} openStock={openStock} /> :
+        {height > 0 && !code ? null : active ? <ConceptDetails key={active.code} mobile={height > 0} concept={active} review={review} openStock={openStock} /> :
           <Panel title="个股明细"><p>没有匹配的概念，请更换关键词。</p></Panel>}
       </div>
     </div>
