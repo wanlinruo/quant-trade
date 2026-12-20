@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll public news subscriptions every half hour
+
+[Timer]
+OnCalendar=*-*-* *:09,39:00 Asia/Shanghai
+Persistent=true
+AccuracySec=30s
+Unit=qsys-news.service
+
+[Install]
+WantedBy=timers.target

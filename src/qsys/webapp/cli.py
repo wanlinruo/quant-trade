@@ -113,6 +113,10 @@ def build_app(
     from qsys.webapp.queries.sector import SectorQuery
     from qsys.webapp.queries.market import MarketQuery
 
+    from qsys.webapp.queries.news_monitor import NewsMonitor
+    news_root = Path(os.environ["QSYS_NEWS_ROOT"]) if os.environ.get("QSYS_NEWS_ROOT") else None
+    since = os.environ.get("QSYS_NEWS_POLL_SINCE")
+    monitor = NewsMonitor(news_root, since) if news_root and since else None
     names = HistoricalSecurityNameLookup(warehouse_root)
     # 兼容过渡（#785）：保留已废弃参数签名以兼容旧 drop-in 启动参数，不再构造旧影子/研究读取器。
     _ = (limit_up_shadow_state_path, limit_up_research_run_path)
@@ -191,10 +195,11 @@ def build_app(
             ops_snapshot_root,
             trading_days=_warehouse_trading_days(warehouse),
             arena_scoring_enabled=arena_reader is not None,
+            news_monitor=monitor,
         ),
         health=health_reader,
         spa_root=spa_root,
-        news_root=Path(os.environ["QSYS_NEWS_ROOT"]) if os.environ.get("QSYS_NEWS_ROOT") else None,
+        news_root=news_root, news_monitor=monitor,
     )
     return create_app(webapp, config)
 

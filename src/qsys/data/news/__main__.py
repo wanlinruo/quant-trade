@@ -11,7 +11,7 @@ from requests import RequestException
 
 from .feed import MAX_BYTES, deadline, download, parse
 from .models import FEEDS, Submission
-from .store import clock, failed, publish, writer
+from .store import clock, collector, failed, publish, writer
 
 
 def no_duplicates(pairs):
@@ -47,12 +47,20 @@ def ingest(db, channel):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("channel", choices=[*FEEDS, "manual"], help="manual 仅从标准输入读取授权 JSON 数组")
+    parser.add_argument("channel", choices=[*FEEDS, "manual", "poll", "report"], help="manual 仅从标准输入读取授权 JSON 数组")
     args = parser.parse_args()
     os.umask(0o027)
     try:
-        with writer(args.root) as db:
-            count = ingest(db, args.channel)
+        if args.channel == "report":
+            from qsys.webapp.queries.news_monitor import report
+            print(json.dumps(report(args.root), ensure_ascii=False))
+            return 0
+        with collector(args.root):
+            if args.channel == "poll":
+                from .poll import run
+                return run(args.root)
+            with writer(args.root) as db:
+                count = ingest(db, args.channel)
     except (ValueError, OSError, sqlite3.Error, RuntimeError):
         print("资讯目录不可用或已有任务", file=sys.stderr)
         return 1

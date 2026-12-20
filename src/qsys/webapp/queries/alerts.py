@@ -33,10 +33,11 @@ def _readable(root: Path) -> bool:
 
 class AlertCenterQuery:
     def __init__(self, roots: Sequence[Path], acks: AlertAckStore | None, *,
-                 clock: Callable[[], datetime] = now_shanghai) -> None:
+                 clock: Callable[[], datetime] = now_shanghai, news_monitor=None) -> None:
         self._roots = tuple(Path(r) for r in roots)
         self.acks = acks
         self._clock = clock
+        self._news = news_monitor
         self._caches: dict[date | None, SingleFlightCache] = {}
 
     def clear(self) -> None:
@@ -51,6 +52,11 @@ class AlertCenterQuery:
         start, end, until = self._window(day)
         readable = [r for r in self._roots if _readable(r)]
         events = AlertSummary(readable).events(start, end) if readable else []
+        if self._news:
+            now = self._clock().astimezone(SHANGHAI)
+            _, extra = self._news.snapshot(datetime.combine(start, time.min, SHANGHAI),
+                                           min(until - timedelta(microseconds=1), now) if until else now)
+            events.extend(extra)
         acks = self.acks.latest(until=until) if self.acks is not None else {}
         return start, end, readable, events, summarize(events), acks
 

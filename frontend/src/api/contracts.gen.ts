@@ -273,7 +273,7 @@ export interface Article {
   link: string
   title: string
   category: "政策" | "监管" | "产业" | "公司" | "机构" | "宏观" | "海外" | "公共事件"
-  stage: "传闻" | "官方回应" | "征求意见" | "正式发布" | "细则" | "执行" | "数据发布" | "解读" | "日程"
+  stage: "传闻" | "官方回应" | "征求意见" | "正式发布" | "细则" | "执行" | "数据发布" | "解读" | "日程" | "政策索引"
   published: string
   revised: string | null
   scheduled: string | null
@@ -1145,7 +1145,7 @@ export interface MonthReturn {
 
 export interface NewsEdition {
   source: string
-  channel: "release" | "analysis" | "fed" | "manual"
+  channel: "release" | "analysis" | "fed" | "gov" | "bcreg" | "enforcement" | "manual"
   revision: number
   raw_time: string | null
   first_received: string
@@ -1155,10 +1155,21 @@ export interface NewsEdition {
 }
 
 export interface NewsHealth {
-  channel: "release" | "analysis" | "fed" | "manual"
+  seven_days: NewsStats | null
+  channel: "release" | "analysis" | "fed" | "gov" | "bcreg" | "enforcement" | "manual"
   attempted: string
   success: string | null
   state: "ok" | "error" | "stale"
+}
+
+export interface NewsStats {
+  cycles: number
+  completed: number
+  succeeded: number
+  retries: number
+  added: number
+  duplicates: number
+  median_cycle_ms: number | null
 }
 
 export interface NewsUnavailable {

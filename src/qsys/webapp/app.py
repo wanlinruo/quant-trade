@@ -53,6 +53,7 @@ class WebappDeps:
     sector: Any | None = None     # queries.sector.SectorQuery
     spa_root: Path | None = None
     news_root: Path | None = None
+    news_monitor: Any | None = None
 
 
 def create_app(deps: WebappDeps, config: WebConfig | None = None) -> FastAPI:
@@ -91,7 +92,8 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     from qsys.webapp.routes.alerts import alerts_router
     from qsys.webapp.stores.alert_acks import AlertAckStore
 
-    alerts = (AlertCenterQuery(deps.alert_roots, AlertAckStore(deps.alert_acks) if deps.alert_acks else None)
+    alerts = (AlertCenterQuery(deps.alert_roots, AlertAckStore(deps.alert_acks) if deps.alert_acks else None,
+                               news_monitor=deps.news_monitor)
               if deps.alert_roots else None)
     app.state.alert_center = alerts
     from qsys.webapp.queries.today import TodayQuery

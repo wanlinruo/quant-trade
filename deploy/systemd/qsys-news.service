@@ -1,0 +1,21 @@
+[Unit]
+Description=Collect qsys official news metadata
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=qsys-news
+Group=qsys-news
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+InaccessiblePaths=/etc/qsys /data/qsys
+ReadWritePaths=/var/lib/qsys-news
+MemoryMax=384M
+CPUQuota=40%
+Nice=15
+TimeoutStartSec=20min
+ExecStart=/bin/sh -ec 'release=$$(readlink -e /opt/qsys/components/web/current); echo "$$release" | /usr/bin/grep -Eq "^/opt/qsys/components/web/releases/[0-9a-f]{40}$$"; cd "$$release"; exec ./venv/bin/python -I -B -m qsys.data.news --root /var/lib/qsys-news poll'

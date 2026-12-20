@@ -59,14 +59,27 @@ def _stamp(text: str) -> datetime:
 
 
 def _health(db, cutoff):
+    from .news_monitor import statistics, _TIMEOUT
+    stats = statistics(db, cutoff)
+    checks = {row[0]: row[1:] for row in db.execute("SELECT * FROM checks ORDER BY channel")}
+    # 统计窗口之外的中断也保留，新的进行中记录不能清除上次失败。
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='polls'").fetchone():
+        until = (cutoff - _TIMEOUT).isoformat(timespec="microseconds")
+        for channel, started in db.execute("""SELECT channel, max(started) FROM polls
+                                              WHERE finished IS NULL AND started <= ? GROUP BY channel""",
+                                           (until,)):
+            previous = checks.get(channel)
+            if not previous or started > previous[0]:
+                checks[channel] = started, previous[1] if previous else None, "interrupted"
     results = []
-    for channel, attempted, success, error in db.execute("SELECT * FROM checks ORDER BY channel"):
+    for channel, (attempted, success, error) in checks.items():
         last = _stamp(success) if success else None
         at = _stamp(attempted)
         if at > cutoff or (last and last > at):
             raise ValueError("采集时钟异常")
         state = "error" if error or not last else "stale" if cutoff-last > _STALE else "ok"
-        results.append(NewsHealth(channel=channel, attempted=at, success=last, state=state))
+        results.append(NewsHealth(channel=channel, attempted=at, success=last, state=state,
+                                  seven_days=stats.get(channel)))
     return results
 
 
