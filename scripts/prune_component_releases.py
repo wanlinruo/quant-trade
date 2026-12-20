@@ -7,6 +7,7 @@
     sudo python3 prune_component_releases.py apply --plan PLAN.json \\
         --plan-sha256 <plan 输出的哈希> --run-dir /data/qsys/var-deployments/<新目录>
 
+plan 可重复传 --component 指定白名单组件，apply 只能沿用已确认清单的范围。
 只依赖标准库，可在节点上直接运行。路径全部取自节点可信白名单
 ``/etc/qsys/component-releases.json``（与安装器一致），不硬编码组件布局。
 
@@ -103,6 +104,48 @@ def plan(specs: list[Spec], rollbacks: dict[str, str]) -> dict:
     return {"candidates": candidates, "kept": kept, "skipped": skipped}
 
 
+def scoped_plan(specs: list[Spec], rollbacks: dict[str, str], components: list[str]) -> dict:
+    """只收窄候选，不收窄引用扫描或服务身份核验。"""
+    if not isinstance(components, list) or not components or not all(
+        isinstance(name, str) and name for name in components
+    ) or len(set(components)) != len(components):
+        raise ValueError("组件选择为空、重复或格式错误")
+    selected = [spec for spec in specs if spec.component in components]
+    if sorted(s.component for s in selected) != sorted(components):
+        raise ValueError("组件不在白名单或不唯一")
+    for spec in selected:
+        root = spec.release_root
+        if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
+            raise ValueError("组件 release 根目录不可信")
+        if any(other != spec and (root.is_relative_to(other.release_root.resolve())
+                                  or other.release_root.resolve().is_relative_to(root)) for other in specs):
+            raise ValueError("组件 release 根目录重叠")
+        rollback = rollbacks.get(spec.component, "")
+        if not SHA.fullmatch(rollback) or not spec.current.is_symlink():
+            raise ValueError("缺少有效的当前版本或回退目标")
+        current = spec.current.resolve(strict=True)
+        if current.parent != root or not SHA.fullmatch(current.name) or not current.is_dir():
+            raise ValueError("当前版本不在组件 release 根目录内")
+        if (root / rollback).is_symlink() or not (root / rollback).is_dir():
+            raise ValueError("回退目录缺失或异常")
+    result = plan(selected, rollbacks)
+    for item in result["candidates"]:
+        path = Path(item["path"])
+        if path.name != item["release"] or path.parent != next(
+            s.release_root for s in selected if s.component == item["component"]
+        ):
+            raise ValueError("候选路径不在受管目录")
+        st = path.stat()
+        item["identity"] = [st.st_dev, st.st_ino, st.st_ctime_ns]
+    result["components"] = sorted(components)
+    result["bindings"] = [
+        {"component": s.component, "root": str(s.release_root),
+         "current": str(s.current.resolve(strict=True)), "rollback": rollbacks[s.component]}
+        for s in selected
+    ]
+    return result
+
+
 def _inside(path: str, roots: list[str]) -> bool:
     return any(path == root or path.startswith(root + "/") for root in roots)
 
@@ -196,7 +239,9 @@ def _plan_bytes(content: dict) -> bytes:
 
 def cmd_plan(args, specs=None, rollbacks=None) -> int:
     specs = specs if specs is not None else load_specs(args.whitelist)
-    result = plan(specs, rollbacks if rollbacks is not None else latest_rollbacks(args.records))
+    targets = rollbacks if rollbacks is not None else latest_rollbacks(args.records)
+    components = getattr(args, "component", None)
+    result = plan(specs, targets) if components is None else scoped_plan(specs, targets, components)
     paths = [c["path"] for c in result["candidates"]]
     result["references"] = references(paths)
     result["estimate"] = inode_estimate(paths)
@@ -225,8 +270,15 @@ def cmd_apply(args, specs=None, rollbacks=None) -> int:
         print(f"运行目录已存在：{run}", file=sys.stderr)
         return 2
     specs = specs if specs is not None else load_specs(args.whitelist)
-    fresh = plan(specs, rollbacks if rollbacks is not None else latest_rollbacks(args.records))
-    if fresh["candidates"] != confirmed["candidates"]:
+    targets = rollbacks if rollbacks is not None else latest_rollbacks(args.records)
+    if "components" in confirmed:
+        fresh = scoped_plan(specs, targets, confirmed["components"])
+        if confirmed.get("references") != {"process": [], "config": [], "symlink": []}:
+            print("原计划引用检查未通过，拒绝执行", file=sys.stderr)
+            return 2
+    else:
+        fresh = plan(specs, targets)
+    if any(confirmed.get(key) != value for key, value in fresh.items()):
         print("当前状态与已确认清单不一致（发布或指针已变化），拒绝执行", file=sys.stderr)
         return 2
     paths = [c["path"] for c in fresh["candidates"]]
@@ -247,6 +299,13 @@ def cmd_apply(args, specs=None, rollbacks=None) -> int:
                     full = os.path.join(dirpath, name)
                     st = os.lstat(full)
                     manifest.write(f"{st.st_ino}\t{st.st_nlink}\t{st.st_size}\t{full}\n")
+    if "components" in confirmed:
+        latest = scoped_plan(load_specs(args.whitelist) if args.whitelist else specs,
+                             latest_rollbacks(args.records) if args.records else targets,
+                             confirmed["components"])
+        if latest != fresh or any(references(paths).values()) or before != identity(specs):
+            print("删除前状态或引用变化，拒绝执行", file=sys.stderr)
+            return 2
     for root in paths:
         shutil.rmtree(root)
         print(f"deleted {root}")
@@ -269,12 +328,17 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("plan", help="只读生成清单")
     p.add_argument("--out", required=True)
+    p.add_argument("--component", action="append", help="仅选择指定组件，可重复")
     a = sub.add_parser("apply", help="按已确认清单删除")
     a.add_argument("--plan", required=True)
     a.add_argument("--plan-sha256", required=True)
     a.add_argument("--run-dir", required=True)
     args = parser.parse_args(argv)
-    return cmd_plan(args) if args.command == "plan" else cmd_apply(args)
+    try:
+        return cmd_plan(args) if args.command == "plan" else cmd_apply(args)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"清理中止，核对清单与实际状态后再处理：{exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
