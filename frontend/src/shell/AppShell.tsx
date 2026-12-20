@@ -4,7 +4,7 @@ import { useShellStatus } from '../api/shell'
 import { usePreviewInfo } from '../api/preview'
 import { usePalette } from '../theme/context'
 import { KillBanner } from './KillBanner'
-import { NAV, pageByKey, DEFAULT_PAGE } from './nav'
+import { APP_NAV, pageByKey, DEFAULT_PAGE } from './nav'
 import { Hero } from '../page/Hero'
 import { PAGE_HEAD_SLOT } from '../page/PageHead'
 import { PAGE_COMPONENTS } from '../pages/registry'
@@ -27,7 +27,7 @@ import {
 const NAV_ICON: Record<string, React.ReactNode> = {
   today: <DashboardOutlined />, alerts: <AlertOutlined />, live: <WalletOutlined />, orders: <SwapOutlined />,
   recon: <SafetyOutlined />, runs: <FileTextOutlined />, paper: <ExperimentOutlined />, market: <FundOutlined />,
-  sector: <AppstoreOutlined />, board: <FireOutlined />, strategies: <CodeOutlined />, backtest: <HistoryOutlined />, ailu: <RobotOutlined />,
+  news: <FileTextOutlined />, sector: <AppstoreOutlined />, board: <FireOutlined />, strategies: <CodeOutlined />, backtest: <HistoryOutlined />, ailu: <RobotOutlined />,
   dataov: <DatabaseOutlined />, tables: <TableOutlined />, catalog: <BookOutlined />, quality: <CheckSquareOutlined />,
   services: <CloudServerOutlined />, nodes: <ClusterOutlined />, releases: <RocketOutlined />,
 }
@@ -122,7 +122,7 @@ export function AppShell() {
     return () => removeEventListener('keydown', f)
   }, [theme.toggle, refresh, toggleSider])
 
-  const items = useMemo(() => NAV.map((g) => ({
+  const items = useMemo(() => APP_NAV.map((g) => ({
     type: 'group' as const, label: g.group,
     children: g.pages.map((x) => {
       const count = x.key === 'alerts' ? status.data?.alerts_open : null

@@ -23,12 +23,13 @@ from qsys.live.config import RiskConfig
 from qsys.live.kill_review import KillReview
 from qsys.live.messages import AccountSnapshot, Heartbeat
 from qsys.ops.daily_report import build_daily_report
+from qsys.webapp.contracts.base import to_aware
 from qsys.webapp.contracts.shell import KillStatus
 from qsys.webapp.contracts.trading import (
     EquityPoint, KillReviewInfo, KillReviewItemInfo, LiveTradingOverview, MoneyObservation,
     OrderStage, PaperAccountDetail, PaperAccountRow, PaperAccounts, PaperBacktestPoint, PaperEquityPoint,
     ReconciliationRecord, ReconCell, RiskLimit, RunBinding, StrategyRunInfo, KillEventInfo, AccountPoint, TradingDayInfo,
-    TradingDisabled, TradingFill, TradingHeartbeat, TradingOrder, TradingOrders,
+    HoldingSymbols, TradingDisabled, TradingFill, TradingHeartbeat, TradingOrder, TradingOrders,
     TradingPosition, TradingReconciliation, TradingReject, TradingRuns,
 )
 from qsys.webapp.queries.shell import build_status
@@ -138,6 +139,19 @@ class TradingQuery:
             return AccountSnapshot.model_validate_json(raw) if raw else None
         except Exception:  # noqa: BLE001
             return None
+
+    def holding_symbols(self) -> HoldingSymbols | TradingDisabled:
+        account = self._account() if self.live_mode else None
+        if account is None:
+            return TradingDisabled()
+        now, at = to_aware(self.clock()), to_aware(account.at)
+        if at.date() != now.date() or not 0 <= (now - at).total_seconds() < 300:
+            return TradingDisabled()
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        remaining = min(at + timedelta(seconds=300), midnight) - now
+        return HoldingSymbols(at=at, valid_for_ms=remaining // timedelta(milliseconds=1), symbols=sorted(
+            symbol for symbol, position in account.positions.items() if position.total_qty > 0
+        ))
 
     def _heartbeat(self, source: str) -> Heartbeat | None:
         if self.transport is None:

@@ -22,14 +22,24 @@ const expired = '复核结果已过期，请刷新重新核验'
 
 export function SectorPage() {
   const params = useSearch()
+  const [focus, setFocus] = useState<string | undefined>(() => {
+    const topic = history.state?.newsTopic
+    return !location.search && typeof topic === 'string' ? topic : undefined
+  })
+  useEffect(() => {
+    if (history.state?.newsTopic) history.replaceState(null, '', location.href)
+    const clear = () => setFocus(undefined)
+    window.addEventListener('popstate', clear)
+    return () => window.removeEventListener('popstate', clear)
+  }, [])
   const day = params.get('day') ?? 'latest'
   const invalid = params.getAll('day').length > 1 || (day !== 'latest' && !validDate(day))
   const replay = [...params.keys()].some(k => k !== 'day')
   // key 变化立刻卸载表格及抽屉，旧响应即便晚于下一次切回也不能复用。
-  return <Session key={params.toString()} day={day} invalid={invalid} replay={replay} />
+  return <Session focus={focus} key={params.toString()} day={day} invalid={invalid} replay={replay} />
 }
 
-function Session({ day, invalid, replay }: { day: string; invalid: boolean; replay: boolean }) {
+function Session({ day, invalid, replay, focus }: { focus?: string; day: string; invalid: boolean; replay: boolean }) {
   const seq = useRef(0)
   const cancel = useRef<(() => void) | null>(null)
   // 仅在预览网关确认旧接口后，允许本次页面内主动点选旧日。URL 不能启用它。
@@ -179,14 +189,14 @@ function Session({ day, invalid, replay }: { day: string; invalid: boolean; repl
   // 外壳每 5 秒刷新。有效期仍逐次判断，仅复用同一次核验的展示树。
   const view = useMemo(() => {
     const r = ready?.review
-    return <SectorReview key={selected} day={selected} phase={replay ? 'intraday' : 'close'}
+    return <SectorReview focus={manual ? undefined : focus} key={selected} day={selected} phase={replay ? 'intraday' : 'close'}
       eligibility={ready ? { available: true, version: ready.version } : { available: false, reason }}
       review={r ? { ...r, researchNote: [
         selected + ' · 沪深非 ST · 当日成分',
         '涨停直取与盘中观测差异 ' + r.differences + ' 处',
         '对账 ' + dateTime(r.reconciled_at).slice(11), r.reviewed_at ? '审定 ' + dateTime(r.reviewed_at) : '按当日同步凭据复核', '复核 ' + dateTime(r.checked_at),
       ].join(' · ') } : null} />
-  }, [ready, selected, replay, reason])
+  }, [ready, selected, replay, reason, focus, manual])
   return <>
     <PageHead>
       <Select size="small" aria-label="复盘交易日" value={invalid || !days.includes(selected) ? undefined : selected} placeholder="选择日期"

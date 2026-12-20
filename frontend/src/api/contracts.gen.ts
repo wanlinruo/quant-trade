@@ -269,6 +269,22 @@ export interface ArenaSectorOverlap {
   symbols: string[]
 }
 
+export interface Article {
+  link: string
+  title: string
+  category: "政策" | "监管" | "产业" | "公司" | "机构" | "宏观" | "海外" | "公共事件"
+  stage: "传闻" | "官方回应" | "征求意见" | "正式发布" | "细则" | "执行" | "数据发布" | "解读" | "日程"
+  published: string
+  revised: string | null
+  scheduled: string | null
+  important_reason: string | null
+  topics: string[]
+  symbols: string[]
+  upstream: string | null
+  downstream: string | null
+  withdrawn: boolean
+}
+
 export interface ArtifactInfo {
   path: string
   bytes: number | null
@@ -782,6 +798,14 @@ export interface HealthReasonInfo {
   check_id: string | null
 }
 
+export interface HoldingSymbols {
+  schema_version: 1
+  enabled: true
+  at: string
+  valid_for_ms: number
+  symbols: string[]
+}
+
 export interface IndexIntraday {
   symbol: string
   name: string
@@ -1117,6 +1141,39 @@ export interface MoneyObservation {
 export interface MonthReturn {
   month: string
   value: number | null
+}
+
+export interface NewsEdition {
+  source: string
+  channel: "release" | "analysis" | "fed" | "manual"
+  revision: number
+  raw_time: string | null
+  first_received: string
+  received: string
+  available: string
+  article: Article | null
+}
+
+export interface NewsHealth {
+  channel: "release" | "analysis" | "fed" | "manual"
+  attempted: string
+  success: string | null
+  state: "ok" | "error" | "stale"
+}
+
+export interface NewsUnavailable {
+  schema_version: 1
+  reason: string
+}
+
+export interface NewsView {
+  schema_version: 1
+  day: string | null
+  as_of: string
+  items: NewsEdition[]
+  calendar: NewsEdition[]
+  health: NewsHealth[]
+  truncated: boolean
 }
 
 export interface NodeInfo {

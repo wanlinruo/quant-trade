@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Input, Modal } from 'antd'
 import { usePalette } from '../theme/context'
-import { PAGES } from './nav'
+import { APP_PAGES } from './nav'
 import { fetchSearchIndex, type SearchItem } from '../api/search'
 
 interface PaletteItem { kind: string; key: string; label: string; hint: string; page: string; params: Record<string, string> }
@@ -43,7 +43,7 @@ export function SearchPalette({ open, recent, onClose, onPick }: { open: boolean
   }, [open])
 
   const pages = useMemo<PaletteItem[]>(
-    () => PAGES.map((x) => ({ kind: '页面', key: x.key, label: x.label, hint: x.group, page: x.key, params: {} })),
+    () => APP_PAGES.map((x) => ({ kind: '页面', key: x.key, label: x.label, hint: x.group, page: x.key, params: {} })),
     [],
   )
   const items = useMemo(() => {

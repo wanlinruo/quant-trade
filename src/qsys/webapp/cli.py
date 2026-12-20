@@ -194,6 +194,7 @@ def build_app(
         ),
         health=health_reader,
         spa_root=spa_root,
+        news_root=Path(os.environ["QSYS_NEWS_ROOT"]) if os.environ.get("QSYS_NEWS_ROOT") else None,
     )
     return create_app(webapp, config)
 

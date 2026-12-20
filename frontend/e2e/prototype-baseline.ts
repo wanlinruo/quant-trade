@@ -20,6 +20,14 @@ export type PageBaseline = { path: string; hero: number | null; strips?: string[
 const T = 2 / 3, O = 1 / 3, F3 = 3 / 5, F2 = 2 / 5
 
 export const BASELINE: Record<string, PageBaseline> = {
+  news: {
+    path: '/app/news', hero: 4,
+    rows: [
+      [{ title: '资讯流', span: 1.12 / 2.12, el: ['region:feed'] }, { title: '资讯详情', span: 1 / 2.12, el: ['region:evidence'] }],
+      [{ title: '关联题材', span: 1, el: ['chart'] }],
+      [{ title: '关联个股', span: 1, el: ['region:symbols'] }],
+    ],
+  },
   // #881 方案 C。第二行只有右侧个股明细，span 按该行唯一面板计算。
   sector: {
     path: 'http://127.0.0.1:4174/app/e2e/sector.html', hero: 4,

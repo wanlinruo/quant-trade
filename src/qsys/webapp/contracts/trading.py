@@ -19,6 +19,14 @@ class TradingDisabled(Contract):
     enabled: Literal[False] = False
 
 
+class HoldingSymbols(Contract):
+    schema_version: Literal[1] = 1
+    enabled: Literal[True] = True
+    at: Timestamp
+    valid_for_ms: int
+    symbols: list[str]
+
+
 class TradingDayInfo(Contract):
     selected: date | None
     available: list[date]
