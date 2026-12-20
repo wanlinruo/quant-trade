@@ -94,7 +94,7 @@ class BoundMarket:
         return dict(zip(bars["symbol"].to_list(), bars["open"].to_list()))
 
     def intraday(
-        self, symbols: Sequence[str], day: date, at: time
+        self, symbols: Sequence[str], day: date, at: time, *, execution: bool = False
     ) -> dict[str, IntradayQuote]:
         """某时刻的最新价与截至该时刻的累计成交量。
 
@@ -111,6 +111,16 @@ class BoundMarket:
         )
         if bars.height == 0:
             return {}
+        if execution:
+            if bars.filter(
+                pl.col("volume").is_null() | ~pl.col("volume").is_finite() | (pl.col("volume") < 0)
+            ).height:
+                raise ValueError(f"{moment} 检查点成交量缺失或非法")
+            # 聚宽首根混合竞价与连续量。检查点保留可见报价，不计这根的量。
+            bars = bars.with_columns(
+                pl.when((pl.col("source") == "joinquant") & (pl.col("dt").dt.time() == time(9, 31)))
+                .then(0.).otherwise(pl.col("volume")).alias("volume")
+            )
         latest = (
             bars.sort(["symbol", "dt"])
             .group_by("symbol", maintain_order=True)
@@ -167,6 +177,20 @@ class BoundMarket:
             for row in rows.iter_rows(named=True)
             if row["is_st"] is not None and row["is_delisting"] is not None
         }
+
+    def opening_volume(self, symbols: Sequence[str], day: date) -> dict[str, int]:
+        """回测开盘撮合量（手）。ETF 只补受管 QMT 表中的同刻记录。"""
+        moment = datetime.combine(day, AUCTION_AT)
+        if moment > self._as_of:
+            return {}
+        out = self.auction_volume(symbols, day)
+        missing = [s for s in symbols if s not in out]
+        if missing:
+            etf = self._query.etf_minute_bars(missing, moment, moment)
+            if etf["symbol"].is_duplicated().any():
+                raise ValueError(f"{day} ETF 竞价量重复")
+            out.update(zip(etf["symbol"].to_list(), etf["volume"].to_list()))
+        return out
 
     def auction_volume(self, symbols: Sequence[str], day: date) -> dict[str, int]:
         """集合竞价成交量，取自分钟线 09:30 那根。取不到返回空。"""

@@ -330,3 +330,59 @@ def test_auction_volume_never_uses_paid_continuous_bars_or_late_ticks():
     assert feed.bind(at(day, 9, 30)).auction_volume(
         ["600001.SH", "600002.SH", "600003.SH"], day
     ) == {"600001.SH": 50, "600002.SH": 20}
+
+
+def test_opening_volume_supplements_etf_only_at_open():
+    day = D[2]
+
+    class Query:
+        def minute_bars(self, symbols, start, end):
+            return pl.DataFrame({"symbol": ["600001.SH"], "volume": [40]})
+
+        def auction_ticks(self, symbols, start, end):
+            return pl.DataFrame(schema={"symbol": pl.String, "ts": pl.Datetime, "volume": pl.Int64})
+
+        def etf_minute_bars(self, symbols, start, end):
+            assert symbols == ["510500.SH"]
+            assert start == end == at(day, 9, 30)
+            return pl.DataFrame({"symbol": symbols, "volume": [60]})
+
+    feed = MarketFeed(Query(), AShareCalendar(SESSIONS))
+    symbols = ["600001.SH", "510500.SH"]
+    assert feed.bind(at(day, 9, 29)).opening_volume(symbols, day) == {}
+    assert feed.bind(at(day, 9, 30)).opening_volume(symbols, day) == dict(zip(symbols, [40, 60]))
+
+
+def test_execution_checkpoint_cannot_reuse_mixed_joinquant_first_minute():
+    day = D[0]
+    symbol = Symbol.parse("600001.SH")
+
+    class Bars:
+        def intraday_bars(self, symbols, day):
+            moments = [at(day, 9, 31), at(day, 9, 32)]
+            return pl.DataFrame({
+                "symbol": [str(symbol)] * 2, "dt": moments, "visible_at": moments,
+                "source": ["joinquant"] * 2, "close": [10., 11.], "volume": [500., 60.],
+            })
+
+    feed = MarketFeed(None, AShareCalendar(SESSIONS), Bars())
+    quotes = intraday_quotes(feed)
+    assert quotes(day, time(9, 31), [symbol])[symbol] == (10., 0)
+    assert quotes(day, time(9, 32), [symbol])[symbol] == (11., 60)
+    assert feed.bind(at(day, 9, 32)).intraday([str(symbol)], day, time(9, 32))[str(symbol)].volume == 560
+
+
+@pytest.mark.parametrize("volume", [None, -1., float("nan")])
+def test_mixed_first_minute_requires_valid_raw_volume(volume):
+    day = D[0]
+
+    class Bars:
+        def intraday_bars(self, symbols, day):
+            return pl.DataFrame({
+                "symbol": symbols, "dt": [at(day, 9, 31)], "visible_at": [at(day, 9, 31)],
+                "source": ["joinquant"], "close": [10.], "volume": [volume],
+            }, schema_overrides={"volume": pl.Float64})
+
+    feed = MarketFeed(None, AShareCalendar(SESSIONS), Bars())
+    with pytest.raises(ValueError, match="检查点成交量"):
+        intraday_quotes(feed)(day, time(9, 31), [Symbol.parse("600001.SH")])

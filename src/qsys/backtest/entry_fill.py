@@ -69,6 +69,8 @@ class EntryFill:
 class MinuteBar:
     open: float
     low: float
+    volume: float | None = None  # 同一可见分钟的手数，缺量不能成交
+    source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

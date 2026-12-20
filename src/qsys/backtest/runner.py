@@ -73,23 +73,31 @@ ENTRY_FILL_LABELS = {
 def entry_fill_rule(mode: str) -> EntryFill | None:
     """网页回测的竞价入场口径。
 
-    ``open`` 为原口径（开盘价 + 通用滑点，不配入场规则，run_id 与旧运行一致）；
-    ``continuous`` 按 09:31 分钟线判定限价能否成交，缺分钟线退回开盘价 +0.5%
+    ``open`` 为原口径（开盘价 + 通用滑点，不配入场规则）；
+    ``continuous`` 按 09:31 分钟线判定限价能否成交，缺分钟线拒单
     （研究文档第 6 节的推荐口径）。
     """
     if mode == "open":
         return None
     if mode == "continuous":
-        return EntryFill(EntryFillMode.CONTINUOUS, slippage=0.005)
+        return EntryFill(EntryFillMode.CONTINUOUS, slippage=0.005, fallback_on_missing=False)
     raise ValueError(f"未知的竞价入场口径：{mode}")
 
 
+def _validate_minute_volume(frame: pl.DataFrame, moment: datetime) -> None:
+    volume = pl.col("volume")
+    if "volume" not in frame.columns or frame.filter(
+        volume.is_null() | ~volume.is_finite() | (volume < 0)
+    ).height:
+        raise ValueError(f"{moment} 分钟成交量缺失或非法")
+
+
 def entry_minute_loader(
-    market_data,
+    market_data, *, with_volume=False,
 ) -> Callable[[date, time, Sequence[Symbol]], dict[Symbol, MinuteBar]]:
     """竞价入场连续竞价口径用的分钟线：取标注为 `at`（bar 收盘时刻）的那一根。
 
-    只认该时刻本身的 bar；没有就不给，由入场口径退回并计数——不拿别的分钟冒充。
+    只认该时刻本身的 bar；没有就不给，由入场口径拒单并计数——不拿别的分钟冒充。
     """
 
     def load(session: date, at: time, symbols: Sequence[Symbol]) -> dict[Symbol, MinuteBar]:
@@ -97,23 +105,32 @@ def entry_minute_loader(
             return {}
         moment = datetime.combine(session, at)
         frame = market_data.minute_bars([str(s) for s in symbols], moment, moment).filter(
-            (pl.col("dt") == moment)
-            & pl.col("open").is_finite() & (pl.col("open") > 0)
+            pl.col("dt") == moment
+        )
+        if frame["symbol"].is_duplicated().any():
+            raise ValueError(f"{moment} 同一证券存在重复分钟线")
+        if with_volume:
+            _validate_minute_volume(frame, moment)
+        frame = frame.filter(
+            pl.col("open").is_finite() & (pl.col("open") > 0)
             & pl.col("low").is_finite() & (pl.col("low") > 0)
         )
         return {
-            Symbol.parse(row["symbol"]): MinuteBar(float(row["open"]), float(row["low"]))
+            Symbol.parse(row["symbol"]): MinuteBar(
+                float(row["open"]), float(row["low"]), row.get("volume") if with_volume else None,
+                "qmt" if with_volume else None,
+            )
             for row in frame.iter_rows(named=True)
         }
 
     return load
 
 
-def standard_entry_minute_loader(query, market_data: CutoverMarketData):
+def standard_entry_minute_loader(query, market_data: CutoverMarketData, *, with_volume=False):
     """工作台和 CLI 共用，规范表按可见时间读取，并保留股票分区完整性检查。"""
     if market_data.config.mode is FacadeMode.CANONICAL:
-        return _visible_loader(query.historical_minute_bars)
-    return entry_minute_loader(market_data)
+        return _visible_loader(query.historical_minute_bars, with_volume=with_volume)
+    return entry_minute_loader(market_data, with_volume=with_volume)
 
 
 def visible_entry_minute_loader(
@@ -129,7 +146,7 @@ def visible_entry_minute_loader(
     return _visible_loader(query.bar_minute_1m)
 
 
-def _visible_loader(read_bars):
+def _visible_loader(read_bars, *, with_volume=True):
     def load(session: date, at: time, symbols: Sequence[Symbol]) -> dict[Symbol, MinuteBar]:
         if not symbols:
             return {}
@@ -137,16 +154,21 @@ def _visible_loader(read_bars):
         visible = read_bars(
             [str(symbol) for symbol in symbols],
             datetime.combine(session, time(9, 30)), moment,
-            columns=("symbol", "ts", "open", "low", "visible_at"),
+            columns=("symbol", "ts", "open", "low", "visible_at") + (("volume", "source") if with_volume else ()),
         ).filter((pl.col("visible_at") == moment) & (pl.col("ts") <= moment))
         if visible["symbol"].is_duplicated().any():
             raise ValueError(f"{moment} 同一证券存在重复可见分钟线")
+        if with_volume and ("volume" in visible.columns or "source" in visible.columns):
+            _validate_minute_volume(visible, moment)
         valid = visible.filter(
             pl.col("open").is_finite() & (pl.col("open") > 0)
             & pl.col("low").is_finite() & (pl.col("low") > 0)
         )
         return {
-            Symbol.parse(row["symbol"]): MinuteBar(float(row["open"]), float(row["low"]))
+            Symbol.parse(row["symbol"]): MinuteBar(
+                float(row["open"]), float(row["low"]), row.get("volume"),
+                row.get("source") if with_volume else None,
+            )
             for row in valid.iter_rows(named=True)
         }
 
@@ -211,7 +233,8 @@ def execute_backtest(
         schedule_validator=validate_schedule,
         entry_fill=entry,
         entry_minutes=(
-            entry_minutes or standard_entry_minute_loader(query, market_data) if entry is not None else None
+            entry_minutes or standard_entry_minute_loader(query, market_data, with_volume=True)
+            if entry is not None else None
         ),
     ).run(start, end)
 
@@ -238,6 +261,7 @@ def execute_backtest(
                 "source": "web",
                 # 单独存一份策略参数，页面无需从平铺的配置里猜哪些是参数
                 "params": dict(typed),
+                "volume_model": "visible-volume-v1",
                 "entry_fill": entry.label() if entry is not None else "开盘价成交",
                 "entry_fill_mode": (
                     entry.mode.value if entry_rule is not None else entry_fill

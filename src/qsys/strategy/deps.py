@@ -82,7 +82,7 @@ def intraday_quotes(market: MarketFeed):
 
     def quotes(session: date, at: time, symbols):
         bound = market.bind(datetime.combine(session, at))
-        got = bound.intraday([str(s) for s in symbols], session, at)
+        got = bound.intraday([str(s) for s in symbols], session, at, execution=True)
         requested = {str(s) for s in symbols}
         missing = requested - set(got)
         if missing:

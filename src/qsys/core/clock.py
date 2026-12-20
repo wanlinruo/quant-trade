@@ -17,6 +17,7 @@ from qsys.core.calendar import TradingCalendar
 class Phase(StrEnum):
     SESSION_START = "session_start"  # 盘前：当日 bar 尚不可见
     AUCTION = "auction"  # 集合竞价已结算：当日 open 已确定，其余仍不可见
+    MATCH = "match"  # 引擎按实际撮合时间结算，再触发同刻检查点
     CHECKPOINT = "checkpoint"  # 盘中某时刻：只有当时及更早的分钟线可见
     BAR = "bar"  # 收盘：当日 bar 可见
     SESSION_END = "session_end"  # 收盘后：记录与复盘
@@ -67,7 +68,7 @@ class BacktestClock(Clock):
     def auction_at(self) -> time | None:
         return self._auction_at
 
-    def ticks(self) -> Iterator[tuple[datetime, Phase]]:
+    def ticks(self, *, matches: Sequence[time] = ()) -> Iterator[tuple[datetime, Phase]]:
         for session in self._sessions:
             self._session = session
             moments = [(datetime.combine(session, self.PRE_OPEN), Phase.SESSION_START)]
@@ -75,6 +76,7 @@ class BacktestClock(Clock):
                 moments.append(
                     (datetime.combine(session, self._auction_at), Phase.AUCTION)
                 )
+            moments += [(datetime.combine(session, at), Phase.MATCH) for at in matches]
             moments += [
                 (datetime.combine(session, at), Phase.CHECKPOINT)
                 for at in self._checkpoints
@@ -83,6 +85,11 @@ class BacktestClock(Clock):
                 (self._calendar.close_time(session), Phase.BAR),
                 (datetime.combine(session, self.POST_CLOSE), Phase.SESSION_END),
             ]
+            if matches:
+                close = self._calendar.close_time(session)
+                if any(not moments[0][0] <= t <= close for t, _ in moments[1:-2]):
+                    raise ValueError("intraday event outside session")
+                moments.sort(key=lambda item: item[0])
             for moment, phase in moments:
                 self._now = moment
                 yield moment, phase
