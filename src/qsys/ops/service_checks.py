@@ -741,6 +741,20 @@ def _system_disk_capacity(ctx: CheckContext) -> CheckResult:
     return CheckResult({"ok": OK, "warn": WARN, "fail": BAD}[disk.level], expected, actual)
 
 
+def _extra_disk_capacity(ctx: CheckContext) -> CheckResult:
+    from qsys.ops.storage import extra_disk_status
+
+    expected = f"研究盘挂载正常，剩余 ≥ {_gib(FREE_WARN_BYTES)}（低于 {_gib(FREE_FAIL_BYTES)} 判失败）"
+    if ctx.storage_base != Path("/data/qsys"):
+        return CheckResult(SKIP, expected, "未配置生产存储根目录")
+    try:
+        disk = extra_disk_status()
+    except OSError as exc:
+        return CheckResult(BAD, expected, f"研究盘核验失败：{exc.strerror or str(exc)}")
+    return CheckResult({"ok": OK, "warn": WARN, "fail": BAD}[disk.level], expected,
+                       f"研究盘剩余 {_gib(disk.free)} / 共 {_gib(disk.total)}")
+
+
 def _retention(ctx: CheckContext) -> CheckResult:
     expected = "无到期未处理的副本，无未登记目录"
     if ctx.storage_base is None or not ctx.storage_base.exists():
@@ -835,6 +849,7 @@ CHECKS: tuple[ServiceCheck, ...] = (
     ServiceCheck("catalog-verify", "源别名对得上数据", "bar_minute_1m", _source_aliases_resolve),
     ServiceCheck("service-checks", "磁盘剩余容量", "/data/qsys", _disk_capacity),
     ServiceCheck("service-checks", "系统盘剩余容量", "/", _system_disk_capacity),
+    ServiceCheck("service-checks", "研究盘剩余容量", "/data/qsys-extra", _extra_disk_capacity),
     ServiceCheck("service-checks", "存储保留策略", "/data/qsys", _retention),
     ServiceCheck("service-checks", "站点证书有效期", "wanlinruo.cn:8443", _certificate),
 )

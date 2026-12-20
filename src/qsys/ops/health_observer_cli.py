@@ -600,7 +600,7 @@ class InfraAlerts:
 
     def read(self, transport) -> dict:
         from qsys.ops.infra import failed_units
-        from qsys.ops.storage import disk_status
+        from qsys.ops.storage import disk_status, extra_disk_status
 
         reading: dict = {}
         try:
@@ -612,6 +612,11 @@ class InfraAlerts:
             reading["disk_free_bytes"] = disk_status(self.storage_base).free
         except OSError as exc:
             log.info("infra_watch.disk_unavailable", error=str(exc))
+        if self.storage_base == Path("/data/qsys"):
+            try:
+                reading["extra_disk_free_bytes"] = extra_disk_status().free
+            except OSError as exc:
+                reading["extra_disk_error"] = exc.strerror or str(exc)
         try:
             reading["system_disk_free_bytes"] = disk_status(Path("/")).free
         except OSError as exc:

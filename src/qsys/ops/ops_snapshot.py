@@ -134,6 +134,20 @@ def _disk_state(free: int | None) -> str:
     return "failed" if free < FREE_FAIL_BYTES else "warning" if free < FREE_WARN_BYTES else "ok"
 
 
+def extra_disk_row() -> tuple[dict, dict[str, str]]:
+    from qsys.ops.storage import EXTRA_MOUNT, extra_disk_status
+
+    row = {"id": "extra", "label": "研究盘", "mount": str(EXTRA_MOUNT),
+           "fail_below_bytes": FREE_FAIL_BYTES}
+    try:
+        disk = extra_disk_status()
+    except OSError as exc:
+        return dict(row, free_bytes=None, total_bytes=None, used_bytes=None, state="unknown"), {
+            "disk_extra": f"研究盘核验失败：{exc.strerror or str(exc)}"}
+    return dict(row, free_bytes=disk.free, total_bytes=disk.total, used_bytes=disk.used,
+                state=_disk_state(disk.free)), {}
+
+
 def disk_rows(statvfs: Callable[[str], os.statvfs_result] = os.statvfs) -> tuple[list[dict], dict[str, str]]:
     rows, missing = [], {}
     for disk_id, label, mount in DISKS:
@@ -475,9 +489,13 @@ def security_rows(path: Path | None, now: datetime) -> tuple[list[dict], dict[st
 def build_nodes(now: datetime, *, proc: Path, health, previous: dict | None,
                 statvfs=os.statvfs, show=systemctl_show, sleep=time.sleep,
                 service_runs: Path | None = None, alert_root: Path | None = None,
-                security: Path | None = None) -> dict:
+                security: Path | None = None, include_extra: bool = False) -> dict:
     metrics = sample_linux(proc, sleep)
     disks, missing = disk_rows(statvfs)
+    if include_extra:
+        extra, errors = extra_disk_row()
+        disks.append(extra)
+        missing.update(errors)
     win_rows, win_state, win_missing = windows_rows(health)
     samples, sample_missing = read_samples(health, now)
     windows, host_procs, host_missing = windows_host(samples, now)
@@ -492,7 +510,9 @@ def build_nodes(now: datetime, *, proc: Path, health, previous: dict | None,
     missing |= win_missing | sample_missing | host_missing | sec_missing
     procs = [process_row(unit, label, show(unit)) for unit, label in RESIDENT_UNITS] + win_rows + host_procs
     disk_states = {d["state"] for d in disks}
-    linux_state = ("failed" if "failed" in disk_states else "warning" if "warning" in disk_states
+    # 保留每块盘各自的告警。研究盘证据缺失时，已有容量预警不能掩盖缺失。
+    linux_state = ("failed" if "failed" in disk_states else "unknown" if "disk_extra" in missing
+                   else "warning" if "warning" in disk_states
                    else "unknown" if None in metrics.values() or "unknown" in disk_states else "ok")
     windows["state"] = _worst([win_state, windows["state"]]) if windows["state"] != "unknown" else win_state
     return {
@@ -717,9 +737,10 @@ def main(argv: list[str] | None = None) -> int:
     health = HealthStoreReader((args.health_state,)) if args.health_state else None
     now = datetime.now(timezone.utc)
     nodes = args.output / "nodes.json"
+    include_extra = args.output == Path("/home/ubuntu/qsys/var/ops-snapshots")
     write_atomic(nodes, build_nodes(now, proc=args.proc, health=health, previous=_read_previous(nodes),
                                     service_runs=args.service_runs, alert_root=args.alert_root,
-                                    security=args.security))
+                                    security=args.security, include_extra=include_extra))
     write_atomic(args.output / "releases.json", build_releases(now, whitelist=args.whitelist, summary=args.release_summary))
     return 0
 

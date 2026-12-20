@@ -62,6 +62,8 @@ _ALL = (
     _k("observer.schedule.failed", "health-observer", "incident", {C, I}, "{title}", "定时任务最近执行失败"),
     # ---- 基础设施巡检（infra_watch.Finding.key 映射）----
     _k("infra.disk.data", "health-observer", "incident", {W, C, I}, "{title}", "数据盘余量；subject 为空"),
+    _k("infra.disk.extra", "health-observer", "incident", {W, C, I}, "{title}", "研究盘余量"),
+    _k("infra.disk.extra_mount", "health-observer", "incident", {C, I}, "{title}", "研究盘挂载"),
     _k("infra.disk.system", "health-observer", "incident", {W, C, I}, "{title}", "系统盘余量"),
     _k("infra.cert.expiry", "health-observer", "incident", {W, C, I}, "{title}", "站点证书到期"),
     _k("infra.unit.failed", "health-observer", "incident", {C, I}, "{title}", "systemd 单元失败；subject 为单元名"),
