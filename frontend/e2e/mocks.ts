@@ -1,3 +1,4 @@
+import { stockResponse } from './stockFixture'
 import { sectorResponse } from './sectorFixture'
 import type { Page } from '@playwright/test'
 import market from './fixtures/market.json' with { type: 'json' }
@@ -34,6 +35,10 @@ const CLEAR = {
 
 /** 所有页面接口的生产形状夹具；e2e 用例共用。 */
 export async function mockApi(page: Page) {
+  await page.route('**/api/app/stock?*', r => {
+    const q = new URL(r.request().url()).searchParams
+    return r.fulfill({ json: stockResponse(q.get('symbol') ?? '', q.get('day') ?? '') })
+  })
   await page.route('**/healthz', (r) => r.fulfill({ json: { status: 'ok' } }))
   await page.route('**/api/app/shell/status', (r) => r.fulfill({ json: CLEAR }))
   await page.route('**/api/app/news*', r => r.fulfill({ json: { schema_version: 1, reason: '资讯源尚未配置' } }))

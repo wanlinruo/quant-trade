@@ -1885,6 +1885,78 @@ export interface StageVersionRef {
   version_id: string
 }
 
+export interface StockDay {
+  dt: string
+  open: number
+  high: number
+  low: number
+  close: number
+  factor: number | null
+  amount: number
+  volume: number
+  pre_close: number | null
+  pct_change: number | null
+  turnover_ratio: number | null
+  market_cap: number | null
+  pe_ttm: number | null
+  pb: number | null
+}
+
+export interface StockLimit {
+  kind: "U" | "Z"
+  first: string | null
+  height: number | null
+  opens: number | null
+}
+
+export interface StockPeer {
+  symbol: string
+  name: string
+  change: number
+  concepts: string[]
+}
+
+export interface StockResearch {
+  schema_version: 1
+  scope: "close"
+  symbol: string
+  day: string
+  name: string | null
+  checked: string
+  status: string
+  version: string | null
+  daily: StockDay | null
+  candles: StockDay[]
+  minutes: [string, number, number][]
+  amount_diff: number | null
+  volume_diff: number | null
+  flow: number | null
+  buckets: (number | null)[]
+  limit: StockLimit | null
+  topics: StockTopic[]
+  total: number | null
+  peers: StockPeer[]
+  news: [string, string][]
+  disclosures: [string, string, string][]
+  watch: EventWatch | null
+  missing: Record<string, string>
+}
+
+export interface StockTopic {
+  code: string
+  name: string
+  valid: number
+  advancing: number
+  up: number | null
+  broken: number | null
+  rank: number | null
+}
+
+export interface StockUnavailable {
+  scope: "unavailable"
+  reason: string
+}
+
 export interface StrategyDetail {
   id: string
   name: string

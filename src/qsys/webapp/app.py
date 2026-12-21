@@ -78,6 +78,7 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     from qsys.webapp.queries.board import BoardQuery
     from qsys.webapp.routes.ailu import ailu_router
     from qsys.webapp.queries.research import ResearchQuery
+    from qsys.webapp.routes.stock import stock_router
     from qsys.webapp.routes.sector import sector_router
     from qsys.webapp.routes.news import news_router
     from qsys.webapp.routes.board import board_router
@@ -107,6 +108,7 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
     app.include_router(alerts_router(alerts))
     app.include_router(market_router(deps.market))
     app.include_router(ailu_router(arena=deps.arena, name_lookup=deps.name_lookup))
+    app.include_router(stock_router(deps.sector, deps.news_root))
     app.include_router(sector_router(deps.sector))
     app.include_router(news_router(deps.news_root))
     app.include_router(board_router(BoardQuery(deps.board, deps.market, relay=deps.board_relay)))

@@ -1,3 +1,4 @@
+import { ResearchLink } from '../stock/journey'
 import { useEffect, useState, type ReactNode } from 'react'
 import { Button, Input } from 'antd'
 import { getJson } from '../../api/client'
@@ -101,6 +102,7 @@ function Originals({ match, privateMode = false }: { match: (s: string) => boole
       <summary>{doc.date}　<b>{doc.name} · {doc.symbol}</b>　{doc.title}</summary>
       <p>{doc.type} · 涉及{doc.subject}　{doc.body}</p>
       <p>{doc.note}</p>
+      {!privateMode && <ResearchLink compact symbol={doc.symbol} day={doc.date} label="公司公告" />}
       {!privateMode && <><a href={doc.url} rel="noopener noreferrer" target="_blank">巨潮原文 PDF ↗</a>
         {doc.type === '更正' && <a href={revised} rel="noopener noreferrer" target="_blank">　更正后文件 ↗</a>}</>}
     </details>)}
@@ -108,7 +110,7 @@ function Originals({ match, privateMode = false }: { match: (s: string) => boole
   </Panel>
 }
 
-function Groups({ rows }: { rows: Row[] }) {
+function Groups({ rows, privateMode = false }: { rows: Row[]; privateMode?: boolean }) {
   const [limit, show] = useState(30)
   return <Panel title="结构化记录" extra={rows.length + ' 组'}>
     <small>按证券、公告日、方向、阶段及期间归组。明细不累加，预案与实施分列。</small>
@@ -117,6 +119,7 @@ function Groups({ rows }: { rows: Row[] }) {
         <summary>{b.announced}　<b>{g.symbol} · {g.kind}</b>　{g.stage}
           {g.action && ' · ' + g.action}　{g.count} 行 {b.error && ' · 批次不完整'}</summary>
         <p>{g.period && '期间 ' + g.period + ' · '}{b.source} · v{b.revision} · 本版批次首见 {dateTime(b.changed)}</p>
+        {!privateMode && !b.error && <ResearchLink compact symbol={g.symbol} day={b.announced} label="公司公告" />}
         <small>本批收到 {dateTime(b.received)} · 组指纹 {g.fingerprint.slice(0, 12)}{b.error && ' · ' + b.error}</small>
       </details>)}
     {!rows.length && <p>当前范围无匹配记录</p>}
@@ -226,7 +229,7 @@ function Risk({ data, rows }: { data?: CompanyEvents; rows: Row[] }) {
     </Panel>
     {holdings && <div className="news-grid">
       <div><Originals match={match} privateMode />
-        {data && <Groups rows={rows.filter(r => match(r.group.symbol))} />}</div>
+        {data && <Groups privateMode rows={rows.filter(r => match(r.group.symbol))} />}</div>
       <div>{data && <Watch data={data} match={match} />}</div>
     </div>}
   </>
