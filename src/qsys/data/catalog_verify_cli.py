@@ -12,6 +12,7 @@ from qsys.data.catalog.verification import verify_session
 from qsys.data.cutover_health import refresh_session_health, canonical_required_relations
 from qsys.data.catalog.health import HealthStatus
 from qsys.data.query_budget import query_budget
+from qsys.data.pipeline.sector_epoch import invalidate, validate_roots
 from qsys.data.storage import Warehouse
 from qsys.ops.services import RUNNING, ServiceRun, effective_status, load_runs
 from qsys.paper.calendar import load_trading_calendar
@@ -30,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="要验证的交易日；不给则取最近一个已收盘交易日")
     args = parser.parse_args(argv)
 
+    validate_roots(args.warehouse, args.service_runs, "catalog-verify", args.service_runs_input)
     with ServiceRun.open(args.service_runs, "catalog-verify") as run:
         with run.step("确定交易日", interface="Tushare trade_cal") as step:
             calendar = load_trading_calendar(args.config)
@@ -56,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
                 step.skip(f"{running[-1]['run_id']} 同步仍在运行，本次不重复验证")
                 print(f"{day} 指标字典验证：同步仍在运行，跳过")
                 return 0
+            invalidate(run, args.service_runs_input)
             with tempfile.TemporaryDirectory(prefix="qsys-catalog-query-") as temporary:
                 with query_budget(memory_limit_mb=512, temp_root=Path(temporary),
                                   max_temp_directory_mb=1024, threads=1):
