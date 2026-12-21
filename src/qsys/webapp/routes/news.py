@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Request
 
+from qsys.data.dragon.report import DragonReport
 from qsys.data.events.snapshot import CompanyEvents, read
 from qsys.webapp.contracts.news import NewsUnavailable, NewsView
 from qsys.webapp.queries.news import read_news
@@ -38,5 +39,19 @@ def news_router(root: Path | None) -> APIRouter:
             return no_store(read(Path(location)))
         except (OSError, ValueError, RuntimeError, OverflowError):
             return no_store(NewsUnavailable(reason="公司事件快照缺失、过期或校验失败"))
+
+    @router.get("/api/app/dragon", response_model=DragonReport | NewsUnavailable)
+    def dragon(request: Request):
+        from qsys.data.dragon.store import read as read_dragon
+
+        if request.query_params:
+            return no_store(NewsUnavailable(reason="龙虎榜仅提供最新盘后快照"))
+        location = os.environ.get("QSYS_DRAGON_ROOT")
+        if not location:
+            return no_store(NewsUnavailable(reason="龙虎榜未配置"))
+        try:
+            return no_store(read_dragon(Path(location)))
+        except (OSError, ValueError, RuntimeError, OverflowError):
+            return no_store(NewsUnavailable(reason="龙虎榜快照缺失、过期或校验失败"))
 
     return router

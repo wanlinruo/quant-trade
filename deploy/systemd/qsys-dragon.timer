@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh qsys trading disclosures after close
+
+[Timer]
+OnCalendar=*-*-* 21:35:00 Asia/Shanghai
+AccuracySec=30s
+Persistent=true
+Unit=qsys-dragon.service
+
+[Install]
+WantedBy=timers.target

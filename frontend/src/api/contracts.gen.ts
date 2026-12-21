@@ -744,6 +744,52 @@ export interface DomainSummary {
   status_counts: Record<string, number>
 }
 
+export interface DragonEntry {
+  symbol: string
+  name: string
+  reason: string
+  period: "单日" | "多日" | "分类披露" | "待核"
+  buy: string | null
+  sell: string | null
+  seats: DragonSeat[]
+}
+
+export interface DragonName {
+  name: string
+  orgs: string[]
+}
+
+export interface DragonReport {
+  schema_version: 1
+  created: string
+  session: string
+  start: string
+  fingerprint: string
+  entries: DragonEntry[]
+  directory: DragonName[]
+  windows: DragonWindow[]
+}
+
+export interface DragonSeat {
+  side: "0" | "1"
+  exalter: string
+  buy: string | null
+  sell: string | null
+}
+
+export interface DragonWindow {
+  length: 5 | 10 | 20
+  cutoff: string
+  eligible: number
+  valid: number
+  starts: number
+  symbols: number
+  average: number | null
+  middle: number | null
+  index_mean: number | null
+  wins: number | null
+}
+
 export interface EffectItem {
   symbol: string
   name: string

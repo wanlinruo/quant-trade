@@ -1,3 +1,4 @@
+import { Dragon } from './Dragon'
 import { ResearchLink } from '../stock/journey'
 import { useEffect, useState, type ReactNode } from 'react'
 import { Button, Input } from 'antd'
@@ -10,7 +11,7 @@ import { useHoldings } from './useHoldings'
 import { revised, verified } from './verified'
 import './events.css'
 
-const tabs = ['综合资讯', '公司公告', '财经日历', '持仓风险']
+const tabs = ['综合资讯', '公司公告', '财经日历', '持仓风险', '龙虎榜']
 const boards: Record<string, string> = {
   '000002.SH': '上证 A 股', '399107.SZ': '深证 A 股', '000688.SH': '科创 50',
   '399102.SZ': '创业板综合', '899050.BJ': '北证 50',
@@ -60,7 +61,7 @@ export function EventHub({ news, children, historyMode, version }: Props) {
         style={tab === i ? { color: p.accent, borderBottomColor: p.accent } : {}}>
         {i === 2 && !data ? '财经日历 · 合并' : name}</button>)}
     </nav>
-    {tab === 0 ? <>
+    {tab === 4 ? <Dragon version={version} /> : tab === 0 ? <>
       {data && <div className="event-brief" style={{ background: p.panel, borderColor: p.border }}>
         <b>公告速览</b>
         <button onClick={() => go(1)}>近七日 {rows.length} 组结构化记录 →</button>
