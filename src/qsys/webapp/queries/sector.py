@@ -13,7 +13,7 @@ from time import monotonic
 
 import structlog
 
-from qsys.data.board.concept_breadth import Metric, _sample, offline_breadth
+from qsys.data.board.concept_breadth import Metric, _sample, offline_breadth, rotation
 from qsys.data.board.concept_drilldown import offline_drilldown
 from qsys.data.query import WarehouseQuery
 from qsys.data.storage import Warehouse
@@ -49,6 +49,8 @@ def _present(days: list[ArchiveDay], checked: datetime, *, versions: dict[date, 
         for row in offline_breadth(sessions[0], previous, sessions=sessions).rows:
             prior[row.code] = row.advance_ratio
 
+    sample = _sample(inputs)
+    prior_sample = _sample(previous) if previous else None
     concepts = []
     leaders = set()
     for r, group in zip(rows, detail.concepts, strict=True):
@@ -60,7 +62,9 @@ def _present(days: list[ArchiveDay], checked: datetime, *, versions: dict[date, 
             if metric is not None:
                 ratio = float(metric.value) if metric.value is not None else None
                 history.append(SectorPoint(day=d, ratio=ratio))
+        movement = rotation(sample, prior_sample, r.code)
         concepts.append(SectorConcept(
+            rotation=vars(movement) if movement else None,
             code=r.code, name=current.concepts[r.code], members=r.members, valid=r.valid,
             excluded=r.excluded, missing=r.missing, advancing=r.advancing, comparable=r.comparable,
             metrics=SectorMetrics(up=_metric(r.up), broken=_metric(r.broken), highest=_metric(r.highest),
@@ -75,7 +79,6 @@ def _present(days: list[ArchiveDay], checked: datetime, *, versions: dict[date, 
         opens=opens.get(s.symbol), amount=float(s.amount) if s.amount is not None else None,
     ) for s in detail.stocks if s.limit_type or s.symbol in leaders]
     # 全市场统计使用同口径有效股全集，包括没有概念归属的证券。
-    sample = _sample(inputs)
     valid = sample.valid.keys()
     summary = SectorSummary(
         withUp=sum(bool(r.up_symbols) for r in rows) if all(r.valid for r in rows) else None,

@@ -1680,6 +1680,7 @@ export interface SearchItem {
 }
 
 export interface SectorConcept {
+  rotation: SectorRotation | null
   code: string
   name: string
   members: number
@@ -1747,6 +1748,13 @@ export interface SectorReviewData {
   reviewed_at: string | null
   checked_at: string
   differences: number
+}
+
+export interface SectorRotation {
+  common: number
+  risingBoth: number
+  turnedUp: number
+  lostAdvance: number
 }
 
 export interface SectorStock {

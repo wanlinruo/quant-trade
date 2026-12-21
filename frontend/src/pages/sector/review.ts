@@ -20,6 +20,7 @@ export interface Concept {
   missing: number
   advancing: number
   comparable: number | null
+  rotation?: import("../../api/contracts.gen").SectorRotation | null
   metrics: Record<SortKey, Metric> // 比例和变化率均为小数
   history: { day: string; ratio: number | null; available: boolean }[]
   earliest: Leaders
@@ -94,4 +95,25 @@ export function completeLists({ concepts, stocks }: Review) {
       && [...c.earliest.symbols, ...c.highest.symbols, ...c.largest.symbols]
         .every(s => bySymbol.get(s)?.concepts.includes(c.code))
   })
+}
+
+// 只描述盘后 U 名单的时间顺序，不以题材归属推断因果。
+export function sealSequence(review: Review, c: Concept) {
+  const up = review.stocks.filter(s => s.kind === 'U' && s.concepts.includes(c.code))
+  if (!up.length || c.metrics.up.value !== up.length) return null
+  const reopened = up.every(s => s.opens !== null && Number.isInteger(s.opens) && s.opens >= 0)
+    ? up.filter(s => s.opens !== null && s.opens > 0).length : null
+  const times = up.map(s => s.firstSeal)
+  const result = { total: up.length, reopened }
+  if (!times.every((t): t is string => !!t &&
+    /^(?:09:(?:2[5-9]|[3-5]\d):[0-5]\d|10:[0-5]\d:[0-5]\d|11:(?:[0-2]\d:[0-5]\d|30:00)|1[34]:[0-5]\d:[0-5]\d|15:00:00)$/.test(t)))
+    return { ...result, sequence: null }
+  const seconds = times.map(t => {
+    const [h, m, s] = t.split(':').map(Number)
+    return h * 3600 + m * 60 + s
+  })
+  const first = Math.min(...seconds)
+  const leaders = seconds.filter(t => t === first).length
+  const within = seconds.filter(t => t > first && t - first <= 1800).length
+  return { ...result, sequence: { leaders, within, later: up.length - leaders - within } }
 }

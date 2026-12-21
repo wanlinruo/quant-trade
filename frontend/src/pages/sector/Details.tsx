@@ -8,7 +8,7 @@ import { usePalette } from '../../theme/context'
 import { Missing, MissingBlock } from '../../ui/Missing'
 import { Num } from '../../ui/Num'
 import { StatusTag } from '../../ui/StatusTag'
-import { compare, type Concept, type Kind, type Review, type Stock } from './review'
+import { compare, sealSequence, type Concept, type Kind, type Review, type Stock } from './review'
 
 function amount(stock: Stock) {
   return stock.amount === null ? null : (stock.amount / 1e8).toFixed(2)
@@ -28,6 +28,31 @@ function ResearchNote({ review }: { review: Review }) {
   return review.researchNote ? <div className="sector-research" style={{ color: p.muted, fontSize: 12, marginBottom: 8 }}>
     <StatusTag s="warn" text="盘后研究 · 未定版" /> {review.researchNote}
   </div> : null
+}
+
+function Rotation({ review, concept: c }: { review: Review; concept: Concept }) {
+  const p = usePalette()
+  const move = c.rotation
+  const seals = sealSequence(review, c)
+  const ratio = c.metrics.advance.value
+  const market = review.summary.ratio
+  const spread = ratio === null || market === null ? null : (ratio - market) * 100
+  return <details style={{ marginTop: 10, color: p.muted, fontSize: 12, lineHeight: 1.9 }}>
+    <summary style={{ cursor: 'pointer', color: p.head }}>强弱与扩散 · {spread === null ? '缺少可比样本' :
+      '上涨占比较市场 ' + (spread > 0 ? '+' : '') + spread.toFixed(2) + ' 个百分点'}</summary>
+    <div>市场基准为沪深非 ST 有效样本，共 {int(review.summary.valid)} 家。</div>
+    {move ? <div>相邻交易日共同有效 {int(move.common)} 家，两日均涨 {int(move.risingBoth)} 家，
+      转涨 {int(move.turnedUp)} 家，由涨转平或跌 {int(move.lostAdvance)} 家。</div>
+      : <div>缺少相邻交易日共同有效样本，无法比较扩散。</div>}
+    {seals ? <>
+      <div>盘后涨停 {seals.total} 家，其中开板后收盘封住
+        {seals.reopened === null ? '的家数缺失' :
+          ' ' + seals.reopened + ' 家（' + pct(seals.reopened / seals.total, 1) + '）'}。</div>
+      {seals.sequence ? <div>最早首封 {seals.sequence.leaders} 家，随后 30 自然分钟内首封 {seals.sequence.within} 家，
+        更晚 {seals.sequence.later} 家。含午休，仅表示先后顺序。</div>
+        : <div>首封时间不完整，不比较先后。</div>}
+    </> : <div>无完整涨停样本，无法比较首封与回封。</div>}
+  </details>
 }
 
 function Overview({ concept: c, review, openStock }: { concept: Concept; review: Review; openStock: PickStock }) {
@@ -76,6 +101,7 @@ function Overview({ concept: c, review, openStock }: { concept: Concept; review:
         </div>
       })}
     </div>
+    <Rotation review={review} concept={c} />
   </Panel>
 }
 
