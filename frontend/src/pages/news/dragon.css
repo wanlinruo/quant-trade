@@ -1,0 +1,15 @@
+.dragon-grid { display: grid; grid-template-columns: minmax(320px, 36%) minmax(0, 1fr); gap: 10px; }
+.dragon-options { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; }
+.dragon-list { max-height: 470px; overflow: auto; }
+.dragon-list button { display: block; text-align: left; width: 100%; background: transparent; cursor: pointer;
+  font: inherit; border: 0; border-left: 3px solid; border-bottom: 1px solid #8883; padding: 8px; }
+.dragon-list button:hover, .dragon-list button[aria-pressed=true] { background: #8881; }
+.dragon table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; margin-bottom: 12px; }
+.dragon :is(th,td) { padding: 6px 4px; text-align: right; white-space: nowrap; border-bottom: 1px solid #8883; }
+.dragon :is(th,td):first-child { text-align: left; min-width: 110px; white-space: normal; }
+.dragon th { background: #8881; }
+@media (max-width: 920px) {
+  .dragon-grid { display: block; }
+  .dragon-list { max-height: 180px; }
+  .dragon table { font-size: 12px; }
+}

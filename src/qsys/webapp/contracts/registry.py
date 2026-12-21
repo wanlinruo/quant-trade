@@ -24,6 +24,7 @@ from qsys.webapp.contracts.research import (
 )
 from qsys.webapp.contracts.stock import StockLookup, StockResearch, StockUnavailable
 from qsys.webapp.contracts.sector import SectorHistory, SectorResearch, SectorUnavailable
+from qsys.data.dragon.report import DragonReport
 from qsys.data.events.snapshot import CompanyEvents
 from qsys.webapp.contracts.news import NewsUnavailable, NewsView
 from qsys.webapp.contracts.shell import ShellStatus
@@ -35,7 +36,7 @@ from qsys.webapp.contracts.trading import (
 )
 
 EXPORTED: tuple[type[Contract], ...] = (
-    NewsView, NewsUnavailable, CompanyEvents,
+    NewsView, NewsUnavailable, CompanyEvents, DragonReport,
     ErrorBody,
     ShellStatus,
     SearchIndex,
