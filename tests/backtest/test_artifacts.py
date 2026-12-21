@@ -222,3 +222,15 @@ def test_an_empty_run_still_writes_every_file(tmp_path):
     run = _write(tmp_path, result=empty)
     assert (run / "daily_nav.csv").exists()
     assert pl.read_csv(run / "run_status.csv").height == 1
+
+
+@pytest.mark.parametrize("buy_tags", [{}, {"unrelated": "OTHER"}])
+def test_missing_order_tag_never_inherits_final_symbol_tag(tmp_path, buy_tags):
+    result = FakeResult(
+        fills=[fill(D[0], Side.BUY, 100, 10.), fill(D[1], Side.SELL, 100, 11.)],
+        state={"tags": {str(SYM): "LATER"}},
+    )
+    result.buy_tags = buy_tags
+    run = _write(tmp_path, result=result)
+    for name in ("daily_buy_details", "closed_lots", "branch_summary"):
+        assert pl.read_csv(run / f"{name}.csv")["strategy_tag"].to_list() == ["UNKNOWN"]
