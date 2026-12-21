@@ -31,9 +31,9 @@ def replace_record(args, run):
     args["inventory"] = tuple(args["records"])
 
 
-def populate(args, *, st=(EXTRA,), removed=(), symbols=(Z, U, EXTRA)):
+def populate(args, *, start=START, st=(EXTRA,), removed=(), symbols=(Z, U, EXTRA)):
     wh = args["warehouse"]
-    run = record()
+    run = record(start)
     summary = run["steps"][-1]["progress"]["sync_consistency"]
     write(wh, "trading_calendar", [dict(market="SSE", dt=DAY, is_open=True)])
     daily = {s: (11. if s == U else 10., 10., None if s == EXTRA else 0.) for s in symbols}
@@ -48,7 +48,7 @@ def populate(args, *, st=(EXTRA,), removed=(), symbols=(Z, U, EXTRA)):
         write(wh, table, [dict(symbol=s, dt=DAY, is_st=value, st_source=source)
                           for s, (value, source) in states.items()])
 
-    rows = [dict(run_id=summary["verification_run_id"], checked_at=START, check_id=c.id,
+    rows = [dict(run_id=summary["verification_run_id"], checked_at=start, check_id=c.id,
                  metric_id=m, category=c.category.value, scope_start=DAY, scope_end=DAY,
                  passed=True, violations=0, severity="warning", detail="ok",
                  checked_rows=3 if c.id in {"B3.null_rate", "A3.limit_list_vs_selfcalc"} else 1)
