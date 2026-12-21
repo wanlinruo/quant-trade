@@ -27,6 +27,7 @@ from qsys.data.pipeline.tushare_sync import (
 from qsys.data.pipeline.canonical_publish import publish_postclose
 from qsys.data.providers.tushare import TushareProvider
 from qsys.data.providers.tushare_client import TushareClient
+from qsys.data.pipeline.sector_epoch import invalidate, validate_roots
 from qsys.data.storage import Warehouse
 from qsys.data.query import WarehouseQuery
 from qsys.live.config import load_tushare_config
@@ -316,6 +317,7 @@ def main() -> int:
                               or args.late_minute_win_transport != "gateway"):
         parser.error("--dividend-sync requires explicit initial start, script and gateway credentials")
 
+    validate_roots(args.warehouse, args.service_runs, "tushare-sync")
     with ServiceRun.open(args.service_runs, "tushare-sync") as run, observe_sync() as inputs:
         tushare_config = load_tushare_config(args.config)
         client = TushareClient(tushare_config.token)
@@ -337,6 +339,7 @@ def main() -> int:
             print("最近 30 天没有交易日，退出")
             return 0
         run.session = day
+        invalidate(run)
 
         warehouse = Warehouse(args.warehouse)
         provider = TushareProvider(client)
