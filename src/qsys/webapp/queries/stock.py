@@ -187,7 +187,17 @@ def _prices(query, symbol, day, review, missing):
         return StockUnavailable(reason="尚未上市或缺少上市日期")
     if master["delist_date"] and day >= master["delist_date"]:
         return dict(status=f"已退市 · {master['delist_date']}", name=None)
-    names, _ = _names(query.security_name_history([symbol]), day, {symbol: None})
+    # _review 在同日、同版本的完整归档核验内调用。复用已绑定的显示名，避免二次裁决。
+    matched = [s.name for s in review.stocks if s.symbol == symbol] if (
+        review is not None and review.day == day and day in APPROVED and review.reviewed_at
+    ) else []
+    if matched:
+        name, = matched
+        if not name:
+            raise ValueError("missing reviewed name")
+    else:
+        names, _ = _names(query.security_name_history([symbol]), day, {symbol: None})
+        name = names[symbol]
     status, = query.security_status_daily([symbol], day, day).to_dicts()
     if status["dt"] != day or status["symbol"] != symbol or status["is_suspended"] is None:
         raise ValueError("status unavailable")
@@ -203,7 +213,7 @@ def _prices(query, symbol, day, review, missing):
             same_day = [r for r in rows if r["dt"] == day]
             if same_day and (len(same_day) != 1 or same_day[0]["volume"] != 0 or same_day[0]["amount"] != 0):
                 raise ValueError("full day suspension conflicts with daily")
-            return dict(status="当日停牌", name=names[symbol])
+            return dict(status="当日停牌", name=name)
     if not rows or stamps != sorted(set(stamps)) or stamps[-1] != day:
         return StockUnavailable(reason="所选日期原始日线缺失或重复，未切换至其他交易日")
     candles = []
@@ -221,7 +231,7 @@ def _prices(query, symbol, day, review, missing):
         if min(daily.volume, daily.amount) <= 0:
             raise ValueError("inconsistent suspension")
         label += " · 曾停牌"
-    result = dict(status=label, name=names[symbol], candles=candles, daily=daily)
+    result = dict(status=label, name=name, candles=candles, daily=daily)
     result.update(_minutes(query, symbol, day, daily, missing))
     result.update(_topics(query, review, symbol, daily, missing))
     money = query.moneyflow([symbol], day, day).to_dicts()

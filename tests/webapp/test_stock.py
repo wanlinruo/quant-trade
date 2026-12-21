@@ -199,3 +199,50 @@ def test_suspension_with_conflicting_daily(fixture, warehouse):
     write(warehouse, "security_status_daily", [dict(symbol=S, dt=D, is_suspended=True, is_st=False)])
     write(warehouse, "suspend_daily", [dict(symbol=S, dt=D, suspend_type="S")])
     assert fixture.get(URL).json()["scope"] == "unavailable"
+
+
+def test_approved_rename_shared_with_stock_and_old_version_rejected(archive, monkeypatch):
+    from dataclasses import replace
+    import pyarrow.parquet as pq
+    from qsys.webapp.queries import sector_archive as source
+
+    _, sector = archive
+    old_version = sector.review(DAY).version
+    wh = sector.warehouse
+    monkeypatch.setattr(stock, "datetime", type("Clock", (datetime,), {"now": lambda tz: NOW}))
+    original = source._RENAME
+    decision = replace(original, symbol=U, history=tuple((U, *r[1:]) for r in original.history))
+    monkeypatch.setitem(source._RENAMED_DAYS, DAY, decision)
+    monkeypatch.setattr(source, "_RECHECKED_AT", NOW.replace(tzinfo=None))
+    history = pq.ParquetFile(wh.path_for("security_name_history")).read().to_pylist()
+    rows = [r for r in history if r["symbol"] != U]
+    names = schema.SECURITY_NAME_HISTORY.names
+    rows.extend(dict(zip(names, r, strict=True)) for r in decision.history)
+    write(wh, "security_name_history", rows)
+    write(wh, "instruments", [dict(symbol=U, list_date=D, as_of=DAY)])
+    write(wh, "security_status_daily", [dict(row, is_suspended=False) for row in read(wh, "security_status_daily")])
+    write(wh, "tushare_daily", [dict(row, open=10, high=11, low=10, volume=0, factor=1,
+                                     pct_change=10 if row["symbol"] == U else 0) for row in read(wh, "tushare_daily")])
+    # 仅为合成夹具取一次完整摘要，旧绑定必须拒绝变更。
+    observed = []
+    digest = source._digest
+
+    def capture(material):
+        observed.append(digest(material))
+        return observed[-1]
+
+    with monkeypatch.context() as m:
+        m.setattr(source, "_digest", capture)
+        assert sector.review(DAY).scope == "unavailable"
+    expected, = observed
+    monkeypatch.setitem(source.APPROVED, DAY, expected)
+    result = sector.review(DAY)
+    assert result.version != old_version
+    assert next(s.name for s in result.review.stocks if s.symbol == U) == decision.prior_name
+    url = f"/api/app/stock?symbol={U}&day={DAY}&version="
+    api = client(sector)
+    assert api.get(url + old_version).json()["scope"] == "unavailable"
+    assert api.get(url + result.version).json()["name"] == decision.prior_name
+    monkeypatch.setitem(source._RENAMED_DAYS, DAY, replace(decision, source="changed"))
+    assert sector.review(DAY).scope == "unavailable"
+    assert api.get(url + result.version).json()["scope"] == "unavailable"

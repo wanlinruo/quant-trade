@@ -98,7 +98,7 @@ def _present(days: list[ArchiveDay], checked: datetime, *, versions: dict[date, 
     version = _digest({d.isoformat(): bindings[d] for d in sessions})
     return SectorResearch(day=day, version=version, review=SectorReviewData(
         day=day, version=version, headline=headline, concepts=concepts, stocks=stocks,
-        summary=summary, reconciled_at=current.reconciled_at, reviewed_at=REVIEWED_AT if versions is None else None,
+        summary=summary, reconciled_at=current.reconciled_at, reviewed_at=current.reviewed_at if versions is None else None,
         checked_at=checked,
         differences=current.differences,
     ))
