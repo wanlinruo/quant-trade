@@ -82,7 +82,7 @@ export function BoardPage() {
   // 刷新节奏取决于最近一次数据：只有盘中实时视图续取；休市时 60 秒（§10）
   const [cadence, setCadence] = useState({ liveData: true, closed: false })
   const live = !day && !at && cadence.liveData
-  const poll = usePolling(fetcher, { intervalMs: cadence.closed ? 60_000 : 15_000, minIntervalMs: 15_000, enabled: live && !reading })
+  const poll = usePolling(fetcher, { intervalMs: cadence.closed ? 60_000 : 15_000, minIntervalMs: 15_000, enabled: live, suspended: reading })
   useEffect(() => {
     const x = poll.data
     if (x) setCadence({ liveData: x.available && x.mode === 'live', closed: x.available && x.schedule ? !x.schedule.is_open : false })
@@ -217,7 +217,11 @@ export function BoardPage() {
           </Panel>
         </div>
       </>}
-      {d.available && d.day && <StockDrawer canStudy={finalActive && !poll.loading && !poll.error
+      {d.available && d.day && <StockDrawer
+        liveSnapshot={shown === 'live' && d.mode === 'live' && d.is_replay === false && !poll.error && !poll.loading
+          && !q.has('day') && !q.has('at') && (q.size === 0 || q.size === 1 && rawView === 'live')
+          && picked && d.cards?.[picked]?.symbol === picked ? d : undefined}
+        canStudy={finalActive && !poll.loading && !poll.error
         && !q.has('at') && (!q.has('day') || rawDay === d.day)
         && [...q.keys()].every(k => q.getAll(k).length === 1 && (k === 'day' || k === 'view' && rawView === 'final'))}
         day={d.day} symbol={picked} symbols={drawerSymbols}

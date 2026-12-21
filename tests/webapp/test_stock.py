@@ -246,3 +246,76 @@ def test_approved_rename_shared_with_stock_and_old_version_rejected(archive, mon
     monkeypatch.setitem(source._RENAMED_DAYS, DAY, replace(decision, source="changed"))
     assert sector.review(DAY).scope == "unavailable"
     assert api.get(url + result.version).json()["scope"] == "unavailable"
+
+
+def test_stock_search(fixture, monkeypatch, warehouse):
+    def search(q):
+        return fixture.get("/api/app/stock/search", params={"q": q}).json()
+
+    def clock(day, hour):
+        monkeypatch.setattr(stock, "datetime", type("Clock", (datetime,), {
+            "now": lambda tz: datetime(2026, 12, day, hour, 12, tzinfo=LOCAL_TZ)}))
+
+    from tests.data.pipeline.test_sync_attempts import attempt, encode, path
+
+    def publish(day, name, name_rows=1):
+        run = attempt(datetime.combine(day, datetime.min.time()).replace(hour=15))
+        run["session"] = run["steps"][0]["detail"] = str(day)
+        for step in run["steps"]:
+            step["progress"] = {}
+            step["rows"] = name_rows if step["table"] == "name_history" else 1
+        file = warehouse.root / "tushare-sync" / path(run)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(encode(run))
+        write(warehouse, "instruments", [dict(symbol=S, name=name, list_date=D,
+                                              as_of=day, delist_date=D + timedelta(days=1))])
+
+    clock(16, 10)
+    assert search(S)["scope"] == "unavailable"
+    publish(D, "新名", 0)
+    assert search(S)["scope"] == "unavailable"
+    publish(D, "旧名")
+    assert search(S)["scope"] == "unavailable"
+    publish(D, "新名")
+    for q in ("002305", "002305.sz", "新名", "新"):
+        result = search(q)
+        assert result["day"] == str(D)
+        assert result["items"] == [{"symbol": S, "name": "新名"}]
+    resolve = f"/api/app/stock/resolve?symbol={S}&session=2026-12-16"
+    assert fixture.get(resolve).json()["day"] == str(D)
+    for suffix in ("&at=10:00", "&session=2026-12-16", "&symbol=000001.SZ"):
+        assert fixture.get(resolve + suffix).json()["scope"] == "unavailable"
+    assert fixture.get(resolve.replace("12-16", "12-17")).json()["scope"] == "unavailable"
+    assert search("旧名")["items"] == []
+    assert fixture.get("/api/app/stock/search?q=x&q=y").json()["scope"] == "unavailable"
+    clock(16, 15)
+    assert search(S)["scope"] == "unavailable"
+    clock(16, 16)
+    assert fixture.get(resolve.replace("12-16", "12-15")).json()["scope"] == "unavailable"
+    publish(D + timedelta(days=1), "新名")
+    assert search(S)["items"] == []
+    clock(17, 10)
+    assert search(S)["scope"] == "unavailable"
+    publish(D, "新名")
+    clock(15, 16)
+    write(warehouse, "security_name_history", [dict(symbol=S, name=n, start_date=D) for n in ("甲", "乙")])
+    assert search(S)["scope"] == "unavailable"
+    assert search("甲")["items"] == []
+
+
+def test_closed_day_weekend_and_missing_calendar(warehouse):
+    friday = date(2026, 12, 18)
+    monday = datetime(2026, 12, 21, 10, tzinfo=LOCAL_TZ)
+    rows = [dict(market="SSE", dt=friday + timedelta(days=i), is_open=i in (0, 3)) for i in range(4)]
+    for data in (rows, rows[:1] + rows[2:]):
+        write(warehouse, "trading_calendar", data)
+        query = stock.WarehouseQuery(warehouse)
+        try:
+            if data == rows:
+                assert stock._closed_day(query, monday, monday.date()) == friday
+                assert stock._closed_day(query, monday - timedelta(days=1), None) == friday
+            else:
+                with pytest.raises(KeyError):
+                    stock._closed_day(query, monday, monday.date())
+        finally:
+            query._con.close()

@@ -2,7 +2,9 @@
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from math import isfinite
+import json
 import os
+import re
 from pathlib import Path
 from threading import Lock
 from time import monotonic
@@ -19,11 +21,11 @@ from qsys.webapp.contracts.base import LOCAL_TZ
 from qsys.webapp.contracts.news import NewsView
 from qsys.webapp.contracts.sector import SectorHistory, SectorResearch
 from qsys.webapp.contracts.stock import (
-    StockDay, StockLimit, StockPeer, StockResearch, StockTopic, StockUnavailable,
+    StockDay, StockLimit, StockLookup, StockMatch, StockPeer, StockResearch, StockTopic, StockUnavailable,
 )
 from qsys.webapp.queries.news import _local, read_news
 from qsys.webapp.queries.sector import SectorQuery, _binding, _daytime, _write_window
-from qsys.webapp.queries.sector_archive import APPROVED, _identity, _names
+from qsys.webapp.queries.sector_archive import APPROVED, _identity, _names, _runs
 from qsys.webapp.queries.sector_sessions import FIRST_SESSION
 
 _BUSY = Lock()
@@ -32,10 +34,12 @@ _YEARLY = ("trading_calendar", "security_status_daily", "suspend_daily",
            "tushare_daily", "moneyflow_daily", "limit_list_daily")
 
 
-def _versions(root: Path, day: date):
+def _versions(root: Path, day: date | None):
     # 与 WarehouseQuery 的年度 glob 和分钟分区优先级一致。拒绝目录和文件链接。
     files = {}
-    for table in (*_YEARLY, "instruments", "security_name_history", "minute_bars"):
+    tables = ("trading_calendar", "instruments", "security_name_history") if day is None else (
+        *_YEARLY, "instruments", "security_name_history", "minute_bars")
+    for table in tables:
         base = root / table
         if not base.exists() and not base.is_symlink():
             continue
@@ -292,3 +296,113 @@ def research(sector: SectorQuery, news_root: Path | None, symbol: str, day: date
         return StockUnavailable(reason="证券、日期、板块版本或收盘数据未通过核验，请稍后从来源页重试")
     finally:
         _BUSY.release()
+
+
+def _closed_day(query, now, session):
+    end = session or now.date()
+    if end > now.date() or end.year < 1990:
+        raise ValueError("invalid session")
+    rows = query.trading_calendar(end - timedelta(days=31), end).rows(named=True)
+    calendar = {}
+    for row in rows:
+        day = row["dt"]
+        if day in calendar or type(row["is_open"]) is not bool:
+            raise ValueError("invalid calendar")
+        calendar[day] = row["is_open"]
+    if session and not calendar[session]:
+        raise ValueError("closed source session")
+    for offset in range(32):
+        day = end - timedelta(days=offset)
+        if calendar[day] and (day < now.date() or now.time() >= time(15, 5)):
+            return day
+    raise ValueError("no close")
+
+
+def _sync_snapshot(root, day, now):
+    observed = {}
+    records = _runs(root, (day,), now.date(), monotonic() + 3, observed=observed)[day]
+    attempts = [json.loads(raw) for raw in records.values()]
+    latest = max(attempts, key=lambda run: run["started_at"])
+    if (latest["session"] != day.isoformat() or latest["status"] != "succeeded"
+            or latest["finished_at"] > now.replace(tzinfo=None).isoformat()
+            or any(run is not latest and run["finished_at"] >= latest["started_at"] for run in attempts)):
+        raise ValueError("unverified sync")
+    for table in ("instruments", "name_history", "bar_daily / state / reference"):
+        step, = (s for s in latest["steps"] if s["table"] == table)
+        if step["status"] != "succeeded" or type(step["rows"]) is not int or step["rows"] <= 0:
+            raise ValueError("incomplete reference")
+    return observed
+
+
+def _matches(query, instruments, day, term):
+    # 用有效区间逐股隔离歧义。主表的最新名称不参与历史简称匹配。
+    master = {}
+    for row in instruments.iter_rows(named=True):
+        symbol = row["symbol"]
+        master[symbol] = None if symbol in master else row
+    exact = re.fullmatch(r"[0-9]{6}(?:\.(?:SH|SZ|BJ))?", term)
+    if exact and any((not r or not r["list_date"]) for s, r in master.items() if term in (s, s[:6])):
+        raise ValueError("ambiguous master")
+    candidates = {s for s, r in master.items() if r and re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", s)
+                  and (not exact or term in (s, s[:6])) and r["list_date"] and r["list_date"] <= day
+                  and (not r["delist_date"] or day < r["delist_date"])}
+    names, seen, invalid = {}, set(), set()
+    history = query.security_name_history(sorted(candidates) if exact else None)
+    if not exact and history.is_empty():
+        raise ValueError("empty history")
+    for row in history.select("symbol", "name", "start_date", "end_date").iter_rows():
+        symbol, name, start, end = row
+        if symbol not in candidates:
+            continue
+        if not start or (end and end < start):
+            invalid.add(symbol)
+        elif start <= day and (not end or day <= end):
+            if row in seen or not name or not name.strip() or names.setdefault(symbol, name) != name:
+                invalid.add(symbol)
+            seen.add(row)
+    # 同日主表只交叉核对，不能填补历史名称。
+    invalid.update(s for s, n in names.items() if master[s]["name"] != n)
+    if exact and candidates - (names.keys() - invalid):
+        raise ValueError("unverified security")
+    matches = [StockMatch(symbol=s, name=n) for s, n in names.items()
+               if s not in invalid and (exact or term in n.upper())]
+    return sorted(matches, key=lambda x: (x.name.upper() != term, x.symbol))[:10]
+
+
+_LOOKUP_BUSY = Lock()
+
+
+def lookup(sector, term, session=None):
+    if sector is None:
+        return StockUnavailable(reason="未配置个股研究数据源")
+    now = datetime.now(LOCAL_TZ)
+    if (_write_window(now) and not _daytime(now)) or not _LOOKUP_BUSY.acquire(blocking=False):
+        return StockUnavailable(reason="股票名录正在更新或核验，请稍后重试")
+    try:
+        binding = _binding(sector.warehouse.root)
+        before = _versions(binding[0], None)
+        query = WarehouseQuery(Warehouse(binding[0]))
+        with closing(query._con):
+            day = _closed_day(query, now, session)
+            if session and day != _closed_day(query, now, None):
+                return StockUnavailable(reason="来源快照已过期，请刷新")
+            instruments = query.instruments()
+            if set(instruments["as_of"].to_list()) != {day}:
+                raise ValueError("stale instruments")
+            sync = _sync_snapshot(sector.runs, day, now)
+            items = _matches(query, instruments, day, term)
+            if session and not items:
+                return StockUnavailable(reason="未核实该证券在研究日的 A 股身份")
+        if sync != _sync_snapshot(sector.runs, day, now):
+            raise ValueError("sync changed")
+        end = datetime.now(LOCAL_TZ)
+        expires = min(now + timedelta(seconds=30), now.replace(second=0, microsecond=0) + timedelta(minutes=1))
+        if (before != _versions(binding[0], None) or binding != _binding(sector.warehouse.root)
+                or not now <= end < expires):
+            raise ValueError("lookup changed")
+        return StockLookup(day=day, items=items, expires=expires)
+    except Exception as exc:
+        log.warning("stock.lookup_unavailable", error_type=type(exc).__name__)
+        return StockUnavailable(reason="交易日历或证券名录未通过核验，请稍后重试")
+    finally:
+        _LOOKUP_BUSY.release()

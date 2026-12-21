@@ -118,3 +118,66 @@ test('带版本直达，换日刷新后回到原日仍需原板块版本', async
     await page.reload()
   }
 })
+
+for (const width of [390, 1440]) {
+  test('全局搜索代码后返回原 URL ' + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 880 })
+    await page.route('**/api/app/stock/search?*', r => r.fulfill({ json: {
+      scope: 'matches', day: '2026-12-18', expires: new Date(Date.now() + 30000).toISOString(),
+      items: [{ symbol: '990001.SH', name: '合成股票' }],
+    } }))
+    await page.goto('/app/sector?day=2026-12-18')
+    await page.getByRole('button', { name: '搜索', exact: true }).click()
+    const input = page.getByLabel('全局搜索输入框')
+    await input.fill('990001')
+    await expect(page.getByRole('option', { name: /合成股票/ })).toBeVisible()
+    await input.press('Enter')
+    await expect(page.locator('.stock-study h2')).toContainText('990001.SH')
+    await page.getByText(/返回上一页/).click()
+    await expect(page).toHaveURL(/sector\?day=2026-12-18$/)
+  })
+}
+
+test('市场核对样本按来源交易日查询并返回，名录外无入口', async ({ page }) => {
+  await page.route('**/api/app/stock/resolve?*', r => {
+    const q = new URL(r.request().url()).searchParams
+    expect(q.get('session')).toBe('2026-11-17')
+    return r.fulfill({ json: { scope: 'matches', day: '2026-11-16', expires: new Date(Date.now() + 30000).toISOString(),
+      items: [{ symbol: q.get('symbol'), name: '合成股票' }] } })
+  })
+  await page.goto('/app/market')
+  await page.getByRole('button', { name: '600000.SH 查看盘后研究' }).click()
+  await expect(page).toHaveURL(/stock\?symbol=600000.SH&day=2026-11-16$/)
+  await page.getByText(/返回市场总览/).click()
+  await expect(page.getByRole('button', { name: '600000.SH 查看盘后研究' })).toBeVisible()
+  await expect(page.getByRole('button', { name: /900901/ })).toHaveCount(0)
+})
+
+for (const width of [390, 1440]) {
+  test('实时打板仅从当前非回放帧进入前一收盘日 ' + width, async ({ page }) => {
+    await page.setViewportSize({ width, height: 880 })
+    await page.route(/\/api\/app\/board(\?.*)?$/, r => r.fulfill({ json: {
+      ...board, mode: 'live', is_replay: false, reconciled: false,
+    } }))
+    await page.route('**/api/app/stock/resolve?*', r => {
+      const q = new URL(r.request().url()).searchParams
+      expect(q.get('session')).toBe(board.day)
+      return r.fulfill({ json: { scope: 'matches', day: '2026-11-12', expires: new Date(Date.now() + 30000).toISOString(),
+        items: [{ symbol: q.get('symbol'), name: '合成股票' }] } })
+    })
+    for (const suffix of ['?at=invalid', '?day=' + board.day, '?view=live']) {
+      await page.goto('/app/board' + suffix)
+      await page.locator('[data-card]').first().click()
+      const dialog = page.getByRole('dialog')
+      await expect(dialog).toBeVisible()
+      const open = dialog.getByText(/查看最近已收盘/)
+      if (suffix !== '?view=live') await expect(open).toHaveCount(0)
+      else {
+        await open.click()
+        await expect(page.locator('.stock-study')).toContainText('2026-11-12')
+        await page.goBack()
+        await expect(dialog).toBeVisible()
+      }
+    }
+  })
+}

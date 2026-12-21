@@ -1,4 +1,5 @@
-import { useCallback, useMemo } from 'react'
+import { Reading } from '../stock/journey'
+import { useContext, useCallback, useMemo } from 'react'
 import { Button, Result } from 'antd'
 import { fetchBoardSentiment, type BoardSentimentLatest } from '../../api/board'
 import { fetchMarket, type MarketOverview, type MarketSnapshot } from '../../api/market'
@@ -143,9 +144,10 @@ function Distribution({ snap, why }: { snap: MarketSnapshot; why?: string }) {
 
 export function MarketPage() {
   const p = usePalette()
-  const poll = usePolling(fetchMarket, { intervalMs: 5000, minIntervalMs: 15000 })
+  const reading = useContext(Reading)
+  const poll = usePolling(fetchMarket, { suspended: reading, intervalMs: 5000, minIntervalMs: 15000 })
   // 打板看板摘要：后端复用看板 15 秒缓存，不另读库
-  const sentPoll = usePolling(fetchBoardSentiment, { intervalMs: 15000, minIntervalMs: 15000 })
+  const sentPoll = usePolling(fetchBoardSentiment, { suspended: reading, intervalMs: 15000, minIntervalMs: 15000 })
   const fresh = <Freshness at={poll.fetchedAt} paused={poll.paused} onTogglePause={() => poll.setPaused(!poll.paused)} onRefresh={poll.refresh} error={poll.error} />
   const d = poll.data
   if (!d) {
@@ -182,7 +184,7 @@ export function MarketPage() {
           <CoverageTable coverage={snap?.coverage ?? null} hasSnapshot={!!snap} />
         </Panel>
         <Panel title="涨停价核对通过了吗？" info="盘前 Tushare stk_limit 直取涨停价与 QMT 合约详情逐只核对，由行情网关发布（D-19）。">
-          <LimitCheck check={d.limit_check} />
+          <LimitCheck check={d.limit_check} busy={poll.loading || !!poll.error} />
         </Panel>
       </div>
     </>

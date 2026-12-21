@@ -8,7 +8,7 @@ import { Panel } from '../../page/Panel'
 import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { verified } from '../news/verified'
-import { parseStudy, returnToSource, switchStudy } from './journey'
+import { fromSearch, parseStudy, returnToSource, switchStudy } from './journey'
 import { Price } from './Price'
 import './stock.css'
 
@@ -168,7 +168,7 @@ export default function StockPage({ from, label }: { from?: string; label?: stri
   }, [attempt])
   return <>
     <div className="stock-path" style={{ color: p.muted }}>
-      <Button size="small" onClick={returnToSource}>‹ {label ? '返回' + label : '板块复盘'}</Button>
+      <Button size="small" onClick={returnToSource}>‹ {label ? '返回' + label : fromSearch() ? '返回上一页' : '板块复盘'}</Button>
       <span>行情 / {from && from + ' / '}</span><h1 tabIndex={-1} id="stock-title" style={{ color: p.head }}>个股研究</h1>
       {params && <DatePicker aria-label="研究交易日" allowClear={false} size="small" style={{ marginLeft: 'auto', width: 128 }}
         value={dayjs(params.day)} onChange={v => {

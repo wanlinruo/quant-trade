@@ -1,5 +1,5 @@
 import { useContext } from 'react'
-import { Reading, ResearchLink } from '../stock/journey'
+import { LiveStudy, Reading, ResearchLink } from '../stock/journey'
 import { useEffect, useMemo, useState } from 'react'
 import { Drawer, Table } from 'antd'
 import { fetchBoardSeries, type BoardCard, type BoardMismatch, type BoardSeries } from '../../api/board'
@@ -19,20 +19,21 @@ function heightText(card?: BoardCard): string {
 }
 
 /** 个股分时（按涨跌幅 = 价 ÷ 昨收 − 1），标涨停价线与首封、开板、回封；缺的不补。 */
-export function StockDrawer({ canStudy, day, symbol, symbols = [], card, mismatches = [], onPick = () => {}, onClose }: {
+export function StockDrawer({ liveSnapshot, canStudy, day, symbol, symbols = [], card, mismatches = [], onPick = () => {}, onClose }: {
+  liveSnapshot?: object
   canStudy?: boolean; day: string; symbol: string | null; symbols?: string[]; card?: BoardCard; mismatches?: BoardMismatch[]; onPick?(symbol: string): void; onClose(): void
 }) {
   const p = usePalette()
   const reading = useContext(Reading)
   const [s, setS] = useState<{ data: BoardSeries | null; error: string | null }>({ data: null, error: null })
   useEffect(() => {
-    if (!symbol) return
+    if (reading || !symbol) return
     const c = new AbortController()
     setS({ data: null, error: null })
-    fetchBoardSeries(day, symbol, c.signal).then((data) => setS({ data, error: null }),
-      (e: Error) => { if (e.name !== 'AbortError') setS({ data: null, error: e.message }) })
+    fetchBoardSeries(day, symbol, c.signal).then((data) => { if (!c.signal.aborted) setS({ data, error: null }) },
+      (e: Error) => { if (!c.signal.aborted && e.name !== 'AbortError') setS({ data: null, error: e.message }) })
     return () => c.abort()
-  }, [day, symbol])
+  }, [day, symbol, reading])
 
   const d = s.data
   const option = useMemo<EChartsOption | null>(() => {
@@ -65,6 +66,7 @@ export function StockDrawer({ canStudy, day, symbol, symbols = [], card, mismatc
       title={symbol ? `${name} ${symbol} · ${heightText(card)}` : ''}
       extra={symbol && symbols.includes(symbol)
         ? <DrawerNav rows={symbols} current={symbol} identify={(x) => x} onPick={onPick} copyText={symbol} /> : null}>
+      {liveSnapshot && symbol && <LiveStudy board symbol={symbol} session={day} snapshot={liveSnapshot} busy={false} />}
       {canStudy && symbol && <ResearchLink symbol={symbol} day={day} label="打板看板" />}
       {s.error && <div style={{ color: p.bad }}>{s.error}</div>}
       {!d && !s.error && <div style={{ color: p.muted }}>加载中</div>}

@@ -1909,6 +1909,18 @@ export interface StockLimit {
   opens: number | null
 }
 
+export interface StockLookup {
+  scope: "matches"
+  day: string
+  expires: string
+  items: StockMatch[]
+}
+
+export interface StockMatch {
+  symbol: string
+  name: string
+}
+
 export interface StockPeer {
   symbol: string
   name: string

@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { Reading, ResearchLink, arenaSource, fullCode } from '../stock/journey'
+import { memo, useContext, useCallback, useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Checkbox, Select, Space, Table, Tag } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import {
@@ -450,8 +451,18 @@ export function ArenaView({
 }) {
   const p = usePalette()
   const fetcher = useCallback((signal: AbortSignal) => fetchArenaBriefing(day, modelId, signal), [day, modelId])
-  const poll = usePolling(fetcher, { intervalMs: 60_000 })
-  const v: ArenaBoard | null = poll.data
+  const reading = useContext(Reading)
+  const poll = usePolling(fetcher, { intervalMs: 60_000, suspended: reading })
+  const [pin, setPin] = useState<{ data: ArenaBoard; at: Date | null; slot: string; model: string } | null>(null)
+  useEffect(() => {
+    if (poll.data?.state !== 'ready') setPin(null)
+  }, [poll.data])
+  const pinnedCards = pin?.data.champion_pools.find(pool => pool.slot_key === pin.slot && pool.model_id === pin.model)?.selected_cards
+  const changed = pin && poll.data?.state === 'ready' && (pin.data.prediction_date !== poll.data.prediction_date ||
+    pin.data.replayed_at !== poll.data.replayed_at ||
+    !poll.data.champion_pools.some(pool => pool.slot_key === pin.slot && pool.model_id === pin.model &&
+      JSON.stringify(pool.selected_cards) === JSON.stringify(pinnedCards)))
+  const v = changed && pin ? pin.data : poll.data
 
   const [selectedSlot, setSelectedSlot] = useState<string | null>(null)
   const [selectedSym, setSelectedSym] = useState<string | null>(null)
@@ -482,6 +493,7 @@ export function ArenaView({
   const activeModelId = v?.selected_model_id ?? modelId ?? null
 
   useEffect(() => {
+    if (reading) return
     setLedger(null)
     if (!ledgerOpen || !v || v.state !== 'ready') return
     const ctrl = new AbortController()
@@ -491,11 +503,11 @@ export function ArenaView({
       .catch(() => { if (!ctrl.signal.aborted) setLedger(null) })
       .finally(() => { if (!ctrl.signal.aborted) setLedgerLoading(false) })
     return () => ctrl.abort()
-  }, [ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key, v?.selected_model_slot_key, activeModelId])
+  }, [reading, ledgerOpen, v?.prediction_date, v?.state, activePool?.slot_key, v?.selected_model_slot_key, activeModelId])
 
   const fresh = (
     <Freshness
-      at={poll.fetchedAt}
+      at={changed && pin ? pin.at : poll.fetchedAt}
       paused={poll.paused}
       onTogglePause={() => poll.setPaused(!poll.paused)}
       onRefresh={poll.refresh}
@@ -505,6 +517,8 @@ export function ArenaView({
 
   const head = (
     <>
+      {changed && <Alert type="warning" title={`榜单已变化，保留 ${v?.prediction_date} 原简报。切换股票或池将载入更新`}
+        action={<Button onClick={() => setPin(null)}>查看更新</Button>} />}
       <PageHead>
         <Space size={8} wrap>
           {v && v.history.length > 0 && (
@@ -601,6 +615,11 @@ export function ArenaView({
   const isTrade = activePool?.action === 'TRADE'
   const fillColTitle = fillRateLabel(activePool?.entry_mode ?? '')
 
+  const studyDay = v.prediction_date && activePool && !changed &&
+    (reading || arenaSource(v.prediction_date, modelId)) && isTrade && v.selected_model_id === modelId &&
+    (!modelId || activePool.model_id === modelId) && !v.selected_model_missing_reason &&
+    (!v.selected_model_slot_key || activePool.slot_key === v.selected_model_slot_key)
+    ? v.prediction_date : null
   const pickCols: ColumnsType<ArenaPickCard> = [
     { title: '排名', dataIndex: 'rank', width: 56, render: (r: number) => `#${r}` },
     {
@@ -612,6 +631,11 @@ export function ArenaView({
           {r.name_is_fallback && <Tag style={{ marginLeft: 4 }}>现名回退</Tag>}
           {r.sw_l1_name && <Tag color="default" style={{ marginLeft: 4 }}>{r.sw_l1_name}</Tag>}
           <div style={{ fontSize: 11, color: p.muted }}>{r.symbol}</div>
+          {studyDay && activePool && fullCode.test(r.symbol) &&
+            <ResearchLink day={studyDay} symbol={r.symbol} label="AI 涨停" arena={{ busy: poll.loading || !!poll.error, model: modelId, select() {
+              setSelectedSym(r.symbol)
+              setPin({ data: v, at: poll.fetchedAt, slot: activePool.slot_key, model: activePool.model_id })
+            } }} />}
         </div>
       ),
     },
@@ -855,8 +879,8 @@ export function ArenaView({
               role="button"
               tabIndex={0}
               aria-pressed={active}
-              onClick={() => { setSelectedSlot(pool.slot_key); setSelectedSym(null) }}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setSelectedSlot(pool.slot_key); setSelectedSym(null) } }}
+              onClick={() => { setPin(null); setSelectedSlot(pool.slot_key); setSelectedSym(null) }}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPin(null); setSelectedSlot(pool.slot_key); setSelectedSym(null) } }}
               style={{
                 background: active ? `${p.accent}14` : p.panel,
                 border: `1px solid ${active ? p.accent : p.border}`,
@@ -911,7 +935,7 @@ export function ArenaView({
           extra={<span style={{ fontSize: 11, color: p.muted }}>全池 {activePool.eligible_count} 只 · 展示前沿 {activePool.frontier_count} 只</span>}
           info="横轴为成交概率 p_fill，纵轴为综合效用；虚线取自该模型真实 gate_policy 门槛，点击高亮气泡联动下方详情。"
         >
-          <QuadrantChart pool={activePool} selectedSymbol={activePick?.symbol ?? null} onSelectSymbol={setSelectedSym} />
+          <QuadrantChart pool={activePool} selectedSymbol={activePick?.symbol ?? null} onSelectSymbol={sym => { setPin(null); setSelectedSym(sym) }} />
         </Panel>
       </div>
 
@@ -936,7 +960,7 @@ export function ArenaView({
               columns={pickCols}
               dataSource={activePool.selected_cards}
               rowClassName={(r) => (r.symbol === activePick?.symbol ? 'qs-row-sel' : '')}
-              onRow={(r) => clickableRowProps(() => setSelectedSym(r.symbol))}
+              onRow={(r) => clickableRowProps(() => { setPin(null); setSelectedSym(r.symbol) })}
             />
           )}
         </Panel>

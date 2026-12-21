@@ -1,3 +1,4 @@
+import { Reading } from '../stock/journey'
 import { fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
@@ -352,4 +353,37 @@ test('ailu allows clicking leaderboard model to switch view, shows retired tag, 
   expect((await screen.findAllByText('已退役')).length).toBeGreaterThanOrEqual(1)
   expect(window.location.search).not.toContain('model_id=')
   unmount()
+})
+
+test('入选股研究绑定预测日，不使用目标日', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(arenaFixture()))))
+  render(<AiluPage />)
+  fireEvent.click(await screen.findByText('查看个股研究 →'))
+  expect(location.pathname + location.search).toBe('/app/stock?symbol=002156.SZ&day=2026-12-03')
+})
+
+test('不得从回退的模型池打开研究', async () => {
+  history.replaceState(null, '', '/app/ailu?model_id=missing')
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(arenaFixture({ selected_model_id: 'missing' })))))
+  render(<AiluPage />)
+  await screen.findByText(/跨池行业集中度提示/)
+  expect(screen.queryByText('查看个股研究 →')).toBeNull()
+})
+
+test('返回研究来源时提示跨日，失败状态优先于旧简报', async () => {
+  let data = arenaFixture()
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(data))))
+  const view = (reading: boolean) => <Reading.Provider value={reading}><AiluPage /></Reading.Provider>
+  const { rerender } = render(view(false))
+  fireEvent.click(await screen.findByText('查看个股研究 →'))
+  rerender(view(true))
+  history.replaceState(null, '', '/app/ailu')
+  data = arenaFixture({ prediction_date: '2026-12-04' })
+  rerender(view(false))
+  expect(await screen.findByText(/榜单已变化/)).toBeVisible()
+  rerender(view(true))
+  data = arenaFixture({ state: 'failed', champion_pools: [], message: '样本不可用' })
+  rerender(view(false))
+  expect(await screen.findByText('样本不可用')).toBeVisible()
+  expect(screen.queryByText(/榜单已变化/)).toBeNull()
 })
