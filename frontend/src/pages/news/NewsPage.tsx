@@ -1,3 +1,5 @@
+import { useContext } from 'react'
+import { Reading, ResearchLink } from '../stock/journey'
 import { useEffect, useState } from 'react'
 import { Button, Drawer, Input } from 'antd'
 import { getJson } from '../../api/client'
@@ -96,6 +98,7 @@ function Feed({ data, reason, historyMode, mode, filter, holdings, merged }: Cen
   const [date, chooseDate] = useState('')
   const [term, search] = useState('')
   const [selected, pick] = useState<string>()
+  const reading = useContext(Reading)
   const [drawer, open] = useState('')
   const mine = mode === '我的持仓'
   const items = data?.items ?? []
@@ -163,7 +166,7 @@ function Feed({ data, reason, historyMode, mode, filter, holdings, merged }: Cen
       </Panel>
       <div className="news-side">{detail}</div>
     </div>
-    <Drawer open={!!drawer} title={drawer} size="min(540px, 100vw)" onClose={() => open('')} destroyOnHidden>
+    <Drawer open={!!drawer && !reading} title={drawer} size="min(540px, 100vw)" onClose={() => open('')} destroyOnHidden={!reading}>
       {drawer === '资讯详情' ? detail : drawer === '财经日历' ? calendar.map(e =>
         <p key={e.article?.link}>{when(e.article?.scheduled)} · {e.source}<br />{e.article?.title} {!mine && <Original event={e} />}</p>
       ) : data?.health.map(h => <p key={h.channel}><b>{channels[h.channel]} · {health[h.state]}</b>
@@ -206,6 +209,7 @@ function Details({ event, why, historyMode, privateMode }: { privateMode: boolea
       {a?.downstream && <p>下游假说　{a.downstream}</p>}
       {missing(!a ? reason : a.topics.length ? '缺少经核验的板块区间行情序列' : '原文暂无已核验的题材映射', privateMode)}
     </Panel>
-    <Panel title="关联个股"><div data-region="symbols">{a?.symbols.length ? a.symbols.join('、') : missing(a ? '暂无已核验的股票代码' : reason, privateMode)}</div></Panel>
+    <Panel title="关联个股"><div data-region="symbols">{a?.symbols.length ? privateMode || historyMode || !event ? a.symbols.join('、')
+      : a.symbols.map(symbol => <ResearchLink key={symbol} symbol={symbol} compact day={published(event).slice(0, 10)} label="资讯详情" />) : missing(a ? '暂无已核验的股票代码' : reason, privateMode)}</div></Panel>
   </>
 }

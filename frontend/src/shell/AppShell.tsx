@@ -1,4 +1,5 @@
-import { Component, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Reading, useJourney } from '../pages/stock/journey'
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Badge, Button, Layout, Menu, Modal, Tooltip } from 'antd'
 import { useShellStatus } from '../api/shell'
 import { usePreviewInfo } from '../api/preview'
@@ -10,7 +11,7 @@ import { PAGE_HEAD_SLOT } from '../page/PageHead'
 import { PAGE_COMPONENTS } from '../pages/registry'
 import { Placeholder } from './Placeholder'
 import { refreshPage } from './refresh'
-import { goTo, navigate, setSearch as setQuery, useRoute, useSearch } from './router'
+import { goTo, navigate, setSearch as setQuery, keyFromPath, useSearch } from './router'
 import { hms } from './time'
 import { SearchPalette } from './SearchPalette'
 import { createShortcutHandler, HELP } from './shortcuts'
@@ -66,13 +67,17 @@ class PageErrorBoundary extends Component<{ children: ReactNode }, { error: Erro
   }
 }
 
+const StockPage = lazy(() => import('../pages/stock/StockPage'))
+
 export function AppShell() {
   const p = usePalette()
   const theme = useTheme()
-  const route = useRoute()
+  const { reading, source, address } = useJourney()
+  const current = keyFromPath(location.pathname)
+  const route = source?.route ?? current
   const rawDay = useSearch().get('day')
   // 板块复盘只显示审定历史日期，没有可切回的今日榜。
-  const day = route !== 'sector' && rawDay && /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : null
+  const day = !reading && route !== 'sector' && rawDay && /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : null
   const page = pageByKey(route) ?? pageByKey(DEFAULT_PAGE)!
   const PageComponent = PAGE_COMPONENTS[page.key]
   const status = useShellStatus()
@@ -103,24 +108,25 @@ export function AppShell() {
 
   useEffect(() => { localStorage.setItem(SIDER_KEY, pref ? '1' : '0') }, [pref])
   useEffect(() => {
+    if (reading) { document.title = '个股研究 · qsys'; return }
     document.title = `${page.label} · qsys`
     setRecent((r) => {
       const n = [page.key, ...r.filter((x) => x !== page.key)].slice(0, 5)
       localStorage.setItem(RECENT_KEY, JSON.stringify(n))
       return n
     })
-  }, [page.key, page.label])
+  }, [page.key, page.label, reading])
 
   const { refresh } = status
   useEffect(() => {
     const f = createShortcutHandler({
       navigate, openSearch: () => setSearch(true), openHelp: () => setHelp(true),
       toggleSider, toggleTheme: theme.toggle,
-      refresh: () => { refresh(); refreshPage() },
+      refresh: () => { refresh(); if (!reading) refreshPage() },
     })
     addEventListener('keydown', f)
     return () => removeEventListener('keydown', f)
-  }, [theme.toggle, refresh, toggleSider])
+  }, [theme.toggle, refresh, toggleSider, reading])
 
   const items = useMemo(() => APP_NAV.map((g) => ({
     type: 'group' as const, label: g.group,
@@ -164,10 +170,14 @@ export function AppShell() {
         <Layout.Sider className="qs-sider" width={196} collapsible collapsed={collapsed} onCollapse={(c, type) => { if (type !== 'responsive') setCollapsed(c) }} collapsedWidth={56}
           breakpoint="lg" onBreakpoint={(broken) => { setNarrow(broken); setNarrowOpen(false) }}
           style={{ borderRight: `1px solid ${p.border}`, position: 'sticky', top: topH, ['--qs-top-h' as string]: `${topH}px`, overflow: 'auto' }}>
-          <Menu mode="inline" selectedKeys={[page.key]} items={items} onClick={(e) => navigate(e.key)} style={{ borderInlineEnd: 'none', paddingTop: 4, paddingBottom: 56 }} />{/* 底部留出折叠按钮的高度，滚到底时最后一项（发布与版本）不被挡住 */}
+          <Menu mode="inline" selectedKeys={reading && !source ? [] : [page.key]} items={items} onClick={(e) => navigate(e.key)} style={{ borderInlineEnd: 'none', paddingTop: 4, paddingBottom: 56 }} />{/* 底部留出折叠按钮的高度，滚到底时最后一项（发布与版本）不被挡住 */}
         </Layout.Sider>
         {/* isolation：页面内的 sticky / 固定列 z-index 只在内容区内比较，不能画到顶栏上（11-23 服务看板固定列盖住停机闸标签） */}
         <Layout.Content id="qs-main-content" role="main" className="qs-content" tabIndex={-1} style={{ padding: '12px 16px 32px', minWidth: 0, isolation: 'isolate', outline: 'none' }}>
+          {reading && <PageErrorBoundary><Suspense fallback={<Hero s="running" title="加载个股研究" />}>
+            <StockPage key={address} from={source ? page.label : undefined} label={source?.label} />
+          </Suspense></PageErrorBoundary>}
+          <Reading.Provider value={reading}><div hidden={reading} inert={reading || undefined}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10, minHeight: 28 }}>
             <span style={{ color: p.muted, fontSize: 12 }}>{page.group} /</span>
             <h1 style={{ color: p.head, fontSize: 18, fontWeight: 600, margin: 0 }}>{page.label}</h1>
@@ -177,10 +187,11 @@ export function AppShell() {
             <span className="qs-page-head-fallback" style={{ color: p.muted, fontSize: 12 }}>{status.data?.checked_at ? `状态截至 ${hms(new Date(status.data.checked_at))} · R 刷新` : '状态时间未知'}</span>
           </div>
           <div key={page.key} className="qs-page">
-            {PageComponent
+            {reading && !source ? null : PageComponent
               ? <PageErrorBoundary><Suspense fallback={<Hero s="running" title="加载页面中" />}><PageComponent /></Suspense></PageErrorBoundary>
               : <Placeholder page={page} />}
           </div>
+          </div></Reading.Provider>
         </Layout.Content>
       </Layout>
       <SearchPalette open={search} recent={recent} onClose={() => setSearch(false)} onPick={(key, params) => params && Object.keys(params).length ? goTo(key, params) : navigate(key)} />

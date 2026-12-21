@@ -28,7 +28,13 @@ export function SectorPage() {
   })
   useEffect(() => {
     if (history.state?.newsTopic) history.replaceState(null, '', location.href)
-    const clear = () => setFocus(undefined)
+    const previous = location.href
+    let studying = false
+    const clear = () => {
+      if (location.pathname === '/app/stock') { studying = true; return }
+      if (!studying || previous !== location.href) setFocus(undefined)
+      studying = false
+    }
     window.addEventListener('popstate', clear)
     return () => window.removeEventListener('popstate', clear)
   }, [])

@@ -1,3 +1,5 @@
+import { useContext } from 'react'
+import { Reading } from '../stock/journey'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Segmented, Select, Switch, Table } from 'antd'
 import { fetchBoard, type BoardData } from '../../api/board'
@@ -63,6 +65,7 @@ export function heroOf(d: BoardData, now: Date): { s: Status; statusText?: strin
 
 export function BoardPage() {
   const p = usePalette()
+  const reading = useContext(Reading)
   const q = useSearch()
   const rawDay = q.get('day'), rawAt = q.get('at')
   const day = rawDay && DAY.test(rawDay) ? rawDay : null
@@ -79,7 +82,7 @@ export function BoardPage() {
   // 刷新节奏取决于最近一次数据：只有盘中实时视图续取；休市时 60 秒（§10）
   const [cadence, setCadence] = useState({ liveData: true, closed: false })
   const live = !day && !at && cadence.liveData
-  const poll = usePolling(fetcher, { intervalMs: cadence.closed ? 60_000 : 15_000, minIntervalMs: 15_000, enabled: live })
+  const poll = usePolling(fetcher, { intervalMs: cadence.closed ? 60_000 : 15_000, minIntervalMs: 15_000, enabled: live && !reading })
   useEffect(() => {
     const x = poll.data
     if (x) setCadence({ liveData: x.available && x.mode === 'live', closed: x.available && x.schedule ? !x.schedule.is_open : false })
@@ -214,7 +217,10 @@ export function BoardPage() {
           </Panel>
         </div>
       </>}
-      {d.available && d.day && <StockDrawer day={d.day} symbol={picked} symbols={drawerSymbols}
+      {d.available && d.day && <StockDrawer canStudy={finalActive && !poll.loading && !poll.error
+        && !q.has('at') && (!q.has('day') || rawDay === d.day)
+        && [...q.keys()].every(k => q.getAll(k).length === 1 && (k === 'day' || k === 'view' && rawView === 'final'))}
+        day={d.day} symbol={picked} symbols={drawerSymbols}
         card={picked ? d.cards?.[picked] : undefined}
         mismatches={finalActive && picked ? (mismatchBySymbol.get(picked) ?? []) : []}
         onPick={setPicked} onClose={() => setPicked(null)} />}

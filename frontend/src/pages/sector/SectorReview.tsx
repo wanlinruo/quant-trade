@@ -201,6 +201,6 @@ function Results({ review, initial }: { review: Review; initial?: string }) {
           <Panel title="个股明细"><p>没有匹配的概念，请更换关键词。</p></Panel>}
       </div>
     </div>
-    <ReviewDrawers {...{ review, picked, overlap, symbol, openStock, jump }} closeOverlap={() => showOverlap(false)} />
+    <ReviewDrawers label={overlap ? "跨概念重叠" : active?.name} {...{ review, picked, overlap, symbol, openStock, jump }} closeOverlap={() => showOverlap(false)} />
   </div>
 }

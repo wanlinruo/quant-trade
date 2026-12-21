@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from collections.abc import Callable
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -36,7 +37,8 @@ def _metric(m: Metric):
     return SectorValue(value=m.value if isinstance(m.value, int) else float(m.value), rank=m.rank)
 
 
-def _present(days: list[ArchiveDay], checked: datetime, *, versions: dict[date, str] | None = None) -> SectorResearch:
+def _present(days: list[ArchiveDay], checked: datetime, *, versions: dict[date, str] | None = None,
+             symbol: str | None = None) -> SectorResearch:
     current = days[-1]
     inputs = current.inputs
     sessions = [d.inputs.snapshot.day for d in days]
@@ -77,7 +79,7 @@ def _present(days: list[ArchiveDay], checked: datetime, *, versions: dict[date, 
         symbol=s.symbol, name=current.names.get(s.symbol), concepts=list(s.concepts), kind=s.limit_type,
         firstSeal=s.first_seal.isoformat() if s.first_seal else None, height=s.height,
         opens=opens.get(s.symbol), amount=float(s.amount) if s.amount is not None else None,
-    ) for s in detail.stocks if s.limit_type or s.symbol in leaders]
+    ) for s in detail.stocks if s.limit_type or s.symbol in leaders or s.symbol == symbol]
     # 全市场统计使用同口径有效股全集，包括没有概念归属的证券。
     valid = sample.valid.keys()
     summary = SectorSummary(
@@ -182,7 +184,12 @@ class SectorQuery:
     def history(self, day: date | None) -> SectorHistory | SectorUnavailable:
         return self._query(day, history=True)
 
-    def _query(self, day: date | None, *, history: bool):
+    def history_for_stock(self, day: date, symbol: str, collect: Callable[[SectorResearch], None]) -> SectorHistory | SectorUnavailable:
+        # 仅增加本次研究的有效成员，公共榜单及排名、审定版本不变。
+        return self._query(day, history=True, symbol=symbol, collect=collect)
+
+    def _query(self, day: date | None, *, history: bool, symbol: str | None = None,
+               collect: Callable[[SectorResearch], None] | None = None):
         now = datetime.now(LOCAL_TZ)
         if now.replace(tzinfo=None) < REVIEWED_AT or (day in APPROVED and day >= now.date()):
             return SectorUnavailable(reason="所选交易日没有经过核验的历史研究快照")
@@ -204,12 +211,17 @@ class SectorQuery:
             try:
                 if selected in APPROVED:
                     with read_archive(warehouse, self.board, self.runs, selected, deadline, live_board=live_board) as records:
-                        result = _present(records, datetime.now(LOCAL_TZ))
+                        result = (_present(records, datetime.now(LOCAL_TZ), symbol=symbol) if symbol
+                                  else _present(records, datetime.now(LOCAL_TZ)))
+                        if collect is not None:
+                            collect(result)
                 else:
                     with read_candidates(warehouse, self.board, self.runs, selected, deadline, live_board=live_board) as rows:
                         versions = {row.archive.inputs.snapshot.day: row.version for row in rows}
                         result = _present([row.archive for row in rows], datetime.now(LOCAL_TZ),
-                                          versions=versions)
+                                          versions=versions, symbol=symbol)
+                        if collect is not None:
+                            collect(result)
             except (TimeoutError, HistoryReadError):
                 raise
             except Exception as exc:
