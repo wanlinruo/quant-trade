@@ -178,6 +178,7 @@ class Collector:
         default_factory=dict)
     st: dict[date, set[str] | None] = field(default_factory=dict)
     next_reconcile: datetime | None = None
+    next_refresh: datetime | None = None
     _cached_sessions_day: date | None = None
     _cached_sessions: list[date] | None = None
     _cached_sessions_version: object | None = None
@@ -405,12 +406,33 @@ class Collector:
         self.store.save_reconcile(day, reconcile(observed, direct), now)
         return True
 
+    def _refresh_reconciliation(self, now: datetime) -> None:
+        # 首次对账沿用原入口。仅已成功且有生产仓库锁的看板检查晚轮。
+        if self.lock is None or (self.next_refresh is not None and now < self.next_refresh):
+            return
+        self.next_refresh = now + timedelta(minutes=1)
+        from qsys.data.board.late_reconcile import refresh
+
+        try:
+            result = refresh(self.store.path, self.lock, self.query, now, self.clock)
+        except (_WarehouseBusy, BlockingIOError):
+            result = "busy"
+        except Exception as exc:
+            # 错误类型可供定位，回执内容、路径和 SQL 不写入公开状态。
+            log.warning("board.recheck_failed", day=str(now.date()), error_type=type(exc).__name__)
+            result = "rejected"
+        self.status["recheck"] = result
+        if result == "updated":
+            log.info("board.reconciled_again", day=str(now.date()), recorded_at=now.isoformat())
+
     # ---- 主循环一步 ----
     def step(self) -> None:
         now = self.clock()
         day, clock = now.date(), now.time()
         self._reset_sessions_cache(day)
         self._reset_prepare_retry(day)
+        if self.status.get("day") != day.isoformat():
+            self.status.pop("recheck", None)
         self.status = {**self.status, "loop_at": now.isoformat(timespec="seconds"),
                        "day": day.isoformat(), "error": None}
         if clock < CONCEPTS_FROM:
@@ -443,7 +465,7 @@ class Collector:
                 return
         if self.board is None or self.board.day != day:
             self.board = self.restore(day)
-            self.next_reconcile = None
+            self.next_reconcile = self.next_refresh = None
         if collecting:
             if not self._calendar_still_open(day):
                 self.status["phase"] = "closed"
@@ -468,6 +490,8 @@ class Collector:
                 self.reconcile_day(day, now)
         else:
             self.status["phase"] = "idle"
+            if time(19, 10) <= clock <= RECONCILE_UNTIL:
+                self._refresh_reconciliation(now)
 
     def write_status(self) -> None:
         path = self.store.root / "status.json"
