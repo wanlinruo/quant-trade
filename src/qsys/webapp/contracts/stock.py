@@ -13,6 +13,18 @@ class StockUnavailable(Contract):
     reason: str
 
 
+class StockMatch(Contract):
+    symbol: str
+    name: str
+
+
+class StockLookup(Contract):
+    scope: Literal["matches"] = "matches"
+    day: date
+    expires: Timestamp
+    items: list[StockMatch]
+
+
 class StockDay(Contract):
     model_config = ConfigDict(allow_inf_nan=False)
     dt: date

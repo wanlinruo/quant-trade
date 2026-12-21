@@ -4,7 +4,7 @@ import { registerPageRefresh } from '../shell/refresh'
 export const MAX_BACKOFF_MS = 120_000
 
 export interface PollingOptions {
-  intervalMs: number; minIntervalMs?: number; paused?: boolean
+  intervalMs: number; minIntervalMs?: number; paused?: boolean; suspended?: boolean
   /** false 时只取一次、不自动续取（回看历史、定版数据）；R 键与“刷新”仍可手动取。 */
   enabled?: boolean
 }
@@ -26,7 +26,8 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, opts
   const [error, setError] = useState<string | null>(null)
   const [fetchedAt, setFetchedAt] = useState<Date | null>(null)
   const [loading, setLoading] = useState(false)
-  const [paused, setPaused] = useState(opts.paused ?? false)
+  const [userPaused, setPaused] = useState(opts.paused ?? false)
+  const paused = userPaused || !!opts.suspended
 
   const fn = useRef(fetcher)
   fn.current = fetcher
@@ -76,7 +77,10 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, opts
 
   // 首次与暂停恢复：立即取
   useEffect(() => {
-    if (paused) return
+    if (paused) {
+      setLoading(false)
+      return
+    }
     void run()
     return () => { clearTimeout(timer.current); ctl.current?.abort(); ctl.current = null }
   }, [paused, run])

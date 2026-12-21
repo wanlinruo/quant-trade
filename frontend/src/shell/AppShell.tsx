@@ -72,9 +72,9 @@ const StockPage = lazy(() => import('../pages/stock/StockPage'))
 export function AppShell() {
   const p = usePalette()
   const theme = useTheme()
-  const { reading, source, address } = useJourney()
+  const { reading, source, mounted, address } = useJourney()
   const current = keyFromPath(location.pathname)
-  const route = source?.route ?? current
+  const route = mounted?.route ?? current
   const rawDay = useSearch().get('day')
   // 板块复盘只显示审定历史日期，没有可切回的今日榜。
   const day = !reading && route !== 'sector' && rawDay && /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : null
@@ -187,7 +187,7 @@ export function AppShell() {
             <span className="qs-page-head-fallback" style={{ color: p.muted, fontSize: 12 }}>{status.data?.checked_at ? `状态截至 ${hms(new Date(status.data.checked_at))} · R 刷新` : '状态时间未知'}</span>
           </div>
           <div key={page.key} className="qs-page">
-            {reading && !source ? null : PageComponent
+            {reading && !mounted ? null : PageComponent
               ? <PageErrorBoundary><Suspense fallback={<Hero s="running" title="加载页面中" />}><PageComponent /></Suspense></PageErrorBoundary>
               : <Placeholder page={page} />}
           </div>

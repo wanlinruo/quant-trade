@@ -232,3 +232,23 @@ test('market page fails closed on inconsistent counts and falls back to limit_up
   expect(legacyKpi.textContent).toContain('30.0%')
   expect(legacyKpi.textContent).toContain('封板率 60.0%')
 })
+
+test('先后选择两股时，迟到的第一股不得覆盖第二股', async () => {
+  const { LiveStudy } = await import('../stock/journey')
+  history.replaceState(null, '', '/app/market')
+  const pending: Array<(r: Response) => void> = []
+  vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(done => pending.push(done))))
+  const symbols = ['600000.SH', '000066.SZ']
+  const snapshot = {}
+  render(<>{symbols.map(symbol => <LiveStudy key={symbol} symbol={symbol} session="2026-11-17" snapshot={snapshot} busy={false} />)}</>)
+  for (const s of symbols) screen.getByText(s).click()
+  const response = (symbol: string) => new Response(JSON.stringify({
+    scope: 'matches', day: '2026-11-16', items: [{ symbol }], expires: new Date(Date.now() + 5000).toISOString(),
+  }))
+  pending[0](response(symbols[0]))
+  await new Promise(done => setTimeout(done, 0))
+  expect(location.pathname).toBe('/app/market')
+  pending[1](response(symbols[1]))
+  await new Promise(done => setTimeout(done, 0))
+  expect(location.search).toBe('?symbol=000066.SZ&day=2026-11-16')
+})
