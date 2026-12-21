@@ -15,7 +15,7 @@ export function sectorResponse(day = '2026-12-18'): SectorResearch {
       summary: { withUp: 2, majority: 2, advancing: 1, valid: 1, ratio: 1, up: 1, broken: 0 },
       concepts: ['精密制造', '智能设备'].map((name, i) => ({
         code: 'TEST0' + (i + 1), name, members: 1, valid: 1, excluded: 0, missing: 0, advancing: 1,
-        comparable: null, metrics: {
+        comparable: null, rotation: null, metrics: {
           up: one, broken: zero, advance: one, highest: one,
           change: { value: null, rank: null, missing: '缺相邻交易日同概念样本' },
         },

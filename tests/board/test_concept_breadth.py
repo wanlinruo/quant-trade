@@ -173,3 +173,16 @@ def test_second_up_missing_or_fractional_height(height):
     row = calculate(today)[X]
     assert row.up == Metric(2, 1) and row.up_symbols == {A, B}
     assert row.highest == Metric(None, missing="涨停高度缺失")
+
+
+def test_rotation_only_counts_members_valid_on_both_days():
+    from qsys.data.board.concept_breadth import Rotation, _sample, rotation
+
+    today = _sample(sample(groups={X: [A, B, C, D]}))
+    prior = _sample(sample(FRI, groups={X: [A, B, C]}, daily=[
+        (A, 10., 10., None), (B, 11., 10., 20.), (C, 11., 10., 30.),
+    ], flags=[(A, False), (B, False), (C, True)]))
+    assert rotation(today, prior, X) == Rotation(2, 0, 1, 1)
+    assert rotation(today, today, X) == Rotation(4, 2, 0, 0)
+    assert rotation(today, None, X) is None
+    assert rotation(today, prior, Y) is None

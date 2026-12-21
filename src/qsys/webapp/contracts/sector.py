@@ -36,7 +36,15 @@ class SectorPoint(Contract):
     available: Literal[True] = True
 
 
+class SectorRotation(Contract):
+    common: int
+    risingBoth: int
+    turnedUp: int
+    lostAdvance: int
+
+
 class SectorConcept(Contract):
+    rotation: SectorRotation | None
     code: str
     name: str
     members: int

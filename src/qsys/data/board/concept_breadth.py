@@ -205,3 +205,24 @@ def offline_breadth(day: date, inputs: BreadthInputs, *, sessions: Sequence[date
         rows = [replace(row, **{name: replace(m, rank=ranks[m.value])}) if m.value is not None
                 else row for row, m in zip(rows, metrics, strict=True)]
     return OfflineBreadth(day, tuple(rows))
+
+
+@dataclass(frozen=True)
+class Rotation:
+    common: int
+    risingBoth: int
+    turnedUp: int
+    lostAdvance: int
+
+
+def rotation(today: _Sample, previous: _Sample | None, code: str) -> Rotation | None:
+    """只比较上游已验证相邻开市日的共同有效成员。"""
+    if previous is None or code not in previous.members:
+        return None
+    common = (today.members[code] & previous.members[code]
+              & today.valid.keys() & previous.valid.keys())
+    if not common:
+        return None
+    now = common & today.advancing
+    prior = common & previous.advancing
+    return Rotation(len(common), len(now & prior), len(now - prior), len(prior - now))
