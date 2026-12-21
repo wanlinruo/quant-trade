@@ -56,8 +56,15 @@ class ClosedLot:
     entry_notional: float
 
 
+def _buy_tag(fill, tags: Mapping[str, str], buy_tags: Mapping[str, str] | None) -> str:
+    if buy_tags is None:
+        return tags.get(str(fill.symbol), "UNKNOWN")
+    return buy_tags.get(fill.order_id, "UNKNOWN")
+
+
 def closed_lots(
-    fills: Sequence, tags: Mapping[str, str], sessions: Sequence[date] = ()
+    fills: Sequence, tags: Mapping[str, str], sessions: Sequence[date] = (),
+    *, buy_tags: Mapping[str, str] | None = None,
 ) -> list[ClosedLot]:
     """按 FIFO 把成交流水配成 lot。
 
@@ -73,7 +80,8 @@ def closed_lots(
         symbol = str(fill.symbol)
         if fill.side.value == "buy":
             open_buys.setdefault(symbol, []).append(
-                {"at": fill.filled_at, "price": fill.price, "qty": fill.qty}
+                {"at": fill.filled_at, "price": fill.price, "qty": fill.qty,
+                 "tag": _buy_tag(fill, tags, buy_tags)}
             )
             continue
 
@@ -87,7 +95,7 @@ def closed_lots(
                 ClosedLot(
                     lot_id=f"{symbol}-{seq:06d}",
                     symbol=symbol,
-                    strategy_tag=tags.get(symbol, "UNKNOWN"),
+                    strategy_tag=entry["tag"],
                     entry_time=entry["at"],
                     exit_time=fill.filled_at,
                     entry_price=entry["price"],
@@ -144,13 +152,14 @@ def write_run(
     run_dir = Path(out_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    tags = dict(result.state.get("tags", {}) or {})
-    lots = closed_lots(result.fills, tags, sessions)
+    buy_tags = getattr(result, "buy_tags", None)
+    tags = dict(result.state.get("tags") or {}) if buy_tags is None else {}
+    lots = closed_lots(result.fills, tags, sessions, buy_tags=buy_tags)
     files: dict[str, str] = {}
 
     files["daily_nav.csv"] = _nav(result).write_csv()
     files["fills.csv"] = _fills(result).write_csv()
-    files["daily_buy_details.csv"] = _buy_details(result, tags).write_csv()
+    files["daily_buy_details.csv"] = _buy_details(result, tags, buy_tags).write_csv()
     files["closed_lots.csv"] = _lots_frame(lots).write_csv()
     files["rejects.csv"] = _rejects(result).write_csv()
     files["orders.csv"] = _orders(result).write_csv()
@@ -270,8 +279,10 @@ def _fills(result) -> pl.DataFrame:
     )
 
 
-def _buy_details(result, tags: Mapping[str, str]) -> pl.DataFrame:
-    """对齐聚宽 daily_buy_details.csv：同一日同一标的只留一行。"""
+def _buy_details(
+    result, tags: Mapping[str, str], buy_tags: Mapping[str, str] | None,
+) -> pl.DataFrame:
+    """对齐聚宽 daily_buy_details.csv：同一日同一标的只留首笔成交的分支。"""
     seen: set[tuple[date, str]] = set()
     rows = []
     for fill in sorted(result.fills, key=lambda f: f.filled_at):
@@ -286,7 +297,7 @@ def _buy_details(result, tags: Mapping[str, str]) -> pl.DataFrame:
             "date": key[0],
             "stock": to_joinquant_code(symbol),
             "symbol": symbol,
-            "strategy_tag": tags.get(symbol, "UNKNOWN"),
+            "strategy_tag": _buy_tag(fill, tags, buy_tags),
         })
     return pl.DataFrame(
         rows,

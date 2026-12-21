@@ -39,7 +39,7 @@ from qsys.core.constraints import ConstraintPipeline
 from qsys.core.events import MarketSnapshot, Reject
 from qsys.core.portfolio import Portfolio
 from qsys.strategy.schedule import Schedule
-from qsys.core.trading import Fill, Order, Side, to_cents
+from qsys.core.trading import Fill, Order, OrderType, Side, to_cents
 from qsys.core.types import Bar, Symbol
 
 log = structlog.get_logger(__name__)
@@ -52,8 +52,7 @@ class BacktestResult:
     rejects: tuple[Reject, ...]
     run_id: str
     params: Mapping[str, object] = field(default_factory=dict)
-    # 策略在 ctx.state 里攒下的东西。落盘要用它还原每笔买入的分支标签——
-    # Fill 本身不带标签，那是策略层的概念。
+    # 策略的结束状态，不能代表历史买入时的分支。
     state: Mapping[str, object] = field(default_factory=dict)
     orders: tuple[Order, ...] = ()
     positions: pl.DataFrame = field(default_factory=lambda: pl.DataFrame(schema={
@@ -65,6 +64,9 @@ class BacktestResult:
     # 竞价入场口径的统计：{"orders", "open"/"slippage"/"continuous"/"missed"/
     # "fallback_no_minute" 计数}。未配入场口径时为空。
     diagnostics: Mapping[str, object] = field(default_factory=dict)
+
+    # 按买入委托号记录提交时的分支。None 仅供没有逐单快照的旧结果兼容。
+    buy_tags: Mapping[str, str] | None = None
 
     @property
     def final_value(self) -> float:
@@ -265,9 +267,32 @@ class BacktestEngine:
         order_seq = 0
         entry_stats: dict[str, int] = {}
 
+        buy_tags: dict[str, str] = {}
+
+        class BacktestOrders(OrderApi):
+            """与意图一同冻结标签，避免同一钩子中再次下单或隔夜换分支。"""
+
+            def __init__(self, view, prices):
+                super().__init__(view, prices)
+                self._tags: list[str] = []
+
+            def submit(self, symbol, side, qty, order_type=OrderType.MARKET, limit_price=None):
+                tags = state.get("tags")
+                tag = tags.get(str(symbol)) if side is Side.BUY and isinstance(tags, Mapping) else None
+                super().submit(symbol, side, qty, order_type, limit_price)
+                self._tags.append(tag if isinstance(tag, str) and tag.strip() else "UNKNOWN")
+
+            def drain(self):
+                self._tags.clear()
+                return super().drain()
+
+            def drain_tagged(self):
+                tags = tuple(self._tags)
+                return list(zip(self.drain(), tags, strict=True))
+
         def make_ctx(prices: Mapping[Symbol, float], schedule=None):
             view = PortfolioView.of(portfolio, prices)
-            api = OrderApi(view, prices)
+            api = BacktestOrders(view, prices)
             return Context(clock, self._feed, view, api,
                            params=self._params, state=state,
                            market=self._market, schedule=schedule,
@@ -282,13 +307,15 @@ class BacktestEngine:
         def collect(api, at: datetime, *, auction=False) -> list[Order]:
             nonlocal order_seq
             orders = []
-            intents = api.drain()
+            intents = api.drain_tagged()
             if auction:
-                intents = sorted(intents, key=lambda i: i.side is Side.BUY)
-            for intent in intents:
+                intents.sort(key=lambda pair: pair[0].side is Side.BUY)
+            for intent, tag in intents:
                 order_seq += 1
                 order = Order(f"o{order_seq}", intent.symbol, intent.side,
                               intent.qty, intent.order_type, intent.limit_price, at)
+                if intent.side is Side.BUY:
+                    buy_tags[order.order_id] = tag
                 all_orders.append(order)
                 orders.append(order)
             ensure_bars([o.symbol for o in orders])
@@ -529,4 +556,4 @@ class BacktestEngine:
         })
         return BacktestResult(equity, tuple(all_fills), tuple(all_rejects),
                               self._run_id(start, end), self._params, state,
-                              tuple(all_orders), positions, dict(entry_stats))
+                              tuple(all_orders), positions, dict(entry_stats), buy_tags=buy_tags)

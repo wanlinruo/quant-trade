@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, time
 
 import polars as pl
 import pytest
@@ -241,3 +241,92 @@ def test_run_id_and_equity_are_pinned():
     assert result.run_id == "e08686634462e987"
     assert result.final_value == pytest.approx(101_200.0)
     assert len(result.fills) == 1
+
+
+def test_archived_branch_follows_filled_buy_through_partial_fifo_sales(tmp_path):
+    from qsys.backtest.artifacts import write_run
+
+    class Rotate(Strategy):
+        def on_auction(self, ctx):
+            tags = ctx.state.setdefault("tags", {})
+            day = ctx.now.date()
+            if day == SESSIONS[0]:
+                tags[str(CMB)] = "HIGH_MAIN"
+                ctx.order.submit(CMB, Side.BUY, 300)
+            elif day == SESSIONS[1]:
+                tags[str(CMB)] = "LOW_MAIN"
+                ctx.order.submit(CMB, Side.BUY, 200)
+                ctx.order.submit(CMB, Side.SELL, 100)
+            elif day == SESSIONS[2]:
+                ctx.order.submit(CMB, Side.SELL, 300)
+            else:
+                ctx.order.submit(CMB, Side.SELL, 100)
+                tags[str(CMB)] = "REJECTED"
+                ctx.order.submit(CMB, Side.BUY, 1)
+
+    result = engine(Rotate(), auction_at=time(9, 25)).run(
+        SESSIONS[0], SESSIONS[-1]
+    )
+    assert [f.qty for f in result.fills] == [300, 100, 200, 300, 100]
+    assert [r.qty for r in result.rejects] == [1]
+    run = write_run(result, tmp_path / "rotate", strategy="Rotate",
+                    start=SESSIONS[0], end=SESSIONS[-1], initial_cash=100_000.,
+                    config={}, sessions=SESSIONS)
+    buys = pl.read_csv(run / "daily_buy_details.csv")
+    assert buys["strategy_tag"].to_list() == ["HIGH_MAIN", "LOW_MAIN"]
+    lots = pl.read_csv(run / "closed_lots.csv")
+    assert lots.select("strategy_tag", "qty").rows() == [
+        ("HIGH_MAIN", 100), ("HIGH_MAIN", 200), ("LOW_MAIN", 100), ("LOW_MAIN", 100),
+    ]
+    summary = pl.read_csv(run / "branch_summary.csv")
+    assert summary.select("strategy_tag", "closed_lots", "gross_realized_pnl").rows() == [
+        ("HIGH_MAIN", 2, 100.), ("LOW_MAIN", 2, 150.),
+    ]
+
+
+def test_tags_are_frozen_at_submit_even_for_overnight_and_callback_orders():
+    class Reuse(Strategy):
+        def on_bar(self, ctx, bars):
+            if ctx.now.date() == SESSIONS[0]:
+                tags = ctx.state.setdefault("tags", {})
+                tags[str(CMB)] = "DISCARDED"
+                ctx.order.submit(CMB, Side.BUY, 100)
+                ctx.order.drain()
+                tags[str(CMB)] = "FIRST"
+                ctx.order.target_qty(CMB, 100)
+                tags[str(CMB)] = "SECOND"
+                ctx.order.submit(CMB, Side.BUY, 200)
+                tags.clear()
+
+        def on_fill(self, ctx, fill):
+            if fill.qty == 100:
+                ctx.state["tags"][str(CMB)] = "CALLBACK"
+                ctx.order.submit(CMB, Side.BUY, 300)
+                ctx.state["tags"].clear()
+
+    result = engine(Reuse()).run(SESSIONS[0], SESSIONS[-1])
+    assert [(f.qty, result.buy_tags[f.order_id]) for f in result.fills] == [
+        (100, "FIRST"), (200, "SECOND"), (300, "CALLBACK"),
+    ]
+
+
+def test_untagged_first_buy_is_not_relabelled_by_a_later_same_day_buy(tmp_path):
+    from qsys.backtest.artifacts import write_run
+
+    class SameDay(Strategy):
+        def on_session_start(self, ctx):
+            if ctx.now.date() == SESSIONS[0]:
+                ctx.order.submit(CMB, Side.BUY, 100)
+                ctx.state["tags"] = {str(CMB): "SECOND"}
+                ctx.order.submit(CMB, Side.BUY, 100)
+            else:
+                ctx.order.submit(CMB, Side.SELL, 200)
+
+    result = engine(SameDay()).run(SESSIONS[0], SESSIONS[1])
+    run = write_run(result, tmp_path / "same-day", strategy="SameDay",
+                    start=SESSIONS[0], end=SESSIONS[1], initial_cash=100_000.,
+                    config={}, sessions=SESSIONS[:2])
+    buys = pl.read_csv(run / "daily_buy_details.csv")
+    assert buys["strategy_tag"].to_list() == ["UNKNOWN"]
+    lots = pl.read_csv(run / "closed_lots.csv")
+    assert lots["strategy_tag"].to_list() == ["UNKNOWN", "SECOND"]
