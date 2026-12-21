@@ -138,3 +138,23 @@ def test_later_write_must_account_for_all_rows(session, rows):
     add(session, run)
     with pytest.raises(ValueError, match="unresolved later write"):
         version(session)
+
+
+def test_rejected_previous_session_still_checked(session, material, monkeypatch):
+    from qsys.webapp.queries.sector_archive import HistoryRead, HistoryReadError
+
+    previous = DAY - timedelta(days=1)
+    monkeypatch.setattr(sessions, "FIRST_SESSION", previous)
+    original = sessions._validate_history
+
+    def history(observed, day, cutoff):
+        if day != previous:
+            original(observed, day, cutoff)
+
+    monkeypatch.setattr(sessions, "_validate_history", history)
+    deadline = monotonic() + 15
+    live = HistoryRead(session[1], DAY + timedelta(days=1), deadline)
+    with pytest.raises(HistoryReadError, match="history changed"):
+        with sessions.read_candidates(*session, deadline, live_board=live) as candidates:
+            assert len(candidates) == 1 and previous in live.rows
+            change(material, "INSERT INTO concepts VALUES (?, '885001.TI', '补录', 1, 1)", (str(previous),))

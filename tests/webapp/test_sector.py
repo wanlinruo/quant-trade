@@ -487,3 +487,87 @@ def test_managed_entry_rejects_parent_link(tmp_path, monkeypatch):
     monkeypatch.setattr(sector, "_TARGET", target)
     with pytest.raises(ValueError):
         sector._binding(entry)
+
+
+def test_daytime_history_while_collector_updates_today(archive, monkeypatch):
+    args, query = archive
+    api = client(query)
+    moment = NOW.replace(day=21, hour=8, minute=20)
+    monkeypatch.setattr(sector, "datetime", type("Clock", (datetime,), {"now": lambda tz: moment}))
+    present = sector._present
+
+    def collecting(*args_, **kwargs):
+        change(args, "INSERT OR REPLACE INTO concepts VALUES (?, '885001.TI', '今日', 1, 1)",
+               (str(moment.date()),))
+        return present(*args_, **kwargs)
+
+    monkeypatch.setattr(sector, "_present", collecting)
+    url = "/api/app/sector?view=review&day="
+    for hour, minute, day in ((8, 20, "latest"), (12, 30, str(DAY)), (15, 4, "latest")):
+        moment = moment.replace(hour=hour, minute=minute)
+        page = api.get(url + day).json()
+        assert page["days"] == [str(DAY)] and page["selected_day"] == str(DAY)
+        assert page["result"]["scope"] == "research"
+        assert page["result"]["review"]["summary"]["valid"] == 2
+    for param in (str(moment.date()), "latest&at=09:30"):
+        assert api.get(url + param).json()["scope"] == "unavailable"
+    for hour, minute in ((15, 5), (15, 20), (17, 0)):
+        moment = moment.replace(hour=hour, minute=minute)
+        assert "更新或核验中" in api.get(url + "latest").json()["reason"]
+
+
+@pytest.mark.parametrize("mutation", ["history", "replace", "boundary", "read_failure"])
+def test_daytime_history_rejects_changes(archive, monkeypatch, mutation):
+    args, query = archive
+    moment = NOW.replace(day=21, hour=15, minute=4)
+    monkeypatch.setattr(sector, "datetime", type("Clock", (datetime,), {"now": lambda tz: moment}))
+    present = sector._present
+
+    def mutate(*args_, **kwargs):
+        nonlocal moment
+        if mutation == "history":
+            change(args, "DELETE FROM concept_members")
+        elif mutation == "replace":
+            board = args["board_path"]
+            copy = board.with_suffix(".copy")
+            copy.write_bytes(board.read_bytes())
+            copy.replace(board)
+        elif mutation == "boundary":
+            moment = moment.replace(minute=5)
+        else:
+            change(args, "DROP TABLE concepts")
+        return present(*args_, **kwargs)
+
+    monkeypatch.setattr(sector, "_present", mutate)
+    assert query.history(None).scope == "unavailable"
+
+
+def test_archive_sync_changed_during_board_recheck(archive, monkeypatch):
+    _, query = archive
+    moment = NOW.replace(day=21, hour=10)
+    monkeypatch.setattr(sector, "datetime", type("Clock", (datetime,), {"now": lambda tz: moment}))
+    run = next(query.runs.rglob("*.json"))
+    verify = source.HistoryRead.verify
+
+    def replace_run(self):
+        verify(self)
+        run.write_bytes(run.read_bytes() + b" ")
+
+    monkeypatch.setattr(source.HistoryRead, "verify", replace_run)
+    page = query.history(None)
+    assert page.result.scope == "unavailable"
+
+
+def test_archive_cannot_cross_daytime_start(archive, monkeypatch):
+    _, query = archive
+    moment = NOW.replace(day=21, hour=8, minute=19)
+    monkeypatch.setattr(sector, "datetime", type("Clock", (datetime,), {"now": lambda tz: moment}))
+    present = sector._present
+
+    def cross(*args, **kwargs):
+        nonlocal moment
+        moment = moment.replace(minute=20)
+        return present(*args, **kwargs)
+
+    monkeypatch.setattr(sector, "_present", cross)
+    assert "进入数据更新时段" in query.history(None).reason

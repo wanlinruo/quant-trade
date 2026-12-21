@@ -62,3 +62,48 @@ def test_new_version_binds_previous_session():
     second = sector._present(rows, NOW, versions={previous: "c", DAY: "b"})
     assert first.version != second.version
     assert second.version == second.review.version and second.review.reviewed_at is None
+
+
+def test_daytime_dynamic_session_rechecks_board(session, material, monkeypatch):
+    from tests.board.test_reconcile_evidence import change
+
+    moment = NOW.replace(day=21, hour=10)
+    monkeypatch.setattr(sector, "datetime", type("Clock", (sector.datetime,), {"now": lambda tz: moment}))
+    monkeypatch.setattr(sector, "FIRST_SESSION", DAY)
+    for key in list(sector.APPROVED):
+        monkeypatch.delitem(sector.APPROVED, key)
+    calendar = [dict(market="SSE", dt=DAY + timedelta(days=i), is_open=i < 3)
+                for i in range(-1, 5)]
+    write(session[0], "trading_calendar", calendar)
+    api = client(sector.SectorQuery(*session[:3]))
+    assert api.get(URL + str(DAY)).json()["result"]["scope"] == "research"
+    present = sector._present
+
+    def mutate(*args, **kwargs):
+        change(material, "DELETE FROM concept_members")
+        return present(*args, **kwargs)
+
+    monkeypatch.setattr(sector, "_present", mutate)
+    assert api.get(URL + str(DAY)).json()["scope"] == "unavailable"
+
+
+def test_candidate_sync_changed_during_board_recheck(session, monkeypatch):
+    from time import monotonic
+
+    import pytest
+
+    from qsys.webapp.queries import sector_sessions
+
+    deadline = monotonic() + 15
+    live = sector.HistoryRead(session[1], NOW.date(), deadline)
+    verify = live.verify
+    run = next(session[2].rglob("*.json"))
+
+    def replace_run():
+        verify()
+        run.write_bytes(run.read_bytes() + b" ")
+
+    monkeypatch.setattr(live, "verify", replace_run)
+    with pytest.raises(ValueError, match="sync history changed"):
+        with sector_sessions.read_candidates(*session, deadline, live_board=live) as candidates:
+            assert candidates[-1].archive.inputs.snapshot.day == DAY
