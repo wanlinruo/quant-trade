@@ -45,7 +45,8 @@ export function Link({ to, ...rest }: { to: string } & AnchorHTMLAttributes<HTML
 export function useSearch(): URLSearchParams {
   const [s, setS] = useState(() => location.search)
   useEffect(() => {
-    const f = () => setS(location.search)
+    // 二级研究页保留来源组件，来源仍使用进入前的筛选。
+    const f = () => { if (location.pathname !== hrefFor('stock')) setS(location.search) }
     addEventListener('popstate', f)
     return () => removeEventListener('popstate', f)
   }, [])

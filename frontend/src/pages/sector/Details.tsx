@@ -1,3 +1,5 @@
+import { useContext } from 'react'
+import { Reading, ResearchLink } from '../stock/journey'
 import { memo, useDeferredValue, useState } from 'react'
 import { Button, Drawer, Segmented, Switch, Table, type TableColumnsType } from 'antd'
 import { RightOutlined } from '@ant-design/icons'
@@ -144,6 +146,7 @@ export const ConceptDetails = memo(function ConceptDetails({ concept, review, op
 })
 
 interface DrawerProps {
+  label?: string
   review: Review
   picked: string[]
   overlap: boolean
@@ -193,20 +196,24 @@ function Comparison({ review, picked, openStock, kind, shared }:
 
 export function ReviewDrawers(props: DrawerProps) {
   const { review, picked, symbol, overlap, openStock, closeOverlap, jump } = props
+  const reading = useContext(Reading)
   const notice = review.researchNote && <p><StatusTag s="warn" text="盘后研究 · 未定版" /> {review.researchNote}</p>
   const stock = review.stocks.find(s => s.symbol === symbol)
   const p = usePalette()
   return <>
-    <Drawer open={overlap} destroyOnHidden size="min(620px, 100vw)" onClose={closeOverlap} title="跨概念重叠" extra={review.day}>
+    <Drawer open={overlap && !reading} destroyOnHidden={!reading} size="min(620px, 100vw)" onClose={closeOverlap} title="跨概念重叠" extra={review.day}>
       {notice}
       <Overlap {...props} />
     </Drawer>
-    <Drawer open={!!stock} destroyOnHidden size="min(500px, 100vw)" onClose={() => openStock()} title="个股详情" extra={review.day}>
+    <Drawer open={!!stock && !reading} destroyOnHidden={!reading} size="min(500px, 100vw)" onClose={() => openStock()} title="个股详情" extra={review.day}>
       {notice}
       {stock && <>
         <div className="sector-line" style={{ marginBottom: 14 }}>
           <b style={{ fontSize: 20 }}>{stock.name || stock.symbol}</b>{stock.name && stock.symbol}
           <StatusTag s="closed" text={stock.kind === 'U' ? '涨停' : stock.kind === 'Z' ? '炸板' : '其他有效成员'} />
+        </div>
+        <div style={{ marginBottom: 14 }}>
+          <ResearchLink symbol={stock.symbol} day={review.day} version={review.version} label={props.label ?? '板块复盘'} />
         </div>
         <Panel title="当日表现" info="首封与连板高度仅展示涨停股的盘后直取值。">
           <div className="sector-facts">

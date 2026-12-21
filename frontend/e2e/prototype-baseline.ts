@@ -20,6 +20,19 @@ export type PageBaseline = { path: string; hero: number | null; strips?: string[
 const T = 2 / 3, O = 1 / 3, F3 = 3 / 5, F2 = 2 / 5
 
 export const BASELINE: Record<string, PageBaseline> = {
+  // #882 第二版二级详情。仅右栏的题材面板单独计一行。
+  stock: {
+    path: '/app/stock?symbol=990001.SH&day=2026-12-18', hero: 4,
+    rows: [
+      [{ title: '价格与成交额', span: 1.58 / 2.58, el: ['chart', 'seg:分时/日 K/前复权'] },
+        { title: '涨停与开板', span: 1 / 2.58, el: ['region:limit'] }],
+      [{ title: '题材与同组表现', span: 1, el: ['region:topics'] }],
+      [{ title: '各档买卖差额', span: 1.58 / 2.58, el: ['region:flow'] },
+        { title: '估值与股本', span: 1 / 2.58, el: ['region:value'] }],
+      [{ title: '公告与资讯', span: 1, el: ['region:disclosures'] }],
+      [{ title: '历史异动与风险', span: 1, el: ['region:moves'] }],
+    ],
+  },
   news: {
     path: '/app/news', hero: 4,
     rows: [

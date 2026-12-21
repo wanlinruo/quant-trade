@@ -1,3 +1,5 @@
+import { useContext } from 'react'
+import { Reading, ResearchLink } from '../stock/journey'
 import { useEffect, useMemo, useState } from 'react'
 import { Drawer, Table } from 'antd'
 import { fetchBoardSeries, type BoardCard, type BoardMismatch, type BoardSeries } from '../../api/board'
@@ -17,10 +19,11 @@ function heightText(card?: BoardCard): string {
 }
 
 /** 个股分时（按涨跌幅 = 价 ÷ 昨收 − 1），标涨停价线与首封、开板、回封；缺的不补。 */
-export function StockDrawer({ day, symbol, symbols = [], card, mismatches = [], onPick = () => {}, onClose }: {
-  day: string; symbol: string | null; symbols?: string[]; card?: BoardCard; mismatches?: BoardMismatch[]; onPick?(symbol: string): void; onClose(): void
+export function StockDrawer({ canStudy, day, symbol, symbols = [], card, mismatches = [], onPick = () => {}, onClose }: {
+  canStudy?: boolean; day: string; symbol: string | null; symbols?: string[]; card?: BoardCard; mismatches?: BoardMismatch[]; onPick?(symbol: string): void; onClose(): void
 }) {
   const p = usePalette()
+  const reading = useContext(Reading)
   const [s, setS] = useState<{ data: BoardSeries | null; error: string | null }>({ data: null, error: null })
   useEffect(() => {
     if (!symbol) return
@@ -58,10 +61,11 @@ export function StockDrawer({ day, symbol, symbols = [], card, mismatches = [], 
 
   const name = d?.name || card?.name || ''
   return (
-    <Drawer open={!!symbol} onClose={onClose} size="large" destroyOnHidden
+    <Drawer open={!!symbol && !reading} onClose={onClose} size="large" destroyOnHidden={!reading}
       title={symbol ? `${name} ${symbol} · ${heightText(card)}` : ''}
       extra={symbol && symbols.includes(symbol)
         ? <DrawerNav rows={symbols} current={symbol} identify={(x) => x} onPick={onPick} copyText={symbol} /> : null}>
+      {canStudy && symbol && <ResearchLink symbol={symbol} day={day} label="打板看板" />}
       {s.error && <div style={{ color: p.bad }}>{s.error}</div>}
       {!d && !s.error && <div style={{ color: p.muted }}>加载中</div>}
       {d && !d.available && <div style={{ color: p.muted }}>{d.message}</div>}

@@ -1,0 +1,23 @@
+.stock-path, .stock-chips, .stock-line { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px; }
+.stock-path h1 { margin:0; font-size:18px; font-weight:600; outline:none; }
+.stock-study { font-size:13px; font-variant-numeric:tabular-nums; line-height:1.65; overflow-wrap:anywhere; }
+.stock-study small { display:block; font-size:12px; opacity:.8; }
+.stock-study summary { cursor:pointer; }
+.stock-grid { display:grid; grid-template-columns:minmax(0, 1.58fr) minmax(324px, 1fr); column-gap:10px; }
+.stock-grid > div { min-width:0; }
+.stock-line { justify-content:space-between; }
+.stock-line > div b { display:block; font-size:15px; }
+.stock-chips { gap:5px; max-height:148px; overflow:auto; }
+.stock-peers { max-height:142px; overflow:auto; margin-block:8px; }
+.stock-peers .stock-line { border-top:1px solid var(--qs-border); padding:4px 0; margin:0; font-size:12px; }
+.stock-flow { display:grid; grid-template-columns:56px 1fr 96px; align-items:center; line-height:2.2; }
+.stock-flow > div { position:relative; height:10px; }
+.stock-flow i { position:absolute; height:100%; }
+.stock-flow b { text-align:right; }
+@media (max-width: 950px) {
+  .stock-grid { display:block; }
+  .stock-path > span { display:none; }
+  .stock-path h1 { font-size:15px; }
+  .stock-study .qs-hero > div:first-child { flex-basis:100% !important; padding:10px !important; }
+  .stock-study .qs-hero > div:not(:first-child) { flex-basis:45% !important; padding:6px !important; }
+}

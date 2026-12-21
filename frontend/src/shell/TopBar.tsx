@@ -91,7 +91,7 @@ export function TopBar({ status, error, collapsed = false, onOpenSearch, onOpenH
   const p = usePalette()
   const theme = useTheme()
   const rawDay = useSearch().get('day')
-  const day = rawDay && /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : null
+  const day = location.pathname !== '/app/stock' && rawDay && /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : null
   const killState = status?.kill.state ?? 'unknown'
   const kill = KILL[killState] ?? KILL.unknown
   const liveState = status?.live.state ?? 'unknown'
@@ -144,7 +144,7 @@ export function TopBar({ status, error, collapsed = false, onOpenSearch, onOpenH
         style={{ color: p.muted, display: 'flex', justifyContent: 'flex-start' }}>
         <span className="qs-h-long">搜索</span><span className="qs-h-long" style={{ marginLeft: 'auto', opacity: 0.6 }}>⌘K</span>
       </Button>
-      <DatePicker className="qs-h-date" size="small" allowClear aria-label="全局回看日期" value={day ? dayjs(day) : null}
+      <DatePicker disabled={location.pathname === '/app/stock'} className="qs-h-date" size="small" allowClear aria-label="全局回看日期" value={day ? dayjs(day) : null}
         onChange={(v) => setSearch({ day: v?.format('YYYY-MM-DD') ?? null })} />
       <Clock />
       <Dropdown trigger={['click']} menu={{ items: themeItems, selectable: true, selectedKeys: [theme.pref], onClick: (e) => theme.setPref(e.key as ThemePref) }}>
