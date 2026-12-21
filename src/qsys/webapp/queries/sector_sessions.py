@@ -10,7 +10,7 @@ from qsys.data.query import WarehouseQuery
 from qsys.data.storage import Warehouse
 from qsys.webapp.contracts.base import LOCAL_TZ
 from qsys.webapp.queries.sector_archive import (
-    _before_sync, _board_rows, _budget, _identity, _runs, _versions,
+    HistoryRead, _before_sync, _board_rows, _budget, _identity, _runs, _versions,
 )
 from qsys.webapp.queries.sector_candidate import Candidate, candidate
 
@@ -49,24 +49,25 @@ def _validate_history(observed: dict, day: date, cutoff: datetime):
         raise ValueError("missing evening sync")
 
 
-def _versions_at(warehouse, board):
+def _versions_at(warehouse, board, live_board=None):
     return (_identity(warehouse.root, directory=True), _identity(board.parent, directory=True)[:2],
-            _versions(warehouse, board))
+            _versions(warehouse, board, live_board))
 
 
 @contextmanager
-def read_candidates(warehouse: Warehouse, board: Path, root: Path, day: date, deadline: float):
+def read_candidates(warehouse: Warehouse, board: Path, root: Path, day: date, deadline: float,
+                    *, live_board: HistoryRead | None = None):
     now = datetime.now(LOCAL_TZ).replace(tzinfo=None)
     if not FIRST_SESSION <= day <= now.date():
         raise ValueError("unsupported session")
-    before = _versions_at(warehouse, board)
+    before = _versions_at(warehouse, board, live_board)
     inventories = {}
 
     def read(session: date) -> Candidate:
         observed = inventories[session] = {}
         records = _runs(root, (session,), now.date(), deadline, observed=observed)[session]
         _validate_history(observed, session, now)
-        rows = _board_rows(board, (session,), deadline)[session]
+        rows = (live_board.read((session,)) if live_board else _board_rows(board, (session,), deadline))[session]
         _budget(deadline)
         result = candidate(warehouse, query, session, rows, records, now)
         _budget(deadline)
@@ -83,11 +84,13 @@ def read_candidates(warehouse: Warehouse, board: Path, root: Path, day: date, de
                 # 不以更早一日替代缺证的相邻日。任何并发变化仍由外层整次拒绝。
                 pass
     yield result
+    if live_board:
+        live_board.verify()
     for session, observed in inventories.items():
         again = {}
         _runs(root, (session,), now.date(), deadline, observed=again)
         if observed != again:
             raise ValueError("sync history changed")
-    if _versions_at(warehouse, board) != before or datetime.now(LOCAL_TZ).date() != now.date():
+    if _versions_at(warehouse, board, live_board) != before or datetime.now(LOCAL_TZ).date() != now.date():
         raise ValueError("inputs changed during read")
     _budget(deadline)

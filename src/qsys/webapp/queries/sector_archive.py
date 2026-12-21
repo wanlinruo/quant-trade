@@ -76,9 +76,9 @@ def _identity(path: Path, *, directory: bool = False):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _versions(warehouse: Warehouse, board: Path):
+def _versions(warehouse: Warehouse, board: Path, live_board=None):
     # 覆盖 WarehouseQuery 的实际 glob，包括其他年份中新出现的文件。
-    files = {board: _identity(board)}
+    files = {board: live_board.identity() if live_board else _identity(board)}
     for name in _DATASETS:
         folder = warehouse.root / name
         files[folder] = _identity(folder, directory=True)
@@ -235,6 +235,51 @@ def _board_rows(path: Path, days: tuple[date, ...], deadline: float):
         return result
 
 
+class HistoryReadError(RuntimeError):
+    """盘中历史切片无法完整读取。"""
+
+
+class HistoryRead:
+    """盘中只允许当日采集改变库文件，所有实际消费的历史切片必须保持一致。"""
+
+    def __init__(self, board: Path, today: date, deadline: float):
+        self.board = board
+        self.today = today
+        self.deadline = deadline
+        self.rows = {}
+        self.original = self.identity()
+
+    def identity(self):
+        return _identity(self.board.parent, directory=True)[:2], _identity(self.board)[:2]
+
+    def _copy(self, days):
+        _budget(self.deadline)
+        if self.identity() != self.original or any(day >= self.today for day in days):
+            raise ValueError("unexpected board or day")
+        rows = _board_rows(self.board, days, self.deadline)
+        if self.identity() != self.original:
+            raise ValueError("board replaced")
+        return rows
+
+    def _checked_copy(self, days):
+        try:
+            rows = self._copy(days)
+        except Exception as exc:
+            # 相邻日业务缺证可省略对照，读取失败必须拒绝整个请求。
+            raise HistoryReadError("board read failed") from exc
+        return rows
+
+    def read(self, days):
+        rows = self._checked_copy(days)
+        self.rows.update(rows)
+        return rows
+
+    def verify(self):
+        if self.rows and self._checked_copy(tuple(self.rows)) != self.rows:
+            raise HistoryReadError("history changed during collection")
+        self.rows.clear()
+
+
 def _names(history: pl.DataFrame, day: date, symbols: dict):
     # 同日可有多条不同起始日的同名记录。全量绑定，禁止用覆盖顺序消除歧义。
     names = {}
@@ -301,15 +346,15 @@ def _read_day(query: WarehouseQuery, day: date, board: dict, runs: dict[str, byt
 
 @contextmanager
 def read_archive(warehouse: Warehouse, board: Path, root: Path, day: date,
-                 deadline: float) -> Iterator[list[ArchiveDay]]:
+                 deadline: float, *, live_board: HistoryRead | None = None) -> Iterator[list[ArchiveDay]]:
     if day not in APPROVED:
         raise ValueError("unsupported session")
     days = tuple(d for d in sorted(APPROVED) if d <= day)
-    before = _versions(warehouse, board)
+    before = _versions(warehouse, board, live_board)
     cutoff = datetime.now(LOCAL_TZ).date()
     records = _runs(root, days, cutoff, deadline)
     _budget(deadline)
-    boards = _board_rows(board, days, deadline)
+    boards = live_board.read(days) if live_board else _board_rows(board, days, deadline)
     _budget(deadline)
     query = WarehouseQuery(warehouse)
     with closing(query._con):
@@ -319,7 +364,9 @@ def read_archive(warehouse: Warehouse, board: Path, root: Path, day: date,
             result.append(_read_day(query, d, boards[d], records[d], deadline))
     _budget(deadline)
     yield result
+    if live_board:
+        live_board.verify()
     _budget(deadline)
-    if (records != _runs(root, days, cutoff, deadline) or before != _versions(warehouse, board)
+    if (records != _runs(root, days, cutoff, deadline) or before != _versions(warehouse, board, live_board)
             or datetime.now(LOCAL_TZ).date() != cutoff):
         raise ValueError("inputs changed during read")
