@@ -571,3 +571,36 @@ def test_archive_cannot_cross_daytime_start(archive, monkeypatch):
 
     monkeypatch.setattr(sector, "_present", cross)
     assert "进入数据更新时段" in query.history(None).reason
+
+
+def test_reviewed_rename_is_scoped_and_binds_both_names():
+    evidence = source._RENAME
+    day = date(2026, 12, 18)
+    fields = ["symbol", "name", "start_date", "end_date", "ann_date", "change_reason"]
+    history = pl.DataFrame(evidence.history, schema=fields, orient="row")
+    symbols = {evidence.symbol: None}
+    names, material, stamp = source._archive_names(history.reverse(), day, symbols)
+    assert names[evidence.symbol] == "海亮股份"
+    assert material["display"] == names and len(material["names"]) == 2
+    assert material["decision"]["history"] == evidence.history
+    assert stamp > source.REVIEWED_AT
+    with pytest.raises(ValueError, match="ambiguous"):
+        source._names(history, day, symbols)
+    with pytest.raises(ValueError, match="ambiguous"):
+        source._archive_names(history, day - timedelta(days=2), symbols)
+    assert source._names(history, evidence.effective, symbols)[0][evidence.symbol] == "海亮材料"
+
+    for i in range(3):
+        row = history.slice(i, 1)
+        for altered in (pl.concat([history, row]), history.filter(pl.col("start_date") != row[0, 2])):
+            with pytest.raises(ValueError, match="rename history changed"):
+                source._archive_names(altered, day, symbols)
+    for field in fields:
+        altered = history.with_columns(pl.when(pl.col("start_date") == evidence.effective)
+                                       .then(pl.lit(day if field.endswith("date") else "changed"))
+                                       .otherwise(pl.col(field)).alias(field))
+        with pytest.raises(ValueError, match="rename history changed"):
+            source._archive_names(altered, day, symbols)
+    conflict = history.with_columns(pl.lit(U).alias("symbol"))
+    with pytest.raises(ValueError, match="ambiguous"):
+        source._archive_names(pl.concat([history, conflict]), day, {**symbols, U: None})

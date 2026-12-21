@@ -8,7 +8,7 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from time import monotonic
@@ -27,12 +27,35 @@ from qsys.data.storage import Warehouse
 from qsys.ops.services import FAILED, REPAIRED, SKIPPED, SUCCEEDED, WARNING
 from qsys.webapp.contracts.base import LOCAL_TZ
 
-# #881 在 eac081b5 上独立复核。不得在请求中补签、更新或扩大日期范围。
+# #881 原审时间和旧摘要见 12-19 记录。12-21 独立复原两份旧摘要后，
+# 以六列有效名称行、完整冲突历史、公告裁决和最终显示名重新审定。请求不得补签。
 REVIEWED_AT = datetime(2026, 12, 19, 19, 44, 15)
 APPROVED = {
-    date(2026, 12, 17): "ad1fd054d44c0c646a13faf2a41e74c7934ed324d06cf3ddd14b436184e07ee2",
-    date(2026, 12, 18): "56978d6147c24beeea2d6f5c84d823e8409baae74f105bbfc139e2c9d6f6f344",
+    date(2026, 12, 17): "8bcd00f95c5b86e58d5ae2da6b5d35a364285f99121ba6728130c964d25e0238",
+    date(2026, 12, 18): "19693044688a2eeb497db3f6d67c7e7072501a6246e9d6dac397678ee5d3ac0a",
 }
+
+
+@dataclass(frozen=True)
+class RenameEvidence:
+    symbol: str
+    source: str
+    effective: date
+    prior_name: str
+    history: tuple[tuple[str, str, date, date | None, date, str], ...]
+
+
+# 公告 2026-098 明确 12-21 启用。9-24 是公告日，源端另有同日开始的重复区间。
+_RENAME = RenameEvidence(
+    "002203.SZ", "https://vip.stock.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=12771370&stockid=002203",
+    date(2026, 12, 21), "海亮股份", (
+        ("002203.SZ", "海亮股份", date(2008, 1, 16), date(2026, 12, 20), date(2008, 1, 16), "其他"),
+        ("002203.SZ", "海亮材料", date(2026, 9, 24), None, date(2026, 9, 24), "其他"),
+        ("002203.SZ", "海亮材料", date(2026, 12, 21), None, date(2026, 9, 24), "其他"),
+    ),
+)
+_RENAMED_DAYS = {date(2026, 12, 17): _RENAME, date(2026, 12, 18): _RENAME}
+_RECHECKED_AT = datetime(2026, 12, 21, 21, 38, 53)
 _TABLES = {
     "day_meta": ("day,prepared_at,prev_day,concept_fetched_at,concept_sha,concept_error,"
                  "st_published,heights_error,compacted_at,compact_error,reconciled_at,reconcile_error", "day"),
@@ -57,6 +80,7 @@ class ArchiveDay:
     concepts: dict[str, str]
     reconciled_at: datetime
     differences: int
+    reviewed_at: datetime = REVIEWED_AT
 
 
 def _digest(values: dict) -> str:
@@ -294,6 +318,28 @@ def _names(history: pl.DataFrame, day: date, symbols: dict):
     return names, sorted(rows, key=lambda r: (*r[:3], r[3] or date.max))
 
 
+def _archive_names(history: pl.DataFrame, day: date, symbols: dict):
+    """仅供完整归档校验使用。动态研究日仍严格调用 _names。"""
+    decision = _RENAMED_DAYS.get(day)
+    if decision is None:
+        names, rows = _names(history, day, symbols)
+        return names, {"names": rows}, REVIEWED_AT
+    if day not in APPROVED or day >= decision.effective or decision.symbol not in symbols:
+        raise ValueError("unexpected rename scope")
+    columns = ("symbol", "name", "start_date", "end_date", "ann_date", "change_reason")
+    records = history.select(*columns).sort("start_date")
+    target = pl.col("symbol") == decision.symbol
+    if tuple(records.filter(target).rows()) != decision.history:
+        raise ValueError("rename history changed")
+    other = {s: None for s in symbols if s != decision.symbol}
+    names, _ = _names(records, day, other)
+    names[decision.symbol] = decision.prior_name
+    active = [r for r in records.iter_rows()
+              if r[0] in symbols and r[2] <= day and (r[3] is None or day <= r[3])]
+    active.sort(key=lambda r: (*r[:3], r[3] or date.max))
+    return names, dict(names=active, decision=asdict(decision), display=names), _RECHECKED_AT
+
+
 def _read_day(query: WarehouseQuery, day: date, board: dict, runs: dict[str, bytes],
               deadline: float) -> ArchiveDay:
     meta, = board["day_meta"]
@@ -322,10 +368,12 @@ def _read_day(query: WarehouseQuery, day: date, board: dict, runs: dict[str, byt
     limits = query.limit_list(None, day, day).select(_COLUMNS).sort("symbol")
     calendar = query.trading_calendar(day, day).select("market", "dt", "is_open").rows()
     _budget(deadline)
-    names, name_rows = _names(query.security_name_history(), day, symbols)
+    names, evidence, reviewed_at = _archive_names(query.security_name_history(), day, symbols)
+    if datetime.now(LOCAL_TZ).replace(tzinfo=None) < reviewed_at:
+        raise ValueError("archive not yet reviewed")
     material = dict(board, runs={k: hashlib.sha256(v).hexdigest() for k, v in runs.items()},
                     qc=qc, states=states, daily=daily.rows(), limits=limits.rows(),
-                    names=name_rows, calendar=calendar)
+                    calendar=calendar, **evidence)
     if _digest(material) != APPROVED[day]:
         raise ValueError("archive changed")
 
@@ -341,7 +389,7 @@ def _read_day(query: WarehouseQuery, day: date, board: dict, runs: dict[str, byt
     flags = pl.DataFrame({"symbol": list(states), "dt": [day] * len(states),
                           "is_st": [v[0] for v in states.values()]})
     return ArchiveDay(BreadthInputs(snapshot, daily, flags, limits), names, concepts,
-                      datetime.fromisoformat(recorded), len(board["mismatches"]))
+                      datetime.fromisoformat(recorded), len(board["mismatches"]), reviewed_at)
 
 
 @contextmanager
