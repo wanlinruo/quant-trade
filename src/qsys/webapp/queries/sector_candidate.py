@@ -35,12 +35,7 @@ def _copy(con: sqlite3.Connection, board: dict):
     con.execute("PRAGMA query_only=ON")
 
 
-def candidate(warehouse: Warehouse, query: WarehouseQuery, day: date, board: dict,
-              records: dict[str, bytes], cutoff: datetime) -> Candidate:
-    attempt = check_attempts(day, first_day=day, cutoff=cutoff, inventory=tuple(records),
-                             records=records, distinguish_rules=True)
-    if attempt.status != "candidate_consistent":
-        raise ValueError(attempt.reason)
+def _prepare(query, day, board, con):
     meta, = board["day_meta"]
     previous = date.fromisoformat(meta[2])
     if not 0 < (day - previous).days <= 31:
@@ -51,16 +46,26 @@ def candidate(warehouse: Warehouse, query: WarehouseQuery, day: date, board: dic
             or calendar.select("market", "dt", "is_open").rows() != [
                 ("SSE", d, d in (previous, day)) for d in dates]):
         raise ValueError("incomplete session calendar")
+    snapshot = _verify(con, day)
+    if isinstance(snapshot, Unavailable):
+        raise ValueError(snapshot.reason)
+    fetched = snapshot.fetched_at
+    if fetched.tzinfo is not None:
+        fetched = fetched.astimezone(LOCAL_TZ).replace(tzinfo=None)
+    if not fetched <= datetime.fromisoformat(meta[1]) < datetime.combine(day, time(9, 15)):
+        raise ValueError("invalid preparation")
+    return previous, calendar, snapshot
+
+
+def candidate(warehouse: Warehouse, query: WarehouseQuery, day: date, board: dict,
+              records: dict[str, bytes], cutoff: datetime) -> Candidate:
+    attempt = check_attempts(day, first_day=day, cutoff=cutoff, inventory=tuple(records),
+                             records=records, distinguish_rules=True)
+    if attempt.status != "candidate_consistent":
+        raise ValueError(attempt.reason)
     with closing(sqlite3.connect(":memory:")) as con:
         _copy(con, board)
-        snapshot = _verify(con, day)
-        if isinstance(snapshot, Unavailable):
-            raise ValueError(snapshot.reason)
-        fetched = snapshot.fetched_at
-        if fetched.tzinfo is not None:
-            fetched = fetched.astimezone(LOCAL_TZ).replace(tzinfo=None)
-        if not fetched <= datetime.fromisoformat(meta[1]) < datetime.combine(day, time(9, 15)):
-            raise ValueError("invalid preparation")
+        previous, calendar, snapshot = _prepare(query, day, board, con)
         result = _check_snapshot(con, warehouse, day, cutoff, attempt, check_close=True, query=query)
     close = result.projection
     if (result.status != "consistent" or close is None or result.reconciled_at is None

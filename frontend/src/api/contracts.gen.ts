@@ -1747,7 +1747,7 @@ export interface SectorHistory {
   requested: string
   days: string[]
   selected_day: string
-  result: SectorResearch | SectorOfficial | SectorUnavailable
+  result: SectorResearch | SectorReviewed | SectorOfficial | SectorUnavailable
 }
 
 export interface SectorLeaders {
@@ -1804,6 +1804,16 @@ export interface SectorReviewData {
   reviewed_at: string | null
   checked_at: string
   differences: number
+}
+
+export interface SectorReviewed {
+  schema_version: 2
+  scope: "research"
+  basis: "suspension_review"
+  excluded_symbol: string
+  day: string
+  version: string
+  review: SectorReviewData
 }
 
 export interface SectorRotation {

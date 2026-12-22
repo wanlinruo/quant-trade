@@ -102,6 +102,17 @@ class SectorResearch(Contract):
     review: SectorReviewData
 
 
+class SectorReviewed(Contract):
+    # v1 客户端只能说明同步凭据，必须拒绝这类独立复核的历史材料。
+    schema_version: Literal[2] = 2
+    scope: Literal["research"] = "research"
+    basis: Literal["suspension_review"] = "suspension_review"
+    excluded_symbol: str
+    day: date
+    version: str
+    review: SectorReviewData
+
+
 class SectorOfficial(Contract):
     schema_version: Literal[1] = 1
     scope: Literal["official"] = "official"
@@ -123,4 +134,4 @@ class SectorHistory(Contract):
     requested: str
     days: list[date]
     selected_day: date
-    result: SectorResearch | SectorOfficial | SectorUnavailable
+    result: SectorResearch | SectorReviewed | SectorOfficial | SectorUnavailable
