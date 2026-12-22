@@ -250,6 +250,131 @@ def test_limit_list_comparison_is_not_applicable_before_source_arrives(
     assert "不适用" in row["detail"]
 
 
+def _write_suspensions(warehouse, rows: list[dict]) -> None:
+    df = pl.DataFrame(rows, schema={
+        "symbol": pl.Utf8, "dt": pl.Date, "suspend_type": pl.Utf8, "suspend_timing": pl.Utf8,
+    }).select(schema.SUSPEND_DAILY.names)
+    warehouse.write("suspend_daily", df.to_arrow().cast(schema.SUSPEND_DAILY), year=2026)
+
+
+def test_limit_list_explains_full_day_suspended_no_bar_record(ctx, warehouse, tmp_path):
+    # 生产 2026-12-22 603360.SH：全天停牌无日线，但 limit_list_d 仍挂 U
+    _daily([{"symbol": "600036.SH", "dt": D[0], "close": 11.0, "pre_close": 10.0}], warehouse)
+    _flags([{"dt": D[0], "symbol": "600036.SH", "is_limit_up": True, "is_st": False}], warehouse)
+    _write_suspensions(warehouse, [
+        {"symbol": "603360.SH", "dt": D[0], "suspend_type": "S", "suspend_timing": None},
+    ])
+    listed = pl.DataFrame([
+        {
+            "symbol": "600036.SH", "dt": D[0], "limit_type": "U",
+            "limit_times": 1, "open_times": 0, "first_time": "093000",
+            "fd_amount": 100.0, "limit_amount": 0.0, "float_mv": 1000.0,
+        },
+        {
+            "symbol": "603360.SH", "dt": D[0], "limit_type": "U",
+            "limit_times": 2, "open_times": 0, "first_time": "0",
+            "fd_amount": 0.0, "limit_amount": None, "float_mv": 9272716577.0,
+        },
+    ]).select(schema.LIMIT_LIST_DAILY.names)
+    warehouse.write("limit_list_daily", listed.to_arrow().cast(schema.LIMIT_LIST_DAILY), year=2026)
+    row = _run("A3.limit_list_vs_selfcalc", ctx, tmp_path)
+    assert row["passed"] is True
+    assert row["violations"] == 0
+    assert "全天停牌无日线 1" in row["detail"]
+
+
+@pytest.mark.parametrize("suspend_rows,write_daily", [
+    # 1. 无停牌记录：只在 limit_list 仍须阻断
+    ([], True),
+    # 2. 盘中临停有明确时段：不豁免
+    ([{"symbol": "603360.SH", "dt": D[0], "suspend_type": "S", "suspend_timing": "09:30-10:00"}], True),
+    # 3. 同日既有 S/null 又有 R 复牌：不豁免
+    ([
+        {"symbol": "603360.SH", "dt": D[0], "suspend_type": "S", "suspend_timing": None},
+        {"symbol": "603360.SH", "dt": D[0], "suspend_type": "R", "suspend_timing": None},
+    ], True),
+    # 4. 当日 tushare_daily 整日缺失：fail-closed 不豁免
+    ([{"symbol": "603360.SH", "dt": D[0], "suspend_type": "S", "suspend_timing": None}], False),
+])
+def test_limit_list_keeps_blocking_when_not_proven_full_day_suspended_no_bar(
+    ctx, warehouse, tmp_path, suspend_rows, write_daily,
+):
+    if write_daily:
+        _daily([{"symbol": "600036.SH", "dt": D[0], "close": 11.0, "pre_close": 10.0}], warehouse)
+    _flags([{"dt": D[0], "symbol": "600036.SH", "is_limit_up": True, "is_st": False}], warehouse)
+    if suspend_rows:
+        _write_suspensions(warehouse, suspend_rows)
+    listed = pl.DataFrame([
+        {
+            "symbol": "600036.SH", "dt": D[0], "limit_type": "U",
+            "limit_times": 1, "open_times": 0, "first_time": "093000",
+            "fd_amount": 100.0, "limit_amount": 0.0, "float_mv": 1000.0,
+        },
+        {
+            "symbol": "603360.SH", "dt": D[0], "limit_type": "U",
+            "limit_times": 2, "open_times": 0, "first_time": "0",
+            "fd_amount": 0.0, "limit_amount": None, "float_mv": 9272716577.0,
+        },
+    ]).select(schema.LIMIT_LIST_DAILY.names)
+    warehouse.write("limit_list_daily", listed.to_arrow().cast(schema.LIMIT_LIST_DAILY), year=2026)
+    row = _run("A3.limit_list_vs_selfcalc", ctx, tmp_path)
+    assert row["passed"] is False
+    assert row["violations"] == 1
+
+
+def test_limit_list_mixed_diff_exempts_only_st_and_full_day_suspended_no_bar(
+    ctx, warehouse, tmp_path,
+):
+    # 同日混合：
+    # - 600036.SH：双边一致
+    # - 600001.SH：只在自算且 ST（豁免）
+    # - 600002.SH：只在自算且非 ST（阻断 #1）
+    # - 603360.SH：只在 limit_list 且全天停牌无日线（豁免）
+    # - 600003.SH：只在 limit_list 且无停牌（阻断 #2）
+    _daily([
+        {"symbol": "600036.SH", "dt": D[0], "close": 11.0, "pre_close": 10.0},
+        {"symbol": "600001.SH", "dt": D[0], "close": 5.25, "pre_close": 5.0},
+        {"symbol": "600002.SH", "dt": D[0], "close": 11.0, "pre_close": 10.0},
+    ], warehouse)
+    _flags([
+        {"dt": D[0], "symbol": "600036.SH", "is_limit_up": True, "is_st": False},
+        {"dt": D[0], "symbol": "600001.SH", "is_limit_up": True, "is_st": True},
+        {"dt": D[0], "symbol": "600002.SH", "is_limit_up": True, "is_st": False},
+    ], warehouse)
+    _write_suspensions(warehouse, [
+        {"symbol": "603360.SH", "dt": D[0], "suspend_type": "S", "suspend_timing": None},
+    ])
+    listed = pl.DataFrame([
+        {
+            "symbol": "600036.SH", "dt": D[0], "limit_type": "U",
+            "limit_times": 1, "open_times": 0, "first_time": "093000",
+            "fd_amount": 100.0, "limit_amount": 0.0, "float_mv": 1000.0,
+        },
+        {
+            "symbol": "603360.SH", "dt": D[0], "limit_type": "U",
+            "limit_times": 2, "open_times": 0, "first_time": "0",
+            "fd_amount": 0.0, "limit_amount": None, "float_mv": 9272716577.0,
+        },
+        {
+            "symbol": "600003.SH", "dt": D[0], "limit_type": "U",
+            "limit_times": 1, "open_times": 0, "first_time": "093500",
+            "fd_amount": 50.0, "limit_amount": 0.0, "float_mv": 1000.0,
+        },
+    ]).select(schema.LIMIT_LIST_DAILY.names)
+    warehouse.write("limit_list_daily", listed.to_arrow().cast(schema.LIMIT_LIST_DAILY), year=2026)
+
+    row = _run("A3.limit_list_vs_selfcalc", ctx, tmp_path)
+    assert row["passed"] is False
+    assert row["violations"] == 2
+    assert row["checked_rows"] == 3
+    assert "全天停牌无日线 1" in row["detail"]
+    sample = pl.read_parquet(row["sample_path"]).sort("symbol")
+    assert sample.rows() == [
+        ("600002.SH", D[0], "只在自算且非ST"),
+        ("600003.SH", D[0], "只在limit_list"),
+    ]
+
+
 def test_limit_price_rule_reports_direct_source_disagreement(ctx, warehouse, tmp_path):
     _flags([{"dt": D[0], "symbol": "600036.SH",
              "limit_up": 11.0, "limit_down": 9.0}], warehouse)
