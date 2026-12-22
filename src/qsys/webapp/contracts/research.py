@@ -22,6 +22,8 @@ class ResearchDisabled(Contract):
 
 
 class BacktestRow(Contract):
+    entry_fill_mode: str | None = None
+    execution_model: str | None = None
     id: str
     strategy: str
     strategy_id: str | None
@@ -109,6 +111,7 @@ class BacktestCoverage(Contract):
 
 
 class StrategyDetail(StrategyRow):
+    research_0932_enabled: bool = False
     schema_version: Literal[1] = 1
     enabled: Literal[True] = True
     core_label: str
@@ -138,6 +141,8 @@ class BacktestJobInfo(Contract):
 
 
 class RunSummary(Contract):
+    entry_fill_mode: str | None = None
+    execution_model: str | None = None
     name: str
     run_id: str
     strategy: str

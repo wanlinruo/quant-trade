@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import shutil
+from functools import partial
 from dataclasses import asdict
 from datetime import date, datetime, time
+from math import isfinite
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 import polars as pl
 
 from qsys.backtest.artifacts import write_run
+from qsys.backtest.continuous import ContinuousEvidence, ResearchEvidence, is_target_stock
 from qsys.backtest.corporate import CorporateAction
-from qsys.backtest.coverage import validate_minute_coverage
+from qsys.backtest.coverage import MinuteRequirement, validate_minute_coverage
+from qsys.backtest.modes import MINUTES, RESEARCH, check_entry
 from qsys.backtest.engine import BacktestEngine
 from qsys.backtest.entry_fill import EntryFill, EntryFillMode, MinuteBar
 from qsys.backtest.fees import (
@@ -21,7 +25,7 @@ from qsys.backtest.fees import (
     AShareFeeModel,
 )
 from qsys.backtest.metrics import compute_metrics
-from qsys.backtest.slippage import FixedRateSlippage
+from qsys.backtest.slippage import DecimalRateSlippage, FixedRateSlippage, fixed_rate
 from qsys.core.types import Symbol
 from qsys.data.cutover import CutoverConfig, CutoverMarketData, FacadeMode
 from qsys.markets.ashare import ashare_pipeline
@@ -146,20 +150,48 @@ def visible_entry_minute_loader(
     return _visible_loader(query.bar_minute_1m)
 
 
-def _visible_loader(read_bars, *, with_volume=True):
+def _visible_loader(read_bars, *, with_volume=True, evidence: ContinuousEvidence | None = None):
     def load(session: date, at: time, symbols: Sequence[Symbol]) -> dict[Symbol, MinuteBar]:
         if not symbols:
             return {}
         moment = datetime.combine(session, at)
-        visible = read_bars(
+        columns = ("symbol", "ts", "open", "low", "visible_at")
+        if with_volume:
+            columns += ("volume", "source")
+        if evidence is not None:
+            columns += ("high", "close", "amount")
+        raw = read_bars(
             [str(symbol) for symbol in symbols],
-            datetime.combine(session, time(9, 30)), moment,
-            columns=("symbol", "ts", "open", "low", "visible_at") + (("volume", "source") if with_volume else ()),
-        ).filter((pl.col("visible_at") == moment) & (pl.col("ts") <= moment))
+            datetime.combine(session, time(9, 30)), moment, columns=columns,
+        )
+        if evidence is not None:
+            # 首根即使标错可见时间也要报错。其余行只有此刻可见才参与校验。
+            opening = moment.replace(minute=30)
+            raw = raw.filter((pl.col("ts") == opening) | (pl.col("visible_at") == moment))
+            origins = {}
+            for symbol, ts, source, visible_at in raw.select(
+                "symbol", "ts", "source", "visible_at"
+            ).iter_rows():
+                if not is_target_stock(symbol):
+                    continue
+                if (source not in ("qmt", "joinquant", "paid")
+                        or origins.setdefault(symbol, source) != source):
+                    raise ValueError(f"{moment} {symbol} 未知或冲突的分钟来源")
+                if source == "paid" and (ts != opening or visible_at != moment):
+                    raise ValueError(f"{moment} {symbol} paid 首根时间不符")
+        visible = raw.filter((pl.col("visible_at") == moment) & (pl.col("ts") <= moment))
         if visible["symbol"].is_duplicated().any():
             raise ValueError(f"{moment} 同一证券存在重复可见分钟线")
         if with_volume and ("volume" in visible.columns or "source" in visible.columns):
             _validate_minute_volume(visible, moment)
+        if evidence is not None:
+            return {
+                Symbol.parse(row["symbol"]): evidence.resolve(moment, row)
+                for row in visible.iter_rows(named=True)
+                if (row["source"] == "paid" and is_target_stock(row["symbol"])) or all(
+                    row[k] is not None and isfinite(row[k]) and row[k] > 0 for k in ("open", "low")
+                )
+            }
         valid = visible.filter(
             pl.col("open").is_finite() & (pl.col("open") > 0)
             & pl.col("low").is_finite() & (pl.col("low") > 0)
@@ -180,6 +212,9 @@ def execute_backtest(
     warehouse: Path, out_dir: Path, params: Mapping[str, object] | None = None,
     jq_compat: bool = False, progress: Callable[[int, int, date], None] | None = None,
     strategy_source: str | None = None, entry_fill: str = "open",
+    workbench: bool = False,
+    decimal_slippage: bool = False,
+    record_output: Callable[[dict[str, str]], None] | None = None,
     entry_rule: EntryFill | None = None,
     entry_minutes: Callable[
         [date, time, Sequence[Symbol]], dict[Symbol, MinuteBar]
@@ -189,6 +224,12 @@ def execute_backtest(
         raise ValueError("开始日期不能晚于结束日期")
     if cash <= 0:
         raise ValueError("初始资金必须大于 0")
+    if decimal_slippage and not workbench:
+        raise ValueError("新版滑点只允许工作台回测使用")
+    if workbench:
+        check_entry(entry_fill)
+        if entry_rule is not None or entry_minutes is not None:
+            raise ValueError("工作台不能注入入场规则或行情")
     typed = validate_parameters(parameter_specs_from_file(strategy_file), params or {})
     deps, query, calendar, sessions, universe, boards = build_deps(warehouse, typed)
     requested = calendar.sessions_in_range(start, end)
@@ -196,10 +237,15 @@ def execute_backtest(
         raise ValueError("所选区间没有可用交易日数据")
     strategy = load_strategy(strategy_file, deps)
 
-    fees, slippage, cost_label = cost_model(jq_compat)
+    fees, slippage, cost_label = cost_model(jq_compat, decimal_slippage=decimal_slippage)
     if entry_rule is not None and entry_fill != "open":
         raise ValueError("entry_rule and non-default entry_fill cannot be combined")
-    entry = entry_rule if entry_rule is not None else entry_fill_rule(entry_fill)
+    research = workbench and entry_fill == RESEARCH
+    if research:
+        entry = EntryFill(EntryFillMode.CONTINUOUS, minute_at=MINUTES[RESEARCH],
+                          slippage=0.005, fallback_on_missing=False)
+    else:
+        entry = entry_rule if entry_rule is not None else entry_fill_rule(entry_fill)
     market_data = CutoverMarketData(query, CutoverConfig.from_env())
     # 当使用仓库默认分钟加载器（entry_minutes is None）且入场口径为连续竞价时，Worker 端强制复核仓库分钟覆盖；
     # 若调用方显式注入内存 entry_minutes（单测/离线回放），则由注入方自行保证分钟数据源。
@@ -207,21 +253,35 @@ def execute_backtest(
         entry is not None and entry.mode is EntryFillMode.CONTINUOUS and entry_minutes is None
     )
 
+    if workbench and entry_needs_minute and market_data.config.mode is not FacadeMode.CANONICAL:
+        raise ValueError("工作台连续竞价要求 canonical 分钟行情")
+
     def validate_schedule(checkpoints, auction_at):
+        if (workbench and entry_needs_minute and auction_at is not None
+                and auction_at > time(9, 30)):
+            raise ValueError("工作台连续竞价的决策时间不能晚于 09:30")
         if not checkpoints and not entry_needs_minute:
             return
         covered_days = market_data.intraday_days()
         bounds = (min(covered_days), max(covered_days)) if covered_days else None
-        if checkpoints and entry_needs_minute:
-            reason = "策略声明了盘中检查点且选择了连续竞价入场（09:31 分钟线）"
-        elif checkpoints:
-            reason = "策略声明了盘中检查点"
-        else:
-            reason = "选择了连续竞价入场（09:31 分钟线）"
+        reason = MinuteRequirement(
+            bool(checkpoints), entry_needs_minute,
+            entry_label=f"{entry.minute_at:%H:%M}" if entry else "",
+        ).reason_label()
         validate_minute_coverage(
             start, end, bounds, calendar=calendar, covered_days=covered_days,
             reason=reason,
         )
+    loader = entry_minutes
+    evidence = None
+    if research:
+        evidence = ResearchEvidence(warehouse, _sha(strategy_file), typed, jq_compat)
+        loader = partial(evidence.load, query)
+    elif workbench and entry_fill == "continuous":
+        evidence = ContinuousEvidence(warehouse)
+        loader = _visible_loader(query.historical_minute_bars, evidence=evidence)
+    elif entry is not None and loader is None:
+        loader = standard_entry_minute_loader(query, market_data, with_volume=True)
     result = BacktestEngine(
         strategy, feed=deps.feed, calendar=calendar, universe=universe,
         initial_cash=cash, pipeline=ashare_pipeline(), fees=fees, slippage=slippage,
@@ -232,10 +292,8 @@ def execute_backtest(
         params={"strategy": type(strategy).__name__, **typed}, progress=progress,
         schedule_validator=validate_schedule,
         entry_fill=entry,
-        entry_minutes=(
-            entry_minutes or standard_entry_minute_loader(query, market_data, with_volume=True)
-            if entry is not None else None
-        ),
+        entry_minutes=loader if entry is not None else None,
+        entry_evidence=evidence,
     ).run(start, end)
 
     benchmark = benchmark_nav(result.equity, query.index_bars(["000300.SH"], start, end), cash)
@@ -253,9 +311,15 @@ def execute_backtest(
     if staging.exists():
         shutil.rmtree(staging)
     write_run(
-        result, staging, strategy=type(strategy).__name__, start=start, end=end,
+        result, staging, entry_evidence=evidence, record_output=record_output, strategy=type(strategy).__name__, start=start, end=end,
         initial_cash=cash,
-        config={"strategy_file": str(strategy_file), "strategy_version": _sha(strategy_file),
+        decimal_slippage=slippage if isinstance(slippage, DecimalRateSlippage) else None,
+        config={**{k: v for k, v in typed.items() if k not in {
+                    "run_id", "strategy", "start", "end", "initial_cash", "generated_at",
+                    "continuous_execution", "research_only", "entry_fill_stats", "model",
+                    "out_of_sample", "oos_period", "sample_split", "execution_model",
+                }},
+                "strategy_file": str(strategy_file), "strategy_version": _sha(strategy_file),
                 "cost_model": cost_label, "jq_compat": jq_compat,
                 # 谁发起的这次回测：网页排队 vs 命令行研究，页面据此打标识
                 "source": "web",
@@ -269,7 +333,7 @@ def execute_backtest(
                 **({"entry_fill_stats": ",".join(
                     f"{k}={v}" for k, v in sorted(result.diagnostics.items()))}
                    if entry is not None else {}),
-                "benchmark": "000300.SH", "universe_size": len(universe), **typed},
+                "benchmark": "000300.SH", "universe_size": len(universe)},
         metrics=metrics, decisions=getattr(selection, "history", None) or getattr(selection, "decisions", ()),
         regime=CutoverMarketData(query, CutoverConfig.from_env()).market_regime(),
         sessions=sessions, benchmark=benchmark,
@@ -306,14 +370,16 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
-def cost_model(jq_compat: bool):
+def cost_model(jq_compat: bool, *, decimal_slippage: bool = False):
+    model = DecimalRateSlippage if decimal_slippage else FixedRateSlippage
+    slippage = model(fixed_rate(jq_compat))
     if jq_compat:
         return (AShareFeeModel(commission_rate=0.0003, min_commission=5.0,
                                stamp_duty_rate=0.001, transfer_fee_rate=0.0),
-                FixedRateSlippage(0.00123), "聚宽默认（滑点 0.123% / 印花税 0.1% / 无过户费）")
+                slippage, "聚宽默认（滑点 0.123% / 印花税 0.1% / 无过户费）")
     return (AShareFeeModel(commission_rate=ACCOUNT_COMMISSION_RATE,
                            min_commission=ACCOUNT_MIN_COMMISSION),
-            FixedRateSlippage(0.0005),
+            slippage,
             "qsys 实盘档位（佣金万0.75最低5元 / 滑点 0.05% / 印花税 0.05% / 含过户费）")
 
 

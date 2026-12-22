@@ -1,3 +1,4 @@
+import { entryLabel } from '../backtest/entry'
 import { useEffect, useState } from 'react'
 import { Button, Input, Space, Table, Tabs, Tag } from 'antd'
 import { CodeOutlined } from '@ant-design/icons'
@@ -12,7 +13,7 @@ import { MONO } from '../../ui/Num'
 import { NewBacktestDialog } from './NewBacktestDialog'
 import { signedDrawdown, signedPct } from '../../page/format'
 
-const BT_STATUS: Record<string, string> = { queued: '排队中', running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
+const BT_STATUS: Record<string, string> = { research_completed: '研究完成', invalid_report: '报告校验失败', queued: '排队中', running: '运行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
 
 /** 策略详情：源码、参数、版本、回测记录。使用中的版本只读，只能另存为新策略（§6.3、§8.10）。 */
 export function StrategyDetail({ id, onChanged }: { id: string; onChanged(): void }) {
@@ -104,6 +105,7 @@ export function StrategyDetail({ id, onChanged }: { id: string; onChanged(): voi
                   { title: '回测', dataIndex: 'id', render: (v: string) => <a href={`/app/backtest?id=${encodeURIComponent(v)}`} onClick={(e) => { e.stopPropagation(); if (!shouldHandleSpaClick(e)) return; e.preventDefault(); goTo('backtest', { id: v }) }} style={{ fontFamily: MONO }}>{v.slice(0, 8)}</a> },
                   { title: '版本', dataIndex: 'version_id', render: (v: string | null | undefined) => v ? <span style={{ fontFamily: MONO, fontSize: 12 }}>{v.slice(0, 8)}</span> : <span style={{ color: p.muted }}>未知</span> },
                   { title: '区间', key: 'r', render: (_, r) => <span style={{ fontSize: 12 }}>{r.start} ~ {r.end}</span> },
+                  { title: '竞价入场', key: 'entry', render: (_, r) => entryLabel(r.entry_fill_mode, r.execution_model) },
                   { title: '状态', dataIndex: 'status', render: (v: string) => BT_STATUS[v] ?? v },
                   { title: '收益', dataIndex: 'total_return', align: 'right', render: (v) => v == null ? '—' : <span style={{ fontFamily: MONO, color: v >= 0 ? p.up : p.down }}>{signedPct(v)}</span> },
                   { title: '最大回撤', dataIndex: 'max_drawdown', align: 'right', render: (v) => {
@@ -120,6 +122,7 @@ export function StrategyDetail({ id, onChanged }: { id: string; onChanged(): voi
         strategyId={d.id}
         strategyName={d.name}
         specs={d.parameters}
+        researchEnabled={d.research_0932_enabled}
         coverage={d.backtest_coverage}
         hasUnsavedChanges={!d.in_use && (source !== d.source || name !== d.name)}
       />

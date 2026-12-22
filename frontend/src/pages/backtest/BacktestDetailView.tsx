@@ -1,3 +1,4 @@
+import { entryLabel } from './entry'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Progress, Result } from 'antd'
 import { cancelBacktest, fetchBacktest, type BacktestDetail } from '../../api/research'
@@ -9,7 +10,7 @@ import { usePalette } from '../../theme/context'
 import { MONO } from '../../ui/Num'
 import { BacktestReport } from './BacktestReport'
 
-const STATUS: Record<string, string> = { queued: '排队中', running: '运行中', failed: '失败', cancelled: '已取消', interrupted: '已中断', succeeded: '已完成（报告尚未发布）' }
+const STATUS: Record<string, string> = { research_completed: '研究完成', invalid_report: '报告校验失败', queued: '排队中', running: '运行中', failed: '失败', cancelled: '已取消', interrupted: '已中断', succeeded: '已完成（报告尚未发布）' }
 const ACTIVE = new Set(['queued', 'running'])
 
 /** 单次回测：有报告时显示报告；排队/运行中显示进度并每 5 秒刷新，完成后停止。 */
@@ -46,7 +47,7 @@ export function BacktestDetailView({ id, onFinished }: { id: string; onFinished(
     <>
       <Hero s={running ? 'running' : j.status === 'failed' ? 'bad' : 'warn'} statusText={STATUS[j.status] ?? j.status}
         title={`${j.strategy_name ?? ''} · ${String(j.config.start ?? '')} ~ ${String(j.config.end ?? '')}`}
-        subtitle={`回测 ${j.id}${j.error ? ` · ${j.error}` : ''}`} />
+        subtitle={`${entryLabel(j.config.entry_fill)} · 回测 ${j.id}${j.error ? ` · ${j.error}` : ''}`} />
       <Panel title="跑到哪了？" extra={running ? <Button size="small" danger onClick={cancel}>取消回测</Button> : undefined}>
         {err && <div role="alert" style={{ color: p.bad, marginBottom: 8 }}>{err}</div>}
         {j.total ? (

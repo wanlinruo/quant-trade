@@ -349,6 +349,8 @@ export interface BacktestReport {
 }
 
 export interface BacktestRow {
+  entry_fill_mode: string | null
+  execution_model: string | null
   id: string
   strategy: string
   strategy_id: string | null
@@ -1687,6 +1689,8 @@ export interface RunFileInfo {
 }
 
 export interface RunSummary {
+  entry_fill_mode: string | null
+  execution_model: string | null
   name: string
   run_id: string
   strategy: string
@@ -2049,6 +2053,7 @@ export interface StrategyDetail {
   live_version_id: string | null
   latest_backtest: BacktestRow | null
   latest_backtest_nav: (number | null)[]
+  research_0932_enabled: boolean
   schema_version: 1
   enabled: true
   core_label: string

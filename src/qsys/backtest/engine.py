@@ -28,11 +28,12 @@ from typing import Callable
 import polars as pl
 import structlog
 
+from qsys.backtest.continuous import ContinuousEvidence
 from qsys.backtest.corporate import CorporateAction, apply_corporate_actions
 from qsys.backtest.entry_fill import EntryFill, EntryFillMode, MinuteBar, decide
 from qsys.backtest.fees import FeeModel
 from qsys.backtest.sim_broker import SimBroker
-from qsys.backtest.slippage import SlippageModel
+from qsys.backtest.slippage import DecimalRateSlippage, SlippageModel
 from qsys.core.calendar import TradingCalendar
 from qsys.core.clock import BacktestClock, Phase
 from qsys.core.constraints import ConstraintPipeline
@@ -100,6 +101,7 @@ class BacktestEngine:
         progress: Callable[[int, int, date], None] | None = None,
         schedule_validator: Callable[[tuple[time, ...], time | None], None] | None = None,
         entry_fill: EntryFill | None = None,
+        entry_evidence: ContinuousEvidence | None = None,
         entry_minutes: Callable[
             [date, time, Sequence[Symbol]], Mapping[Symbol, MinuteBar]
         ] | None = None,
@@ -135,6 +137,7 @@ class BacktestEngine:
             raise ValueError("continuous entry fill needs entry_minutes")
         self._entry_fill = entry_fill
         self._entry_minutes = entry_minutes
+        self._entry_evidence = entry_evidence
 
     def _run_id(self, start: date, end: date) -> str:
         payload = json.dumps(
@@ -145,6 +148,8 @@ class BacktestEngine:
                 "end": str(end),
                 "initial_cash": self._initial_cash,
                 "volume_cap": self._volume_cap,
+                **(self._slippage.identity() if isinstance(self._slippage, DecimalRateSlippage) else {}),
+                **({"continuous": self._entry_evidence.identity()} if self._entry_evidence else {}),
                 **({"matching": "visible-volume-v1"} if self._market is not None else {}),
                 "params": {k: str(v) for k, v in sorted(self._params.items())},
                 # 只在配了检查点时才进入 run_id：不配时哈希必须与扩展前一致，
@@ -383,12 +388,15 @@ class BacktestEngine:
             volumes: Mapping[Symbol, float] = {}
             if at.time() != open_at:
                 assert self._entry_minutes is not None
+                if self._entry_evidence:
+                    symbols = [s for s in symbols if s in bars]
                 minutes = self._entry_minutes(day, at.time(), symbols) or {}
                 volumes = minute_lots(at, minutes)
             else:
                 volumes = opening_lots(day, [s for s in symbols if s in bars])
 
             ids = {o.order_id for o in buys}
+            decisions = {}
 
             def price(order: Order, bar: Bar):
                 if rule is None or order.order_id not in ids:
@@ -397,6 +405,8 @@ class BacktestEngine:
                 # 统计定价结果。整手、资金与量帽约束后的实际成交以 fills 为准。
                 decision = decide(rule, order, bar.open, minutes.get(order.symbol),
                                   self._slippage)
+                if self._entry_evidence:
+                    decisions[order.order_id] = decision
                 if decision.price is not None and order.symbol in minutes and order.symbol not in volumes:
                     entry_stats["unusable_volume"] = entry_stats.get("unusable_volume", 0) + 1
                     return None, "volume cap: unusable minute volume"
@@ -408,8 +418,12 @@ class BacktestEngine:
             snapshot = self._checkpoint_snapshot(day, quotes, prev_closes, limits_by_session.get(day, {}))
             for order in orders:
                 broker.submit(order)
+            nf, nr = len(all_fills), len(all_rejects)
             broker.on_market_data(snapshot, at, pricer=price)
             settle(at, last_close)
+            if self._entry_evidence and buys:
+                self._entry_evidence.record(at, buys, minutes, volumes, self._volume_cap,
+                                            all_fills[nf:], all_rejects[nr:], decisions)
 
         # 策略可以在 on_init 里自己声明调度（对应聚宽的 run_daily）。
         # 声明了就按它重建时钟；没声明则沿用构造时给的值，老策略不受影响。

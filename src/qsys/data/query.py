@@ -778,6 +778,21 @@ class WarehouseQuery:
             params.extend(symbols)
         return self._con.execute(sql + " ORDER BY symbol, ts", params).pl()
 
+    def visible_minutes(self, symbols: Sequence[str], at: datetime) -> pl.DataFrame:
+        """在物理日分区中按可见时刻读。不要用 ts 过滤，错钟行也必须交给调用方校验。"""
+        if not symbols:
+            return _empty(schema.BAR_MINUTE_1M)
+        part = (self._wh.root / "bar_minute_1m" / f"year={at.year}"
+                / f"date={at:%Y%m%d}" / "part.parquet")
+        if not part.is_file() or any(p.is_symlink() for p in (part, *part.parents[:3])):
+            raise CanonicalMinuteCoverageError(f"{at.date()} 规范分钟分区缺失或无效")
+        path = str(part)
+        projection = _projection(self._con, path, schema.BAR_MINUTE_1M)
+        marks = ", ".join("?" for _ in symbols)
+        sql = (f"SELECT * FROM (SELECT {projection} FROM {_read(path)}) "
+               f"WHERE visible_at=? AND symbol IN ({marks}) ORDER BY symbol")
+        return self._con.execute(sql, [at, *symbols]).pl()
+
     def historical_minute_bars(
         self, symbols: Sequence[str] | None, start: datetime, end: datetime, *,
         columns: Sequence[str] | None = None,

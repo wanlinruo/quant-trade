@@ -15,6 +15,10 @@ from pathlib import Path
 import structlog
 from fastapi import HTTPException
 
+from qsys.backtest.modes import (
+    COMPLETED, MODEL_0932, MODES, PREFIX, RESEARCH, check_entry, decimal_job, ordinary,
+    research_enabled, valid_job_id,
+)
 from qsys.webapp.contracts.research import (
     ArtifactInfo, BacktestCoverage, BacktestJobInfo, BacktestList, BacktestPending, BacktestReport, BacktestRequest,
     BacktestRow, Cancelled, Created, ResearchJobRequest, Resubmitted, StageVersionRef, StrategyInput,
@@ -116,11 +120,38 @@ class ResearchQuery:
         return self.workbench.jobs(limit=JOB_SCAN) if self.workbench is not None else []
 
     # ---- 回测列表 ----
-    def _row_from_run(self, run: RunInfo, job=None) -> dict:
-        m = self.runs.metrics(run.name)
+    def _reader(self, job) -> BacktestRuns | None:
+        if job is None:
+            return self.runs
+        if job.status not in ("succeeded", COMPLETED):
+            return None
+        manifest = self.workbench.verified_files(job, self.runs.root)
+        if manifest is None:
+            return self.runs
+        return BacktestRuns(self.runs.root, manifest=manifest) if manifest else None
+
+    @staticmethod
+    def _admitted(run: RunInfo | None, job) -> bool:
+        if run is None:
+            return False
+        ident = run.name.removeprefix(PREFIX)
+        if valid_job_id(ident) and decimal_job(ident) and (not job or job.id != ident):
+            return False
+        if (run.name.startswith((PREFIX, "r32-")) or run.entry_fill_mode == RESEARCH
+                or run.execution_model == MODEL_0932):
+            return bool(job and job.status == COMPLETED and run.name == PREFIX + job.id
+                        and run.entry_fill_mode == RESEARCH and run.execution_model == MODEL_0932)
+        return not job or (
+            job.status == "succeeded" and ordinary(job.id, job.config, job.run_name)
+            and (not run.entry_fill_mode or run.entry_fill_mode == job.config.get("entry_fill", "open"))
+        )
+
+    def _row_from_run(self, run: RunInfo, job=None, reader=None) -> dict:
+        m = (reader or self.runs).metrics(run.name)
         return {"total_return": run.cumulative_return, "benchmark_return": m.get("benchmark_return"),
                 "max_drawdown": m.get("max_drawdown"), "sharpe": m.get("sharpe"), "has_report": True,
-                "cost_model": run.cost_model}
+                "cost_model": run.cost_model, "execution_model": run.execution_model,
+                "entry_fill_mode": run.entry_fill_mode or (job.config.get("entry_fill") if job else None)}
 
     def backtest_rows(self) -> list[BacktestRow]:
         return [row for row, _ in self._backtest_pairs()]
@@ -132,10 +163,24 @@ class ResearchQuery:
         runs = {r.name: r for r in self.runs.runs()}
         rows: list[tuple[BacktestRow, str | None]] = []
         seen: set[str] = set()
-        for job in self._jobs():
+        jobs = {job.id: job for job in self._jobs()}
+        # 研究目录不受最近任务扫描上限影响。缺少对应任务时禁止降级为 CLI 成功。
+        for name in runs:
+            ident = name.removeprefix(PREFIX)
+            if self.workbench and ident not in jobs and valid_job_id(ident):
+                job = self.workbench.job(ident)
+                if job:
+                    jobs[ident] = job
+        for job in jobs.values():
             run_name = job.run_name or job.id
-            run = runs.get(run_name)
-            report = self._row_from_run(run) if run else {
+            reader = self._reader(job)
+            run = (runs.get(run_name) if reader is self.runs
+                   else reader.run(run_name) if reader else None)
+            if not self._admitted(run, job):
+                run = None
+            mode = job.config.get("entry_fill", "open")
+            report = self._row_from_run(run, job, reader) if run else {
+                "entry_fill_mode": mode if mode in MODES else None,
                 "total_return": None, "benchmark_return": None, "max_drawdown": None, "sharpe": None,
                 "has_report": False,
                 "cost_model": "聚宽兼容" if job.config.get("jq_compat") else "qsys 实盘档位"}
@@ -147,13 +192,14 @@ class ResearchQuery:
                 start=parse_day(job.config.get("start")), end=parse_day(job.config.get("end")),
                 created_at=parse_time(job.created_at), started_at=parse_time(job.started_at),
                 finished_at=parse_time(job.finished_at),
-                duration_seconds=_duration(job.started_at, job.finished_at), status=job.status,
+                duration_seconds=_duration(job.started_at, job.finished_at),
+                status=self._status(job, run, reader),
                 source="web", progress=job.progress, total=job.total,
                 current_session=parse_day(job.current_session),
                 version_id=(job.version_id or None), benchmark=bench, **report), run_name if run else None))
             seen.add(run_name)
         for name, run in runs.items():
-            if name in seen:
+            if name in seen or name in jobs or not self._admitted(run, None):
                 continue
             rows.append((BacktestRow(
                 id=name, strategy=run.strategy, strategy_id=None, start=parse_day(run.start),
@@ -182,7 +228,8 @@ class ResearchQuery:
         mine = [(r, n) for r, n in rows if r.strategy_id == s.id and r.status == "succeeded" and r.has_report]
         latest, run_name = (max(mine, key=lambda p: p[0].created_at.timestamp() if p[0].created_at else 0)
                             if mine else (None, None))
-        nav = [v for _, v in self.runs.nav(run_name)] if run_name and self.runs is not None else []
+        reader = self._reader(self.workbench.job(latest.id)) if latest else None
+        nav = [v for _, v in reader.nav(run_name)] if run_name and reader else []
         paper_versions = [
             StageVersionRef(label=a.name, version_id=a.version_id)
             for a in _active(accts)
@@ -202,7 +249,7 @@ class ResearchQuery:
     def _context(self):
         rows, accts, lin = self._backtest_pairs(), self.accounts(), self.lineage()
         used = in_use_versions(accts, lin, core_label=self.core_label)
-        succeeded = {j.strategy_id for j in self._jobs() if j.status == "succeeded"}
+        succeeded = {r.strategy_id for r, _ in rows if r.strategy_id and r.status == "succeeded"}
         return {"rows": rows, "used": used, "succeeded": succeeded, "accts": accts, "lin": lin}
 
     def strategies(self) -> StrategyList | ResearchDisabled:
@@ -245,6 +292,7 @@ class ResearchQuery:
             raise HTTPException(status_code=404, detail="策略不存在")
         ctx = self._context()
         return StrategyDetail(
+            research_0932_enabled=research_enabled(),
             **self._strategy_row(s, **ctx), core_label=self.core_label, source=s.draft,
             parameters=[ParameterSpec(**{**asdict(p), "choices": list(p.choices)}) for p in s.parameters],
             versions=[StrategyVersion(id=v["id"], created_at=parse_time(v["created_at"]),
@@ -255,34 +303,47 @@ class ResearchQuery:
 
     # ---- 回测详情 ----
     @staticmethod
-    def _job_info(job) -> BacktestJobInfo:
+    def _status(job, run, reader):
+        if ((job.status == COMPLETED and not run)
+                or (job.status == "succeeded" and reader is None)):
+            return "invalid_report"
+        return job.status
+
+    @staticmethod
+    def _job_info(job, run=None, reader=None) -> BacktestJobInfo:
+        status = ResearchQuery._status(job, run, reader)
         return BacktestJobInfo(
-            id=job.id, strategy_name=job.strategy_name, status=job.status, progress=job.progress,
+            id=job.id, strategy_name=job.strategy_name, status=status, progress=job.progress,
             total=job.total, percent=job.percent, current_session=parse_day(job.current_session),
-            error=job.error or None, config=dict(job.config))
+            error="回测报告缺失或与任务不一致" if status == "invalid_report" else job.error or None,
+            config=dict(job.config))
 
     def _run_name(self, name: str) -> tuple[object | None, str]:
-        job = self.workbench.job(name) if self.workbench is not None else None
+        ident = name.removeprefix(PREFIX)
+        job = self.workbench.job(ident) if self.workbench is not None else None
+        if name != ident and (not job or job.run_name != name):
+            raise _missing()
         return job, (job.run_name or job.id) if job else name
 
     def backtest(self, name: str) -> BacktestReport | BacktestPending | ResearchDisabled:
         if self.runs is None:
             return ResearchDisabled()
         job, run_name = self._run_name(name)
-        run = self.runs.run(run_name)
-        if run is None:
+        reader = self._reader(job)
+        run = reader.run(run_name) if reader else None
+        if not self._admitted(run, job):
             if job is None:
                 raise HTTPException(status_code=404, detail="回测不存在")
-            return BacktestPending(strategy_id=job.strategy_id, job=self._job_info(job),
+            return BacktestPending(strategy_id=job.strategy_id, job=self._job_info(job, reader=reader),
                                    log_tail=self.workbench.job_log(job.id, limit=LOG_TAIL))
-        nav = self.runs.nav(run_name)
-        bench = self.runs.benchmark(run_name)
+        nav = reader.nav(run_name)
+        bench = reader.benchmark(run_name)
         series = aligned_series([{"date": d, "total_value": v} for d, v in nav], bench)
-        files = self.runs.files(run_name)
-        fills = self.runs.table(run_name, "fills.csv")
+        files = reader.files(run_name)
+        fills = reader.table(run_name, "fills.csv")
         has_lots = any(f.name == "closed_lots.csv" for f in files)
-        lots = self.runs.table(run_name, "closed_lots.csv") if has_lots else []
-        daily = self.runs.table(run_name, "daily_nav.csv")
+        lots = reader.table(run_name, "closed_lots.csv") if has_lots else []
+        daily = reader.table(run_name, "daily_nav.csv")
         summary = asdict(run) | {
             "start": parse_day(run.start), "end": parse_day(run.end),
             "generated_at": parse_time(run.generated_at),
@@ -291,15 +352,15 @@ class ResearchQuery:
         }
         return BacktestReport(
             name=run_name, strategy_id=job.strategy_id if job else None,
-            job=self._job_info(job) if job else None, summary=RunSummary(**summary),
-            metrics=self.runs.metrics(run_name),
+            job=self._job_info(job, run, reader) if job else None, summary=RunSummary(**summary),
+            metrics=reader.metrics(run_name),
             series=[ReturnPoint(**p) for p in series],
             episodes=[Episode(**e) for e in drawdown_episodes(nav)],
             monthly=[MonthReturn(month=str(r.get("month")), value=r.get("return"))
-                     for r in self.runs.table(run_name, "monthly_returns.csv")],
+                     for r in reader.table(run_name, "monthly_returns.csv")],
             fills=fills[-FILLS_LIMIT:], fills_total=len(fills),
             lots=lots[-FILLS_LIMIT:] if has_lots else None, lots_total=len(lots),
-            rejects=self.runs.table(run_name, "rejects.csv", limit=REJECTS_LIMIT),
+            rejects=reader.table(run_name, "rejects.csv", limit=REJECTS_LIMIT),
             files=[RunFileInfo(name=f.name, size=f.size) for f in files],
             warnings=backtest_warnings(
                 rejects=run.rejects or 0, has_benchmark=any(f.name == "benchmark_nav.csv" for f in files),
@@ -310,10 +371,18 @@ class ResearchQuery:
     def backtest_file(self, name: str, filename: str):
         if self.runs is None:
             raise _missing()
-        _, run_name = self._run_name(name)
-        if filename not in {f.name for f in self.runs.files(run_name)}:
+        job, run_name = self._run_name(name)
+        reader = self._reader(job)
+        if not reader or not self._admitted(reader.run(run_name), job):
             raise _missing()
-        return controlled_file(self.runs.root / run_name, filename, suffixes=RUN_FILE_SUFFIXES)
+        if filename not in {f.name for f in reader.files(run_name)}:
+            raise _missing()
+        expected = Expected(*reader.manifest[filename]) if reader.manifest else None
+        label = None
+        if run_name.startswith(PREFIX):
+            label = filename if filename.startswith(PREFIX) else PREFIX + filename
+        return controlled_file(self.runs.root / run_name, filename, suffixes=RUN_FILE_SUFFIXES,
+                               expected=expected, download_name=label)
 
     # ---- 研究任务 ----
     @staticmethod
@@ -402,7 +471,6 @@ class ResearchWrites:
 
     def enqueue_backtest(self, body: BacktestRequest) -> Created:
         from qsys.backtest.coverage import inspect_backtest_minute_requirement, validate_minute_coverage
-        from qsys.backtest.runner import ENTRY_FILL_MODES
         from qsys.strategy.parameters import validate_parameters
 
         s = self.q.workbench.strategy(body.strategy_id)
@@ -410,7 +478,9 @@ class ResearchWrites:
             raise _http(404, "策略不存在")
         if body.start > body.end or body.cash <= 0:
             raise _http(422, "日期区间或初始资金无效")
-        if body.entry_fill not in ENTRY_FILL_MODES:
+        if body.entry_fill == RESEARCH and not research_enabled():
+            raise _http(422, "09:32 近似研究尚未开放")
+        if body.entry_fill not in MODES:
             raise _http(422, f"未知的竞价入场口径：{body.entry_fill}")
         try:
             params = validate_parameters(s.parameters, body.params)
@@ -435,6 +505,10 @@ class ResearchWrites:
                 )
             except ValueError as exc:
                 raise _http(422, str(exc)) from exc
+        try:
+            check_entry(body.entry_fill)
+        except ValueError as exc:
+            raise _http(503, str(exc)) from exc
         job = self.q.workbench.enqueue(s.id, {
             "start": str(body.start), "end": str(body.end), "cash": float(body.cash),
             "jq_compat": body.jq_compat, "params": params, "entry_fill": body.entry_fill})

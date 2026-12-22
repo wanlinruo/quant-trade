@@ -52,7 +52,7 @@ def _disposition(name: str) -> str:
 
 
 def controlled_file(root: Path, relative: str, *, suffixes: frozenset[str] | None,
-                    expected: Expected | None = None) -> Response:
+                    expected: Expected | None = None, download_name: str | None = None) -> Response:
     parts = _parts(relative)
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
@@ -78,4 +78,4 @@ def controlled_file(root: Path, relative: str, *, suffixes: frozenset[str] | Non
         raise _missing()
     media = _MEDIA.get(suffix) or mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
     return Response(content=body, media_type=media, headers={
-        "Content-Disposition": _disposition(parts[-1]), "Cache-Control": "no-store"})
+        "Content-Disposition": _disposition(download_name or parts[-1]), "Cache-Control": "no-store"})

@@ -7,10 +7,19 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from decimal import Context, Decimal, DivisionByZero, InvalidOperation, Overflow, ROUND_HALF_UP, localcontext
 
 from qsys.core.trading import Side, to_cents
 
 _MIN_PRICE = 0.01
+_PRICE_CONTEXT = Context(
+    prec=34, rounding=ROUND_HALF_UP, Emin=-999999, Emax=999999, capitals=1, clamp=0,
+    flags=[], traps=[InvalidOperation, DivisionByZero, Overflow],
+)
+
+
+def fixed_rate(jq_compat: bool) -> float:
+    return 0.00123 if jq_compat else 0.0005
 
 
 class SlippageModel(ABC):
@@ -33,6 +42,27 @@ class FixedRateSlippage(SlippageModel):
     def adjust(self, side: Side, price: float) -> float:
         factor = 1.0 + self._rate if side is Side.BUY else 1.0 - self._rate
         return max(_MIN_PRICE, to_cents(price * factor))
+
+
+class DecimalRateSlippage(SlippageModel):
+    """工作台新版固定比例滑点。乘法前转十进制，半分边界只舍入一次。"""
+
+    VERSION = "fixed-rate-decimal-v2"
+
+    def __init__(self, rate: float) -> None:
+        self.rate = Decimal(str(rate))
+        if not self.rate.is_finite() or self.rate < 0:
+            raise ValueError(f"invalid slippage rate: {rate}")
+
+    def adjust(self, side: Side, price: float) -> float:
+        # 策略可能更改进程的 decimal 上下文，不能影响撮合结果。
+        with localcontext(_PRICE_CONTEXT):
+            factor = 1 + self.rate if side is Side.BUY else 1 - self.rate
+            shifted = Decimal(str(price)) * factor
+            return max(_MIN_PRICE, float(shifted.quantize(Decimal("0.01"))))
+
+    def identity(self) -> dict:
+        return {"slippage_version": self.VERSION, "slippage_rate": float(self.rate)}
 
 
 class FixedTickSlippage(SlippageModel):
