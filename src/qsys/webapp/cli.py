@@ -289,14 +289,24 @@ def _warehouse_pre_close(warehouse: Warehouse):
     return read
 
 
-def _warehouse_relay(warehouse: Warehouse):
+def _warehouse_relay(warehouse: Warehouse, *, today=date.today):
     """近 20 日接力率：读 warehouse limit_list_d 与交易日历，每次新建短连接（#709）。"""
     from qsys.data.query import WarehouseQuery
+    from qsys.data.suspensions import suspended_no_bar_keys
     from qsys.webapp.queries.relay import relay_reader
+
+    def _excluded(start: date, end: date):
+        query = WarehouseQuery(warehouse)
+        return suspended_no_bar_keys(
+            query.suspensions(None, start, end),
+            query.tushare_daily(None, start, end, columns=["symbol", "dt"]),
+        )
 
     return relay_reader(
         lambda start, end: WarehouseQuery(warehouse).limit_list(None, start, end),
-        _warehouse_trading_days(warehouse))
+        _warehouse_trading_days(warehouse),
+        excluded=_excluded,
+        today=today)
 
 
 def _shadow_lineage(strategy_cfg):

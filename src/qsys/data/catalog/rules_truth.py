@@ -322,6 +322,8 @@ register(Check(
 
 
 def _limit_list(ctx: CheckContext) -> CheckResult:
+    from qsys.data.suspensions import suspended_no_bar_keys
+
     flags = ctx.query.daily_flags(ctx.start, ctx.end)
     listed = ctx.query.limit_list(None, ctx.start, ctx.end)
     if flags.height == 0:
@@ -335,20 +337,34 @@ def _limit_list(ctx: CheckContext) -> CheckResult:
     theirs = listed.filter(pl.col("limit_type") == "U").select("symbol", "dt")
     only_mine = mine.join(theirs, on=["symbol", "dt"], how="anti")
     only_theirs = theirs.join(mine.select("symbol", "dt"), on=["symbol", "dt"], how="anti")
+    suspended_only_theirs = 0
+    if only_theirs.height:
+        suspensions = ctx.query.suspensions(None, ctx.start, ctx.end)
+        daily = ctx.query.tushare_daily(None, ctx.start, ctx.end, columns=["symbol", "dt"])
+        excluded = suspended_no_bar_keys(suspensions, daily)
+        if excluded.height:
+            suspended_only_theirs = only_theirs.join(
+                excluded, on=["symbol", "dt"], how="semi"
+            ).height
+            only_theirs = only_theirs.join(excluded, on=["symbol", "dt"], how="anti")
     unexplained = only_mine.filter(~pl.col("is_st").fill_null(False))
     bad = pl.concat([
         unexplained.select("symbol", "dt").with_columns(pl.lit("只在自算且非ST").alias("side")),
         only_theirs.with_columns(pl.lit("只在limit_list").alias("side")),
     ])
-    return CheckResult(bad.height, flags.height,
-                       f"自算涨停 {mine.height}，接口涨停 {theirs.height}，无法解释 {bad.height}",
-                       bad if bad.height else None)
+    detail = (
+        f"自算涨停 {mine.height}，接口涨停 {theirs.height}，"
+        f"全天停牌无日线 {suspended_only_theirs}，无法解释 {bad.height}"
+        if suspended_only_theirs
+        else f"自算涨停 {mine.height}，接口涨停 {theirs.height}，无法解释 {bad.height}"
+    )
+    return CheckResult(bad.height, flags.height, detail, bad if bad.height else None)
 
 
 register(Check(
     "A3.limit_list_vs_selfcalc", Category.TRUTHFULNESS, Scope.INCREMENTAL,
     ("daily_flags.is_limit_up", "daily_flags.is_first_board", "limit_list_daily.limit_type"),
-    ("D-11",), "自算涨停与 limit_list_d 的差集只能是 ST", _limit_list,
+    ("D-11",), "自算涨停与 limit_list_d 的差集只能是 ST 或全天停牌无日线", _limit_list,
 ))
 
 
