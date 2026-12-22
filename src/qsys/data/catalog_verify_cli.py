@@ -13,7 +13,7 @@ from qsys.data.cutover_health import refresh_session_health, canonical_required_
 from qsys.data.catalog.health import HealthStatus
 from qsys.data.query_budget import query_budget
 from qsys.data.pipeline.sector_epoch import invalidate, validate_roots
-from qsys.data.storage import Warehouse
+from qsys.data.pipeline.sector_files import CatalogWarehouse
 from qsys.ops.services import RUNNING, ServiceRun, effective_status, load_runs
 from qsys.paper.calendar import load_trading_calendar
 
@@ -59,12 +59,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{day} 指标字典验证：同步仍在运行，跳过")
                 return 0
             invalidate(run, args.service_runs_input)
+            warehouse = CatalogWarehouse(args.warehouse, run)
             with tempfile.TemporaryDirectory(prefix="qsys-catalog-query-") as temporary:
                 with query_budget(memory_limit_mb=512, temp_root=Path(temporary),
                                   max_temp_directory_mb=1024, threads=1):
                     artifacts = (args.artifacts or
                                  args.service_runs.resolve().parent.parent / "artifacts/metric_checks")
-                    summary = verify_session(Warehouse(args.warehouse), day, artifacts=artifacts)
+                    summary = verify_session(warehouse, day, artifacts=artifacts)
             step.rows = summary.rows
             step.detail = (
                 f"当日增量 + {day.year} 年至今全量：{summary.rows} 条结果，"
@@ -84,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
             with tempfile.TemporaryDirectory(prefix="qsys-table-health-") as temporary:
                 with query_budget(memory_limit_mb=512, temp_root=Path(temporary),
                                   max_temp_directory_mb=1024, threads=1):
-                    health = refresh_session_health(Warehouse(args.warehouse), day, args.config)
+                    health = refresh_session_health(warehouse, day, args.config)
             step.rows = len(health)
             counts = {status.value: sum(value == status for value in health.values())
                       for status in HealthStatus}
@@ -109,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
                 step.fail(step.detail)
             elif HealthStatus.YELLOW in health.relations.values():
                 step.warn(step.detail)
+        warehouse.finish(run, summary.run_id)
         print(
             f"{day} 指标字典验证：{summary.rows} 条结果，"
             f"阻断 {summary.blocking} 条，警告 {summary.warnings} 条"
