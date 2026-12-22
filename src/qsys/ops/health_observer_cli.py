@@ -728,6 +728,12 @@ def main(argv: list[str] | None = None) -> int:
     deploy = load_deploy_config(args.config)
     alert_log = ledger(args.alert_ledger)
     bus = AlertBus(ops_sinks(deploy), alert_log, source="health-observer")
+    cash_watch = None
+    if deploy.safety.mode == "live":
+        from qsys.ops.cash_watch import CashWatch
+
+        cash_watch = CashWatch(bus, Path(args.live_state), deploy.streams.account,
+                               deploy.streams.heartbeat)
     alert_tracker = BusinessAlertTracker(bus)
     process_tracker = ProcessAlertTracker(bus)
     infra_alerts = InfraAlerts(
@@ -746,6 +752,8 @@ def main(argv: list[str] | None = None) -> int:
         alert_tracker.restore(recent_events)
         process_tracker.restore(recent_events)
         infra_alerts.restore(recent_events)
+        if cash_watch is not None:
+            cash_watch.restore(recent_events)
     except Exception as exc:  # noqa: BLE001 —— 恢复失败只退回旧行为（可能重报），不能阻止观察
         log.error("health_observer.chain_alert_restore_failed", error=str(exc))
     transport = None
@@ -836,6 +844,8 @@ def main(argv: list[str] | None = None) -> int:
             store.record_link_samples(link_rows(transport, deploy.streams.heartbeat, now), now=now)
         # 急停事件与账户分时留存（#709 B1/B2）：内部吞掉异常，不影响其他观测
         watch.run(transport, cycle_at, sessions)
+        if cash_watch is not None:
+            cash_watch.run(transport, now(), sessions)
         # 指数分时留存（#675）：60 秒一次、只读小键，内部吞掉异常
         index_watch.run(transport, cycle_at, sessions)
         if infra_alerts.due(started):

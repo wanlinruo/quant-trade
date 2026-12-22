@@ -116,6 +116,27 @@ class PositionReconResult:
         return "\n".join(lines)
 
 
+LIVE_CASH_TOLERANCE = 10.0
+
+
+def comparable_cash(remote: AccountSnapshot) -> tuple[float | None, tuple[str, ...]]:
+    """实盘对账和提前预警共用同一可比现金口径。"""
+    # 现金等价物占用的资金仍是可比现金的一部分：只把它从持仓里剔除、不计回现金，
+    # 现金差就恒等于逆回购金额（2026-09-28 起生产每天判不一致的真因）。
+    # 市值一律直取券商快照；缺一个就判不了，不按 0 也不按 qty×avg_cost 反推。
+    equivalents = {s: p for s, p in remote.positions.items() if is_cash_equivalent(s)}
+    unusable = unusable_market_values(remote)
+    unvalued = tuple(sorted(s for s in equivalents if s in unusable))
+    if unvalued:
+        return None, unvalued
+    parked = sum(p.market_value for p in equivalents.values())
+    # 券商快照的 `remote.cash` 是可用资金（`m_dAvailable`），在途未成交买单的
+    # 资金会划入 `remote.frozen_cash`（`m_dFrozenCash`）；本地 `Portfolio.cash`
+    # 在成交回报到达前不扣款。漏加 `frozen_cash` 会把正常挂单当成资金缺失并
+    # 触发误熔断（#764，2026-12-01 11:25 300901.SZ 挂单冻结 4,603.85 元）。
+    return remote.cash + remote.frozen_cash + parked, ()
+
+
 def reconcile_positions(
     local: Portfolio, remote: AccountSnapshot, *, cash_tolerance: float = 1.0,
     cash_decides: bool = True,
@@ -143,23 +164,9 @@ def reconcile_positions(
         for symbol in sorted(set(local_qty) | set(remote_qty))
         if local_qty.get(symbol, 0) != remote_qty.get(symbol, 0)
     ]
-    # 现金等价物占用的资金仍是可比现金的一部分：只把它从持仓里剔除、不计回现金，
-    # 现金差就恒等于逆回购金额（2026-09-28 起生产每天判不一致的真因）。
-    # 市值一律直取券商快照；缺一个就判不了，不按 0 也不按 qty×avg_cost 反推。
-    equivalents = {s: p for s, p in remote.positions.items() if is_cash_equivalent(s)}
-    unusable = unusable_market_values(remote)
-    unvalued = tuple(sorted(s for s in equivalents if s in unusable))
-    if unvalued:
-        cash_diff = None
-        cash_ok = False
-    else:
-        parked = sum(p.market_value for p in equivalents.values())
-        # 券商快照的 `remote.cash` 是可用资金（`m_dAvailable`），在途未成交买单的
-        # 资金会划入 `remote.frozen_cash`（`m_dFrozenCash`）；本地 `Portfolio.cash`
-        # 在成交回报到达前不扣款。漏加 `frozen_cash` 会把正常挂单当成资金缺失并
-        # 触发误熔断（#764，2026-12-01 11:25 300901.SZ 挂单冻结 4,603.85 元）。
-        cash_diff = abs(local.cash - (remote.cash + remote.frozen_cash + parked))
-        cash_ok = cash_diff <= cash_tolerance
+    cash, unvalued = comparable_cash(remote)
+    cash_diff = None if cash is None else abs(local.cash - cash)
+    cash_ok = cash_diff is not None and cash_diff <= cash_tolerance
     consistent = not mismatches and (cash_ok or not cash_decides)
 
     if not consistent:

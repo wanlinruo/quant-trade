@@ -26,7 +26,7 @@ from qsys.live.kill_switch import KillSwitch
 from qsys.live.live_broker import LiveBroker
 from qsys.live.messages import AccountSnapshot, MarketQuote
 from qsys.live.pricing import QuoteError, protected_limit_price
-from qsys.live.reconcile import reconcile_positions
+from qsys.live.reconcile import LIVE_CASH_TOLERANCE, reconcile_positions
 from qsys.live.risk import RiskContext, default_ashare_gate
 from qsys.live.shadow_broker import ShadowBroker
 from qsys.live.store import LiveStore
@@ -254,7 +254,7 @@ class LiveRuntime:
         白丢了一整天观察期，而它本来连错单都发不出来。所以影子模式下记录并告警，
         照常运行。
         """
-        result = reconcile_positions(self.portfolio, remote, cash_tolerance=10.0,
+        result = reconcile_positions(self.portfolio, remote, cash_tolerance=LIVE_CASH_TOLERANCE,
                                      cash_decides=not self.shadow)
         # 只在结论变化时留痕与告警。对账台账要的是「什么时候坏的、什么时候好的」，
         # 不是每次尝试都记一行：2026-09-29 一个持续存在的差异写进 10,383 条记录
@@ -562,7 +562,7 @@ class LiveRuntime:
                 if self.shadow:
                     self.store.record_statuses(self.broker.poll_statuses())
                 remote = self._remote_account()
-                result = reconcile_positions(self.portfolio, remote, cash_tolerance=10.0,
+                result = reconcile_positions(self.portfolio, remote, cash_tolerance=LIVE_CASH_TOLERANCE,
                                      cash_decides=not self.shadow)
                 # 影子意图从未到达券商，cancel_all 后自然没有真实在途委托。
                 open_orders = () if self.shadow else self.store.pending_orders()

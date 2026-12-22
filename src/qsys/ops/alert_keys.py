@@ -55,6 +55,10 @@ _ALL = (
     _k("strategy.run.rejects", "strategy", "notice", {W}, "{title}", "策略运行有拒单"),
     _k("strategy.run.report", "strategy", "notice", {I}, "{title}", "竞价决策、买卖与收盘汇总"),
     # ---- 健康观察：交易链路、进程、调度 ----
+    _k("observer.cash.difference", "health-observer", "notice", {W}, "实盘资金对账预警",
+       "盘前或盘后连续两次可比现金差额超过实盘容差"),
+    _k("observer.cash.unavailable", "health-observer", "notice", {W}, "实盘资金预检缺少有效数据",
+       "连续两次无法核对账户快照和实盘账本"),
     _k("observer.chain.down", "health-observer", "incident", {C, I}, "{title}",
        "交易链路失败；subject 为服务稳定 ID"),
     _k("observer.chain.state_unreadable", "health-observer", "incident", {C, I}, "{title}", "交易状态库读取失败"),
