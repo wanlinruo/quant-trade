@@ -14,7 +14,8 @@ function BacktestTab() {
   const fetcher = useCallback((s: AbortSignal) => fetchBacktests(s), [])
   const poll = usePolling(fetcher, { intervalMs: 60_000, enabled: false })
   const d = poll.data as BacktestList | null
-  const firstReport = d && d.enabled ? d.rows.find((r) => r.has_report)?.id ?? d.rows[0]?.id ?? null : null
+  const firstReport = d && d.enabled ? d.rows.find((r) => r.has_report && r.status === 'succeeded' && r.entry_fill_mode !== 'continuous_0932')?.id
+    ?? d.rows.find((r) => r.has_report)?.id ?? d.rows[0]?.id ?? null : null
   // 默认选中只替换当前历史记录，避免“后退”回到无 id 地址又被立刻带回
   useEffect(() => { if (!id && firstReport) setSearch({ id: firstReport }, { replace: true }) }, [id, firstReport])
 

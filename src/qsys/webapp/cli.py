@@ -94,7 +94,7 @@ def build_app(
     runs_root = runs_dir or Path("var/runs")
     workspace = workspace_dir or Path("var/workbench")
     workbench = WorkbenchStore(workspace / "workbench.sqlite3")
-    paper = PaperStore(workspace / "workbench.sqlite3")
+    paper = PaperStore(workspace / "workbench.sqlite3", runs=runs_root)
     selected_state = state_path or Path("var/shadow-state.sqlite3")
     if strategy_mode == "live" and selected_state.name == "shadow-state.sqlite3":
         selected_state = selected_state.with_name("live-state.sqlite3")

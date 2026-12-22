@@ -80,6 +80,7 @@ class EntryDecision:
     price: float | None
     outcome: str
     reason: str = ""
+    before_limit: float | None = None  # 连续竞价滑点后、限价截断前
 
 
 def decide(
@@ -113,12 +114,11 @@ def decide(
             f"entry limit not reached: {rule.minute_at:%H:%M} low {minute.low:.2f} "
             f"> limit {limit:.2f}",
         )
-    price = _shifted(
+    before_limit = _shifted(
         slippage.adjust(Side.BUY, minute.open), rule.price_stress,
     )
-    if limit is not None:
-        price = min(price, to_cents(limit))
-    return EntryDecision(price, "continuous")
+    price = min(before_limit, to_cents(limit)) if limit is not None else before_limit
+    return EntryDecision(price, "continuous", before_limit=before_limit)
 
 
 def _shifted(price: float, rate: float) -> float:

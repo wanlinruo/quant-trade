@@ -12,6 +12,7 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from qsys.backtest.workbench import WorkbenchStore
 from qsys.core.events import Reject
 from qsys.core.portfolio import Portfolio, Position
 from qsys.core.trading import Fill, Order
@@ -43,7 +44,8 @@ class PaperAccount:
 
 
 class PaperStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, runs: Path | None = None) -> None:
+        self._runs = runs
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._reader_anchor: sqlite3.Connection | None = None
@@ -202,10 +204,11 @@ class PaperStore:
         if cash <= 0:
             raise ValueError("初始资金必须大于 0")
         with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
             job = con.execute(
                 "SELECT * FROM backtest_jobs WHERE id=?", (backtest_id,)
             ).fetchone()
-            if job is None or job["status"] != "succeeded":
+            if not WorkbenchStore.eligible_success(con, job, self._runs):
                 raise LookupError("只能从已成功的工作台回测创建模拟交易")
             ident, now = uuid.uuid4().hex[:16], _now()
             config = json.loads(job["config_json"])

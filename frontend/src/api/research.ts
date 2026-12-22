@@ -30,7 +30,7 @@ export const importTemplate = (filename: string) => call<Created>('POST', '/api/
 
 export const fetchBacktests = (s?: AbortSignal) => get<BacktestsData>('/api/app/backtests', s)
 export const fetchBacktest = (id: string, s?: AbortSignal) => get<BacktestDetail>(`/api/app/backtests/${enc(id)}`, s)
-export interface NewBacktest { strategy_id: string; start: string; end: string; cash: number; params: Record<string, unknown>; entry_fill: 'open' | 'continuous'; jq_compat: boolean }
+export interface NewBacktest { strategy_id: string; start: string; end: string; cash: number; params: Record<string, unknown>; entry_fill: 'open' | 'continuous' | 'continuous_0932'; jq_compat: boolean }
 export const createBacktest = (b: NewBacktest) => call<Created>('POST', '/api/app/backtests', b)
 export const cancelBacktest = (id: string) => call<Cancelled>('POST', `/api/app/backtests/${enc(id)}/cancel`)
 export const backtestFileUrl = (name: string, file: string) => `/api/app/backtests/${enc(name)}/files/${enc(file)}`

@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+from qsys.backtest.modes import MINUTES
 from qsys.core.calendar import AShareCalendar, TradingCalendar
 from qsys.data.cutover import CutoverConfig, CutoverMarketData
 from qsys.data.query import WarehouseQuery
@@ -38,6 +39,7 @@ class MinuteRequirement:
     entry_minute_required: bool
     dynamic_param: str | None = None
     non_checkpoint_values: tuple[str, ...] = ()
+    entry_label: str = "09:31"
 
     @property
     def requires_minute(self) -> bool:
@@ -45,11 +47,11 @@ class MinuteRequirement:
 
     def reason_label(self) -> str:
         if self.checkpoint_required and self.entry_minute_required:
-            return "策略声明了盘中检查点且选择了连续竞价入场（09:31 分钟线）"
+            return f"策略声明了盘中检查点且选择了连续竞价入场（{self.entry_label} 分钟线）"
         if self.checkpoint_required:
             return "策略声明了盘中检查点"
         if self.entry_minute_required:
-            return "选择了连续竞价入场（09:31 分钟线）"
+            return f"选择了连续竞价入场（{self.entry_label} 分钟线）"
         return "策略需要分钟行情"
 
 
@@ -123,19 +125,20 @@ def inspect_backtest_minute_requirement(
     entry_fill: str = "open",
 ) -> MinuteRequirement:
     """纯 AST 静态探测策略与入场口径是否依赖分钟行情，绝不执行策略源码。"""
-    entry_minute_required = entry_fill == "continuous"
+    entry_minute_required = entry_fill in MINUTES
+    entry_label = MINUTES[entry_fill].strftime("%H:%M") if entry_minute_required else "09:31"
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return MinuteRequirement(
             checkpoint_required=False,
-            entry_minute_required=entry_minute_required,
+            entry_minute_required=entry_minute_required, entry_label=entry_label,
         )
 
     if _has_schedule_checkpoint_call(tree):
         return MinuteRequirement(
             checkpoint_required=True,
-            entry_minute_required=entry_minute_required,
+            entry_minute_required=entry_minute_required, entry_label=entry_label,
         )
 
     imported = _imported_symbols(tree)
@@ -143,7 +146,7 @@ def inspect_backtest_minute_requirement(
         if (mod, "*") in imported or any((mod, name) in imported for name in names):
             return MinuteRequirement(
                 checkpoint_required=True,
-                entry_minute_required=entry_minute_required,
+                entry_minute_required=entry_minute_required, entry_label=entry_label,
             )
 
     for mod, (cls_name, param_name, non_cp_values) in _PARAM_CHECKPOINT_IMPORTS.items():
@@ -163,14 +166,14 @@ def inspect_backtest_minute_requirement(
             cp_req = str(effective_val) not in non_cp_values if effective_val is not None else True
             return MinuteRequirement(
                 checkpoint_required=cp_req,
-                entry_minute_required=entry_minute_required,
+                entry_minute_required=entry_minute_required, entry_label=entry_label,
                 dynamic_param=param_name,
                 non_checkpoint_values=tuple(sorted(non_cp_values)),
             )
 
     return MinuteRequirement(
         checkpoint_required=False,
-        entry_minute_required=entry_minute_required,
+        entry_minute_required=entry_minute_required, entry_label=entry_label,
     )
 
 

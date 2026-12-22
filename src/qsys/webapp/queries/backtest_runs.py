@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -19,7 +20,8 @@ from typing import Literal
 import polars as pl
 import structlog
 
-from qsys.webapp.files import RUN_FILE_SUFFIXES
+from qsys.backtest.modes import PREFIX, decimal_job, valid_job_id
+from qsys.webapp.files import RUN_FILE_SUFFIXES, _missing
 
 log = structlog.get_logger(__name__)
 
@@ -31,6 +33,7 @@ Cell = str | int | float | bool | None
 _RUN_KEYS = frozenset({
     "strategy", "strategy_file", "strategy_version", "cost_model", "jq_compat", "source",
     "benchmark", "universe_size", "generated_at", "params", "entry_fill",
+    "continuous_execution", "research_only", "model", "volume_model",
     "entry_fill_mode", "entry_fill_stats", "corporate_action_days", "checkpoints",
     "out_of_sample", "oos_period", "sample_split",
 })
@@ -52,6 +55,8 @@ class RunInfo:
     closed_lots: int | None
     cost_model: str | None
     entry_fill: str | None
+    entry_fill_mode: str | None = None
+    execution_model: str | None = None
     strategy_version: str | None = None
     benchmark: str | None = None
     universe_size: int | None = None
@@ -118,8 +123,20 @@ def _params(config: Mapping[str, object]) -> dict[str, object]:
 
 
 class BacktestRuns:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, manifest: dict[str, tuple[int, str]] | None = None) -> None:
         self._root = Path(root)
+        self.manifest = manifest
+
+    def _content(self, path: Path) -> bytes:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            raise _missing() from None
+        if self.manifest is not None:
+            actual = (len(data), hashlib.sha256(data).hexdigest())
+            if self.manifest.get(path.name) != actual:
+                raise _missing()
+        return data
 
     @property
     def root(self) -> Path:
@@ -135,14 +152,20 @@ class BacktestRuns:
 
     def _file(self, name: str, filename: str) -> Path | None:
         d = self._dir(name)
-        if d is None:
+        if self.manifest is not None and filename not in self.manifest:
             return None
-        path = d / filename
-        return None if path.is_symlink() or not path.is_file() else path
+        if d is not None:
+            path = d / filename
+            if not path.is_symlink() and path.is_file():
+                return path
+        if self.manifest is not None:
+            raise _missing()
+        return None
 
     def _read(self, path: Path) -> pl.DataFrame | None:
+        data = self._content(path) if self.manifest is not None else path
         try:
-            return pl.read_csv(path, try_parse_dates=False, infer_schema_length=10_000)
+            return pl.read_csv(data, try_parse_dates=False, infer_schema_length=10_000)
         except Exception as exc:  # 坏 CSV 不让整页打不开
             log.warning("webapp.backtest.bad_csv", file=path.name, error_type=type(exc).__name__)
             return None
@@ -173,11 +196,21 @@ class BacktestRuns:
         if frame is None or frame.height == 0 or not REQUIRED <= set(frame.columns):
             return None
         row = frame.row(0, named=True)
-        config_path = status.parent / "config.json"
-        config = {}
-        if config_path.is_file() and not config_path.is_symlink():
-            config = json.loads(config_path.read_text(encoding="utf-8"))
+        config_path = self._file(name, "config.json")
+        config = json.loads(self._content(config_path)) if config_path else {}
+        # 即使改名，新版工作台报告也不能降级为未封存的 CLI 结果。
+        ident = name.removeprefix(PREFIX)
+        if "slippage_version" in row or "slippage_rate" in row:
+            if not (decimal_job(ident) and valid_job_id(ident)):
+                return None
+        execution = config.get("continuous_execution", {})
+        mode = _text(config.get("entry_fill_mode"))
+        model = _text(execution.get("model"))
+        if (("entry_fill_mode" in row and row["entry_fill_mode"] != mode)
+                or ("model" in row and row["model"] != model)):
+            return None
         return RunInfo(
+            entry_fill_mode=mode, execution_model=model,
             name=name, run_id=str(row["run_id"]), strategy=str(row["strategy"]),
             start=_text(row.get("start")), end=_text(row.get("end")),
             initial_value=_float(row["initial_value"]), total_value=_float(row["total_value"]),
@@ -193,6 +226,8 @@ class BacktestRuns:
             source="web" if config.get("source") == "web" else "cli")
 
     def files(self, name: str) -> list[RunFile]:
+        if self.manifest is not None:
+            return [RunFile(filename, size) for filename, (size, _) in self.manifest.items()]
         d = self._dir(name)
         if d is None:
             return []

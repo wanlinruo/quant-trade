@@ -18,13 +18,18 @@ from __future__ import annotations
 import io
 import json
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
 import polars as pl
 import structlog
+
+from qsys.backtest.continuous import ContinuousEvidence
+from qsys.backtest.modes import MODEL_0932, RESEARCH
+from qsys.backtest.research_report import expected_files
+from qsys.backtest.slippage import DecimalRateSlippage
 
 log = structlog.get_logger(__name__)
 
@@ -147,6 +152,9 @@ def write_run(
     benchmark: pl.DataFrame | None = None,
     strategy_source: str | None = None,
     log_text: str = "",
+    entry_evidence: ContinuousEvidence | None = None,
+    decimal_slippage: DecimalRateSlippage | None = None,
+    record_output: Callable[[dict[str, str]], None] | None = None,
 ) -> Path:
     """把一次运行完整落盘。返回运行目录。"""
     run_dir = Path(out_dir)
@@ -173,9 +181,17 @@ def write_run(
     files["monthly_returns.csv"] = _monthly_returns(result).write_csv()
     if benchmark is not None and benchmark.height:
         files["benchmark_nav.csv"] = benchmark.write_csv()
-    files["run_status.csv"] = _status(
+    research = config.get("entry_fill_mode") == RESEARCH
+    status = _status(
         result, strategy, start, end, initial_cash, lots, decisions
-    ).write_csv()
+    )
+    if research:
+        status = status.with_columns(entry_fill_mode=pl.lit(RESEARCH), model=pl.lit(MODEL_0932))
+    # 旧 CLI 允许同名策略参数平铺到 config，不能从这些字段推断算法。
+    pricing = decimal_slippage.identity() if decimal_slippage is not None else {}
+    if pricing:
+        status = status.with_columns(**{key: pl.lit(value) for key, value in pricing.items()})
+    files["run_status.csv"] = status.write_csv()
     files["config.json"] = json.dumps(
         {
             "run_id": result.run_id,
@@ -184,25 +200,38 @@ def write_run(
             "end": str(end),
             "initial_cash": initial_cash,
             "generated_at": datetime.now().isoformat(timespec="seconds"),
-            **{k: _jsonable(v) for k, v in config.items()},
+            **{k: v if k == "params" and isinstance(v, dict) else _jsonable(v) for k, v in config.items()},
+            **pricing,
+            **({"continuous_execution": entry_evidence.identity()} if entry_evidence else {}),
         },
         ensure_ascii=False,
         indent=2,
     )
     files["README.txt"] = _readme(strategy, start, end, initial_cash, result.run_id)
+    if research:
+        files["README.txt"] = f"仅供近似研究 · 09:32 · {MODEL_0932}\n" + files["README.txt"]
     if strategy_source is not None:
         files["strategy.py"] = strategy_source
     files["run.log"] = log_text
+    if entry_evidence:
+        files["continuous_orders.json"] = json.dumps(
+            [dict(order, model=MODEL_0932) for order in entry_evidence.orders]
+            if research else entry_evidence.orders, default=str, ensure_ascii=False, allow_nan=False,
+        )
 
+    if record_output:
+        record_output(expected_files(files))
     for name, content in files.items():
-        (run_dir / name).write_text(content, encoding="utf-8")
+        (run_dir / name).write_bytes(content.encode("utf-8"))
 
     archive = run_dir / f"{run_dir.name}.zip"
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, content in files.items():
             # utf-8-sig：Excel 直接打开不乱码，与聚宽导出一致
-            zf.writestr(name, content.encode("utf-8-sig"))
+            # 逐单证据供程序读取，目录与 ZIP 保持相同的无 BOM JSON 字节。
+            encoding = "utf-8" if name == "continuous_orders.json" else "utf-8-sig"
+            zf.writestr(name, content.encode(encoding))
     archive.write_bytes(buffer.getvalue())
 
     log.info(

@@ -7,11 +7,11 @@ import { Value } from '../../page/Value'
 import { signedDrawdown, signedPct } from '../../page/format'
 import { usePalette } from '../../theme/context'
 import { MONO, Num } from '../../ui/Num'
+import { entryLabel, researchWarning, selectionLabel } from './entry'
 import { MonthlyHeatmap } from './MonthlyHeatmap'
 
 type Report = Extract<BacktestDetail, { report: true }>
 type Range = 'm1' | 'm3' | 'y1' | 'all'
-const ENTRY: Record<string, string> = { continuous: '连续竞价判定（09:31 分钟线）', open: '开盘价成交（原口径）' }
 const BENCHMARK_NAMES: Record<string, string> = {
   '000300.SH': '沪深300 (000300.SH)',
   '000905.SH': '中证500 (000905.SH)',
@@ -28,7 +28,9 @@ export function BacktestReport({ d }: { d: Report }) {
   const s = d.summary
   const m = d.metrics as Record<string, number | undefined>
   const last = d.series.at(-1)
-  const entry = String(d.job?.config?.entry_fill ?? s.entry_fill ?? '')
+  const entry = s.entry_fill_mode ?? d.job?.config?.entry_fill
+  const research = entry === 'continuous_0932'
+  const selection = selectionLabel(s.params ?? {})
   const [range, setRange] = useState<Range>('all')
   const [showBench, setShowBench] = useState(true)
   /** 原型：收益与回撤上下两个子图共用横轴与缩放；基准缺某日时断开，不连线。 */
@@ -93,6 +95,8 @@ export function BacktestReport({ d }: { d: Report }) {
 
   return (
     <>
+      {research && <Alert showIcon type="warning" style={{ marginBottom: 12 }}
+        title="研究完成 · 09:32 近似研究" description={researchWarning} />}
       {d.warnings.length > 0 && (
         <Alert type="warning" showIcon style={{ marginBottom: 12 }} title="这次回测有需要注意的地方"
           description={<ul style={{ margin: 0, paddingLeft: 18 }}>{d.warnings.map((w) => <li key={w}>{w}</li>)}</ul>} />
@@ -122,14 +126,16 @@ export function BacktestReport({ d }: { d: Report }) {
           <span style={{ fontFamily: MONO }}>{d.job?.id ?? d.name}</span>
           {s.run_id && s.run_id !== (d.job?.id ?? d.name) && <>（运行 <span style={{ fontFamily: MONO }}>{s.run_id}</span>）</>}
         </span>
-        <span>入场口径 {ENTRY[entry] ?? (entry || '未记录')}</span>
+        <span>入场口径 {entry ? entryLabel(entry, s.execution_model) : s.entry_fill || '未记录'}</span>
+        {s.execution_model && <span>模型 {s.execution_model}</span>}
+        {selection && <span>{selection}</span>}
         <span>费用模型 {s.cost_model || '未知'}</span>
         <span>样本 有效 {d.series.filter((x) => x.strategy != null).length} 交易日{s.universe_size != null ? ` · 股票池 ${s.universe_size} 只` : ''}</span>
         <span>买 / 卖 {known(s.buys)} / {known(s.sells)} · 被拒 {known(s.rejects)}</span>
         <span>基准 {signedPct(d.metrics.benchmark_return) ?? '—'}（{benchmarkLabel(s.benchmark)}） · 超额（期末）{signedPct(last?.excess ?? null) ?? '—'}</span>
         {s.out_of_sample && <Tag color="blue" style={{ marginInlineEnd: 0 }}>样本外 · {s.out_of_sample}</Tag>}
         {d.files.length > 0 && <Dropdown menu={{ items: d.files.map((f) => ({ key: f.name, label: <a href={backtestFileUrl(d.name, f.name)}>{f.name}</a> })) }}>
-          <button type="button" style={{ background: 'transparent', border: 'none', color: p.accent, cursor: 'pointer', padding: 0, font: 'inherit' }}>报告文件（{d.files.length}）▾</button></Dropdown>}
+          <button type="button" style={{ background: 'transparent', border: 'none', color: p.accent, cursor: 'pointer', padding: 0, font: 'inherit' }}>{research && '仅供研究 · '}报告文件（{d.files.length}）▾</button></Dropdown>}
       </div>
       <Panel title="策略跑赢基准了吗？" info="上：累计收益相对首日（基准缺某日时该日断开，不连线）；下：回撤 = 净值 ÷ 此前最高 − 1，阴影为最深 5 段。两图共用横轴，可拖动下方滑条或滚轮缩放。"
         extra={<div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>

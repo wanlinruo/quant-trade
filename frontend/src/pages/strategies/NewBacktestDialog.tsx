@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Checkbox, Input, InputNumber, Modal, Select, Switch } from 'antd'
 import { createBacktest, type BacktestCoverage, type ParameterSpec } from '../../api/research'
+import { entryLabel, researchWarning, selectionLabel } from '../backtest/entry'
 import { useConfirmAction } from '../../page/ConfirmAction'
 import { goTo } from '../../shell/router'
 import { usePalette } from '../../theme/context'
@@ -53,13 +54,14 @@ function ParamInput({ id, descId, spec, value, onChange }: { id: string; descId?
 
 /** 新建回测：参数按策略声明的 ParameterSpec 生成；提交前校验日期、资金与分钟覆盖并确认，成功后跳到回测页。 */
 export function NewBacktestDialog({
-  open, onClose, strategyId, strategyName, specs, coverage, hasUnsavedChanges = false,
+  open, onClose, strategyId, strategyName, specs, coverage, researchEnabled = false, hasUnsavedChanges = false,
 }: {
   open: boolean
   onClose(): void
   strategyId: string
   strategyName: string
   specs: ParameterSpec[]
+  researchEnabled?: boolean
   coverage?: BacktestCoverage | null
   hasUnsavedChanges?: boolean
 }) {
@@ -68,7 +70,7 @@ export function NewBacktestDialog({
   const [start, setStart] = useState('')
   const [end, setEnd] = useState('')
   const [cash, setCash] = useState<number | null>(100000)
-  const [entry, setEntry] = useState<'open' | 'continuous'>('continuous')
+  const [entry, setEntry] = useState<'open' | 'continuous' | 'continuous_0932'>('continuous')
   const [jq, setJq] = useState(false)
   const [params, setParams] = useState<Record<string, unknown>>(() => Object.fromEntries(specs.map((s) => [s.name, s.default])))
   const [error, setError] = useState<string | null>(null)
@@ -81,15 +83,18 @@ export function NewBacktestDialog({
   }, [specs])
 
   useEffect(() => {
-    if (open) { setError(null); setInvalidField(null) }
-  }, [open])
+    if (open) { setEntry('continuous'); setError(null); setInvalidField(null) }
+  }, [open, strategyId, researchEnabled])
 
   const checkpointRequiresMinute = coverage
     ? (coverage.dynamic_param
       ? !coverage.non_checkpoint_values.includes(String(params[coverage.dynamic_param] ?? ''))
       : coverage.checkpoint_requires_minute)
     : false
-  const requiresMinute = checkpointRequiresMinute || entry === 'continuous'
+  const requiresMinute = checkpointRequiresMinute || entry !== 'open'
+  const modeLabel = entry === 'continuous' ? '09:31 连续竞价 · 严格' : entryLabel(entry)
+  const selection = selectionLabel(params)
+  const note = entry === 'continuous_0932' ? researchWarning : ''
 
   const submit = async () => {
     if (submittingRef.current || busy) return
@@ -121,7 +126,9 @@ export function NewBacktestDialog({
     setInvalidField(null)
     setError(null)
     try {
-      if (!(await confirm('提交回测', `将为「${strategyName}」排队一次回测：${start} ~ ${end}，初始资金 ${cash}。`))) return
+      const details = [modeLabel, params.auction_at && `决策时间 ${params.auction_at}`, selection,
+        jq ? '聚宽兼容费用' : 'qsys 实盘档位费用', note].filter(Boolean).join(' · ')
+      if (!(await confirm('提交回测', `将为「${strategyName}」排队一次回测：${start} ~ ${end}，初始资金 ${cash}。${details}`))) return
       setBusy(true)
       const r = await createBacktest({ strategy_id: strategyId, start, end, cash, params, entry_fill: entry, jq_compat: jq })
       onClose()
@@ -157,7 +164,14 @@ export function NewBacktestDialog({
           )}
           <div style={row}><label htmlFor="bt-cash">初始资金</label><InputNumber id="bt-cash" aria-invalid={invalidField === 'cash'} aria-describedby={error && invalidField === 'cash' ? 'bt-form-err' : undefined} style={{ width: '100%' }} min={1} value={cash} onChange={(v) => { setCash(v); if (invalidField === 'cash') { setInvalidField(null); setError(null) } }} /></div>
           <div style={row}><label htmlFor="bt-entry">竞价入场</label>
-            <Select id="bt-entry" aria-label="竞价入场口径" value={entry} onChange={setEntry} options={[{ value: 'continuous', label: '连续竞价判定（09:31 分钟线）' }, { value: 'open', label: '开盘价成交（原口径）' }]} />
+            <Select id="bt-entry" aria-label="竞价入场口径" value={entry} onChange={setEntry} options={[
+              { value: 'continuous', label: '09:31 连续竞价 · 严格' },
+              ...(researchEnabled ? [{ value: 'continuous_0932', label: entryLabel('continuous_0932') }] : []),
+              { value: 'open', label: entryLabel('open') },
+            ]} />
+          </div>
+          <div style={{ margin: '0 0 8px 104px', color: note ? p.warn : p.muted, fontSize: 12 }}>
+            {note || (entry === 'continuous' && '缺少必要的独立行情证据会中止回测。')} {selection}
           </div>
           <div style={row}><label htmlFor="bt-jq">费用模型</label><Checkbox id="bt-jq" checked={jq} onChange={(e) => setJq(e.target.checked)}>聚宽兼容（不代表实盘档位）</Checkbox></div>
           {specs.length > 0 && <div style={{ margin: '12px 0 6px', color: p.muted, fontSize: 12 }}>策略参数</div>}
