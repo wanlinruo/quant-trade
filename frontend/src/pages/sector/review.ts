@@ -44,6 +44,7 @@ export interface Review {
   version: string
   headline: string
   researchNote?: string
+  official?: boolean
   summary: {
     withUp: number | null; majority: number; advancing: number; valid: number
     ratio: number | null; up: number; broken: number

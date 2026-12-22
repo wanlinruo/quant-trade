@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Select } from 'antd'
 import { ApiError, getJson } from '../../api/client'
 import { fetchPreviewInfo } from '../../api/preview'
-import type { SectorHistory, SectorResearch, SectorUnavailable } from '../../api/contracts.gen'
+import type { SectorHistory, SectorOfficial, SectorResearch, SectorUnavailable } from '../../api/contracts.gen'
 import { PageHead } from '../../page/PageHead'
 import { registerPageRefresh } from '../../shell/refresh'
 import { setSearch, useSearch } from '../../shell/router'
@@ -16,8 +16,9 @@ const validDate = (day: string) => {
   return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0, 10) === day
 }
 const lifetime = 5 * 60_000
-type Result = SectorResearch | SectorUnavailable
-type Visible = (SectorResearch & { expires: number }) | SectorUnavailable
+type Ranking = SectorResearch | SectorOfficial
+type Result = Ranking | SectorUnavailable
+type Visible = (Ranking & { expires: number }) | SectorUnavailable
 const expired = '复核结果已过期，请刷新重新核验'
 
 export function SectorPage() {
@@ -127,7 +128,16 @@ function Session({ day, invalid, replay, focus }: { focus?: string; day: string;
           setDays(options)
           return reject(data.reason)
         }
-        if (data.scope !== 'research' ||
+        if (data.scope === 'official') {
+          const published = data.published_at
+          const hex = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+          if (manual || legacyDays.includes(selected) || !hex(data.version) || !hex(data.snapshot_sha256) ||
+            typeof published !== 'string' || !published.endsWith('+08:00') || !Number.isFinite(Date.parse(published)) ||
+            Date.parse(published) < Date.parse(selected + 'T19:45:00+08:00') ||
+            Date.parse(published) < Date.parse(data.review.reconciled_at) ||
+            Date.parse(published) > Date.parse(data.review.checked_at)) return reject(mismatch)
+        }
+        if ((data.scope !== 'research' && data.scope !== 'official') ||
           typeof data.review.reconciled_at !== 'string' || !Number.isFinite(Date.parse(data.review.reconciled_at)) ||
           typeof data.review.checked_at !== 'string' || !Number.isFinite(Date.parse(data.review.checked_at)) ||
           data.day !== selected || data.review.day !== selected ||
@@ -188,7 +198,7 @@ function Session({ day, invalid, replay, focus }: { focus?: string; day: string;
     }
     setSearch(changes)
   }
-  const ready = result?.scope === 'research' && Date.now() < result.expires ? result : null
+  const ready = result && result.scope !== 'unavailable' && Date.now() < result.expires ? result : null
   const selected = manual ?? (day === 'latest' ? (preview ? '' : days[0]) : day)
   const reason = invalid ? '所选交易日没有经过核验的历史研究快照'
     : result?.scope === 'unavailable' ? result.reason : result ? expired : '正在核验历史数据'
@@ -197,10 +207,13 @@ function Session({ day, invalid, replay, focus }: { focus?: string; day: string;
     const r = ready?.review
     return <SectorReview focus={manual ? undefined : focus} key={selected} day={selected} phase={replay ? 'intraday' : 'close'}
       eligibility={ready ? { available: true, version: ready.version } : { available: false, reason }}
-      review={r ? { ...r, researchNote: [
+      review={r ? { ...r, official: ready?.scope === 'official', researchNote: [
         selected + ' · 沪深非 ST · 当日成分',
         '涨停直取与盘中观测差异 ' + r.differences + ' 处',
-        '对账 ' + dateTime(r.reconciled_at).slice(11), r.reviewed_at ? '审定 ' + dateTime(r.reviewed_at) : '按当日同步凭据复核', '复核 ' + dateTime(r.checked_at),
+        '对账 ' + dateTime(r.reconciled_at).slice(11),
+        ready?.scope === 'official' ? '定版 ' + dateTime(ready.published_at)
+          : r.reviewed_at ? '审定 ' + dateTime(r.reviewed_at) : '按当日同步凭据复核',
+        '复核 ' + dateTime(r.checked_at),
       ].join(' · ') } : null} />
   }, [ready, selected, replay, reason, focus, manual])
   return <>

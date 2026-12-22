@@ -188,14 +188,18 @@ def diagnose():
         if first > _heartbeat(day) or before != _snapshot(start, deadline):
             raise ValueError("changed snapshot")
         _window(start, deadline)
-        return dict(status="verified", official=False, day=str(day), previous=str(result.previous),
-                    cutoff=start.isoformat(), sync=attempt.run_id, batches=batches,
-                    catalog=catalog, **asdict(pair),
-                    version=result.version, reconciled_at=result.archive.reconciled_at.isoformat(),
-                    differences=result.archive.differences, up=attempt.up.rows, broken=attempt.broken.rows)
+        return _report(start, result, attempt, batches, catalog, pair)
     except Exception:
         # 不在日志写入原文、SQL、路径或部分核验结果。
         return dict(status="blocked", official=False, stage=stage)
+
+
+def _report(start, result, attempt, batches, catalog, pair):
+    return dict(status="verified", official=False, day=str(start.date()), previous=str(result.previous),
+                cutoff=start.isoformat(), sync=attempt.run_id, batches=batches,
+                catalog=catalog, **asdict(pair),
+                version=result.version, reconciled_at=result.archive.reconciled_at.isoformat(),
+                differences=result.archive.differences, up=attempt.up.rows, broken=attempt.broken.rows)
 
 
 def main():

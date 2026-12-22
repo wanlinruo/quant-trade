@@ -43,7 +43,8 @@ export function SectorReview({ day, phase, eligibility, review, focus }: ReviewP
 function Summary({ review }: { review: Review }) {
   const p = usePalette()
   const { headline, summary: s, concepts } = review
-  return <Hero s={review.researchNote ? 'warn' : 'closed'} statusText={review.researchNote ? '盘后研究 · 未定版' : undefined}
+  return <Hero s={review.researchNote && !review.official ? 'warn' : 'closed'}
+    statusText={review.official ? '盘后正式榜' : review.researchNote ? '盘后研究 · 未定版' : undefined}
     title={headline} subtitle={review.researchNote ?? '沪深非 ST · 按当日成分统计，一只股票可属于多个概念'} kpis={[
     { k: labels[0], v: s.withUp === null ? <Missing why="部分概念缺涨停名单" /> : `${s.withUp} / ${concepts.length}`, sub: '至少 1 家涨停' },
     { k: labels[1], v: `${s.majority} / ${concepts.length}`, sub: '平盘计入有效成员' },
