@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Select } from 'antd'
 import { ApiError, getJson } from '../../api/client'
 import { fetchPreviewInfo } from '../../api/preview'
-import type { SectorHistory, SectorOfficial, SectorResearch, SectorUnavailable } from '../../api/contracts.gen'
+import type { SectorHistory, SectorOfficial, SectorResearch, SectorReviewed, SectorUnavailable } from '../../api/contracts.gen'
 import { PageHead } from '../../page/PageHead'
 import { registerPageRefresh } from '../../shell/refresh'
 import { setSearch, useSearch } from '../../shell/router'
@@ -18,7 +18,7 @@ const validDate = (day: string) => {
 const lifetime = 5 * 60_000
 type Ranking = SectorResearch | SectorOfficial
 type Result = Ranking | SectorUnavailable
-type Visible = (Ranking & { expires: number }) | SectorUnavailable
+type Visible = ((Ranking | SectorReviewed) & { expires: number }) | SectorUnavailable
 const expired = '复核结果已过期，请刷新重新核验'
 
 export function SectorPage() {
@@ -122,7 +122,16 @@ function Session({ day, invalid, replay, focus }: { focus?: string; day: string;
         if (page.requested !== (manual ?? day) || page.selected_day !== selected || !options.includes(selected))
           return reject(mismatch)
         const data = page.result
-        if (data.schema_version !== 1) return reject(mismatch)
+        if (data.schema_version === 2) {
+          const reviewed = data.review.reviewed_at
+          if (manual || data.scope !== 'research' || data.basis !== 'suspension_review' ||
+            selected !== '2026-12-22' || data.excluded_symbol !== '603360.SH' ||
+            typeof data.version !== 'string' || !/^[a-f0-9]{64}$/.test(data.version) ||
+            typeof reviewed !== 'string' || !reviewed.endsWith('+08:00') || !Number.isFinite(Date.parse(reviewed)) ||
+            Date.parse(reviewed) < Date.parse(data.review.reconciled_at) ||
+            Date.parse(reviewed) > Date.parse(data.review.checked_at) ||
+            data.review.stocks.some(s => s.symbol === data.excluded_symbol)) return reject(mismatch)
+        } else if (data.schema_version !== 1) return reject(mismatch)
         if (data.scope === 'unavailable') {
           if (!manual) setPreview(false)
           setDays(options)
@@ -143,7 +152,7 @@ function Session({ day, invalid, replay, focus }: { focus?: string; day: string;
           data.day !== selected || data.review.day !== selected ||
           typeof data.version !== 'string' || !data.version.trim() || data.review.version !== data.version ||
           (legacyDays.includes(selected) ? dateTime(data.review.reviewed_at) === '未知'
-            : data.review.reviewed_at !== null || Date.parse(data.review.reconciled_at) > Date.parse(data.review.checked_at)) ||
+            : (data.schema_version === 1 && data.review.reviewed_at !== null) || Date.parse(data.review.reconciled_at) > Date.parse(data.review.checked_at)) ||
           dateTime(data.review.reconciled_at).slice(0, 10) !== selected ||
           dateTime(data.review.checked_at) === '未知'
         ) return reject(mismatch)
@@ -209,6 +218,8 @@ function Session({ day, invalid, replay, focus }: { focus?: string; day: string;
       eligibility={ready ? { available: true, version: ready.version } : { available: false, reason }}
       review={r ? { ...r, official: ready?.scope === 'official', researchNote: [
         selected + ' · 沪深非 ST · 当日成分',
+        ...(ready?.schema_version === 2
+          ? ['缺少原轮收盘凭证，已独立复核并排除全天停牌的 ' + ready.excluded_symbol] : []),
         '涨停直取与盘中观测差异 ' + r.differences + ' 处',
         '对账 ' + dateTime(r.reconciled_at).slice(11),
         ready?.scope === 'official' ? '定版 ' + dateTime(ready.published_at)

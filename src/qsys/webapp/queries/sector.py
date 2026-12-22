@@ -21,9 +21,9 @@ from qsys.data.storage import Warehouse
 from qsys.webapp.contracts.base import LOCAL_TZ
 from qsys.webapp.contracts.sector import (
     SectorConcept, SectorHistory, SectorMetrics, SectorMissing, SectorPoint, SectorResearch,
-    SectorReviewData, SectorStock, SectorSummary, SectorUnavailable, SectorValue,
+    SectorReviewData, SectorReviewed, SectorStock, SectorSummary, SectorUnavailable, SectorValue,
 )
-from qsys.webapp.queries import sector_official
+from qsys.webapp.queries import sector_official, sector_research
 from qsys.webapp.queries.sector_archive import (
     APPROVED, REVIEWED_AT, ArchiveDay, HistoryRead, HistoryReadError, _digest, _identity, read_archive,
 )
@@ -222,7 +222,9 @@ class SectorQuery:
                     guard = sector_official.verified_inputs(
                         warehouse, self.board, self.runs, selected, sector_official.PUBLISHED[selected], deadline,
                     ) if official else nullcontext()
-                    with guard as inputs, read_candidates(
+                    independent = not official and symbol is None and selected == sector_research.DAY
+                    reader = sector_research.read_reviewed if independent else read_candidates
+                    with guard as inputs, reader(
                         warehouse, self.board, self.runs, selected, deadline, live_board=live_board,
                     ) as rows:
                         versions = {row.archive.inputs.snapshot.day: row.version for row in rows}
@@ -230,6 +232,10 @@ class SectorQuery:
                                           versions=versions, symbol=symbol)
                         if official:
                             result = sector_official.publish(inputs, rows, result)
+                        elif independent:
+                            review = result.review.model_copy(update={"reviewed_at": sector_research.REVIEWED})
+                            result = SectorReviewed(day=selected, version=result.version, review=review,
+                                                    excluded_symbol=sector_research.EXCLUDED)
                         if collect is not None:
                             collect(result)
             except (TimeoutError, HistoryReadError):

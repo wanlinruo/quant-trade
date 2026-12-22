@@ -269,3 +269,41 @@ test.each([{ snapshot_sha256: '' }, { published_at: '2026-12-24T19:44:59+08:00' 
     expect(screen.queryByText(ok.review.headline)).toBeNull()
   },
 )
+
+function reviewed() {
+  const day = '2026-12-22'
+  const version = 'e'.repeat(64)
+  const data = sectorResponse(day)
+  const result = { ...data, schema_version: 2, basis: 'suspension_review', excluded_symbol: '603360.SH',
+    version, review: { ...data.review, version, reviewed_at: '2026-12-23T00:09:32+08:00' } }
+  return { schema_version: 2, requested: 'latest', selected_day: day, days: [day, '2026-12-21'], result }
+}
+
+test('独立复核仅显示未定版，标出缺证和排除的停牌股', async () => {
+  vi.setSystemTime(new Date('2026-12-23T00:15:00+08:00'))
+  render(<SectorPage />)
+  await advance()
+  await answer(0, reviewed())
+  expect(screen.getByTestId('hero-status')).toHaveAttribute('aria-label', '盘后研究 · 未定版')
+  expect(reason()).toContain('缺少原轮收盘凭证，已独立复核并排除全天停牌的 603360.SH')
+  expect(reason()).not.toContain('按当日同步凭据复核')
+})
+
+test.each(['basis', 'symbol', 'early', 'future', 'leak', 'version', 'scope'])(
+  '拒绝独立复核材料冲突 %s', async fault => {
+    vi.setSystemTime(new Date('2026-12-23T00:15:00+08:00'))
+    render(<SectorPage />)
+    await advance()
+    const page = reviewed()
+    const result = page.result
+    if (fault === 'basis') result.basis = ''
+    if (fault === 'symbol') result.excluded_symbol = '600001.SH'
+    if (fault === 'early') result.review.reviewed_at = '2026-12-22T18:00:00+08:00'
+    if (fault === 'future') result.review.reviewed_at = '2026-12-23T00:16:00+08:00'
+    if (fault === 'leak') result.review.stocks[0].symbol = result.excluded_symbol
+    if (fault === 'version') result.schema_version = 1
+    await answer(0, fault === 'scope' ? { ...page, result: { ...result, scope: 'official' } } : page)
+    expect(reason()).toContain('不一致')
+    expect(screen.queryByText(ok.review.headline)).toBeNull()
+  },
+)

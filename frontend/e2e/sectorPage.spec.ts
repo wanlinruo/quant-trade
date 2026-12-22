@@ -200,3 +200,29 @@ test('正式定版仅随双日审核响应展示，抽屉与榜单一致', async
   await expect(page.getByRole('dialog').last()).toContainText('盘后正式榜')
   await expect(page.getByText(/未定版/)).toHaveCount(0)
 })
+
+test('停牌独立复核保留研究标识和排除说明', async ({ page }) => {
+  await mockApi(page)
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  const day = '2026-12-22'
+  const checked = '2026-12-23T00:15:00+08:00'
+  await page.clock.setFixedTime(checked)
+  await page.route('**/api/app/sector?view=review&day=latest', r => {
+    const version = 'e'.repeat(64)
+    const data = sectorResponse(day)
+    return r.fulfill({ json: { schema_version: 2, requested: 'latest', days: [day, '2026-12-21'],
+      selected_day: day, result: { ...data, schema_version: 2, version, basis: 'suspension_review',
+        excluded_symbol: '603360.SH', review: { ...data.review, version, checked_at: checked,
+          reviewed_at: '2026-12-23T00:09:32+08:00' } } } })
+  })
+  await page.goto('/app/sector')
+  await expect(page.getByTestId('hero-status')).toHaveAttribute('aria-label', '盘后研究 · 未定版')
+  await expect(page.getByTestId('hero-subtitle')).toContainText('独立复核并排除全天停牌的 603360.SH')
+  await page.getByLabel('对比精密制造').check()
+  await page.getByLabel('对比智能设备').check()
+  await page.getByRole('button', { name: /查看重叠/ }).click()
+  await expect(page.getByRole('dialog')).toContainText('未定版')
+  await expect(page.getByText(/盘后正式榜/)).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+})
