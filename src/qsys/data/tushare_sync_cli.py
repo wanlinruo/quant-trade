@@ -28,6 +28,7 @@ from qsys.data.pipeline.canonical_publish import publish_postclose
 from qsys.data.providers.tushare import TushareProvider
 from qsys.data.providers.tushare_client import TushareClient
 from qsys.data.pipeline.sector_epoch import invalidate, validate_roots
+from qsys.data.pipeline.sector_files import begin_sync, finish_sync
 from qsys.data.storage import Warehouse
 from qsys.data.query import WarehouseQuery
 from qsys.live.config import load_tushare_config
@@ -340,6 +341,7 @@ def main() -> int:
             return 0
         run.session = day
         invalidate(run)
+        physical = begin_sync(run)
 
         warehouse = Warehouse(args.warehouse)
         provider = TushareProvider(client)
@@ -417,6 +419,7 @@ def main() -> int:
             raise
         after_sync(warehouse, day, ok=True, run=run, artifacts=args.artifacts)
         record_consistency(inputs, run, day)
+        finish_sync(run, physical)
     print(f"=== {day} ===")
     for name, rows in counts.items():
         print(f"  {name:22s} {rows:>9,} 行")
