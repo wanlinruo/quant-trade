@@ -6,7 +6,7 @@ import json
 import os
 import stat
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from threading import Lock
@@ -23,6 +23,7 @@ from qsys.webapp.contracts.sector import (
     SectorConcept, SectorHistory, SectorMetrics, SectorMissing, SectorPoint, SectorResearch,
     SectorReviewData, SectorStock, SectorSummary, SectorUnavailable, SectorValue,
 )
+from qsys.webapp.queries import sector_official
 from qsys.webapp.queries.sector_archive import (
     APPROVED, REVIEWED_AT, ArchiveDay, HistoryRead, HistoryReadError, _digest, _identity, read_archive,
 )
@@ -216,10 +217,19 @@ class SectorQuery:
                         if collect is not None:
                             collect(result)
                 else:
-                    with read_candidates(warehouse, self.board, self.runs, selected, deadline, live_board=live_board) as rows:
+                    # 个股研究的可选股票会改变输出集合，不能作为公共榜单发布。
+                    official = symbol is None and selected in sector_official.PUBLISHED
+                    guard = sector_official.verified_inputs(
+                        warehouse, self.board, self.runs, selected, sector_official.PUBLISHED[selected], deadline,
+                    ) if official else nullcontext()
+                    with guard as inputs, read_candidates(
+                        warehouse, self.board, self.runs, selected, deadline, live_board=live_board,
+                    ) as rows:
                         versions = {row.archive.inputs.snapshot.day: row.version for row in rows}
                         result = _present([row.archive for row in rows], datetime.now(LOCAL_TZ),
                                           versions=versions, symbol=symbol)
+                        if official:
+                            result = sector_official.publish(inputs, rows, result)
                         if collect is not None:
                             collect(result)
             except (TimeoutError, HistoryReadError):

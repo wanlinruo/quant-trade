@@ -1,4 +1,4 @@
-"""#881 历史研究快照。此接口没有正式榜单状态。"""
+"""#881 板块复盘。正式定版与研究快照使用独立状态。"""
 
 from datetime import date
 from typing import Literal
@@ -102,6 +102,16 @@ class SectorResearch(Contract):
     review: SectorReviewData
 
 
+class SectorOfficial(Contract):
+    schema_version: Literal[1] = 1
+    scope: Literal["official"] = "official"
+    day: date
+    version: str
+    review: SectorReviewData
+    published_at: Timestamp
+    snapshot_sha256: str
+
+
 class SectorUnavailable(Contract):
     schema_version: Literal[1] = 1
     scope: Literal["unavailable"] = "unavailable"
@@ -113,4 +123,4 @@ class SectorHistory(Contract):
     requested: str
     days: list[date]
     selected_day: date
-    result: SectorResearch | SectorUnavailable
+    result: SectorResearch | SectorOfficial | SectorUnavailable

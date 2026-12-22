@@ -174,3 +174,29 @@ test('窄屏从重叠个股跳到概念，返回时聚焦本次入口', async ({
   await back.click()
   await expect(overlap).toBeFocused()
 })
+
+test('正式定版仅随双日审核响应展示，抽屉与榜单一致', async ({ page }) => {
+  await mockApi(page)
+  await page.setViewportSize({ width: 1600, height: 1000 })
+  const day = '2026-12-24'
+  const checked = day + 'T20:30:00+08:00'
+  await page.clock.setFixedTime(checked)
+  await page.route('**/api/app/sector?view=review&day=latest', r => {
+    const version = 'a'.repeat(64)
+    const data = sectorResponse(day)
+    return r.fulfill({ json: { schema_version: 2, requested: 'latest', days: [day, '2026-12-23'],
+      selected_day: day, result: { ...data, version, scope: 'official', snapshot_sha256: 'b'.repeat(64),
+        published_at: day + 'T20:00:00+08:00',
+        review: { ...data.review, version, reviewed_at: null, checked_at: checked } } } })
+  })
+  await page.goto('/app/sector')
+  await expect(page.getByTestId('hero-status')).toHaveAttribute('aria-label', '盘后正式榜')
+  await expect(page.getByTestId('hero-subtitle')).toContainText('定版 2026-12-24 20:00:00')
+  await page.getByLabel('对比精密制造').check()
+  await page.getByLabel('对比智能设备').check()
+  await page.getByRole('button', { name: /查看重叠/ }).click()
+  await expect(page.getByRole('dialog')).toContainText('盘后正式榜')
+  await page.getByRole('dialog').getByText('示例机电', { exact: false }).first().click()
+  await expect(page.getByRole('dialog').last()).toContainText('盘后正式榜')
+  await expect(page.getByText(/未定版/)).toHaveCount(0)
+})

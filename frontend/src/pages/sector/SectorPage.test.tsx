@@ -232,3 +232,40 @@ test('外壳刷新不重复核对同一名单，同日同版本换证仍复核�
   expect(reason()).toContain('名单缺失')
   expect(screen.queryByText(ok.review.headline)).toBeNull()
 })
+
+function published() {
+  const day = '2026-12-24'
+  const version = 'a'.repeat(64)
+  const data = sectorResponse(day)
+  const result = { ...data, scope: 'official', version, snapshot_sha256: 'b'.repeat(64),
+    published_at: day + 'T20:00:00+08:00', review: { ...data.review, version, reviewed_at: null } }
+  return { schema_version: 2, requested: 'latest', selected_day: day, days: [day, '2026-12-23'], result }
+}
+
+test('正式榜显示定版时刻，撤证立即移除', async () => {
+  vi.setSystemTime(new Date('2026-12-24T20:30:00+08:00'))
+  render(<SectorPage />)
+  await advance()
+  await answer(0, published())
+  expect(screen.getByTestId('hero-status')).toHaveAttribute('aria-label', '盘后正式榜')
+  expect(reason()).toContain('定版 2026-12-24')
+  expect(screen.queryByText(/未定版/)).toBeNull()
+  act(() => refreshPage())
+  await advance()
+  await answer(1, blocked)
+  expect(reason()).toBe(blocked.reason)
+  expect(screen.queryByText(ok.review.headline)).toBeNull()
+})
+
+test.each([{ snapshot_sha256: '' }, { published_at: '2026-12-24T19:44:59+08:00' },
+  { published_at: '2026-12-24T21:00:00+08:00' }, { published_at: null }, { version: 'test' }])(
+  '拒绝正式证据缺失或时序冲突 %#', async fields => {
+    vi.setSystemTime(new Date('2026-12-24T20:30:00+08:00'))
+    render(<SectorPage />)
+    await advance()
+    const page = published()
+    await answer(0, { ...page, result: { ...page.result, ...fields } })
+    expect(reason()).toContain('不一致')
+    expect(screen.queryByText(ok.review.headline)).toBeNull()
+  },
+)

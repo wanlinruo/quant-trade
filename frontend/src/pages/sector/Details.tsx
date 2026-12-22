@@ -25,10 +25,14 @@ function StockName({ stock }: { stock: Stock }) {
 
 type PickStock = (symbol: string) => void
 
+function ReviewStatus({ review }: { review: Review }) {
+  return review.official ? <StatusTag s="closed" text="盘后正式榜" /> : <StatusTag s="warn" text="盘后研究 · 未定版" />
+}
+
 function ResearchNote({ review }: { review: Review }) {
   const p = usePalette()
   return review.researchNote ? <div className="sector-research" style={{ color: p.muted, fontSize: 12, marginBottom: 8 }}>
-    <StatusTag s="warn" text="盘后研究 · 未定版" /> {review.researchNote}
+    <ReviewStatus review={review} /> {review.researchNote}
   </div> : null
 }
 
@@ -197,7 +201,7 @@ function Comparison({ review, picked, openStock, kind, shared }:
 export function ReviewDrawers(props: DrawerProps) {
   const { review, picked, symbol, overlap, openStock, closeOverlap, jump } = props
   const reading = useContext(Reading)
-  const notice = review.researchNote && <p><StatusTag s="warn" text="盘后研究 · 未定版" /> {review.researchNote}</p>
+  const notice = review.researchNote && <p><ReviewStatus review={review} /> {review.researchNote}</p>
   const stock = review.stocks.find(s => s.symbol === symbol)
   const p = usePalette()
   return <>
