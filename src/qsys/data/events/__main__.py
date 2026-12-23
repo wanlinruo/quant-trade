@@ -8,14 +8,23 @@ import tomllib
 import requests
 
 from .snapshot import CURRENT, CompanyEvents, clock, publish, read, writer
-from .sources import collect_batches, fetch, safe_reason
+from .sources import PAGED_SOURCES, collect_batches, fetch, safe_reason
 from .watch import scan
 
 
 def collect(root, session, token):
-    def query(*args):
+    def query(name, params, fields, cap):
         time.sleep(0.6)
-        return fetch(session, token, *args)
+        return fetch(
+            session,
+            token,
+            name,
+            params,
+            fields,
+            cap,
+            max_pages=PAGED_SOURCES.get(name, 1),
+            pause=lambda: time.sleep(0.6),
+        )
 
     with writer(root) as fd:
         previous = read(root, fresh=False).batches if os.path.lexists(root / CURRENT) else []
