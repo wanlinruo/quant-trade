@@ -19,6 +19,8 @@ SOURCES = {
     "express": ("业绩快报", "end_date,revenue,n_income,update_flag", 1000),
 }
 
+PAGED_SOURCES = {"share_float": 5}
+
 
 STAGES = {
     "repurchase": {"预案", "股东大会通过", "董事会通过", "实施", "完成", "停止", "终止", "取消", "股东大会否决"},
@@ -37,27 +39,66 @@ def safe_reason(exc):
     return str(exc) if isinstance(exc, Unavailable) and str(exc) in reasons else "格式异常"
 
 
-def fetch(session, token, name, params, fields, cap):
-    try:
-        with session.post(API, json=dict(api_name=name, token=token, params=params, fields=fields),
-                          timeout=(5, 15), allow_redirects=False) as response:
-            if response.status_code != 200:
-                raise Unavailable("网络异常")
-            result = response.json()
-    except (requests.RequestException, ValueError):
-        raise Unavailable("访问失败") from None
-    if not isinstance(result, dict) or type(result.get("code")) is not int or result["code"] != 0:
-        raise Unavailable("权限不足" if isinstance(result, dict) and result.get("code") == 40203 else "接口拒绝")
-    data = result.get("data")
-    keys = fields.split(",")
-    if not isinstance(data, dict) or data.get("fields") != keys:
-        raise Unavailable("字段不符")
-    rows = data.get("items")
-    if not isinstance(rows, list) or data.get("has_more") is not False or len(rows) >= cap:
+def fetch(session, token, name, params, fields, cap, *, max_pages=1, pause=None):
+    if type(cap) is not int or cap < 1 or type(max_pages) is not int or max_pages < 1:
         raise Unavailable("缺失或可能截断")
-    if not all(isinstance(r, list) and len(r) == len(keys) for r in rows):
-        raise Unavailable("行宽异常")
-    return [dict(zip(keys, row, strict=True)) for row in rows]
+    if max_pages > 1 and ("limit" in params or "offset" in params):
+        raise Unavailable("缺失或可能截断")
+    keys = fields.split(",")
+    all_rows = []
+    seen_rows = set()
+    offset = 0
+    for page in range(max_pages):
+        req_params = {**params, "limit": cap, "offset": offset} if max_pages > 1 else params
+        try:
+            with session.post(API, json=dict(api_name=name, token=token, params=req_params, fields=fields),
+                              timeout=(5, 15), allow_redirects=False) as response:
+                if response.status_code != 200:
+                    raise Unavailable("网络异常")
+                result = response.json()
+        except (requests.RequestException, ValueError):
+            raise Unavailable("访问失败") from None
+        if not isinstance(result, dict) or type(result.get("code")) is not int or result["code"] != 0:
+            raise Unavailable("权限不足" if isinstance(result, dict) and result.get("code") == 40203 else "接口拒绝")
+        data = result.get("data")
+        if not isinstance(data, dict) or data.get("fields") != keys:
+            raise Unavailable("字段不符")
+        rows = data.get("items")
+        has_more = data.get("has_more")
+        if not isinstance(rows, list) or type(has_more) is not bool:
+            raise Unavailable("缺失或可能截断")
+        if max_pages == 1:
+            if has_more is not False or len(rows) >= cap:
+                raise Unavailable("缺失或可能截断")
+            if not all(isinstance(r, list) and len(r) == len(keys) for r in rows):
+                raise Unavailable("行宽异常")
+            return [dict(zip(keys, row, strict=True)) for row in rows]
+        if page > 0 and not rows:
+            raise Unavailable("缺失或可能截断")
+        if has_more:
+            if not rows or len(rows) > cap or page + 1 >= max_pages:
+                raise Unavailable("缺失或可能截断")
+        elif len(rows) >= cap:
+            raise Unavailable("缺失或可能截断")
+        if not all(isinstance(r, list) and len(r) == len(keys) for r in rows):
+            raise Unavailable("行宽异常")
+        page_rows = [dict(zip(keys, row, strict=True)) for row in rows]
+        if page_rows:
+            try:
+                page_keys = [json.dumps(r, sort_keys=True, allow_nan=False) for r in page_rows]
+            except (TypeError, ValueError):
+                raise Unavailable("缺失或可能截断") from None
+            if any(k in seen_rows for k in page_keys):
+                raise Unavailable("缺失或可能截断")
+            seen_rows.update(page_keys)
+        all_rows.extend(page_rows)
+        if has_more:
+            offset += len(page_rows)
+            if pause is not None:
+                pause()
+            continue
+        return all_rows
+    raise Unavailable("缺失或可能截断")
 
 
 def day(value):
