@@ -43,8 +43,52 @@ class Publication:
     snapshot_sha256: str
 
 
+_SEAL_2026_12_23 = CloseSeal(
+    day=date(2026, 12, 23),
+    cutoff=datetime(2026, 12, 23, 19, 50, 0),
+    catalog_record_sha256="8c23ebdab051814e329f15bc5fd063b4895e1203ba1fa63cbdcb521ef4f56d14",
+    report_sha256="7c50bae3073d0eef23f48a4a4a75062b886a462611e453adce1075c6e8ce725a",
+)
+_SEAL_2026_12_24 = CloseSeal(
+    day=date(2026, 12, 24),
+    cutoff=datetime(2026, 12, 24, 19, 50, 0),
+    catalog_record_sha256="5e76a379417b90eeaadf9453411664c3a36afcdac075b95f7c134e91ae0e0f84",
+    report_sha256="c3954ec852b1c9927519b0a68c3668806dced62653aec40c3ddf6b8209689579",
+)
+_SEAL_2026_12_25 = CloseSeal(
+    day=date(2026, 12, 25),
+    cutoff=datetime(2026, 12, 25, 19, 50, 0),
+    catalog_record_sha256="49f4e8dd94303b3464d41cc835bbbeb8fefb7ca4c8dea3841e290c610a91f1f9",
+    report_sha256="bf8efa8ae555ab0fa121bab21f34b39297d3e465e24ada7931732651755850a9",
+)
+
 # 按交易日逐项审定。缺少真实双日证据时保留原研究路径，绝不迁移 APPROVED。
-PUBLISHED: dict[date, Publication] = {}
+PUBLISHED: dict[date, Publication] = {
+    date(2026, 12, 24): Publication(
+        previous=_SEAL_2026_12_23,
+        current=_SEAL_2026_12_24,
+        reviewed_at=datetime(2026, 12, 25, 22, 40, 0, tzinfo=LOCAL_TZ),
+        reviewer="wanlinruo",
+        issue_comment=8069004116,
+        source_commit="19f186cbadf1204cf81637646df6809a1c9509f9",
+        manifest_sha256="d77c2cf7b8a3e258268155df950f221d4d39e2220eace0a6d5a0440879b5fd74",
+        independent_sha256="37bc8e92b86e2ffbdd25c53f41013df08a86f7f2cb54cd2acc23d1b481a5d9f2",
+        recovery_sha256="5d13be2fffc5cf28965ffba26575353ede19a829bd0266792fbaa981431a5fe3",
+        snapshot_sha256="bb1789d620e9019f5d77ea408f41ba9d50830a60620ae28babba6beee2c07076",
+    ),
+    date(2026, 12, 25): Publication(
+        previous=_SEAL_2026_12_24,
+        current=_SEAL_2026_12_25,
+        reviewed_at=datetime(2026, 12, 25, 22, 40, 0, tzinfo=LOCAL_TZ),
+        reviewer="wanlinruo",
+        issue_comment=8069004116,
+        source_commit="19f186cbadf1204cf81637646df6809a1c9509f9",
+        manifest_sha256="d77c2cf7b8a3e258268155df950f221d4d39e2220eace0a6d5a0440879b5fd74",
+        independent_sha256="37bc8e92b86e2ffbdd25c53f41013df08a86f7f2cb54cd2acc23d1b481a5d9f2",
+        recovery_sha256="5d13be2fffc5cf28965ffba26575353ede19a829bd0266792fbaa981431a5fe3",
+        snapshot_sha256="3f50fb3cd6177d0e6287a2372c4fa2511075fadadbc7fb109d5a80eea4f7ed2b",
+    ),
+}
 
 
 def _require(ok):
