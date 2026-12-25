@@ -146,3 +146,34 @@ def test_published_never_falls_back_to_research(published, fault, monkeypatch):
     monkeypatch.setitem(official.PUBLISHED, DAY, p)
     result = fetch(query)
     assert result["scope"] == "unavailable" and "review" not in result
+
+
+def test_published_entries_satisfy_static_invariants():
+    from datetime import date, time
+    import re
+    from qsys.webapp.contracts.base import LOCAL_TZ
+    from qsys.webapp.queries import sector_research
+    from qsys.webapp.queries.sector_archive import APPROVED
+
+    assert set(official.PUBLISHED) == {date(2026, 12, 24), date(2026, 12, 25)}
+    assert not (set(official.PUBLISHED) & set(APPROVED))
+    assert sector_research.DAY not in official.PUBLISHED
+    snapshots = set()
+    for day, pub in official.PUBLISHED.items():
+        assert pub.previous.day < pub.current.day == day
+        for seal in (pub.previous, pub.current):
+            assert seal.cutoff.tzinfo is None and seal.cutoff.date() == seal.day
+            assert time(19, 45) <= seal.cutoff.time() < time(19, 55)
+            assert re.fullmatch("[0-9a-f]{64}", seal.catalog_record_sha256)
+            assert re.fullmatch("[0-9a-f]{64}", seal.report_sha256)
+        assert pub.reviewed_at.tzinfo == LOCAL_TZ
+        assert pub.current.cutoff.replace(tzinfo=LOCAL_TZ) <= pub.reviewed_at
+        assert pub.reviewer.strip() and type(pub.issue_comment) is int and pub.issue_comment > 0
+        assert re.fullmatch("[0-9a-f]{40}", pub.source_commit)
+        docs = (pub.manifest_sha256, pub.independent_sha256, pub.recovery_sha256)
+        assert len(set(docs)) == 3 and all(re.fullmatch("[0-9a-f]{64}", d) for d in docs)
+        assert re.fullmatch("[0-9a-f]{64}", pub.snapshot_sha256)
+        snapshots.add(pub.snapshot_sha256)
+    assert len(snapshots) == len(official.PUBLISHED)
+    assert official.PUBLISHED[date(2026, 12, 24)].previous.day == date(2026, 12, 23)
+    assert official.PUBLISHED[date(2026, 12, 24)].current == official.PUBLISHED[date(2026, 12, 25)].previous

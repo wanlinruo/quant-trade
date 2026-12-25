@@ -1,5 +1,9 @@
 # 参考资料
 
+## 打板研究（2026-12-24）
+
+[观察池与试仓交接](limit-up-research-handoff.md)包含历史压力结果、分组统计及本机归档校验方法。
+
 ## Web 候选只读预览（#735）
 
 [生产数据只读 Web 预览](web-readonly-preview.md)定义候选 SPA + 生产 GET/HEAD API 的同机预览、
