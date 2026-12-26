@@ -50,6 +50,7 @@ from qsys.data.pipeline.candidates import (
     candidate_stock_days,
     drop_suspended,
     held_stock_days,
+    kpl_hot_stock_days,
     write_manifest,
 )
 from qsys.data.pipeline.instruments import alive_on
@@ -368,6 +369,58 @@ def _check_minute_days(
     return issues
 
 
+def _expand_auction_with_kpl(
+    warehouse: Warehouse,
+    base_auction: pl.DataFrame,
+    *,
+    kpl_concept_root: str | None,
+    start: date,
+    complete_through: date,
+    sessions: list[date],
+    max_extra: int,
+) -> tuple[pl.DataFrame, list[str]]:
+    """可选追加开盘啦高人气竞价候选；任何读取/解析异常均降级回退 base_auction，不阻断主归档。"""
+    warnings: list[str] = []
+    if not kpl_concept_root:
+        warnings.append("已开启 --include-kpl-hot-candidates 但未提供 --kpl-concept-root，跳过扩大池追加")
+        return base_auction, warnings
+    try:
+        extra_auction, missing_kpl = kpl_hot_stock_days(
+            warehouse,
+            Path(kpl_concept_root),
+            start,
+            complete_through,
+            sessions=sessions,
+            exclude=base_auction,
+            max_extra=max_extra,
+        )
+    except Exception as exc:
+        log.warning("archive.kpl_hot_expand_failed", error_type=type(exc).__name__, error=str(exc))
+        warnings.append(
+            f"开盘啦扩大池读取失败（{type(exc).__name__}: {exc}），已安全回退保留既有首板竞价清单"
+        )
+        return base_auction, warnings
+
+    if missing_kpl:
+        warnings.append(
+            f"部分交易日缺少 T-1 kpl_concept_cons（{[d.isoformat() for d in missing_kpl]}），"
+            f"已优雅降级保留既有首板竞价清单"
+        )
+    if extra_auction.height == 0:
+        return base_auction, warnings
+
+    merged = (
+        pl.concat([base_auction, extra_auction], how="vertical")
+        .unique(subset=["symbol", "dt"])
+        .sort(["dt", "symbol"])
+    )
+    print(
+        f"竞价逐笔扩大池：首板基线 {base_auction.height} 组 + "
+        f"开盘啦高人气追加 {extra_auction.height} 组 -> 合并 {merged.height} 组"
+    )
+    return merged, warnings
+
+
 def _archive_auction(args, warehouse, wanted, ssh, key, stamp, run_id=None) -> bool:
     """竞价 tick 归档，返回是否成功。
 
@@ -484,6 +537,18 @@ def _parser() -> argparse.ArgumentParser:
         "--etf-minute-sync", action="store_true",
         help="归档受管宽基 ETF 1 分钟线至独立表 etf_minute_bars（#771，默认关闭兼容 N-1）",
     )
+    parser.add_argument(
+        "--include-kpl-hot-candidates", action="store_true",
+        help="扩大竞价逐笔采集池，追加 T-1 开盘啦高人气主线核心（默认关闭兼容 N-1）",
+    )
+    parser.add_argument(
+        "--max-extra-auction-symbols", type=int, default=200,
+        help="开启 --include-kpl-hot-candidates 时每日最多追加的竞价标的数量上限",
+    )
+    parser.add_argument(
+        "--kpl-concept-root", default=None,
+        help="开盘啦题材独立只读归档根目录（如 /data/qsys/kpl-shadow/kpl_concept_cons）",
+    )
     return parser
 
 
@@ -574,13 +639,28 @@ def _archive(args, service_run: ServiceRun) -> int:
     if not args.skip_auction:
         with service_run.step("竞价逐笔（首板次日）", interface="QMT 竞价逐笔（Windows）",
                               table="auction_ticks") as step:
-            # 与分钟线同样扣掉全天停牌：停牌日本就没有竞价，QMT 仍会返回全零快照。
+            base_auction = candidate_stock_days(
+                warehouse, start, complete_through, sessions=sessions
+            )
+            auction_wanted = base_auction
+            if args.include_kpl_hot_candidates:
+                auction_wanted, kpl_warnings = _expand_auction_with_kpl(
+                    warehouse,
+                    base_auction,
+                    kpl_concept_root=args.kpl_concept_root,
+                    start=start,
+                    complete_through=complete_through,
+                    sessions=sessions,
+                    max_extra=args.max_extra_auction_symbols,
+                )
+                for msg in kpl_warnings:
+                    step.warn(msg)
+            # 与分钟线同样扣掉全天停牌并按当日直取主表扣掉退市日（#531）
             auction_ok = _archive_auction(
                 args, warehouse,
                 _before_delisting(drop_suspended(
                     WarehouseQuery(warehouse),
-                    candidate_stock_days(warehouse, start, complete_through,
-                                         sessions=sessions),
+                    auction_wanted,
                 ), instruments),
                 ssh, key, stamp, service_run.run_id,
             )
