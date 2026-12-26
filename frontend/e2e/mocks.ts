@@ -2,7 +2,6 @@ import { stockResponse } from './stockFixture'
 import { sectorResponse } from './sectorFixture'
 import type { Page } from '@playwright/test'
 import market from './fixtures/market.json' with { type: 'json' }
-import ailuArena from './fixtures/ailu-arena.json' with { type: 'json' }
 import board from './fixtures/board.json' with { type: 'json' }
 import boardSeries from './fixtures/board-series.json' with { type: 'json' }
 import boardRelay from './fixtures/board-relay.json' with { type: 'json' }
@@ -52,13 +51,52 @@ export async function mockApi(page: Page) {
       ? { schema_version: 2, days, requested, selected_day: selected, result } : result })
   })
   await page.route('**/api/app/market', (r) => r.fulfill({ json: market }))
-  await page.route('**/api/app/ailu/arena/briefing*', (r) => r.fulfill({ json: ailuArena }))
-  await page.route('**/api/app/ailu/arena/error-ledger*', (r) => r.fulfill({
+  await page.route('**/api/app/ailu/overview*', (r) => r.fulfill({
     json: {
-      schema_version: 1, state: 'empty', message: '窗口内尚无完整结算交易日',
-      slot_key: 'continuation:overnight_limit_queue:two_stage_limit_hold',
-      model_id: 'cont_h120', lookback_days: 20, settled_days: 0,
-      worst_selected_losses_top5: [], missed_topk_winners_top5: [], no_trade_audits: [],
+      stage: 'settled',
+      message: '20:10 已完成盘后盲测结算与对账',
+      book: 'expanded',
+      session: '2026-09-11',
+      available_days: ['2026-09-11', '2026-09-10'],
+      frozen_at: '2026-09-11T09:00:11+08:00',
+      updated_at: '2026-09-11T20:10:05+08:00',
+      chain_verified: true,
+      chain_message: 'PASS',
+      theme_source: 'full_market_settle',
+      degraded: false,
+      hot_threshold: 1280,
+      sentiment: { regime: 'strong', max_exposure: 0.9, max_slots: 3, per_slot_budget: 0.3, n_zt: 62, n_zb: 18, n_dt: 4, zb_rate: 0.225 },
+      funnel_steps: [
+        { id: 1, step: '① 监控池', count: 242, pass_count: 68, drop_count: 174, desc: '昨日涨停 + T-1 高人气池', rule: '规则1' },
+        { id: 2, step: '② 静态量比排雷', count: 68, pass_count: 21, drop_count: 47, desc: '剔除一字与爆量坑', rule: '规则2' },
+        { id: 3, step: '③ 09:20→25 微观', count: 21, pass_count: 5, drop_count: 16, desc: '不可撤单期拉升', rule: '规则3' },
+        { id: 4, step: '④ Top5主线+人气', count: 5, pass_count: 3, drop_count: 2, desc: 'Top5 主线 & hot ≥ 1280', rule: '规则4' },
+        { id: 5, step: '⑤ 最终执行买入', count: 1, pass_count: 1, drop_count: 0, desc: 'strong 档位上限 3 槽', rule: '规则5' },
+      ],
+      top_themes: [
+        { code: 'PCB', name: 'PCB / AI硬件', score: 14, yiziban_count: 3, strong_count: 5, leader_text: '先锋：沪电股份(一字)' },
+      ],
+      current_signals: [
+        { symbol: '000823.SZ', name: '超声电子', stage_reached: 5, passed_final: true, status: 'buy', theme_code: 'PCB', theme_name: 'PCB / AI硬件', open_pct: 4.21, bid_amt_ratio_pct: 8.6, rel_slope: 0.245, rel_tail: 0.05, hot_num: 4820, buy_price: 18.26, reason: '绿灯买入 #1', drop_note: '通过全部5层' },
+      ],
+      all_pool: [
+        { symbol: '000823.SZ', name: '超声电子', stage_reached: 5, passed_final: true, status: 'buy', theme_code: 'PCB', theme_name: 'PCB / AI硬件', open_pct: 4.21, bid_amt_ratio_pct: 8.6, rel_slope: 0.245, rel_tail: 0.05, hot_num: 4820, buy_price: 18.26, reason: '绿灯买入 #1', drop_note: '通过全部5层' },
+      ],
+      equity_curve: [
+        { session: '2026-09-11', expanded_cum_return: 0.0842, zt_only_cum_return: 0.0501, bench_regime_cum_return: -0.1087, bench_mkt_cum_return: -0.1674 },
+      ],
+      gate: { settled_days: 24, min_days: 60, closed_trades: 41, min_trades: 50, cum_return: 0.0842, excess_vs_regime: 0.1929, max_drawdown: 0.0615, profit_factor: 1.46, win_rate: 0.462 },
+      live_reconcile: null,
+    },
+  }))
+  await page.route('**/api/app/ailu/ledger*', (r) => r.fulfill({
+    json: { book: 'expanded', chain_verified: true, chain_message: 'PASS', total_trades: 0, open_count: 0, win_count: 0, loss_count: 0, trades: [] },
+  }))
+  await page.route('**/api/app/ailu/tick-trace*', (r) => r.fulfill({
+    json: {
+      session: '2026-09-11', symbol: '000823.SZ', name: '超声电子', found: true,
+      points: [{ t: '09:15:00', price: 17.8, vol: 1200 }, { t: '09:20:00', price: 17.95, vol: 2500 }, { t: '09:25:00', price: 18.26, vol: 6800 }],
+      brothers: ['沪电股份 (+10.00% · 一字助攻)'],
     },
   }))
   await page.route('**/api/app/board/series*', (r) => r.fulfill({ json: boardSeries }))

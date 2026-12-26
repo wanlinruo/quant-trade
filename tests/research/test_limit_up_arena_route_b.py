@@ -51,7 +51,6 @@ from qsys.research.limit_up_v2.freeze import (
 )
 from qsys.research.limit_up_v2.models import MultiHeadLimitUpExpert
 from qsys.research.limit_up_v2.theme_features import THEME_ECHELON_FEATURES
-from qsys.webapp.queries.ailu import arena_board
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -314,14 +313,11 @@ def test_score_arena_auction_day_fingerprint_freezing_archive_and_multislot_web(
     assert snap.action == "TRADE"
     assert sum(1 for p in snap.picks if p.selected_for_trade) == 2
 
-    # Retire legacy champion -> briefing & Web load_arena_board still work cleanly with Route B champion
+    # Retire legacy champion -> briefing still works cleanly with Route B champion
     writer.retire_model("legacy_h120", reason="time proxy leak", retired_by="maintainer", retired_at=datetime(2026, 12, 11, 20, 0, tzinfo=SHANGHAI))
     brief = build_overnight_briefing(reader, p_day, entry_mode=ROUTE_B_ENTRY_MODE)
     assert len(brief["champion_pools"]) == 1
     assert brief["champion_pools"][0]["model_id"] == "route_b_m95_top2"
-    board = arena_board(reader, None)
-    assert board.state == "ready"
-    assert len(board.champion_pools) == 1
 
     # Freezing regime forces NO_TRADE even with top_k=2
     db_frz = tmp_path / "arena_frz.sqlite3"
