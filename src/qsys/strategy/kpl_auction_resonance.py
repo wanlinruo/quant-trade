@@ -50,6 +50,23 @@ EXIT_MONITOR_TIMES = (
 )
 
 
+def _pos_float(*values: Any) -> float:
+    for val in values:
+        if val is not None:
+            num = float(val)
+            if num > 0:
+                return num
+    return -1.0
+
+
+def _nonneg_float(val: Any) -> float:
+    return float(val) if val is not None else -1.0
+
+
+def _nonneg_int(val: Any) -> int:
+    return int(val) if val is not None else -1
+
+
 class KplAuctionResonanceStrategy(Strategy):
     """Unified strategy for BacktestEngine and PaperRuntime."""
 
@@ -154,17 +171,18 @@ class KplAuctionResonanceStrategy(Strategy):
             return
         ts_label = at.strftime("%H:%M:%S")
         for sym, q in quotes.items():
-            px = float(getattr(q, "bid1", 0.0) or getattr(q, "price", 0.0) or 0.0)
+            px = _pos_float(getattr(q, "bid1", None), getattr(q, "price", None))
             if px <= 0:
                 continue
             if at == time(9, 20, 15) and sym not in self._p0920:
                 self._p0920[sym] = px
             if at <= time(9, 24, 0):
                 self._p0924[sym] = px
+            raw_vol = getattr(q, "bid1_volume", None)
             self._trace_pts.setdefault(sym, []).append({
                 "t": ts_label,
                 "price": px,
-                "vol": int(getattr(q, "bid1_volume", 0) or 0),
+                "vol": int(raw_vol) if raw_vol is not None else -1,
             })
 
     def _decide_auction(self, ctx: Any, today: date) -> None:
@@ -189,18 +207,19 @@ class KplAuctionResonanceStrategy(Strategy):
         if pool_quotes_raw:
             for sym, q in pool_quotes_raw.items():
                 pool_quotes[sym] = {
-                    "open": float(getattr(q, "open", 0.0) or getattr(q, "price", 0.0) or 0.0),
-                    "price": float(getattr(q, "price", 0.0) or getattr(q, "open", 0.0) or 0.0),
-                    "amount": float(getattr(q, "amount", 0.0) or 0.0),
-                    "prev_close": float(getattr(q, "prev_close", 0.0) or 0.0),
+                    "open": _pos_float(getattr(q, "open", None), getattr(q, "price", None)),
+                    "price": _pos_float(getattr(q, "price", None), getattr(q, "open", None)),
+                    "amount": _nonneg_float(getattr(q, "amount", None)),
+                    "prev_close": _pos_float(getattr(q, "prev_close", None)),
                 }
         elif ctx.market is not None:
             opens = ctx.market.session_open(syms, today)
             vols = ctx.market.auction_volume(syms, today)
             for sym in syms:
-                op = float(opens.get(sym, 0.0) or 0.0)
+                op = _pos_float(opens.get(sym))
                 if op > 0:
-                    amt = float(vols.get(sym, 0) or 0) * 100.0 * op
+                    vol_lots = _nonneg_float(vols.get(sym))
+                    amt = (vol_lots * 100.0 * op) if vol_lots > 0 else -1.0
                     pool_quotes[sym] = {"open": op, "price": op, "amount": amt}
 
         # Read full-market quote_latest for Top-5 theme ranking (INT-B-2)
@@ -257,27 +276,31 @@ class KplAuctionResonanceStrategy(Strategy):
             q = pool_quotes.get(sym, {})
             lim = limits_map.get(sym, (None, None))
             th_pairs = tuple((t[0], t[1]) for t in t1_themes_all.get(sym, []))
+            pc_val = prev_close_map[sym] if sym in prev_close_map else _pos_float(q.get("prev_close"))
+            pa_val = prev_amount_map[sym] if sym in prev_amount_map else -1.0
+            hot_val = t1_hot_map[sym] if sym in t1_hot_map else -1
             cands.append(AuctionCandidateInput(
                 symbol=sym,
                 name=sym,
-                prev_close=prev_close_map.get(sym, q.get("prev_close", 0.0)),
-                prev_amount=prev_amount_map.get(sym, 0.0),
+                prev_close=pc_val,
+                prev_amount=pa_val,
                 limit_up=lim[0],
                 limit_down=lim[1],
-                op_0925=float(q.get("open", 0.0)),
-                bid_amt=float(q.get("amount", 0.0)),
+                op_0925=_pos_float(q.get("open")),
+                bid_amt=_nonneg_float(q.get("amount")),
                 p_0920=self._p0920.get(sym),
                 p_0924=self._p0924.get(sym),
                 themes=th_pairs,
-                hot_num=t1_hot_map.get(sym, 0),
+                hot_num=hot_val,
             ))
 
+        raw_p80 = self._snapshot.get("hot_p80_threshold")
         funnel = evaluate_auction_funnel(
             cands,
             sentiment=sentiment,
             top_themes=top_themes,
             book=self._book,
-            frozen_hot_p80=float(self._snapshot.get("hot_p80_threshold", 0.0)),
+            frozen_hot_p80=float(raw_p80) if raw_p80 is not None else -1.0,
         )
         self._pending_buys = list(funnel.selected)
 
@@ -334,15 +357,15 @@ class KplAuctionResonanceStrategy(Strategy):
             if sym in suspended:
                 continue
             q = intraday.get(sym)
-            px = float(getattr(q, "price", 0.0) or 0.0) if q is not None else 0.0
+            px = _pos_float(getattr(q, "price", None)) if q is not None else -1.0
             if px <= 0:
                 continue
             qty = compute_entry_qty(
                 budget=budget_per,
                 avail_cash=avail_cash * 0.995,
                 buy_price=px,
-                prev_amount=float(prev_amount_map.get(sym) or 0.0),
-                bid_amt=float(item.get("bid_amt_rmb") or 0.0),
+                prev_amount=_nonneg_float(prev_amount_map.get(sym)),
+                bid_amt=_nonneg_float(item.get("bid_amt_rmb")),
                 limit_up=limits_up.get(sym),
                 limit_down=None,
             )
@@ -372,13 +395,14 @@ class KplAuctionResonanceStrategy(Strategy):
             bdate_str = buy_dates.get(sym)
             bdate = date.fromisoformat(bdate_str) if bdate_str else date(2000, 1, 1)
             q = intraday.get(sym)
-            cur_px = float(getattr(q, "price", 0.0) or 0.0) if q is not None else 0.0
+            cur_px = _pos_float(getattr(q, "price", None)) if q is not None else -1.0
             if cur_px <= 0:
                 continue
+            prev_peak = float(peak_rets[sym]) if sym in peak_rets else float("-inf")
             decision = evaluate_exit_e3(
                 cur_price=cur_px,
                 avg_cost=float(pos.avg_cost),
-                prev_peak_ret=float(peak_rets.get(sym, 0.0)),
+                prev_peak_ret=prev_peak,
                 limit_up=limits_up.get(sym),
                 now_time=at,
                 buy_date=bdate,
@@ -458,10 +482,10 @@ def _build_default_quote_latest_reader(
         snap = QuoteSnapshot.model_validate_json(raw)
         out = {
             sym: {
-                "open": float(q.open or q.price or 0.0),
-                "price": float(q.price or q.open or 0.0),
-                "amount": float(q.amount or 0.0),
-                "prev_close": float(q.prev_close or 0.0),
+                "open": _pos_float(q.open, q.price),
+                "price": _pos_float(q.price, q.open),
+                "amount": _nonneg_float(q.amount),
+                "prev_close": _pos_float(q.prev_close),
             }
             for sym, q in snap.quotes.items()
         }
