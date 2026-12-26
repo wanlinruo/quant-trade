@@ -145,7 +145,7 @@ export const BASELINE: Record<string, PageBaseline> = {
     rows: [
       [{ title: '今日 09:25 全市场 Top 5 资金主线风口', span: 1, el: [] }],
       [
-        { title: '当前进度标的列表（最终执行 & 满槽候补）', span: F3, el: ['table'] },
+        { title: '当前进度标的列表（最终执行 & 满槽候补）', span: F3, el: ['seg:全部当前进度/已执行买入/满槽候补'] },
         { title: /超声电子 · 000823\.SZ/, span: F2, el: [] },
       ],
     ],

@@ -421,7 +421,7 @@ export function AiluPage() {
           </Panel>
 
           {/* Master-Detail：左主表始终聚焦当前进度标的 / 右常驻秒级竞价轨迹 */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 3.2fr) minmax(0, 2.3fr)', gap: 10, alignItems: 'start' }}>
+          <div className="qs-grid-32">
             <Panel
               region="ailu-current-signals"
               title="当前进度标的列表（最终执行 & 满槽候补）"
