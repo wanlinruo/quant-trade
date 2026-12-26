@@ -1,200 +1,164 @@
-"""AI 预测涨停契约（limit_up_v2 隔夜简报与赛马场，只读；不是交易信号）。"""
+"""新版 AI 涨停契约（KPL 主线共振 × 竞价微观 × E3 移动止盈，全时段实时 + 盘后对账只读视图）。"""
 
 from __future__ import annotations
 
-from datetime import date
 from typing import Literal
 
-from qsys.research.limit_up_v2.outcomes import ArenaEntryMode, ArenaExitPolicy
-from qsys.webapp.contracts.base import Contract, Timestamp
+from qsys.webapp.contracts.base import Contract
 
-ArenaState = Literal["unavailable", "empty", "ready", "failed"]
-
-
-class ArenaDriver(Contract):
-    feature: str
-    contribution: float
+AiluStage = Literal["uninitialized", "premarket_ready", "intraday_live", "settled", "degraded"]
+AiluBook = Literal["expanded", "zt_only"]
 
 
-class ArenaGateThresholds(Contract):
-    min_fill_prob: float
-    min_utility: float
-    max_tail_loss: float
-    max_picks_per_day: int
+class AiluSentimentSummary(Contract):
+    regime: Literal["strong", "neutral", "frozen", "unknown"] = "unknown"
+    max_exposure: float = 0.0
+    max_slots: int = 0
+    per_slot_budget: float = 0.0
+    n_zt: int = 0
+    n_zb: int = 0
+    n_dt: int = 0
+    zb_rate: float = 0.0
 
 
-class ArenaPickCard(Contract):
-    rank: int
+class AiluThemeItem(Contract):
+    code: str
+    name: str
+    score: int
+    yiziban_count: int = 0
+    strong_count: int = 0
+    leader_text: str = ""
+
+
+class AiluSignalItem(Contract):
     symbol: str
     name: str
-    name_is_fallback: bool
-    sw_l1_name: str
-    pool_tier: str
-    p_fill: float
-    expected_net_return: float
-    q10_return: float
-    p_close: float
-    utility: float
-    disagreement_std: float
-    uncertainty_level: Literal["low", "medium", "high"]
-    attribution_method: str
-    attribution_scope: str
-    positive_drivers: list[ArenaDriver]
-    negative_drivers: list[ArenaDriver]
+    stage_reached: int
+    passed_final: bool = False
+    status: Literal["buy", "wait", "drop"] = "drop"
+    theme_code: str = ""
+    theme_name: str = ""
+    open_pct: float = 0.0
+    bid_amt_ratio_pct: float = 0.0
+    rel_slope: float | None = None
+    rel_tail: float | None = None
+    hot_num: int = 0
+    buy_price: float | None = None
+    reason: str = ""
+    drop_note: str = ""
 
 
-class ArenaCandidatePoint(Contract):
+class AiluFunnelStep(Contract):
+    id: int
+    step: str
+    count: int
+    pass_count: int
+    drop_count: int
+    desc: str
+    rule: str = ""
+
+
+class AiluEquityPoint(Contract):
+    session: str
+    expanded_cum_return: float | None = None
+    zt_only_cum_return: float | None = None
+    bench_regime_cum_return: float | None = None
+    bench_mkt_cum_return: float | None = None
+
+
+class AiluGateStatus(Contract):
+    settled_days: int = 0
+    min_days: int = 60
+    closed_trades: int = 0
+    min_trades: int = 50
+    cum_return: float = 0.0
+    excess_vs_regime: float = 0.0
+    max_drawdown: float = 0.0
+    profit_factor: float = 0.0
+    win_rate: float = 0.0
+
+
+class AiluLiveReconcile(Contract):
+    live_selected: list[str] = []
+    settled_selected: list[str] = []
+    matched: bool = True
+    live_theme_source: str = "unknown"
+
+
+class AiluOverview(Contract):
+    stage: AiluStage
+    message: str = ""
+    book: AiluBook = "expanded"
+    session: str | None = None
+    available_days: list[str] = []
+    frozen_at: str | None = None
+    updated_at: str | None = None
+    chain_verified: bool = False
+    chain_message: str = ""
+    theme_source: str = "full_market_quote_latest"
+    degraded: bool = False
+    hot_threshold: float = 0.0
+    sentiment: AiluSentimentSummary = AiluSentimentSummary()
+    funnel_steps: list[AiluFunnelStep] = []
+    top_themes: list[AiluThemeItem] = []
+    current_signals: list[AiluSignalItem] = []
+    all_pool: list[AiluSignalItem] = []
+    equity_curve: list[AiluEquityPoint] = []
+    gate: AiluGateStatus = AiluGateStatus()
+    live_reconcile: AiluLiveReconcile | None = None
+
+
+class AiluTimelineStep(Contract):
+    type: str = "pre"
+    time: str = ""
+    title: str = ""
+    tag: str = ""
+    desc: str = ""
+    pills: list[str] = []
+
+
+class AiluTradeItem(Contract):
+    id: str
+    book: AiluBook = "expanded"
+    state: Literal["open", "win", "loss"] = "open"
+    state_label: str = ""
+    buy_date: str
+    sell_date: str = "持仓中"
     symbol: str
     name: str
-    p_fill: float
-    expected_net_return: float
-    q10_return: float
-    utility: float
-    selected: bool
-    gate_passed: bool
-    filter_reason: str
+    theme: str = ""
+    buy_price: float = 0.0
+    sell_price: float = 0.0
+    qty: int = 0
+    hold_days: int = 1
+    net_ret: float = 0.0
+    pnl_rmb: float = 0.0
+    exit_reason: str = ""
+    snapshot_hash: str = ""
+    timeline: list[AiluTimelineStep] = []
 
 
-class ArenaEquityPoint(Contract):
-    prediction_date: date
-    target_session: date
-    slot_key: str
-    model_id: str
-    cum_return: float
-    drawdown: float
-    action: Literal["TRADE", "NO_TRADE"]
+class AiluLedger(Contract):
+    book: AiluBook = "expanded"
+    chain_verified: bool = False
+    chain_message: str = ""
+    total_trades: int = 0
+    open_count: int = 0
+    win_count: int = 0
+    loss_count: int = 0
+    trades: list[AiluTradeItem] = []
 
 
-class ArenaMonitorPoint(Contract):
-    prediction_date: date
-    slot_key: str
-    model_id: str | None = None
-    sentiment_regime: str
-    action: Literal["TRADE", "NO_TRADE"]
-    suggested_position_scale: float
-    drift_psi: float | None
+class AiluTickPoint(Contract):
+    t: str
+    price: float
+    vol: int = 0
 
 
-class ArenaPoolBriefing(Contract):
-    slot_key: str
-    model_id: str
-    model_role: Literal["champion", "challenger", "retired"] = "champion"
-    pool: Literal["continuation", "first_board"]
-    entry_mode: ArenaEntryMode
-    exit_policy: ArenaExitPolicy
-    target_session: date
-    sentiment_regime: str
-    action: Literal["TRADE", "NO_TRADE"]
-    suggested_position_scale: float
-    recent_20d_drawdown: float | None
-    eligible_count: int
-    frontier_count: int
-    drift_psi: float | None
-    gate_thresholds: ArenaGateThresholds
-    selected_cards: list[ArenaPickCard]
-    candidate_points: list[ArenaCandidatePoint]
-    checklist: list[str]
-    # 同槽位全部活跃模型（champion + challenger）已结算预测日集合交集（截至当前累计，中间可能存在缺口）
-    comparable_window_start: date | None = None
-    comparable_window_end: date | None = None
-    comparable_sessions: int = 0
-    active_model_count: int = 0
-
-
-class ArenaModelStanding(Contract):
-    slot_key: str
-    model_id: str
-    role: Literal["champion", "challenger", "retired"]
-    pool: Literal["continuation", "first_board"]
-    entry_mode: ArenaEntryMode
-    exit_policy: ArenaExitPolicy
-    settled_sessions: int
-    min_sessions_required: int
-    settled_fills: int
-    min_fills_required: int
-    # 首个与最末已结算预测日边界（截至当前累计，中间可能存在未结算缺口，实际样本数以 settled_sessions 为准）
-    settled_start: date | None = None
-    settled_end: date | None = None
-    # Challenger 与同槽位 Champion 已结算预测日集合的交集日数（Champion 自身为 None）
-    comparable_sessions_vs_champion: int | None = None
-    cum_return: float | None
-    max_drawdown: float | None
-    sharpe: float | None
-    brier_fill: float | None
-    brier_close: float | None
-    latest_drift_psi: float | None
-    proposal_status: str | None
-
-
-class ArenaSectorOverlap(Contract):
-    sw_l1_name: str
-    slots: list[str]
-    symbols: list[str]
-
-
-class ArenaHistoryDay(Contract):
-    prediction_date: date
-    target_session: date
-    sentiment_regime: str
-    action: Literal["TRADE", "NO_TRADE"]
-    selected_count: int
-
-
-class ArenaBoard(Contract):
-    schema_version: Literal[1] = 1
-    state: ArenaState
-    message: str
-    historical: bool
-    prediction_date: date | None
-    replayed_at: Timestamp | None = None
-    selected_model_id: str | None = None
-    selected_model_role: Literal["champion", "challenger", "retired"] | None = None
-    selected_model_slot_key: str | None = None
-    selected_model_missing_reason: str | None = None
-    overall_action: Literal["TRADE", "NO_TRADE"] | None
-    sentiment_regime: str | None
-    champion_pools: list[ArenaPoolBriefing]
-    standings: list[ArenaModelStanding]
-    equity_series: list[ArenaEquityPoint]
-    monitor_series: list[ArenaMonitorPoint]
-    sector_overlaps: list[ArenaSectorOverlap]
-    history: list[ArenaHistoryDay]
-
-
-class ArenaErrorItem(Contract):
-    prediction_date: date
-    model_id: str
+class AiluTickTrace(Contract):
+    session: str | None = None
     symbol: str
-    name: str
-    sw_l1_name: str
-    rank: int
-    pool_tier: str
-    sentiment_regime: str
-    p_fill: float
-    expected_net_return: float
-    utility: float
-    filter_reason: str
-    outcome_net_return: float
-    outcome_exit_reason: str
-
-
-class ArenaNoTradeAudit(Contract):
-    trade_day_filled_count: int
-    trade_day_mean_return: float | None
-    no_trade_sessions: int
-    hypothetical_top3_filled_count: int
-    hypothetical_top3_mean_return: float | None
-    hypothetical_mean_negative: bool | None
-
-
-class ArenaErrorLedger(Contract):
-    schema_version: Literal[1] = 1
-    state: ArenaState
-    message: str
-    scope: str
-    window_start: date | None
-    window_end: date | None
-    sessions_covered: int
-    worst_selected_losses_top5: list[ArenaErrorItem]
-    missed_topk_winners_top5: list[ArenaErrorItem]
-    no_trade_audit: ArenaNoTradeAudit | None
+    name: str = ""
+    found: bool = False
+    points: list[AiluTickPoint] = []
+    brothers: list[str] = []

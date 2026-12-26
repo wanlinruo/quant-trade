@@ -1,37 +1,41 @@
 import { getJson } from './client'
-import type { ArenaBoard, ArenaErrorLedger } from './contracts.gen'
+import type { AiluLedger, AiluOverview, AiluTickTrace } from './contracts.gen'
 
 export type {
-  ArenaBoard, ArenaCandidatePoint, ArenaDriver, ArenaEquityPoint, ArenaErrorItem, ArenaErrorLedger,
-  ArenaGateThresholds, ArenaHistoryDay, ArenaModelStanding, ArenaMonitorPoint, ArenaNoTradeAudit,
-  ArenaPickCard, ArenaPoolBriefing, ArenaSectorOverlap,
+  AiluEquityPoint,
+  AiluFunnelStep,
+  AiluGateStatus,
+  AiluLedger,
+  AiluLiveReconcile,
+  AiluOverview,
+  AiluSentimentSummary,
+  AiluSignalItem,
+  AiluThemeItem,
+  AiluTickPoint,
+  AiluTickTrace,
+  AiluTimelineStep,
+  AiluTradeItem,
 } from './contracts.gen'
-export type ArenaState = ArenaBoard['state']
 
-export const fetchArenaBriefing = (
+export type AiluBook = AiluOverview['book']
+export type AiluStage = AiluOverview['stage']
+
+export const fetchAiluOverview = (
   day?: string | null,
-  modelId?: string | null,
+  book: AiluBook = 'expanded',
   signal?: AbortSignal,
 ) => {
   const params = new URLSearchParams()
   if (day) params.set('day', day)
-  if (modelId) params.set('model_id', modelId)
-  const qs = params.toString()
-  return getJson<ArenaBoard>(`/api/app/ailu/arena/briefing${qs ? `?${qs}` : ''}`, signal)
+  params.set('book', book)
+  return getJson<AiluOverview>(`/api/app/ailu/overview?${params.toString()}`, signal)
 }
 
-export const fetchArenaErrorLedger = (
-  day?: string | null,
-  lookback = 20,
-  slotKey?: string | null,
-  modelId?: string | null,
-  signal?: AbortSignal,
-) => {
-  const params = new URLSearchParams()
-  if (day) params.set('day', day)
-  params.set('lookback', String(lookback))
-  if (slotKey && !modelId) params.set('slot_key', slotKey)
-  if (modelId) params.set('model_id', modelId)
-  const qs = params.toString()
-  return getJson<ArenaErrorLedger>(`/api/app/ailu/arena/error-ledger${qs ? `?${qs}` : ''}`, signal)
+export const fetchAiluLedger = (book: AiluBook = 'expanded', signal?: AbortSignal) => {
+  return getJson<AiluLedger>(`/api/app/ailu/ledger?book=${encodeURIComponent(book)}`, signal)
+}
+
+export const fetchAiluTickTrace = (day: string, symbol: string, signal?: AbortSignal) => {
+  const params = new URLSearchParams({ day, symbol })
+  return getJson<AiluTickTrace>(`/api/app/ailu/tick-trace?${params.toString()}`, signal)
 }

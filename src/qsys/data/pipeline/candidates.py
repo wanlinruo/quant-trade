@@ -20,6 +20,7 @@ from pathlib import Path
 import polars as pl
 import structlog
 
+from qsys.data.pipeline.kpl_concepts import read_kpl_concept_day
 from qsys.data.query import WarehouseQuery
 from qsys.data.storage import Warehouse
 from qsys.data.suspensions import full_day_suspensions
@@ -211,3 +212,117 @@ def drop_suspended(query: WarehouseQuery, days: pl.DataFrame) -> pl.DataFrame:
     # 同日 R 表示已经复牌，不能再把整日删除。
     suspended = full_day_suspensions(receipts)
     return days.join(suspended, on=["symbol", "dt"], how="anti")
+
+
+def _is_bse_symbol(sym: str) -> bool:
+    if sym.endswith(".BJ"):
+        return True
+    code = sym.split(".")[0]
+    return code.startswith(("8", "4", "92"))
+
+
+def kpl_hot_stock_days(
+    warehouse: Warehouse,
+    kpl_root: Path,
+    start: date,
+    end: date,
+    *,
+    sessions: Sequence[date],
+    exclude: pl.DataFrame | None = None,
+    max_extra: int = 200,
+    min_prev_amount: float = 100_000_000.0,
+) -> tuple[pl.DataFrame, list[date]]:
+    """按交易日逐日对齐 `prev_cal(d)` 生成开盘啦高人气主线核心扩大池 `(symbol, dt)`。
+
+    仅使用严格 `<= prev_cal(d)` 的已知信息：
+    - 读取 `kpl_root` 下 `prev_cal(d)` 的 `kpl_concept_cons`，聚合每只股 `max_hot_num`；
+    - 结合 `warehouse` 纯只读过滤 `prev_cal(d)` 非 ST（缺失 ST 按 fail-closed 剔除）、
+      非北交所、`volume > 0` 且 `amount >= min_prev_amount`；
+    - 剔除 `exclude` 中已在 `(symbol, d)` 的标的，按 `(max_hot_num DESC, amount DESC, symbol ASC)`
+      取前 `max_extra` 只。
+    返回 `(extra_df, missing_kpl_prev_dates)`；某日缺失 `kpl_concept_cons` 时优雅跳过并记录。
+    """
+    if max_extra < 0:
+        raise ValueError(f"max_extra must be >= 0: {max_extra}")
+    empty = pl.DataFrame(schema=_SCHEMA)
+    if max_extra == 0:
+        return empty, []
+
+    ordered_sessions = sorted(set(sessions))
+    pos = {d: i for i, d in enumerate(ordered_sessions)}
+    target_days = [d for d in ordered_sessions if start <= d <= end]
+    if not target_days:
+        return empty, []
+
+    excluded_pairs: set[tuple[str, date]] = set()
+    if exclude is not None and exclude.height > 0:
+        for sym, d in exclude.select(["symbol", "dt"]).iter_rows():
+            excluded_pairs.add((str(sym), d))
+
+    query = WarehouseQuery(warehouse)
+    missing_prev_dates: list[date] = []
+    selected_pairs: list[tuple[str, date]] = []
+
+    for day in target_days:
+        idx = pos.get(day, -1)
+        if idx <= 0:
+            missing_prev_dates.append(day)
+            continue
+        prev_day = ordered_sessions[idx - 1]
+        kpl_df = read_kpl_concept_day(kpl_root, prev_day)
+        if kpl_df.height == 0:
+            missing_prev_dates.append(prev_day)
+            continue
+
+        hot_agg = (
+            kpl_df.group_by("symbol")
+            .agg(pl.col("hot_num").max().alias("max_hot_num"))
+            .filter(pl.col("max_hot_num") > 0)
+        )
+        if hot_agg.height == 0:
+            continue
+        hot_map = {str(s): int(h) for s, h in hot_agg.iter_rows()}
+
+        daily_prev = query.tushare_daily(
+            None, prev_day, prev_day, columns=["symbol", "dt", "volume", "amount"]
+        )
+        st_prev = query.stock_st(None, prev_day, prev_day)
+        if daily_prev.height == 0 or st_prev.height == 0:
+            missing_prev_dates.append(prev_day)
+            continue
+
+        # Explicit is_st == False only (fail-closed on missing ST rows)
+        non_st = {
+            str(s)
+            for s, is_st in st_prev.select(["symbol", "is_st"]).iter_rows()
+            if is_st is False
+        }
+        ranked: list[tuple[int, float, str]] = []
+        for sym, _, vol, amt in daily_prev.select(["symbol", "dt", "volume", "amount"]).iter_rows():
+            s = str(sym)
+            hot = hot_map.get(s)
+            if hot is None:
+                continue
+            if _is_bse_symbol(s) or s not in non_st:
+                continue
+            if (s, day) in excluded_pairs:
+                continue
+            if vol is None or vol <= 0 or amt is None or float(amt) < min_prev_amount:
+                continue
+            ranked.append((hot, float(amt), s))
+
+        ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        for _, _, sym in ranked[:max_extra]:
+            selected_pairs.append((sym, day))
+
+    if not selected_pairs:
+        return empty, sorted(set(missing_prev_dates))
+
+    selected_pairs.sort(key=lambda p: (p[1], p[0]))
+    return (
+        pl.DataFrame(
+            {"symbol": [p[0] for p in selected_pairs], "dt": [p[1] for p in selected_pairs]},
+            schema=_SCHEMA,
+        ),
+        sorted(set(missing_prev_dates)),
+    )

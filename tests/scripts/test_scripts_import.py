@@ -37,7 +37,8 @@ SCRIPTS = [
     "reboot_drill", "live_preflight", "run_agent", "run_backtest",
     "run_health_observer", "run_live", "run_market_gateway", "run_monitor", "run_paper",
     "run_shadow",
-    "catalog_verify", "tushare_daily_sync", "tushare_premarket_limits", "verify_metrics",
+    "catalog_verify", "tushare_daily_sync", "tushare_premarket_limits", "sync_kpl_concepts",
+    "run_kpl_shadow_prepare", "run_kpl_shadow_settle", "verify_metrics",
     "verify_warehouse_backup", "auction_timing_study", "gate_study", "run_structural_backtest",
     "fetch_etf_study_data", "run_etf_overlay_study", "backfill_etf_data", "research_limit_up_v2",
     "research_first_board_v2", "research_limit_up_intraday", "research_limit_up_stage4",
@@ -66,6 +67,13 @@ def test_premarket_legacy_script_delegates_to_packaged_entrypoint():
 def test_tushare_sync_legacy_script_delegates_to_packaged_entrypoint():
     legacy = importlib.import_module("scripts.tushare_daily_sync")
     packaged = importlib.import_module("qsys.data.tushare_sync_cli")
+
+    assert legacy.main is packaged.main
+
+
+def test_kpl_concept_sync_script_delegates_to_packaged_entrypoint():
+    legacy = importlib.import_module("scripts.sync_kpl_concepts")
+    packaged = importlib.import_module("qsys.data.kpl_concepts_cli")
 
     assert legacy.main is packaged.main
 

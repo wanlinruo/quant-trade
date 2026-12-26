@@ -141,22 +141,12 @@ export const BASELINE: Record<string, PageBaseline> = {
     ],
   },
   ailu: {
-    path: '/app/ailu', hero: 4, strips: ['ailu-notice', 'ailu-meta-strip'],
+    path: '/app/ailu', hero: 4, strips: ['ailu-funnel'],
     rows: [
+      [{ title: '今日 09:25 全市场 Top 5 资金主线风口', span: 1, el: [] }],
       [
-        { title: 'Champion vs Challengers 累计净值与水下回撤', span: F3, el: ['chart'] },
-        { title: '今日候选池 · 风险收益门控象限', span: F2, el: ['chart'] },
-      ],
-      [
-        { title: /影子仿真入选标的/, span: F3, el: ['table'] },
-        { title: '特征归因解释与盘后人工排雷', span: F2, el: ['chart'] },
-      ],
-      [
-        { title: '影子赛马场排行榜（Champion vs Challengers）', span: F3, el: ['table'] },
-        { title: '仿真仓位缩放系数 & p_close 分布 PSI 监控', span: F2, el: ['chart'] },
-      ],
-      [
-        { title: /近 20 日误差复盘账本/, span: 1, el: [] },
+        { title: '当前进度标的列表（最终执行 & 满槽候补）', span: F3, el: ['seg:全部当前进度/已执行买入/满槽候补'] },
+        { title: /超声电子 · 000823\.SZ/, span: F2, el: [] },
       ],
     ],
   },

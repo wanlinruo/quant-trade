@@ -1,642 +1,477 @@
-"""AI 预测涨停查询（limit_up_v2 隔夜简报与赛马场，只读；不是交易信号）。"""
+"""新版 AI 涨停只读查询层：合并 snapshots / live / radar / equity / ledger / traces，永不 HTTP 500。"""
 
 from __future__ import annotations
 
-import json
-import math
-import re
-import sqlite3
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import structlog
-from pydantic import ValidationError
 
+from qsys.research.kpl_auction_shadow.io_guard import (
+    read_json_safe,
+    read_jsonl_safe,
+    verify_premarket_chain,
+)
 from qsys.webapp.contracts.ailu import (
-    ArenaBoard,
-    ArenaCandidatePoint,
-    ArenaDriver,
-    ArenaEquityPoint,
-    ArenaErrorItem,
-    ArenaErrorLedger,
-    ArenaGateThresholds,
-    ArenaHistoryDay,
-    ArenaModelStanding,
-    ArenaMonitorPoint,
-    ArenaNoTradeAudit,
-    ArenaPickCard,
-    ArenaPoolBriefing,
-    ArenaSectorOverlap,
+    AiluBook,
+    AiluEquityPoint,
+    AiluFunnelStep,
+    AiluGateStatus,
+    AiluLedger,
+    AiluLiveReconcile,
+    AiluOverview,
+    AiluSentimentSummary,
+    AiluSignalItem,
+    AiluThemeItem,
+    AiluTickPoint,
+    AiluTickTrace,
+    AiluTimelineStep,
+    AiluTradeItem,
 )
 
-log = structlog.get_logger(__name__)
+log = structlog.get_logger("webapp.ailu")
+
+_FUNNEL_RULES = {
+    1: "保留昨日自然涨停 + T-1 高人气 Top200（排除 ST / 北交所 / 停牌 / 流动性不足）",
+    2: "归一化涨幅 rel_bid_pct ∈ [-0.20, 0.70]、竞价额 ≥ 1500万、占昨额比 ∈ [2%, 20%]，剔除一字与高开巨量坑",
+    3: "09:20→09:25 不可撤单期归一化拉升 ≥ 0 且 09:24→09:25 尾分钟未跳水 (≥ -0.10)",
+    4: "所属开盘啦题材命中今日 09:25 全市场 Top 5 资金主线，且 T-1 人气分 ≥ 阈值",
+    5: "按 09:20→09:25 归一化抢筹斜率排序取前 K 槽位，09:32 物理可成交价买入（严格 T+1）",
+}
 
 
-def _parse_time(value: str) -> datetime | None:
-    try:
-        return datetime.fromisoformat(value) if value else None
-    except ValueError:
-        return None
+def _display_name(symbol: str, name_lookup: Any, fallback: str = "") -> str:
+    if name_lookup is not None:
+        try:
+            resolved = name_lookup.name_of(symbol) if hasattr(name_lookup, "name_of") else name_lookup(symbol)
+            if resolved and resolved != symbol:
+                return str(resolved)
+        except Exception:
+            pass
+    return fallback or symbol
 
 
-def _lookup_name_pit(name_lookup: Any | None, symbol: str, day: date) -> tuple[str, bool]:
-    """Resolve security name for ``day``; return (name, is_fallback), never raising."""
-    if name_lookup is None:
-        return "", False
-    try:
-        ensure = getattr(name_lookup, "_ensure_loaded", None)
-        intervals = getattr(name_lookup, "_intervals", None)
-        if callable(ensure):
-            ensure()
-            intervals = getattr(name_lookup, "_intervals", None)
-        if isinstance(intervals, dict):
-            matches = [
-                n for start, end, n in intervals.get(symbol, ())
-                if start <= day and (end is None or day <= end)
-            ]
-            if len(matches) == 1:
-                return str(matches[0]), False
-            if len(matches) > 1:
-                return str(matches[0]), True
-            cur = getattr(name_lookup, "_current", {})
-            fb = str(cur.get(symbol, "")) if isinstance(cur, dict) else ""
-            return fb, bool(fb)
-        return str(name_lookup(symbol, day) or ""), False
-    except Exception:
-        return "", False
+def _discover_days(root: Path) -> list[str]:
+    days: set[str] = set()
+    for sub, prefix in (("radar", "radar_"), ("live", "intraday_"), ("snapshots", "premarket_")):
+        d = root / sub
+        if d.is_dir() and not d.is_symlink():
+            for p in d.glob(f"{prefix}*.json"):
+                raw = p.stem[len(prefix):]
+                if len(raw) == 8 and raw.isdigit():
+                    days.add(f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}")
+    return sorted(days, reverse=True)
 
 
-_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+def _compute_gate(
+    book: AiluBook,
+    eq_rows: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+) -> AiluGateStatus:
+    book_eq = [r for r in eq_rows if r.get("book") == book]
+    settled_days = len(book_eq)
+    cum_ret = float(book_eq[-1].get("cum_return", 0.0)) if book_eq else 0.0
+    bm_reg = float(book_eq[-1].get("bench_regime_cum_return", 0.0)) if book_eq else 0.0
 
+    peak = 1.0
+    mdd = 0.0
+    for r in book_eq:
+        nav = 1.0 + float(r.get("cum_return", 0.0))
+        if nav > peak:
+            peak = nav
+        dd = (peak - nav) / peak if peak > 0 else 0.0
+        if dd > mdd:
+            mdd = dd
 
-def _normalize_model_id(value: str | None) -> tuple[str | None, str | None]:
-    """Return (clean_model_id, format_error). None/empty -> (None, None); padded whitespace fails closed."""
-    if value is None or value == "":
-        return None, None
-    if value != value.strip() or not _MODEL_ID_RE.fullmatch(value):
-        return None, "模型标识格式非法"
-    return value, None
+    b_trades = [t for t in trades if t.get("book") == book]
+    rets = [float(t.get("net_ret", 0.0)) for t in b_trades]
+    wins = [x for x in rets if x > 0]
+    losses = [x for x in rets if x <= 0]
+    pf = (sum(wins) / abs(sum(losses))) if losses and sum(losses) < 0 else (99.0 if wins else 0.0)
+    win_rate = (len(wins) / len(rets)) if rets else 0.0
 
-
-def _empty_arena_board(
-    state: str,
-    message: str,
-    *,
-    historical: bool,
-    selected_model_id: str | None = None,
-    selected_model_role: str | None = None,
-    selected_model_slot_key: str | None = None,
-    selected_model_missing_reason: str | None = None,
-) -> ArenaBoard:
-    return ArenaBoard(
-        state=state,  # type: ignore[arg-type]
-        message=message,
-        historical=historical,
-        prediction_date=None,
-        selected_model_id=selected_model_id,
-        selected_model_role=selected_model_role,  # type: ignore[arg-type]
-        selected_model_slot_key=selected_model_slot_key,
-        selected_model_missing_reason=selected_model_missing_reason,
-        overall_action=None,
-        sentiment_regime=None,
-        champion_pools=[],
-        standings=[],
-        equity_series=[],
-        monitor_series=[],
-        sector_overlaps=[],
-        history=[],
+    return AiluGateStatus(
+        settled_days=settled_days,
+        closed_trades=len(b_trades),
+        cum_return=round(cum_ret, 6),
+        excess_vs_regime=round(cum_ret - bm_reg, 6),
+        max_drawdown=round(mdd, 6),
+        profit_factor=round(pf, 2),
+        win_rate=round(win_rate, 4),
     )
 
 
-def _finite(val: Any, default: float = 0.0) -> float:
-    f = float(val)
-    if not math.isfinite(f):
-        raise ValueError("non-finite float in arena ledger")
-    return f
+def _build_equity_series(eq_rows: list[dict[str, Any]]) -> list[AiluEquityPoint]:
+    by_day: dict[str, dict[str, Any]] = {}
+    for r in eq_rows:
+        sess = str(r.get("session") or "")
+        if not sess:
+            continue
+        slot = by_day.setdefault(sess, {"session": sess})
+        b = r.get("book")
+        if b == "expanded":
+            slot["expanded_cum_return"] = float(r.get("cum_return", 0.0))
+        elif b == "zt_only":
+            slot["zt_only_cum_return"] = float(r.get("cum_return", 0.0))
+        if "bench_regime_cum_return" in r:
+            slot["bench_regime_cum_return"] = float(r["bench_regime_cum_return"])
+        if "bench_mkt_cum_return" in r:
+            slot["bench_mkt_cum_return"] = float(r["bench_mkt_cum_return"])
+    return [AiluEquityPoint(**by_day[k]) for k in sorted(by_day.keys())]
 
 
-def _finite_opt(val: Any) -> float | None:
-    if val is None:
-        return None
-    return _finite(val)
-
-
-def arena_board(
-    reader,
-    day: date | None,
+def ailu_overview(
+    shadow_root: Path | None,
     *,
-    model_id: str | None = None,
-    name_lookup=None,
-) -> ArenaBoard:
-    """Strictly read-only Arena briefing + standings projection in a single SQLite read tx."""
-    req_model_id, model_err = _normalize_model_id(model_id)
-    if model_err is not None:
-        return _empty_arena_board(
-            "empty", model_err, historical=day is not None,
-            selected_model_missing_reason=model_err,
+    day: date | None = None,
+    book: AiluBook = "expanded",
+    name_lookup: Any = None,
+) -> AiluOverview:
+    if shadow_root is None or not shadow_root.exists():
+        return AiluOverview(
+            stage="uninitialized",
+            book=book,
+            message="新版 AI 涨停尚未初始化（未配置 --kpl-shadow-root 或目录尚未生成数据）",
         )
-    if reader is None:
-        return _empty_arena_board("unavailable", "影子赛马场未配置（--limit-up-arena-state 未启用）", historical=day is not None)
 
     try:
-        path = getattr(reader, "path", None)
-        if path is None or not Path(path).exists():
-            return _empty_arena_board("unavailable", "影子赛马场状态库尚未初始化", historical=day is not None)
+        available_days = _discover_days(shadow_root)
+        chain_ok, chain_msg, _ = verify_premarket_chain(shadow_root)
+        eq_rows = read_jsonl_safe(shadow_root, "equity/equity_curve.jsonl")
+        trades_rows = read_jsonl_safe(shadow_root, "ledger/trades.jsonl")
+        eq_series = _build_equity_series(eq_rows)
+        gate = _compute_gate(book, eq_rows, trades_rows)
 
-        from qsys.research.limit_up_v2.arena import simulate_slot_equity_curve
-        from qsys.research.limit_up_v2.arena_store import (
-            MIN_PROMOTION_FILLS,
-            MIN_PROMOTION_SESSIONS,
-            ArenaReader,
-            arena_replay_path,
-        )
-        from qsys.research.limit_up_v2.briefing import (
-            _REGIME_POSITION_SCALE,
-            _slot_key,
-            build_overnight_briefing,
-        )
-
-        with reader.read_session() as con:
-            models = reader.list_models(con=con)
-            models_by_id = {m.model_id: m for m in models}
-            selected_model = None
-            selected_slot_key: str | None = None
-            if req_model_id is not None:
-                selected_model = models_by_id.get(req_model_id)
-                if selected_model is None:
-                    msg = f"未找到已登记模型：{req_model_id}"
-                    return _empty_arena_board(
-                        "empty", msg, historical=day is not None,
-                        selected_model_id=req_model_id,
-                        selected_model_missing_reason=msg,
-                    )
-                selected_slot_key = _slot_key(
-                    selected_model.pool, selected_model.entry_mode, selected_model.exit_policy,
-                )
-
-            champ_snaps = reader.list_snapshots(model_role="champion", con=con)
-            if selected_model is None and not champ_snaps:
-                # #835 H-4: Graceful fallback if all legacy champions were retired before new slot
-                # publishes its first champion snapshot.
-                active_challengers = [m for m in models if m.role == "challenger"]
-                if not active_challengers:
-                    return _empty_arena_board("empty", "影子赛马场尚无历史 Champion 预测快照", historical=day is not None)
-                return _empty_arena_board(
-                    "empty",
-                    f"当前无活跃 Champion 快照（活跃 Challenger：{len(active_challengers)} 个）",
-                    historical=day is not None,
-                )
-
-            target_snaps = (
-                reader.list_snapshots(model_id=selected_model.model_id, con=con)
-                if selected_model is not None
-                else champ_snaps
+        if not available_days:
+            return AiluOverview(
+                stage="uninitialized",
+                book=book,
+                message="目录已就绪，等待首个交易日 09:00 盘前冻结快照生成",
+                chain_verified=chain_ok,
+                chain_message=chain_msg,
+                equity_curve=eq_series,
+                gate=gate,
             )
-            by_day: dict[str, list[dict[str, Any]]] = {}
-            for s in target_snaps:
-                by_day.setdefault(str(s["prediction_date"]), []).append(s)
 
-            all_days_desc = sorted(by_day.keys(), reverse=True)
-            selected_model_missing_reason: str | None = None
-            has_day_snapshot = True
-            latest_day: date | None
-            selected_day: date | None
+        target_str = day.isoformat() if day is not None else available_days[0]
+        ymd = target_str.replace("-", "")
 
-            if selected_model is None:
-                latest_day = date.fromisoformat(all_days_desc[0])
-                selected_day = day if day is not None else latest_day
-                if selected_day.isoformat() not in by_day:
-                    return _empty_arena_board(
-                        "empty", f"预测日 {selected_day.isoformat()} 暂无 Champion 快照", historical=day is not None,
-                    )
-            elif all_days_desc:
-                latest_day = date.fromisoformat(all_days_desc[0])
-                selected_day = day if day is not None else latest_day
-                if selected_day.isoformat() not in by_day:
-                    has_day_snapshot = False
-                    selected_model_missing_reason = (
-                        f"模型 {selected_model.model_id} 在预测日 {selected_day.isoformat()} 暂无快照"
-                    )
-            else:
-                champ_days = sorted({str(s["prediction_date"]) for s in champ_snaps}, reverse=True)
-                latest_day = date.fromisoformat(champ_days[0]) if champ_days else None
-                selected_day = day if day is not None else latest_day
-                has_day_snapshot = False
-                selected_model_missing_reason = (
-                    f"模型 {selected_model.model_id} 尚未产生首份预测快照"
+        # Deterministic merge priority (INT-H-1): settled radar > intraday live > premarket snapshot
+        radar = read_json_safe(shadow_root, f"radar/radar_{ymd}.json")
+        if radar is not None:
+            b_data = (radar.get("books") or {}).get(book) or {}
+            all_pool = [
+                AiluSignalItem(
+                    symbol=x["symbol"],
+                    name=_display_name(x["symbol"], name_lookup, x.get("name", "")),
+                    stage_reached=int(x.get("stage_reached", 1)),
+                    passed_final=bool(x.get("passed_final", False)),
+                    status=x.get("status", "drop"),
+                    theme_code=str(x.get("theme_code", "")),
+                    theme_name=str(x.get("theme_name", "")),
+                    open_pct=float(x.get("open_pct", 0.0)),
+                    bid_amt_ratio_pct=float(x.get("bid_amt_ratio_pct", 0.0)),
+                    rel_slope=x.get("rel_slope"),
+                    rel_tail=x.get("rel_tail"),
+                    hot_num=int(x.get("hot_num", 0)),
+                    buy_price=x.get("buy_price"),
+                    reason=str(x.get("reason", "")),
+                    drop_note=str(x.get("drop_note", "")),
                 )
-
-            if selected_model is not None and all_days_desc:
-                history_by_day = by_day
-                history_days_desc = all_days_desc
-                selected_counts = reader.count_selected_by_day(model_id=selected_model.model_id, con=con)
-            else:
-                history_by_day = {}
-                for s in champ_snaps:
-                    history_by_day.setdefault(str(s["prediction_date"]), []).append(s)
-                history_days_desc = sorted(history_by_day.keys(), reverse=True)
-                selected_counts = reader.count_selected_by_day(model_role="champion", con=con)
-
-            history_rows: list[ArenaHistoryDay] = []
-            for d_str in history_days_desc[:60]:
-                # #835 H-4: Prefer active non-retired champion snapshots first so multi-slot
-                # coexistence never picks a retired slot arbitrarily for day metadata.
-                day_snaps = sorted(
-                    history_by_day[d_str],
-                    key=lambda x: (
-                        0 if (m := models_by_id.get(str(x["model_id"]))) is not None and m.role == "champion" else 1,
-                        str(x["model_id"]),
-                    ),
-                )
-                any_trade = any(
-                    str(x["action"]) == "TRADE" and str(x["sentiment_regime"]) != "freezing"
-                    for x in day_snaps
-                )
-                history_rows.append(ArenaHistoryDay(
-                    prediction_date=date.fromisoformat(d_str),
-                    target_session=date.fromisoformat(str(day_snaps[0]["target_session"])),
-                    sentiment_regime=str(day_snaps[0]["sentiment_regime"]),
-                    action="TRADE" if any_trade else "NO_TRADE",
-                    selected_count=selected_counts.get(d_str, 0),
-                ))
-
-            replayed_at = None
-            target_model_id = selected_model.model_id if selected_model is not None else None
-            if has_day_snapshot and selected_day is not None:
-                replay_path = arena_replay_path(Path(path), selected_day)
-                if replay_path.exists():
-                    replay = ArenaReader(replay_path)
-                    with replay.read_session() as replay_con:
-                        replay_rows = replay.list_snapshots(
-                            start_date=selected_day, end_date=selected_day, con=replay_con,
-                        )
-                        if replay_rows:
-                            original_rows = reader.list_snapshots(
-                                start_date=selected_day, end_date=selected_day, con=con,
-                            )
-                            if {(r["model_id"], r["target_session"], r["model_role"]) for r in replay_rows} != {
-                                (r["model_id"], r["target_session"], r["model_role"]) for r in original_rows
-                            }:
-                                raise ValueError("replay does not match the original Arena cohort")
-                            replayed_at = _parse_time(replay_rows[0]["generated_at"])
-                            raw_brief = build_overnight_briefing(
-                                replay, selected_day, con=replay_con,
-                                history_reader=reader, history_con=con,
-                                model_id=target_model_id,
-                            )
-                if replayed_at is None:
-                    raw_brief = build_overnight_briefing(
-                        reader, selected_day, con=con, model_id=target_model_id,
-                    )
-            else:
-                raw_brief = {
-                    "overall_action": None,
-                    "sentiment_regime": None,
-                    "champion_pools": [],
-                    "sector_overlaps": [],
-                }
-            # Standings + shared slot-constrained equity curves + independent monitor series.
-            # 先计算活跃模型已结算序列与同槽位共同可比区间（截至当前累计，非历史当日 PIT）。
-            proposals = reader.list_proposals(con=con)
-            latest_prop_by_chall: dict[str, str] = {}
-            for prop in proposals:
-                if prop.challenger_id not in latest_prop_by_chall:
-                    latest_prop_by_chall[prop.challenger_id] = prop.status
-
-            active_models = [m for m in models if m.role in ("champion", "challenger")]
-            sim_by_model: dict[str, dict[str, Any]] = {}
-            dates_by_model: dict[str, list[date]] = {}
-            slot_date_sets: dict[str, list[set[date]]] = {}
-            champ_dates_by_slot: dict[str, set[date]] = {}
-            for m in active_models:
-                skey = _slot_key(m.pool, m.entry_mode, m.exit_policy)
-                sim = simulate_slot_equity_curve(reader, m.model_id, con=con)
-                sim_by_model[m.model_id] = sim
-                pts_dates = sorted({ep["prediction_date"] for ep in sim["points"]})
-                dates_by_model[m.model_id] = pts_dates
-                dset = set(pts_dates)
-                slot_date_sets.setdefault(skey, []).append(dset)
-                if m.role == "champion" and skey not in champ_dates_by_slot:
-                    champ_dates_by_slot[skey] = dset
-
-            slot_comparable: dict[str, tuple[date | None, date | None, int, int]] = {}
-            for skey, sets_list in slot_date_sets.items():
-                common = sorted(set.intersection(*sets_list)) if sets_list else []
-                slot_comparable[skey] = (
-                    common[0] if common else None,
-                    common[-1] if common else None,
-                    len(common),
-                    len(sets_list),
-                )
-
-            champion_pools: list[ArenaPoolBriefing] = []
-            for pool_dict in raw_brief["champion_pools"]:
-                cards: list[ArenaPickCard] = []
-                for c in pool_dict["selected_cards"]:
-                    nm, is_fb = _lookup_name_pit(name_lookup, str(c["symbol"]), selected_day)
-                    cards.append(ArenaPickCard(
-                        rank=int(c["rank"]),
-                        symbol=str(c["symbol"]),
-                        name=nm,
-                        name_is_fallback=is_fb,
-                        sw_l1_name=str(c.get("sw_l1_name") or ""),
-                        pool_tier=str(c["pool_tier"]),
-                        p_fill=_finite(c["p_fill"]),
-                        expected_net_return=_finite(c["expected_net_return"]),
-                        q10_return=_finite(c["q10_return"]),
-                        p_close=_finite(c["p_close"]),
-                        utility=_finite(c["utility"]),
-                        disagreement_std=_finite(c["disagreement_std"]),
-                        uncertainty_level=c["uncertainty_level"],
-                        attribution_method=str(c.get("attribution_method") or "unknown"),
-                        attribution_scope=str(c.get("attribution_scope") or "single_expert"),
-                        positive_drivers=[
-                            ArenaDriver(feature=str(d["feature"]), contribution=_finite(d["contribution"]))
-                            for d in c.get("positive_drivers", [])
-                        ],
-                        negative_drivers=[
-                            ArenaDriver(feature=str(d["feature"]), contribution=_finite(d["contribution"]))
-                            for d in c.get("negative_drivers", [])
-                        ],
-                    ))
-                pts: list[ArenaCandidatePoint] = []
-                for pt in pool_dict.get("candidate_points", []):
-                    nm, _ = _lookup_name_pit(name_lookup, str(pt["symbol"]), selected_day)
-                    pts.append(ArenaCandidatePoint(
-                        symbol=str(pt["symbol"]),
-                        name=nm,
-                        p_fill=_finite(pt["p_fill"]),
-                        expected_net_return=_finite(pt["expected_net_return"]),
-                        q10_return=_finite(pt["q10_return"]),
-                        utility=_finite(pt["utility"]),
-                        selected=bool(pt["selected"]),
-                        gate_passed=bool(pt["gate_passed"]),
-                        filter_reason=str(pt.get("filter_reason") or ""),
-                    ))
-                gt = pool_dict["gate_thresholds"]
-                skey = str(pool_dict["slot_key"])
-                comp_start, comp_end, comp_cnt, active_cnt = slot_comparable.get(skey, (None, None, 0, 0))
-                champion_pools.append(ArenaPoolBriefing(
-                    slot_key=skey,
-                    model_id=str(pool_dict["model_id"]),
-                    model_role=pool_dict.get("model_role", "champion"),
-                    pool=pool_dict["pool"],
-                    entry_mode=pool_dict["entry_mode"],
-                    exit_policy=pool_dict["exit_policy"],
-                    target_session=date.fromisoformat(str(pool_dict["target_session"])),
-                    sentiment_regime=str(pool_dict["sentiment_regime"]),
-                    action=pool_dict["action"],
-                    suggested_position_scale=float(pool_dict["suggested_position_scale"]),
-                    recent_20d_drawdown=pool_dict["recent_20d_drawdown"],
-                    eligible_count=int(pool_dict["eligible_count"]),
-                    frontier_count=int(pool_dict.get("frontier_count", len(pts))),
-                    drift_psi=_finite_opt(pool_dict["drift_psi"]),
-                    gate_thresholds=ArenaGateThresholds(
-                        min_fill_prob=float(gt["min_fill_prob"]),
-                        min_utility=float(gt["min_utility"]),
-                        max_tail_loss=float(gt["max_tail_loss"]),
-                        max_picks_per_day=int(gt["max_picks_per_day"]),
-                    ),
-                    selected_cards=cards,
-                    candidate_points=pts,
-                    checklist=[str(x) for x in pool_dict.get("checklist", [])],
-                    comparable_window_start=comp_start,
-                    comparable_window_end=comp_end,
-                    comparable_sessions=comp_cnt,
-                    active_model_count=active_cnt,
-                ))
-
-            standings: list[ArenaModelStanding] = []
-            equity_series: list[ArenaEquityPoint] = []
-            for m in active_models:
-                skey = _slot_key(m.pool, m.entry_mode, m.exit_policy)
-                sim = sim_by_model[m.model_id]
-                pts_dates = dates_by_model[m.model_id]
-                m_snaps = reader.list_snapshots(model_id=m.model_id, limit=1, descending=True, con=con)
-                latest_psi = (
-                    float(m_snaps[0]["drift_psi"])
-                    if m_snaps and m_snaps[0]["drift_psi"] is not None
-                    else None
-                )
-                champ_dates = champ_dates_by_slot.get(skey)
-                comp_vs_champ = (
-                    len(set(pts_dates) & champ_dates)
-                    if m.role == "challenger" and champ_dates is not None
-                    else None
-                )
-                standings.append(ArenaModelStanding(
-                    slot_key=skey,
-                    model_id=m.model_id,
-                    role=m.role,
-                    pool=m.pool,
-                    entry_mode=m.entry_mode,
-                    exit_policy=m.exit_policy,
-                    settled_sessions=int(sim["settled_sessions"]),
-                    min_sessions_required=MIN_PROMOTION_SESSIONS,
-                    settled_fills=int(sim["settled_fills"]),
-                    min_fills_required=MIN_PROMOTION_FILLS,
-                    settled_start=pts_dates[0] if pts_dates else None,
-                    settled_end=pts_dates[-1] if pts_dates else None,
-                    comparable_sessions_vs_champion=comp_vs_champ,
-                    cum_return=sim["cum_return"],
-                    max_drawdown=sim["max_drawdown"],
-                    sharpe=sim["sharpe"],
-                    brier_fill=sim["brier_fill"],
-                    brier_close=sim["brier_close"],
-                    latest_drift_psi=latest_psi,
-                    proposal_status=latest_prop_by_chall.get(m.model_id),
-                ))
-                for ep in sim["points"]:
-                    equity_series.append(ArenaEquityPoint(
-                        prediction_date=ep["prediction_date"],
-                        target_session=ep["target_session"],
-                        slot_key=skey,
-                        model_id=m.model_id,
-                        cum_return=float(ep["cum_return"]),
-                        drawdown=float(ep["drawdown"]),
-                        action=ep["action"],
-                    ))
-
-            if selected_model is not None and selected_model.role == "retired":
-                ret_skey = _slot_key(
-                    selected_model.pool, selected_model.entry_mode, selected_model.exit_policy,
-                )
-                ret_sim = simulate_slot_equity_curve(reader, selected_model.model_id, con=con)
-                for ep in ret_sim["points"]:
-                    equity_series.append(ArenaEquityPoint(
-                        prediction_date=ep["prediction_date"],
-                        target_session=ep["target_session"],
-                        slot_key=ret_skey,
-                        model_id=selected_model.model_id,
-                        cum_return=float(ep["cum_return"]),
-                        drawdown=float(ep["drawdown"]),
-                        action=ep["action"],
-                    ))
-
-            # Independent monitor series (latest 120 snapshots for selected model or champions, including unsettled).
-            monitor_source = target_snaps[-120:] if selected_model is not None else champ_snaps[-120:]
-            monitor_series: list[ArenaMonitorPoint] = []
-            for snap in monitor_source:
-                mrec = models_by_id.get(str(snap["model_id"]))
-                if mrec is None:
-                    continue
-                skey = _slot_key(mrec.pool, mrec.entry_mode, mrec.exit_policy)
-                reg = str(snap["sentiment_regime"])
-                eff_act = "NO_TRADE" if (reg == "freezing" or str(snap["action"]) == "NO_TRADE") else "TRADE"
-                pos_scale = 0.0 if eff_act == "NO_TRADE" else float(_REGIME_POSITION_SCALE.get(reg, 0.5))
-                monitor_series.append(ArenaMonitorPoint(
-                    prediction_date=date.fromisoformat(str(snap["prediction_date"])),
-                    slot_key=skey,
-                    model_id=mrec.model_id,
-                    sentiment_regime=reg,
-                    action=eff_act,  # type: ignore[arg-type]
-                    suggested_position_scale=pos_scale,
-                    drift_psi=float(snap["drift_psi"]) if snap["drift_psi"] is not None else None,
-                ))
-
-            sector_overlaps = [
-                ArenaSectorOverlap(
-                    sw_l1_name=str(ov["sw_l1_name"]),
-                    slots=[str(x) for x in ov["slots"]],
-                    symbols=[str(x) for x in ov["symbols"]],
-                )
-                for ov in raw_brief.get("sector_overlaps", [])
+                for x in (b_data.get("evaluated") or [])
             ]
-
-            msg = (
-                selected_model_missing_reason
-                if selected_model_missing_reason is not None
-                else (
-                    f"已加载 {selected_day.isoformat()} 模型 {selected_model.model_id} 简报与赛马场只读视图"
-                    if selected_model is not None and selected_day is not None
-                    else f"已加载 {selected_day.isoformat()} 隔夜简报与赛马场只读视图"
+            current = [x for x in all_pool if x.stage_reached >= 4]
+            steps = [
+                AiluFunnelStep(
+                    id=int(s["id"]),
+                    step=str(s["step"]),
+                    count=int(s["count"]),
+                    pass_count=int(s["pass_count"]),
+                    drop_count=int(s["drop_count"]),
+                    desc=str(s.get("desc", "")),
+                    rule=_FUNNEL_RULES.get(int(s["id"]), ""),
                 )
+                for s in (b_data.get("funnel_steps") or [])
+            ]
+            themes = [AiluThemeItem(**t) for t in (radar.get("top_themes") or [])]
+            rec_raw = radar.get("live_reconcile")
+            reconcile = AiluLiveReconcile(**rec_raw) if isinstance(rec_raw, dict) else None
+            return AiluOverview(
+                stage="settled",
+                message="20:10 已完成盘后盲测结算与对账",
+                book=book,
+                session=target_str,
+                available_days=available_days,
+                frozen_at=radar.get("frozen_at"),
+                updated_at=radar.get("settled_at"),
+                chain_verified=chain_ok,
+                chain_message=chain_msg,
+                theme_source="full_market_settle",
+                degraded=False,
+                hot_threshold=float(b_data.get("hot_threshold", 0.0)),
+                sentiment=AiluSentimentSummary(**(radar.get("sentiment") or {})),
+                funnel_steps=steps,
+                top_themes=themes,
+                current_signals=current,
+                all_pool=all_pool,
+                equity_curve=eq_series,
+                gate=gate,
+                live_reconcile=reconcile,
             )
-            return ArenaBoard(
-                state="ready",
-                message=msg,
-                historical=(selected_day != latest_day) if (selected_day is not None and latest_day is not None) else (day is not None),
-                prediction_date=selected_day,
-                replayed_at=replayed_at,
-                selected_model_id=selected_model.model_id if selected_model is not None else None,
-                selected_model_role=selected_model.role if selected_model is not None else None,
-                selected_model_slot_key=selected_slot_key,
-                selected_model_missing_reason=selected_model_missing_reason,
-                overall_action=raw_brief["overall_action"],
-                sentiment_regime=raw_brief["sentiment_regime"],
-                champion_pools=champion_pools,
-                standings=standings,
-                equity_series=equity_series,
-                monitor_series=monitor_series,
-                sector_overlaps=sector_overlaps,
-                history=history_rows,
-            )
-    except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, ValidationError, KeyError, TypeError, OverflowError) as exc:
-        log.warning("webapp.ailu.arena_board_failed", error_type=type(exc).__name__)
-        return _empty_arena_board("failed", f"影子赛马场只读读取失败：{type(exc).__name__}", historical=day is not None)
 
-
-def _empty_error_ledger(state: str, message: str) -> ArenaErrorLedger:
-    return ArenaErrorLedger(
-        state=state,  # type: ignore[arg-type]
-        message=message,
-        scope="",
-        window_start=None,
-        window_end=None,
-        sessions_covered=0,
-        worst_selected_losses_top5=[],
-        missed_topk_winners_top5=[],
-        no_trade_audit=None,
-    )
-
-
-def arena_error_ledger(
-    reader,
-    day: date | None,
-    *,
-    lookback: int = 20,
-    slot_key: str | None = None,
-    model_id: str | None = None,
-    name_lookup=None,
-) -> ArenaErrorLedger:
-    """Strictly read-only weekly error ledger projection."""
-    req_model_id, model_err = _normalize_model_id(model_id)
-    if model_err is not None:
-        return _empty_error_ledger("empty", model_err)
-    if reader is None:
-        return _empty_error_ledger("unavailable", "影子赛马场未配置")
-
-    try:
-        path = getattr(reader, "path", None)
-        if path is None or not Path(path).exists():
-            return _empty_error_ledger("unavailable", "影子赛马场状态库尚未初始化")
-
-        from qsys.research.limit_up_v2.briefing import build_weekly_error_ledger
-
-        with reader.read_session() as con:
-            if req_model_id is not None:
-                registered = {m.model_id for m in reader.list_models(con=con)}
-                if req_model_id not in registered:
-                    return _empty_error_ledger("empty", f"未找到已登记模型：{req_model_id}")
-            end_day = day
-            if end_day is None:
-                latest = (
-                    reader.list_snapshots(model_id=req_model_id, limit=1, descending=True, con=con)
-                    if req_model_id is not None
-                    else reader.list_snapshots(model_role="champion", limit=1, descending=True, con=con)
+        live = read_json_safe(shadow_root, f"live/intraday_{ymd}.json")
+        if live is not None:
+            all_pool = [
+                AiluSignalItem(
+                    symbol=x["symbol"],
+                    name=_display_name(x["symbol"], name_lookup, x.get("name", "")),
+                    stage_reached=int(x.get("stage_reached", 1)),
+                    passed_final=bool(x.get("passed_final", False)),
+                    status=x.get("status", "drop"),
+                    theme_code=str(x.get("theme_code", "")),
+                    theme_name=str(x.get("theme_name", "")),
+                    open_pct=float(x.get("open_pct", 0.0)),
+                    bid_amt_ratio_pct=float(x.get("bid_amt_ratio_pct", 0.0)),
+                    rel_slope=x.get("rel_slope"),
+                    rel_tail=x.get("rel_tail"),
+                    hot_num=int(x.get("hot_num", 0)),
+                    buy_price=x.get("buy_price"),
+                    reason=str(x.get("reason", "")),
+                    drop_note=str(x.get("drop_note", "")),
                 )
-                if not latest:
-                    return _empty_error_ledger("empty", "尚无历史快照")
-                end_day = date.fromisoformat(str(latest[0]["prediction_date"]))
-            raw = build_weekly_error_ledger(
-                reader,
-                end_day,
-                lookback_days=max(1, min(int(lookback), 120)),
-                model_id=req_model_id,
-                slot_key=slot_key if req_model_id is None else None,
-                con=con,
+                for x in (live.get("evaluated") or [])
+            ]
+            current = [x for x in all_pool if x.stage_reached >= 4]
+            steps = [
+                AiluFunnelStep(
+                    id=int(s["id"]),
+                    step=str(s["step"]),
+                    count=int(s["count"]),
+                    pass_count=int(s["pass_count"]),
+                    drop_count=int(s["drop_count"]),
+                    desc=str(s.get("desc", "")),
+                    rule=_FUNNEL_RULES.get(int(s["id"]), ""),
+                )
+                for s in (live.get("funnel_steps") or [])
+            ]
+            return AiluOverview(
+                stage="intraday_live",
+                message="09:25 实时竞价已就绪，模拟盘盘中跟踪中（20:10 后切换终版对账）",
+                book=book,
+                session=target_str,
+                available_days=available_days,
+                updated_at=live.get("updated_at"),
+                chain_verified=chain_ok,
+                chain_message=chain_msg,
+                theme_source=str(live.get("theme_source", "full_market_quote_latest")),
+                degraded=bool(live.get("degraded", False)),
+                hot_threshold=float(live.get("hot_threshold", 0.0)),
+                sentiment=AiluSentimentSummary(**(live.get("sentiment") or {})),
+                funnel_steps=steps,
+                top_themes=[AiluThemeItem(**t) for t in (live.get("top_themes") or [])],
+                current_signals=current,
+                all_pool=all_pool,
+                equity_curve=eq_series,
+                gate=gate,
             )
 
-        def _to_item(x: dict[str, Any]) -> ArenaErrorItem:
-            pday = date.fromisoformat(str(x["prediction_date"]))
-            nm, _ = _lookup_name_pit(name_lookup, str(x["symbol"]), pday)
-            return ArenaErrorItem(
-                prediction_date=pday,
-                model_id=str(x["model_id"]),
-                symbol=str(x["symbol"]),
-                name=nm,
-                sw_l1_name=str(x.get("sw_l1_name") or ""),
-                rank=int(x["rank"]),
-                pool_tier=str(x["pool_tier"]),
-                sentiment_regime=str(x["sentiment_regime"]),
-                p_fill=float(x["p_fill"]),
-                expected_net_return=float(x["expected_net_return"]),
-                utility=float(x["utility"]),
-                filter_reason=str(x.get("filter_reason") or ""),
-                outcome_net_return=float(x["outcome_net_return"]),
-                outcome_exit_reason=str(x["outcome_exit_reason"]),
+        snap = read_json_safe(shadow_root, f"snapshots/premarket_{ymd}.json")
+        if snap is not None:
+            pool_syms: list[str] = list((snap.get("pools") or {}).get(book, []))
+            t1_hot = snap.get("t1_hot") or {}
+            t1_themes = snap.get("t1_themes_all") or {}
+            pool_items = [
+                AiluSignalItem(
+                    symbol=sym,
+                    name=_display_name(sym, name_lookup),
+                    stage_reached=1,
+                    status="wait",
+                    theme_code=t1_themes[sym][0][0] if t1_themes.get(sym) else "",
+                    theme_name=t1_themes[sym][0][1] if t1_themes.get(sym) else "待 09:25 聚合",
+                    hot_num=int(t1_hot.get(sym, 0)),
+                    reason="盘前已冻结",
+                    drop_note="等待 09:25 集合竞价微观筛选",
+                )
+                for sym in pool_syms
+            ]
+            steps = [
+                AiluFunnelStep(id=1, step="① 监控池", count=len(pool_syms), pass_count=0, drop_count=0, desc="09:00 已冻结，点此查看名单", rule=_FUNNEL_RULES[1]),
+                AiluFunnelStep(id=2, step="② 静态量比排雷", count=0, pass_count=0, drop_count=0, desc="等待 09:25 集合竞价", rule=_FUNNEL_RULES[2]),
+                AiluFunnelStep(id=3, step="③ 09:20→25 微观", count=0, pass_count=0, drop_count=0, desc="等待 09:20–09:25 采样", rule=_FUNNEL_RULES[3]),
+                AiluFunnelStep(id=4, step="④ Top5主线+人气", count=0, pass_count=0, drop_count=0, desc="等待 09:25 主线聚合", rule=_FUNNEL_RULES[4]),
+                AiluFunnelStep(id=5, step="⑤ 最终执行买入", count=0, pass_count=0, drop_count=0, desc="等待 09:25 绿灯出单", rule=_FUNNEL_RULES[5]),
+            ]
+            return AiluOverview(
+                stage="premarket_ready",
+                message="09:00 盘前快照已冻结，等待 09:25 竞价实时筛选或 20:10 盘后结算",
+                book=book,
+                session=target_str,
+                available_days=available_days,
+                frozen_at=snap.get("frozen_at"),
+                chain_verified=chain_ok,
+                chain_message=chain_msg,
+                hot_threshold=float(snap.get("hot_p80_threshold", 0.0)),
+                sentiment=AiluSentimentSummary(**(snap.get("sentiment") or {})),
+                funnel_steps=steps,
+                all_pool=pool_items,
+                equity_curve=eq_series,
+                gate=gate,
             )
 
-        aud = raw["no_trade_audit"]
-        return ArenaErrorLedger(
-            state="ready" if raw["sessions_covered"] > 0 else "empty",
-            message="已加载误差复盘账本" if raw["sessions_covered"] > 0 else "窗口内尚无完整结算交易日",
-            scope=str(raw["scope"]),
-            window_start=date.fromisoformat(raw["window_start"]) if raw["window_start"] else None,
-            window_end=date.fromisoformat(raw["window_end"]) if raw["window_end"] else None,
-            sessions_covered=int(raw["sessions_covered"]),
-            worst_selected_losses_top5=[_to_item(r) for r in raw["worst_selected_losses_top5"]],
-            missed_topk_winners_top5=[_to_item(r) for r in raw["missed_topk_winners_top5"]],
-            no_trade_audit=ArenaNoTradeAudit(
-                trade_day_filled_count=int(aud["trade_day_filled_count"]),
-                trade_day_mean_return=aud["trade_day_mean_return"],
-                no_trade_sessions=int(aud["no_trade_sessions"]),
-                hypothetical_top3_filled_count=int(aud["hypothetical_top3_filled_count"]),
-                hypothetical_top3_mean_return=aud["hypothetical_top3_mean_return"],
-                hypothetical_mean_negative=aud["hypothetical_mean_negative"],
-            ),
+        return AiluOverview(
+            stage="degraded",
+            book=book,
+            session=target_str,
+            available_days=available_days,
+            message=f"未找到交易日 {target_str} 的快照或结算数据",
+            chain_verified=chain_ok,
+            chain_message=chain_msg,
+            equity_curve=eq_series,
+            gate=gate,
         )
-    except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, ValidationError, KeyError, TypeError, OverflowError) as exc:
-        log.warning("webapp.ailu.arena_error_ledger_failed", error_type=type(exc).__name__)
-        return _empty_error_ledger("failed", f"误差复盘账本读取失败：{type(exc).__name__}")
+    except Exception as exc:
+        log.warning("webapp.ailu.overview_degraded", error=str(exc))
+        return AiluOverview(stage="degraded", book=book, message=f"读取 AI 涨停数据异常（已安全降级）：{type(exc).__name__}")
+
+
+def ailu_ledger(
+    shadow_root: Path | None,
+    *,
+    book: AiluBook = "expanded",
+    name_lookup: Any = None,
+) -> AiluLedger:
+    if shadow_root is None or not shadow_root.exists():
+        return AiluLedger(book=book, chain_verified=False, chain_message="未配置 --kpl-shadow-root")
+    try:
+        chain_ok, chain_msg, _ = verify_premarket_chain(shadow_root)
+        items: list[AiluTradeItem] = []
+
+        # 1) Open positions from latest book_state_*.json
+        state_dir = shadow_root / "state"
+        if state_dir.is_dir() and not state_dir.is_symlink():
+            state_files = sorted(state_dir.glob("book_state_*.json"))
+            if state_files:
+                latest_state = read_json_safe(shadow_root, f"state/{state_files[-1].name}") or {}
+                b_state = (latest_state.get("books") or {}).get(book) or {}
+                for sym, pos in (b_state.get("positions") or {}).items():
+                    avg_cost = float(pos.get("avg_cost", 0.0))
+                    last_px = float(pos.get("last_price", avg_cost))
+                    qty = int(pos.get("qty", 0))
+                    ret = (last_px / avg_cost - 1.0) if avg_cost > 0 else 0.0
+                    pnl = (last_px - avg_cost) * qty
+                    items.append(AiluTradeItem(
+                        id=f"OPEN-{pos.get('buy_date', '')}-{sym}-{book}",
+                        book=book,
+                        state="open",
+                        state_label="持仓中（严格T+1）",
+                        buy_date=str(pos.get("buy_date", "")),
+                        sell_date="持仓中",
+                        symbol=sym,
+                        name=_display_name(sym, name_lookup, pos.get("name", "")),
+                        theme=str(pos.get("theme", "")),
+                        buy_price=round(avg_cost, 3),
+                        sell_price=round(last_px, 3),
+                        qty=qty,
+                        hold_days=1,
+                        net_ret=round(ret, 6),
+                        pnl_rmb=round(pnl, 2),
+                        exit_reason="持有跟踪（E3 移动止盈 / 涨停锁仓）",
+                        snapshot_hash=str(pos.get("snapshot_hash", "")),
+                        timeline=[AiluTimelineStep(**s) for s in (pos.get("timeline") or [])],
+                    ))
+
+        # 2) Closed trades from ledger/trades.jsonl
+        raw_trades = read_jsonl_safe(shadow_root, "ledger/trades.jsonl")
+        for tr in reversed(raw_trades):
+            if tr.get("book") != book:
+                continue
+            st = "win" if float(tr.get("net_ret", 0.0)) >= 0 else "loss"
+            items.append(AiluTradeItem(
+                id=str(tr.get("id", "")),
+                book=book,
+                state=st,
+                state_label="已平仓 · 盈利" if st == "win" else "已平仓 · 亏损",
+                buy_date=str(tr.get("buy_date", "")),
+                sell_date=str(tr.get("sell_date", "")),
+                symbol=str(tr.get("symbol", "")),
+                name=_display_name(str(tr.get("symbol", "")), name_lookup, tr.get("name", "")),
+                theme=str(tr.get("theme", "")),
+                buy_price=float(tr.get("buy_price", 0.0)),
+                sell_price=float(tr.get("sell_price", 0.0)),
+                qty=int(tr.get("qty", 0)),
+                hold_days=1,
+                net_ret=float(tr.get("net_ret", 0.0)),
+                pnl_rmb=float(tr.get("pnl_rmb", 0.0)),
+                exit_reason=str(tr.get("exit_reason", "")),
+                snapshot_hash=str(tr.get("snapshot_hash", "")),
+                timeline=[AiluTimelineStep(**s) for s in (tr.get("timeline") or [])],
+            ))
+
+        return AiluLedger(
+            book=book,
+            chain_verified=chain_ok,
+            chain_message=chain_msg,
+            total_trades=len(items),
+            open_count=sum(1 for x in items if x.state == "open"),
+            win_count=sum(1 for x in items if x.state == "win"),
+            loss_count=sum(1 for x in items if x.state == "loss"),
+            trades=items,
+        )
+    except Exception as exc:
+        log.warning("webapp.ailu.ledger_degraded", error=str(exc))
+        return AiluLedger(book=book, chain_verified=False, chain_message=f"读取异常：{type(exc).__name__}")
+
+
+def ailu_tick_trace(
+    shadow_root: Path | None,
+    *,
+    day: date,
+    symbol: str,
+    name_lookup: Any = None,
+) -> AiluTickTrace:
+    disp = _display_name(symbol, name_lookup)
+    if shadow_root is None or not shadow_root.exists():
+        return AiluTickTrace(session=day.isoformat(), symbol=symbol, name=disp, found=False)
+    try:
+        ymd = f"{day:%Y%m%d}"
+        pts_raw: list[dict[str, Any]] = []
+        trace_doc = read_json_safe(shadow_root, f"traces/tick_trace_{ymd}.json")
+        if trace_doc and symbol in (trace_doc.get("traces") or {}):
+            pts_raw = trace_doc["traces"][symbol]
+        else:
+            live_doc = read_json_safe(shadow_root, f"live/intraday_{ymd}.json")
+            if live_doc and symbol in (live_doc.get("traces") or {}):
+                pts_raw = live_doc["traces"][symbol]
+
+        # Extract same-theme brothers from radar or live
+        brothers: list[str] = []
+        radar = read_json_safe(shadow_root, f"radar/radar_{ymd}.json")
+        pool_list = []
+        if radar:
+            pool_list = ((radar.get("books") or {}).get("expanded") or {}).get("evaluated") or []
+        else:
+            live_doc = read_json_safe(shadow_root, f"live/intraday_{ymd}.json")
+            if live_doc:
+                pool_list = live_doc.get("evaluated") or []
+        target_row = next((x for x in pool_list if x.get("symbol") == symbol), None)
+        if target_row and target_row.get("theme_code"):
+            tc = target_row["theme_code"]
+            for x in pool_list:
+                if x.get("symbol") != symbol and x.get("theme_code") == tc:
+                    bname = _display_name(x["symbol"], name_lookup, x.get("name", ""))
+                    brothers.append(f"{bname} ({x.get('open_pct', 0):+.2f}% · {x.get('reason', '')})")
+                if len(brothers) >= 5:
+                    break
+
+        return AiluTickTrace(
+            session=day.isoformat(),
+            symbol=symbol,
+            name=disp,
+            found=bool(pts_raw),
+            points=[AiluTickPoint(**p) for p in pts_raw],
+            brothers=brothers,
+        )
+    except Exception as exc:
+        log.warning("webapp.ailu.tick_trace_degraded", error=str(exc))
+        return AiluTickTrace(session=day.isoformat(), symbol=symbol, name=disp, found=False)

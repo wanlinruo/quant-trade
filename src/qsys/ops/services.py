@@ -212,10 +212,28 @@ ARENA_AUCTION_SERVICE = ServiceSpec(
     due="09:30", max_runtime=timedelta(minutes=5),
 )
 
+KPL_SHADOW_PREPARE_SERVICE = ServiceSpec(
+    "kpl-shadow-prepare", "AI 涨停盘前 09:00 快照冻结", "timer", "Linux",
+    "qsys-kpl-shadow-prepare", "交易日 09:00（盘前冻结情绪与监控池）",
+    ("仓库与开盘啦概念只读",),
+    ("kpl-shadow/snapshots", "kpl-shadow/premarket_chain.jsonl"),
+    "计算 T-1 情绪档位、人气 P80 与扩大监控池并追加零前视哈希链",
+    due="09:20", max_runtime=timedelta(minutes=10),
+)
+
+KPL_SHADOW_SETTLE_SERVICE = ServiceSpec(
+    "kpl-shadow-settle", "AI 涨停盘后 20:10 盲测结算", "timer", "Linux",
+    "qsys-kpl-shadow-settle", "交易日 20:10（盘后双账本结算与对账）",
+    ("仓库与盘前快照链只读",),
+    ("kpl-shadow/radar", "kpl-shadow/ledger", "kpl-shadow/equity"),
+    "验证盘前哈希链，按 E3 移动止盈与严格 T+1 结算双账本并产出静态轨迹",
+    due="20:30", max_runtime=timedelta(minutes=15),
+)
+
 RETIRED_SERVICES: tuple[ServiceSpec, ...] = (
     ServiceSpec(
         "limit-up-shadow", "AI 涨停概率影子榜单（已退役）", "timer", "Linux",
-        "qsys-limit-up-shadow", "已退役（由新版涨停赛马场取代，#785）",
+        "qsys-limit-up-shadow", "已退役（由新版 AI 涨停取代）",
         ("仓库只读", "#210 晋级模型与 PSI 基线只读"),
         ("limit-up-shadow.sqlite3", "var/service-runs"),
         "已退役的旧版影子榜单，仅保留历史运行记录只读枚举",
@@ -225,7 +243,14 @@ RETIRED_SERVICES: tuple[ServiceSpec, ...] = (
 
 SERVICE_BY_ID = {
     spec.id: spec
-    for spec in (*SERVICES, ARENA_SCORING_SERVICE, ARENA_AUCTION_SERVICE, *RETIRED_SERVICES)
+    for spec in (
+        *SERVICES,
+        KPL_SHADOW_PREPARE_SERVICE,
+        KPL_SHADOW_SETTLE_SERVICE,
+        ARENA_SCORING_SERVICE,
+        ARENA_AUCTION_SERVICE,
+        *RETIRED_SERVICES,
+    )
 }
 CORE_SERVICE_IDS = ("shadow-core", "live-core")
 
