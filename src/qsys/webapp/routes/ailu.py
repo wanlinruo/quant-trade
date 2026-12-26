@@ -1,32 +1,29 @@
 from __future__ import annotations
 
 from datetime import date
+from pathlib import Path
 
 from fastapi import APIRouter
 
-from qsys.webapp.contracts.ailu import ArenaBoard, ArenaErrorLedger
-from qsys.webapp.queries.ailu import arena_board, arena_error_ledger
+from qsys.webapp.contracts.ailu import AiluBook, AiluLedger, AiluOverview, AiluTickTrace
+from qsys.webapp.queries.ailu import ailu_ledger, ailu_overview, ailu_tick_trace
 
 
-def ailu_router(arena=None, name_lookup=None) -> APIRouter:
+def ailu_router(kpl_shadow_root: Path | None = None, name_lookup=None) -> APIRouter:
     from qsys.webapp.app import no_store
 
     router = APIRouter()
 
-    @router.get("/api/app/ailu/arena/briefing", response_model=ArenaBoard)
-    def ailu_arena_briefing(day: date | None = None, model_id: str | None = None):
-        return no_store(arena_board(arena, day, model_id=model_id, name_lookup=name_lookup))
+    @router.get("/api/app/ailu/overview", response_model=AiluOverview)
+    def get_ailu_overview(day: date | None = None, book: AiluBook = "expanded"):
+        return no_store(ailu_overview(kpl_shadow_root, day=day, book=book, name_lookup=name_lookup))
 
-    @router.get("/api/app/ailu/arena/error-ledger", response_model=ArenaErrorLedger)
-    def ailu_arena_error_ledger(
-        day: date | None = None,
-        lookback: int = 20,
-        slot_key: str | None = None,
-        model_id: str | None = None,
-    ):
-        return no_store(arena_error_ledger(
-            arena, day, lookback=lookback, slot_key=slot_key,
-            model_id=model_id, name_lookup=name_lookup,
-        ))
+    @router.get("/api/app/ailu/ledger", response_model=AiluLedger)
+    def get_ailu_ledger(book: AiluBook = "expanded"):
+        return no_store(ailu_ledger(kpl_shadow_root, book=book, name_lookup=name_lookup))
+
+    @router.get("/api/app/ailu/tick-trace", response_model=AiluTickTrace)
+    def get_ailu_tick_trace(day: date, symbol: str):
+        return no_store(ailu_tick_trace(kpl_shadow_root, day=day, symbol=symbol, name_lookup=name_lookup))
 
     return router

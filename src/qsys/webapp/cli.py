@@ -59,6 +59,7 @@ def build_app(
     ops_snapshot_root: Path | None = Path("var/ops-snapshots"),
     spa_root: Path | None = None,
     limit_up_arena_state_path: Path | None = None,
+    kpl_shadow_root: Path | None = None,
 ):
     warehouse = Warehouse(warehouse_root)
     journal = SessionJournal(warehouse)
@@ -127,10 +128,10 @@ def build_app(
                           if transport is not None and strategy_mode == "live"
                           else config.heartbeat_prefix),
     )
+    # 旧 limit-up-arena 已下架：保留参数签名兼容 N-1 启动配置，不再装载旧赛马场读取器。
     arena_reader = None
     if limit_up_arena_state_path is not None:
-        from qsys.research.limit_up_v2.arena_store import ArenaReader
-        arena_reader = ArenaReader(limit_up_arena_state_path)
+        log.info("monitor.deprecated_limit_up_arena_arg_ignored", path=str(limit_up_arena_state_path))
     sample_root = ((service_runs_dir or Path("var/service-runs"))
                    .resolve().parent.parent / "artifacts/metric_checks")
     from qsys.webapp.queries.data_assets import DataAssets
@@ -200,6 +201,7 @@ def build_app(
         health=health_reader,
         spa_root=spa_root,
         news_root=news_root, news_monitor=monitor,
+        kpl_shadow_root=kpl_shadow_root,
     )
     return create_app(webapp, config)
 
@@ -373,7 +375,11 @@ def main() -> int:
     )
     parser.add_argument(
         "--limit-up-arena-state", default=None,
-        help="#780 涨停 v2 影子赛马场 SQLite（默认关闭，严格只读）",
+        help="[已弃用，兼容 N-1] 旧涨停赛马场 SQLite 路径（忽略）",
+    )
+    parser.add_argument(
+        "--kpl-shadow-root", default=None,
+        help="新版 AI 涨停（KPL 主线共振竞价微观）只读数据目录，默认关闭",
     )
     parser.add_argument(
         "--research-jobs", default=None,
@@ -428,6 +434,9 @@ def main() -> int:
             limit_up_board_root=Path(args.limit_up_board_state),
             limit_up_arena_state_path=(
                 Path(args.limit_up_arena_state) if args.limit_up_arena_state else None
+            ),
+            kpl_shadow_root=(
+                Path(args.kpl_shadow_root) if args.kpl_shadow_root else None
             ),
             alert_roots=tuple(Path(p) for p in (args.alert_root or ["var/alerts"])),
             alert_acks=Path(args.alert_acks) if args.alert_acks else None,
