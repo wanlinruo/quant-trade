@@ -494,3 +494,216 @@ def test_gateway_minute_flow_keeps_progress_protocol_and_blocks_bad_transfer(
         '--win-script-source',str(source)])
     assert result==(1 if transfer_fails else 0)
     assert bool(published) is not transfer_fails
+
+
+def _frozen_pool(tmp_path, **overrides):
+    from qsys.research.kpl_auction_shadow.io_guard import BJ_TZ, append_premarket_chain, atomic_write_json
+
+    root = tmp_path.resolve() / "shadow"
+    frozen = datetime(2026, 9, 16, 9, tzinfo=BJ_TZ)
+    payload = {
+        "session": DAY.isoformat(), "prev_day": "2026-09-15", "schema_version": 1,
+        "frozen_at": frozen.isoformat(), "sentiment": {"n_zt": 1},
+        "pools": {"zt_only": ["000001.SZ"], "expanded": ["000001.SZ", "600036.SH"]},
+        **overrides,
+    }
+    atomic_write_json(root, "snapshots/premarket_20260916.json", payload)
+    append_premarket_chain(root, session=DAY, frozen_at=frozen, snapshot_payload=payload)
+    return root
+
+
+@pytest.mark.parametrize("changes", [
+    {"prev_day": "2026-09-14"}, {"session": "2026-09-15"}, {"sentiment": {"n_zt": 2}},
+    {"pools": {"zt_only": ["000001.SZ"], "expanded": ["600036.SH"]}},
+    {"pools": {"zt_only": [], "expanded": ["000001.SZ", "000001.SZ"]}},
+    {"pools": {"zt_only": ["../evil"], "expanded": ["../evil"]}},
+])
+def test_snapshot_rejects_inconsistent_signed_payload(tmp_path, changes):
+    with pytest.raises(ValueError):
+        daily_archive._snapshot_pool(_frozen_pool(tmp_path, **changes), DAY, date(2026, 9, 15), 200)
+
+
+def test_snapshot_rechecks_hash_and_enforces_limit(tmp_path, monkeypatch):
+    from qsys.research.kpl_auction_shadow import io_guard
+
+    root = _frozen_pool(tmp_path)
+    previous = date(2026, 9, 15)
+    assert daily_archive._parser().parse_args([]).kpl_auction_snapshot_root is None
+    with pytest.raises(SystemExit):
+        daily_archive._parser().parse_args([
+            "--kpl-auction-snapshot-root", str(root), "--include-kpl-hot-candidates",
+        ])
+    with pytest.raises(ValueError):
+        daily_archive._snapshot_pool(root, DAY, previous, 0)
+    verified = io_guard.verify_premarket_chain(root, session=DAY)
+    assert verified[0]
+    monkeypatch.setattr(io_guard, "verify_premarket_chain", lambda *a, **kw: verified)
+    io_guard.atomic_write_json(root, "snapshots/premarket_20260916.json", {"changed": True})
+    with pytest.raises(ValueError, match="发生变化"):
+        daily_archive._snapshot_pool(root, DAY, previous, 200)
+
+
+@pytest.mark.parametrize("outcome", ["empty", "partial", "exception", "failed"])
+def test_snapshot_reports_actual_coverage_after_increment(tmp_path, monkeypatch, outcome):
+    root = _frozen_pool(tmp_path, pools={
+        "zt_only": ["000001.SZ"], "expanded": ["000001.SZ", "000002.SZ", "000003.SZ", "600036.SH"],
+    })
+    args = daily_archive._parser().parse_args([
+        "--warehouse", str(tmp_path), "--kpl-auction-snapshot-root", str(root),
+    ])
+    instruments = pl.DataFrame({"symbol": ["000001.SZ", "000002.SZ", "000003.SZ", "600036.SH"],
+                                 "list_date": [date(2000, 1, 1)] * 4,
+                                 "delist_date": [None, DAY, None, None]})
+    monkeypatch.setattr(daily_archive, "drop_suspended",
+                        lambda _, days: days.filter(pl.col("symbol") != "000003.SZ"))
+    manifests = []
+
+    def download(args, warehouse, wanted, *a):
+        manifests.append(wanted.rows())
+        if outcome == "exception":
+            raise OSError("closed")
+        if outcome == "partial":
+            path = warehouse.path_for("auction_ticks", DAY.year)
+            path.parent.mkdir(parents=True)
+            pl.DataFrame({"symbol": ["000001.SZ", "600036.SH"], "bid1": [5.0, 3.0],
+                          "ts": [datetime(2026, 9, 16, 9, 20), datetime(2026, 9, 16, 9, 21)]}).write_parquet(path)
+        return outcome != "failed"
+
+    monkeypatch.setattr(daily_archive, "_archive_auction", download)
+    result = daily_archive._snapshot_increment(
+        args, DAY, date(2026, 9, 15), ["000001.SZ"], instruments, [], "key", "fixture",
+    )
+    assert manifests == [[("600036.SH", DAY)]]
+    assert result["warning"]
+    progress = result["progress"]
+    assert progress["expanded"]["eligible"] == 2
+    assert progress["baseline"]["both"] == int(outcome == "partial")
+    assert progress["extra"] == {"eligible": 1, "p20": 0, "p24": int(outcome == "partial"), "both": 0}
+
+
+def test_snapshot_worker_reads_existing_prices_without_download(tmp_path):
+    import time
+    from qsys.ops.services import ServiceRun
+
+    root = _frozen_pool(tmp_path)
+    args = daily_archive._parser().parse_args([
+        "--warehouse", str(tmp_path), "--kpl-auction-snapshot-root", str(root),
+    ])
+    symbols = ["000001.SZ", "600036.SH"]
+    instruments = pl.DataFrame({"symbol": symbols, "list_date": [DAY, DAY], "delist_date": [None, None]})
+    baseline = pl.DataFrame({"symbol": symbols, "dt": [DAY, DAY]})
+    path = tmp_path / "auction_ticks/year=2026/part.parquet"
+    path.parent.mkdir(parents=True)
+    pl.DataFrame({"symbol": symbols, "ts": [datetime(2026, 9, 16, 9, 20)] * 2,
+                  "bid1": [5.0, 2.0], "dt": [DAY, DAY]}).write_parquet(path)
+    with ServiceRun.open(None, "daily-archive") as run:
+        with run.step("扩大池") as step:
+            daily_archive._archive_snapshot(args, step, [date(2026, 9, 15), DAY], baseline,
+                                            instruments, [], "key", "fixture", time.monotonic())
+    assert run.status == "succeeded", step.detail
+    assert step.progress["expanded"]["both"] == 2
+    assert step.progress["extra"]["eligible"] == 0
+
+
+@pytest.mark.parametrize("source, failure", [
+    ("raise SystemExit(3)", RuntimeError),
+    ("print('invalid')", json.JSONDecodeError),
+    ("import time; time.sleep(30)", daily_archive.subprocess.TimeoutExpired),
+    ("while True: pass", daily_archive.subprocess.TimeoutExpired),
+])
+def test_increment_bounds_worker_failures(source, failure):
+    import time
+
+    started = time.monotonic()
+    with pytest.raises(failure):
+        daily_archive._run_increment([sys.executable, "-c", source], b"{}", started + 6)
+    assert time.monotonic() - started < 6
+
+
+def test_increment_kills_descendants_and_skips_exhausted_budget(tmp_path):
+    import time
+
+    marker = tmp_path / "late"
+    child = f"import time,pathlib; time.sleep(1.6); pathlib.Path({str(marker)!r}).touch()"
+    parent = f"import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',{child!r}]); time.sleep(30)"
+    with pytest.raises(TimeoutError):
+        daily_archive._run_increment(["must-not-start"], b"{}", time.monotonic() + 4)
+    with pytest.raises(daily_archive.subprocess.TimeoutExpired):
+        daily_archive._run_increment([sys.executable, "-c", parent], b"{}", time.monotonic() + 6)
+    time.sleep(1)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("base_ok,elapsed", [(False, 10), (True, 10), (True, 800)])
+def test_snapshot_failure_preserves_baseline_exit_and_minute_publish(tmp_path, monkeypatch, base_ok, elapsed):
+    from qsys.core.calendar import AShareCalendar
+    from qsys.ops.services import ServiceRun
+
+    api = daily_archive
+    args = api._parser().parse_args([
+        "--warehouse", str(tmp_path), "--kpl-auction-snapshot-root", str(tmp_path / "shadow"),
+    ])
+    monkeypatch.setattr(api, "datetime", SimpleNamespace(now=lambda: datetime(2026, 9, 16, 16)))
+    monkeypatch.setattr(api, "load_trading_calendar", lambda _: AShareCalendar([date(2026, 9, 15), DAY]))
+    monkeypatch.setattr(api, "load_tushare_config", lambda _: SimpleNamespace(token="test"))
+    monkeypatch.setattr(api, "sync_premarket_suspensions", lambda *a, **kw: SimpleNamespace(
+        row_count=0, detail="test", accepted=True, unresolved_ids=(), observation_id="fixture"))
+    instruments = pl.DataFrame({"symbol": ["000001.SZ"], "board": ["main"],
+                                "list_date": [date(1992, 3, 27)], "delist_date": [date(2027, 1, 1)]})
+    monkeypatch.setattr(api, "_archive_instruments", lambda *a: instruments)
+    days = pl.DataFrame({"symbol": ["000001.SZ"], "dt": [DAY]})
+    monkeypatch.setattr(api, "candidate_stock_days", lambda *a, **kw: days)
+    monkeypatch.setattr(api, "drop_suspended", lambda _, frame: frame)
+    monkeypatch.setattr(api, "_paper_fills", lambda _: pl.DataFrame())
+    monkeypatch.setattr(api, "held_stock_days", lambda *a: days.clear())
+    monkeypatch.setattr(api, "missing_stock_days", lambda _, frame: frame.clear())
+    monkeypatch.setattr(api, "_check_minute_days", lambda *a: 0)
+    calls = []
+    clock = iter([0, elapsed])
+    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: next(clock), time=lambda: 0))
+
+    def baseline(args, warehouse, wanted, *a):
+        calls.append(wanted.rows())
+        return base_ok
+
+    def timeout(command, payload, deadline):
+        calls.append((json.loads(payload)["base"], deadline))
+        raise TimeoutError("fixture")
+
+    monkeypatch.setattr(api, "_archive_auction", baseline)
+    monkeypatch.setattr(api, "_run_increment", timeout)
+    monkeypatch.setattr(api, "_publish_canonical_minutes", lambda *a: calls.append("published"))
+    with ServiceRun.open(None, "daily-archive") as run:
+        rc = api._archive(args, run)
+    assert rc == (0 if base_ok else 1)
+    assert run.status == ("warning" if base_ok else "failed")
+    expected = [(["000001.SZ"], min(elapsed + 300, 900))] if base_ok else []
+    assert calls == [days.rows(), *expected, "published"]
+
+
+@pytest.mark.parametrize("arrived", [[], [0], [1], [0, 1]])
+def test_snapshot_baseline_requires_every_missing_stock_day(tmp_path, monkeypatch, arrived):
+    from qsys.data.storage import Warehouse
+
+    args = daily_archive._parser().parse_args([
+        "--work-root", str(tmp_path / "work"), "--kpl-auction-snapshot-root", str(tmp_path / "shadow"),
+    ])
+    warehouse = Warehouse(tmp_path / "wh")
+    prior = date(2026, 9, 15)
+    wanted = pl.DataFrame({"symbol": ["000001.SZ", "600036.SH"], "dt": [prior, DAY]})
+
+    def receive(cmd, **kwargs):
+        if cmd[0] == "scp" and "*.parquet" in cmd[-2]:
+            rows = [("000002.SZ", DAY)] + [wanted.row(i) for i in arrived]
+            ticks = pl.DataFrame({
+                "symbol": [s for s, _ in rows], "dt": [d for _, d in rows],
+                "ts": [datetime(d.year, d.month, d.day, 9, 20) for _, d in rows],
+                **{name: [1] * len(rows) for name in schema.AUCTION_TICKS.names[3:]},
+            })
+            ticks.write_parquet(cmd[-1] + "/auction_00000.parquet")
+        return ""
+
+    monkeypatch.setattr(daily_archive, "run", receive)
+    ok = daily_archive._archive_auction(args, warehouse, wanted, ["ssh"], "fixture", "20260916")
+    assert ok == (len(arrived) == 2)
+    assert daily_archive.missing_auction_days(warehouse, wanted).height == 2 - len(arrived)

@@ -29,11 +29,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import selectors
+import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import redirect_stdout
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -434,6 +439,10 @@ def _archive_auction(args, warehouse, wanted, ssh, key, stamp, run_id=None) -> b
         return True
 
     work_root = Path(args.work_root)
+    scoped = getattr(args, "kpl_auction_snapshot_root", None) is not None
+    if scoped:
+        work_root.mkdir(parents=True, exist_ok=True)
+        work_root = Path(tempfile.mkdtemp(prefix=f"auction-{stamp}-", dir=work_root))
     local = work_root / "auction-incoming"
     local.mkdir(parents=True, exist_ok=True)
     manifest = work_root / f"auction_manifest_{stamp}.csv"
@@ -477,14 +486,153 @@ def _archive_auction(args, warehouse, wanted, ssh, key, stamp, run_id=None) -> b
             transport.close()
 
     result = import_auction_ticks(
-        warehouse, local, archive_dir=work_root / "auction-done"
+        warehouse, local, archive_dir=work_root / "auction-done",
+        allowed_days=missing if scoped else None,
     )
     print(f"竞价 tick 导入 {result.files} 文件 / {result.rows:,} 笔 / "
           f"{result.errors} 错误")
     if result.errors:
         log.error("archive.auction_import_errors", errors=result.errors)
         return False
+    if scoped:
+        remaining = missing_auction_days(warehouse, missing)
+        if remaining.height:
+            log.error("archive.auction_incomplete", missing=remaining.height)
+            return False
     return True
+
+
+def _snapshot_pool(root: Path, day: date, previous: date, limit: int) -> list[str]:
+    from qsys.research.kpl_auction_shadow.io_guard import (
+        compute_payload_sha256, read_json_safe, verify_premarket_chain,
+    )
+
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise ValueError("盘前快照根必须是无软链接的绝对路径")
+    ok, reason, entry = verify_premarket_chain(root, session=day)
+    if not ok or not entry:
+        raise ValueError(reason)
+    snap = read_json_safe(root, f"snapshots/premarket_{day:%Y%m%d}.json")
+    if not snap or compute_payload_sha256(snap) != entry["snapshot_sha256"]:
+        raise ValueError("验链后盘前快照发生变化")
+    if (type(snap["schema_version"]) is not int or snap["schema_version"] != 1 or snap["session"] != day.isoformat()
+            or snap["prev_day"] != previous.isoformat() or previous >= day
+            or snap["frozen_at"] != entry["frozen_at"]):
+        raise ValueError("快照版本、交易日或冻结时间错误")
+    zt, pool = snap["pools"]["zt_only"], snap["pools"]["expanded"]
+    for symbols in (zt, pool):
+        if (not isinstance(symbols, list) or symbols != sorted(set(symbols))
+                or any(not re.fullmatch(r"(?:[036][0-9]{5})\.(SH|SZ)", s) for s in symbols)):
+            raise ValueError("快照池证券列表无效")
+    if (not pool or type(snap["sentiment"]["n_zt"]) is not int
+            or len(zt) != snap["sentiment"]["n_zt"] or not set(zt) <= set(pool)
+            or not 0 <= len(pool) - len(zt) <= min(limit, 200)):
+        raise ValueError("快照池数量或包含关系错误")
+    return pool
+
+
+def _snapshot_increment(args, day, previous, base, instruments, ssh, key, run_id):
+    from qsys.research.kpl_auction_shadow.settle import _load_auction_ticks
+
+    warehouse = Warehouse(Path(args.warehouse))
+    pool = _snapshot_pool(Path(args.kpl_auction_snapshot_root), day, previous,
+                          args.max_extra_auction_symbols)
+    if instruments["symbol"].n_unique() != instruments.height or not set(pool) <= set(instruments["symbol"]):
+        raise ValueError("扩大池包含当日主表外证券")
+    days = pl.DataFrame({"symbol": pool, "dt": [day] * len(pool)})
+    listed = instruments.filter(pl.col("list_date") <= day)
+    if not set(pool) <= set(listed["symbol"]):
+        raise ValueError("快照池存在未上市证券或缺少上市日期")
+    eligible = _before_delisting(drop_suspended(WarehouseQuery(warehouse), days), listed)
+    extra = eligible.filter(~pl.col("symbol").is_in(base))
+    error = ""
+    try:
+        if extra.height and not _archive_auction(args, warehouse, extra, ssh, key, day.strftime("%Y%m%d"), run_id):
+            error = "扩大池增量下载或导入失败"
+    except Exception as exc:
+        error = f"扩大池增量异常 {type(exc).__name__}"
+    groups = {"baseline": set(base), "extra": set(extra["symbol"]), "expanded": set(eligible["symbol"])}
+    prices, _ = _load_auction_ticks(warehouse.root, day, groups["baseline"] | groups["expanded"])
+    p20 = {s for s, (a, _) in prices.items() if a is not None}
+    p24 = {s for s, (_, b) in prices.items() if b is not None}
+    progress = {"frozen": len(pool)}
+    for name, symbols in groups.items():
+        progress[name] = {"eligible": len(symbols), "p20": len(symbols & p20),
+                          "p24": len(symbols & p24), "both": len(symbols & p20 & p24)}
+        if not symbols <= p20 & p24:
+            error = error or "竞价检查点覆盖不完整"
+    return {"progress": progress, "warning": error}
+
+
+def _snapshot_worker():
+    with redirect_stdout(sys.stderr):
+        data = json.load(sys.stdin)
+        day = date.fromisoformat(data["day"])
+        instruments = pl.DataFrame({
+            "symbol": data["symbols"],
+            "list_date": [date.fromisoformat(d) if d else None for d in data["listed"]],
+            "delist_date": [date.fromisoformat(d) if d else None for d in data["delisted"]],
+        }, schema={"symbol": pl.String, "list_date": pl.Date, "delist_date": pl.Date})
+        result = _snapshot_increment(
+            argparse.Namespace(**data["args"]), day, date.fromisoformat(data["previous"]),
+            data["base"], instruments, data["ssh"], data["key"], data["run_id"],
+        )
+    json.dump(result, sys.stdout)
+
+
+def _run_increment(command, payload, deadline):
+    # 先 exec，再经管道交付输入，连同解释器初始化、收发与退出一起计时。
+    if time.monotonic() >= deadline - 5:
+        raise TimeoutError("分钟线预留时间不足")
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            start_new_session=True)
+    try:
+        remaining = deadline - 5 - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("增量启动超时")
+        output, _ = proc.communicate(payload, timeout=remaining)
+        if proc.returncode:
+            raise RuntimeError(f"增量进程退出 {proc.returncode}")
+        return json.loads(output)
+    except BaseException:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait(timeout=max(0, deadline - time.monotonic()))
+        raise
+
+
+def _archive_snapshot(args, step, sessions, baseline, instruments, ssh, key, run_id, started):
+    try:
+        deadline = min(started + 900, time.monotonic() + 300)
+        previous, day = sessions[-2:]
+        payload = json.dumps({
+            "args": vars(args), "day": day.isoformat(), "previous": previous.isoformat(),
+            "base": baseline.filter(pl.col("dt") == day)["symbol"].to_list(),
+            "symbols": instruments["symbol"].to_list(),
+            "listed": [d.isoformat() if d else None for d in instruments["list_date"]],
+            "delisted": [d.isoformat() if d else None for d in instruments["delist_date"]],
+            "ssh": ssh, "key": key, "run_id": run_id,
+        }).encode()
+        result = _run_increment(
+            [sys.executable, "-B", "-c",
+             "from qsys.data.daily_archive_cli import _snapshot_worker; _snapshot_worker()"],
+            payload, deadline,
+        )
+        if not isinstance(result["progress"], dict) or not isinstance(result["warning"], str):
+            raise ValueError("扩大池结果格式错误")
+        step.progress = result["progress"]
+        step.detail = json.dumps(step.progress, ensure_ascii=False)
+        if result["warning"]:
+            step.warn(result["warning"] + "，" + step.detail)
+    except subprocess.TimeoutExpired:
+        step.warn("扩大池本地超时，Windows 下载终态未知，保留首板归档，不重放请求")
+    except Exception as exc:
+        step.warn(f"扩大池未完成，保留首板归档，不重放请求（{type(exc).__name__}: {str(exc)[:160]}）")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -537,7 +685,12 @@ def _parser() -> argparse.ArgumentParser:
         "--etf-minute-sync", action="store_true",
         help="归档受管宽基 ETF 1 分钟线至独立表 etf_minute_bars（#771，默认关闭兼容 N-1）",
     )
-    parser.add_argument(
+    expansion = parser.add_mutually_exclusive_group()
+    expansion.add_argument(
+        "--kpl-auction-snapshot-root",
+        help="按已验链盘前快照补齐最近已收盘交易日的扩大池竞价（默认关闭）",
+    )
+    expansion.add_argument(
         "--include-kpl-hot-candidates", action="store_true",
         help="扩大竞价逐笔采集池，追加 T-1 开盘啦高人气主线核心（默认关闭兼容 N-1）",
     )
@@ -562,6 +715,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _archive(args, service_run: ServiceRun) -> int:
+    archive_started = time.monotonic()
     warehouse = Warehouse(Path(args.warehouse))
     now = datetime.now()
     today = now.date()
@@ -656,16 +810,16 @@ def _archive(args, service_run: ServiceRun) -> int:
                 for msg in kpl_warnings:
                     step.warn(msg)
             # 与分钟线同样扣掉全天停牌并按当日直取主表扣掉退市日（#531）
-            auction_ok = _archive_auction(
-                args, warehouse,
-                _before_delisting(drop_suspended(
-                    WarehouseQuery(warehouse),
-                    auction_wanted,
-                ), instruments),
-                ssh, key, stamp, service_run.run_id,
-            )
+            baseline = _before_delisting(drop_suspended(
+                WarehouseQuery(warehouse), auction_wanted,
+            ), instruments)
+            auction_ok = _archive_auction(args, warehouse, baseline, ssh, key, stamp, service_run.run_id)
             if not auction_ok:
                 step.fail("竞价采集或导入失败；QMT 只留约 20 个交易日，需尽快补采")
+        if args.kpl_auction_snapshot_root is not None and auction_ok:
+            with service_run.step("竞价逐笔（盘前扩大池）", table="auction_ticks") as step:
+                _archive_snapshot(args, step, sessions, baseline, instruments, ssh, key,
+                                  service_run.run_id, archive_started)
     if args.only_auction:
         print(f"=== 只做竞价 tick，完成，耗时 {(time.time()-started)/60:.1f} 分钟 ===")
         return _exit_code(
