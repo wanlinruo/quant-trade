@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
@@ -132,7 +133,7 @@ def _load_auction_ticks(
     vol_col = "bid_vol1" if "bid_vol1" in schema_cols else ("bid1_volume" if "bid1_volume" in schema_cols else None)
     sel_cols = ["symbol", "ts", "bid1"] + ([vol_col] if vol_col else [])
     df = (
-        lf.filter(pl.col("symbol").is_in(sorted(symbols)))
+        lf.filter(pl.col("symbol").is_in(sorted(symbols)) & (pl.col("ts").dt.date() == session))
         .select(sel_cols)
         .collect()
         .with_columns([
@@ -140,10 +141,12 @@ def _load_auction_ticks(
                 pl.col("ts").dt.hour().cast(pl.Int32) * 3600
                 + pl.col("ts").dt.minute().cast(pl.Int32) * 60
                 + pl.col("ts").dt.second().cast(pl.Int32)
-            ).alias("sec")
+            ).alias("sec"),
+            pl.col("ts").dt.time().is_between(time(9, 20), time(9, 20, 15)).alias("by_p20"),
+            pl.col("ts").dt.time().is_between(time(9, 20), time(9, 24)).alias("by_p24"),
         ])
         .filter((pl.col("sec") >= 9 * 3600 + 15 * 60) & (pl.col("sec") <= 9 * 3600 + 25 * 60 + 5))
-        .sort(["symbol", "sec"])
+        .sort(["symbol", "ts"], maintain_order=True)
     )
     micro: dict[str, tuple[float | None, float | None]] = {}
     traces: dict[str, list[dict[str, Any]]] = {}
@@ -155,12 +158,12 @@ def _load_auction_ticks(
         last_bucket = -1
         for row in grp.iter_rows(named=True):
             b1 = float(row["bid1"] or 0.0)
-            if b1 <= 0:
+            if not math.isfinite(b1) or b1 <= 0:
                 continue
             sec_i = int(row["sec"])
-            if 9 * 3600 + 20 * 60 <= sec_i <= 9 * 3600 + 21 * 60 and p20 is None:
+            if row["by_p20"]:
                 p20 = b1
-            if 9 * 3600 + 20 * 60 <= sec_i <= 9 * 3600 + 24 * 60:
+            if row["by_p24"]:
                 p24 = b1
             bucket = sec_i // 30
             if bucket != last_bucket:

@@ -43,6 +43,7 @@ def import_auction_ticks(
     incoming_dir: Path,
     *,
     archive_dir: Path | None = None,
+    allowed_days: pl.DataFrame | None = None,
 ) -> ImportResult:
     """导入目录下所有 parquet。返回统计。"""
     incoming = Path(incoming_dir)
@@ -61,11 +62,14 @@ def import_auction_ticks(
                 raise ValueError(f"missing columns: {sorted(missing)}")
             # 跨机传过来的 parquet 可能是别的时间精度/整数宽度。
             # 统一 cast 成仓库 schema，不合就当坏文件处理。
-            frames.append(
-                pl.from_arrow(frame.select(_COLUMNS).to_arrow().cast(
-                    schema.AUCTION_TICKS
-                ))
-            )
+            ticks = pl.from_arrow(frame.select(_COLUMNS).to_arrow().cast(schema.AUCTION_TICKS))
+            if allowed_days is not None:
+                # Windows 同日目录按断点续传，可能同时包含首板、增量和旧批次。
+                ticks = ticks.filter(pl.col("ts").dt.date() == pl.col("dt")).join(
+                    allowed_days, on=["symbol", "dt"], how="semi", maintain_order="left",
+                )
+            if ticks.height:
+                frames.append(ticks)
             good.append(path)
         except Exception as exc:  # 单个坏文件不中断整批
             errors += 1

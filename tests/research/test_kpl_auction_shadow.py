@@ -270,3 +270,42 @@ def test_prepare_and_settle_end_to_end_with_idempotency(tmp_path: Path):
     trades_lines = (shadow_root / "ledger/trades.jsonl").read_text(encoding="utf-8").strip().splitlines()
     assert len(trades_lines) == s2["closed_trades"]
     assert "E3移动止盈" in trades_lines[0]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_settlement_uses_last_valid_bid_at_exact_checkpoints(tmp_path: Path, legacy: bool):
+    from qsys.research.kpl_auction_shadow.settle import _load_auction_ticks
+
+    day = date(2026, 12, 25)
+    root = tmp_path / "auction_ticks/year=2026"
+    if legacy:
+        root /= "date=20261225"
+    root.mkdir(parents=True)
+    rows = [
+        ("A", "09:24:00.000001", 99.0),
+        ("A", "09:24:00", 13.0),
+        ("A", "09:20:15", 10.5),
+        ("A", "09:20:15", 11.0),
+        ("A", "09:20:14.900000", 10.0),
+        ("A", "09:20:15.000001", 12.0),
+        ("B", "09:20:00", 5.0),
+        ("B", "09:20:10", float("nan")),
+        ("B", "09:20:11", float("inf")),
+        ("B", "09:20:15", None),
+        ("B", "09:23:59", 0.0),
+        ("C", "09:19:59", 4.0),
+        ("C", "09:20:16", 6.0),
+        ("D", "09:20:01", -1.0),
+    ]
+    data = pl.DataFrame({
+        "symbol": [s for s, _, _ in rows] + ["B"],
+        "ts": [datetime.combine(day, time.fromisoformat(t)) for _, t, _ in rows]
+        + [datetime(2026, 12, 24, 9, 20, 12)],
+        "bid1": [v for _, _, v in rows] + [77.0],
+    })
+    if not legacy:
+        data = data.with_columns(pl.lit(day).alias("dt"))
+    data.write_parquet(root / "part.parquet")
+    prices, traces = _load_auction_ticks(tmp_path, day, set("ABCD"))
+    assert prices == {"A": (11.0, 13.0), "B": (5.0, 5.0), "C": (None, 6.0), "D": (None, None)}
+    assert [p["price"] for p in traces["B"]] == [5.0]

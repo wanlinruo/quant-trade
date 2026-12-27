@@ -163,3 +163,29 @@ def test_lookups_on_an_empty_warehouse_return_nothing(warehouse, fn):
         args = (*args, datetime(2026, 9, 8, 9, 25))
 
     assert fn(*args) == {}
+
+
+def test_manifest_scope_isolates_shared_windows_directory(warehouse, tmp_path, monkeypatch):
+    base = tick("600036.SH", "09:20:03", 41.07)
+    extra = tick("000001.SZ", "09:20:09", 12.0)
+    write_incoming(tmp_path / "base", [base])
+    import_auction_ticks(warehouse, tmp_path / "base")
+    incoming = tmp_path / "mixed"
+    write_incoming(incoming, [
+        dict(base, bid1=99.0), extra, dict(extra, ts=datetime(2026, 9, 7, 9, 20)),
+        dict(extra, symbol="000002.SZ"),
+    ])
+    allowed = pl.DataFrame({"symbol": ["000001.SZ"], "dt": [DAY]})
+    path = warehouse.path_for("auction_ticks", DAY.year)
+    original = path.read_bytes()
+    with monkeypatch.context() as patch:
+        def interrupt(*args):
+            raise OSError("replace interrupted")
+
+        patch.setattr("qsys.data.storage.os.replace", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            import_auction_ticks(warehouse, incoming, allowed_days=allowed)
+    assert path.read_bytes() == original
+    assert import_auction_ticks(warehouse, incoming, allowed_days=allowed).rows == 1
+    got = WarehouseQuery(warehouse).auction_ticks(None, DAY, DAY)
+    assert sorted(got.select("symbol", "bid1").rows()) == [("000001.SZ", 12.0), ("600036.SH", 41.07)]
