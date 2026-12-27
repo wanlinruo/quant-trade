@@ -10,7 +10,10 @@ from pathlib import Path
 from qsys.backtest.modes import RESEARCH, check_entry, decimal_job, ordinary, valid_job_id, valid_pricing
 from qsys.backtest.research_report import pending
 from qsys.backtest.runner import execute_backtest
-from qsys.backtest.workbench import WorkbenchStore
+from qsys.backtest.workbench import WorkbenchStore, version_id_for
+
+# 工作台受管 KPL 的固定 ID。名称和草稿均可编辑，当前没有支持历史输入的版本。
+_MANAGED_KPL_ID = "8d52c51793404369b1ca708ac2bb5d57"
 
 
 def main() -> int:
@@ -26,15 +29,21 @@ def main() -> int:
     if job is None or job.status != "running" or not valid_job_id(job.id):
         return 2
     workspace = Path(args.db).parent / "jobs" / job.id
-    if workspace.is_symlink() or workspace.parent.is_symlink():
+    if workspace.is_symlink() or workspace.parent.is_symlink() or (workspace / "run.log").is_symlink():
         return 2
     workspace.mkdir(parents=True, exist_ok=True)
-    source = store.source_for_job(job.id)
-    strategy_file = workspace / "strategy.py"
-    with strategy_file.open("x", encoding="utf-8", newline="") as stream:
-        stream.write(source)
     config = job.config
     try:
+        if job.strategy_id == _MANAGED_KPL_ID:
+            raise ValueError(
+                "KPL 历史回测尚未接入盘前快照和竞价逐笔数据，当前版本仅支持模拟盘。"
+            )
+        source = store.source_for_job(job.id)
+        if version_id_for(job.strategy_id, source) != job.version_id:
+            raise ValueError("回测任务策略版本不一致")
+        strategy_file = workspace / "strategy.py"
+        with strategy_file.open("x", encoding="utf-8", newline="") as stream:
+            stream.write(source)
         if not valid_pricing(job.id, config):
             raise ValueError("工作台滑点版本不一致")
         mode = config.get("entry_fill", "open")
