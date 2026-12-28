@@ -1,5 +1,6 @@
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -24,11 +25,11 @@ def paper_db(path, events=(), runs=(), accounts=None):
     accounts = accounts or [("a", "模拟一号", None)]
     with sqlite3.connect(path) as con:
         con.execute("CREATE TABLE paper_accounts (id TEXT,name TEXT,status TEXT,"
-                    "activation_date TEXT,config_json TEXT)")
+                    "activation_date TEXT,config_json TEXT,strategy_id TEXT,version_id TEXT)")
         con.execute("CREATE TABLE paper_events (account_id TEXT,event_key TEXT,status TEXT,detail TEXT)")
         con.execute("CREATE TABLE paper_strategy_runs (account_id TEXT,event_key TEXT,session TEXT,error TEXT)")
         con.executemany(
-            "INSERT INTO paper_accounts VALUES (?,?,'running','2026-09-21',?)",
+            "INSERT INTO paper_accounts(id,name,status,activation_date,config_json) VALUES (?,?,'running','2026-09-21',?)",
             [(i, n, c) for i, n, c in accounts],
         )
         con.executemany("INSERT INTO paper_events VALUES (?,?,?,?)", events)
@@ -204,3 +205,84 @@ def test_unreadable_params_fall_back_to_the_default_instead_of_failing(tmp_path)
     assert account_auction_time(None) == DEFAULT_AUCTION
     assert account_auction_time("这不是 json") == DEFAULT_AUCTION
     assert account_auction_time('{"params": {"auction_at": "09:00"}}') == DEFAULT_AUCTION
+
+
+def kpl_keys():
+    from qsys.paper.runtime import PaperRuntime
+    from qsys.strategy.kpl_auction_resonance import KplAuctionResonanceStrategy
+    from qsys.strategy.schedule import Schedule
+
+    ctx = SimpleNamespace(schedule=Schedule(), state={})
+    KplAuctionResonanceStrategy().on_init(ctx)
+    events = PaperRuntime._events(ctx, datetime.fromisoformat(DAY).date())
+    return [f"{DAY}:{phase.value}:{at.isoformat()}" for at, phase in events]
+
+
+def kpl_db(tmp_path, keys, *, other=False, version="9865ca4ac167b823", runs=()):
+    accounts = [("kpl", "改名后", None)]
+    events = [("kpl", key, "completed", "") for key in keys]
+    if other:
+        accounts.append(("ordinary", "KPL主线竞价-模拟", EARLY))
+        events.extend([("ordinary", f"{DAY}:session_start:09:15:00", "completed", ""),
+                       ("ordinary", f"{DAY}:auction:09:25:10", "completed", "")])
+    path = paper_db(tmp_path / "paper.sqlite3", events, runs, accounts)
+    with sqlite3.connect(path) as con:
+        con.execute("UPDATE paper_accounts SET strategy_id=?,version_id=? WHERE id='kpl'",
+                    ("8d52c51793404369b1ca708ac2bb5d57", version))
+    return path
+
+
+def test_kpl_and_ordinary_account_at_actual_alert_time(tmp_path):
+    keys = kpl_keys()
+    assert len(keys) == 21 and not any(":auction:" in key for key in keys)
+    path = kpl_db(tmp_path, keys[:5], other=True)
+    got = assess_paper(path, datetime.fromisoformat(f"{DAY}T09:31:32"))
+    assert got.state == HEALTHY and got.completed == got.expected == 7
+    with sqlite3.connect(path) as con:
+        con.execute("DELETE FROM paper_events WHERE account_id='ordinary' AND event_key LIKE '%:auction:%'")
+    got = assess_paper(path, datetime.fromisoformat(f"{DAY}T09:31:32"))
+    assert got.state == DOWN and "auction:09:25:10" in got.detail
+
+
+def test_kpl_checks_each_runtime_event_including_afternoon(tmp_path):
+    keys = kpl_keys()
+    path = kpl_db(tmp_path, keys)
+    now = datetime.fromisoformat(f"{DAY}T15:35:00")
+    got = assess_paper(path, now)
+    assert got.state == HEALTHY and got.expected == got.completed == len(keys)
+    for key in keys:
+        with sqlite3.connect(path) as con:
+            con.execute("DELETE FROM paper_events WHERE event_key=?", (key,))
+        got = assess_paper(path, now)
+        assert got.state == DOWN and key.split(":", 1)[1] in got.detail
+        assert got.completed == len(keys) - 1
+        with sqlite3.connect(path) as con:
+            con.execute("INSERT INTO paper_events VALUES ('kpl',?,'completed','')", (key,))
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_kpl_real_checkpoint_delay_and_failure(tmp_path, running):
+    keys = kpl_keys()
+    path = kpl_db(tmp_path, keys[:5])
+    if running:
+        with sqlite3.connect(path) as con:
+            con.execute("INSERT INTO paper_events VALUES ('kpl',?,'running','')", (keys[5],))
+    at = datetime.fromisoformat(f"{DAY}T09:32:00")
+    for seconds, state in [(9, HEALTHY), (10, DEGRADED), (90, DEGRADED), (91, DOWN)]:
+        got = assess_paper(path, at + timedelta(seconds=seconds))
+        assert got.state == state
+        if state != HEALTHY:
+            assert "checkpoint:09:32:00" in got.detail
+
+
+def test_kpl_strategy_run_error_still_fails(tmp_path):
+    keys = kpl_keys()
+    path = kpl_db(tmp_path, keys, runs=[("kpl", keys[4], DAY, "竞价失败")])
+    got = assess_paper(path, datetime.fromisoformat(f"{DAY}T09:25:25"))
+    assert got.state == DOWN and "竞价失败" in got.detail
+
+
+def test_unknown_managed_kpl_version_fails_before_first_event(tmp_path):
+    path = kpl_db(tmp_path, [], version="unverified")
+    got = assess_paper(path, datetime.fromisoformat(f"{DAY}T09:00:00"))
+    assert got.state == DOWN and got.reason_code == "strategy_schedule_unknown"
