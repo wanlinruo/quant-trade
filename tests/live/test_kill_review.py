@@ -111,17 +111,95 @@ def test_fuse_reason_requires_confirmation():
 
 
 def test_broker_vs_own_orders():
-    def state(broker, own):
+    def state(broker, own, *, confirmed_by="x", external_orders_confirmed=False):
         acc = inputs().account.model_copy(update={"active_order_count": broker})
-        return items(review(inputs(account=acc, own_pending=own), confirmed_by="x", now=NOW))["orders.broker_vs_own"]
+        return items(review(
+            inputs(account=acc, own_pending=own),
+            confirmed_by=confirmed_by,
+            now=NOW,
+            external_orders_confirmed=external_orders_confirmed,
+        ))["orders.broker_vs_own"]
     assert state(0, 0).state == "pass"
     more = state(1, 0)
     assert more.state == "confirm" and "多 1" in more.detail and "#666" in more.detail
     assert state(0, 1).state == "fail"
+    # 维护者显式确认外部委托来源后放行，未传 confirmed_by 或空白不放行
+    confirmed = state(1, 0, confirmed_by="维护者", external_orders_confirmed=True)
+    assert confirmed.state == "pass" and confirmed.observed["external_orders_confirmed"] is True
+    assert state(1, 0, confirmed_by=None, external_orders_confirmed=True).state == "confirm"
+    assert state(1, 0, confirmed_by="   ", external_orders_confirmed=True).state == "confirm"
+    # 本系统比券商多时绝不因外部委托确认而放行
+    assert state(0, 1, confirmed_by="维护者", external_orders_confirmed=True).state == "fail"
+    # broker > own_pending > 0 时 own_pending 仍阻断 ready
+    acc2 = inputs().account.model_copy(update={"active_order_count": 2})
+    r_mixed = review(inputs(account=acc2, own_pending=1), confirmed_by="维护者", now=NOW, external_orders_confirmed=True)
+    assert items(r_mixed)["orders.broker_vs_own"].state == "pass"
+    assert items(r_mixed)["orders.own_pending"].state == "confirm"
+    assert r_mixed.overall == "needs_confirmation"
     assert state(None, 0).state == "unknown" and state(0, None).state == "unknown"
     own = items(review(inputs(own_pending=2, account=inputs().account.model_copy(update={"active_order_count": 2})),
                        confirmed_by="x", now=NOW))["orders.own_pending"]
     assert own.state == "confirm" and own.observed == {"own_pending": 2}
+
+
+def test_blank_confirmed_by_blocks_all_confirmations():
+    r = review(
+        inputs(local_kill_reason="manual", redis_kill_reason="manual"),
+        confirmed_by="   ",
+        now=NOW,
+        trigger_cleared_confirmed=True,
+        external_orders_confirmed=True,
+    )
+    assert items(r)["maintainer.confirmation"].state == "confirm"
+    assert items(r)["trigger.cleared"].state == "confirm"
+    assert r.overall == "needs_confirmation"
+
+
+def test_external_orders_confirmation_updates_fingerprint_only_when_effective():
+    acc1 = inputs().account.model_copy(update={"active_order_count": 1})
+    r_unconf = review(inputs(account=acc1, own_pending=0), confirmed_by="维护者", now=NOW)
+    r_conf = review(inputs(account=acc1, own_pending=0), confirmed_by="维护者", now=NOW, external_orders_confirmed=True)
+    assert r_unconf.input_fingerprint != r_conf.input_fingerprint
+    # broker == own_pending 时 external_orders_confirmed 不改变指纹
+    r_eq_off = review(inputs(), confirmed_by="维护者", now=NOW, external_orders_confirmed=False)
+    r_eq_on = review(inputs(), confirmed_by="维护者", now=NOW, external_orders_confirmed=True)
+    assert r_eq_off.input_fingerprint == r_eq_on.input_fingerprint
+
+
+def test_gather_reads_dispatch_states_including_uncheckpointed_wal(tmp_path):
+    import sqlite3
+    from qsys.live.kill_review import gather
+    from qsys.live.store import LiveStore
+    from qsys.live.transport import MemoryTransport
+
+    db = tmp_path / "live-state.sqlite3"
+    store = LiveStore(db)
+    store.save(Portfolio(100_000.0), {}, {}, at=NOW, initial_value=100_000.0)
+    store.pin_reader_sidecars()
+    try:
+        # 构造未 checkpoint 的 WAL 写入（含 dispatch:unknown / dispatching / transport_received）
+        con = sqlite3.connect(db)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("INSERT INTO live_order_transitions(order_id, state, at) VALUES ('o1', 'dispatch:unknown', '2026-12-28T10:00:00+08:00')")
+        con.execute("INSERT INTO live_order_transitions(order_id, state, at) VALUES ('o2', 'dispatch:dispatching', '2026-12-28T10:00:01+08:00')")
+        con.execute("INSERT INTO live_order_transitions(order_id, state, at) VALUES ('o3', 'dispatch:transport_received', '2026-12-28T10:00:02+08:00')")
+        con.commit()
+        con.close()
+
+        assert db.with_name(db.name + "-wal").exists()
+        gathered = gather(
+            MemoryTransport(), redis_ok=False, heartbeat_prefix="state:heartbeat",
+            account_key="state:account", kill_key="control:kill", local_kill=None, state=db,
+        )
+        assert gathered.dispatch_counts == {"unknown": 1, "dispatching": 1, "transport_received": 1}
+        res = review(
+            inputs(dispatch_counts=gathered.dispatch_counts),
+            confirmed_by="维护者", now=NOW, external_orders_confirmed=True,
+        )
+        assert items(res)["orders.dispatch_attempts"].state == "fail"
+        assert res.overall == "blocked"
+    finally:
+        store.close()
 
 
 def test_missing_state_db_is_unknown():

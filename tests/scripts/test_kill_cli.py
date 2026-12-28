@@ -241,6 +241,14 @@ def test_kill_review_cli_record_atomic(at, monkeypatch, capsys):
     body = json.loads(target.read_text(encoding="utf-8"))
     assert body["overall"] == "needs_confirmation"
     assert [p.name for p in target.parent.iterdir()] == ["latest.json"]
+    # 显式传入 --confirm-external-orders 与 --confirmed-by 后返回 ready (0)
+    assert _run(monkeypatch, "review", "live", "--state", str(state), "--record", str(target),
+                "--confirmed-by", "维护者", "--confirm-external-orders") == 0
+    body_ok = json.loads(target.read_text(encoding="utf-8"))
+    assert body_ok["overall"] == "ready"
+    # 未传 --confirmed-by 时即便传 --confirm-external-orders 仍保持 needs_confirmation (3)
+    assert _run(monkeypatch, "review", "live", "--state", str(state), "--record", str(target),
+                "--confirm-external-orders") == 3
 
 
 def test_kill_review_is_read_only(at, monkeypatch, capsys):
