@@ -186,6 +186,7 @@ def _write_parquet(path, rows):
 
 def _quality(path, base, expected, halted, universe, manifest):
     latest = {}
+    previous_source = {}
     minutes = Counter()
     duplicate = disorder = future = previous = 0
     future_symbols = set()
@@ -197,13 +198,16 @@ def _quality(path, base, expected, halted, universe, manifest):
             x, ts, ns = row["symbol"], row["source_ms"], row["received_ns"]
             seconds[x[-2:]].add((ts - base) // 1000)
             minutes[(ts - base) // 60000] += 1
-            duplicate += ts == latest.get(x)
-            disorder += ts < latest.get(x, 0)
+            prior = latest.get(x)
+            if prior is not None:
+                duplicate += ts == previous_source[x]
+                disorder += ts < prior
+            previous_source[x] = ts
             is_future = ts > ns // 1000000 + 1000
             future += is_future
             require(ns >= previous, "回调接收时间倒退")
             previous = ns
-            latest[x] = max(ts, latest.get(x, 0))
+            latest[x] = ts if prior is None else max(ts, prior)
             if is_future:
                 future_symbols.add(x)
                 continue

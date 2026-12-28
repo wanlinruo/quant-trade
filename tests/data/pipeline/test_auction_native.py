@@ -154,3 +154,20 @@ def test_published_but_unconfirmed(bundle, failure, monkeypatch):
     assert receipt.samefile(receipt.with_suffix(".tmp"))
     with pytest.raises(FileExistsError):
         native.archive(*bundle, digest(src))
+
+
+def test_out_of_order_same_time_is_adjacent_not_historical_max(bundle):
+    src, _, _, _ = bundle
+    part = src / "part-0000.jsonl.gz"
+    first, second = [json.loads(line) for line in native.gzip.decompress(part.read_bytes()).splitlines()]
+    second[2]["time"] -= 1
+    data = native.gzip.compress(b"".join(json.dumps(row).encode() + b"\n" for row in [first, second, second]))
+    part.write_bytes(data)
+    manifest = src / "manifest.json"
+    meta = json.loads(manifest.read_bytes())
+    meta["parts"][0].update(bytes=len(data), rows=3, sha256=hashlib.sha256(data).hexdigest())
+    meta["stats"].update(rows=6, disorder=2)
+    manifest.write_text(json.dumps(meta))
+    report = native.archive(*bundle, digest(src))
+    assert report["adjacent_same_timestamp"] == 1
+    assert report["visible"]["09:20:15"] == 1
