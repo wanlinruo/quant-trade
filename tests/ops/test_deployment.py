@@ -564,8 +564,18 @@ def test_paper_and_shadow_components_have_independent_release_boundaries() -> No
     assert "--config /etc/qsys/components/paper/deploy.toml" in paper_dropin
     assert "--alert-ledger /home/ubuntu/qsys/var/alerts/paper" in paper_dropin
     assert "ExecStart=/opt/qsys/components/paper/current/venv/bin/qsys-paper" in paper_dropin
-    assert paper_dropin.count("ReadWritePaths=") == 3
-    assert "ReadWritePaths=/data/qsys" not in paper_dropin
+    # 保留重置和顺序，KPL 根只读，仅允许写入其 live 子目录。
+    assert [
+        line for line in paper_dropin.splitlines()
+        if line.partition("=")[0].strip() in {"ReadOnlyPaths", "ReadWritePaths"}
+    ] == [
+        "ReadWritePaths=",
+        "ReadWritePaths=/home/ubuntu/qsys/var/workbench",
+        "ReadWritePaths=/home/ubuntu/qsys/var/alerts/paper",
+        "ReadOnlyPaths=/etc/qsys/components/paper",
+        "ReadOnlyPaths=/data/qsys/kpl-shadow",
+        "ReadWritePaths=/data/qsys/kpl-shadow/live",
+    ]
     assert "scripts/run_paper.py" not in paper_dropin
 
     assert shadow["entrypoint"] == {
