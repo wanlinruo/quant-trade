@@ -475,11 +475,15 @@ def _build_default_quote_latest_reader(
 
     from qsys.live.messages import QuoteSnapshot
 
-    def _read_latest(_today: date) -> tuple[dict[str, dict[str, float]], datetime | None]:
+    def _load_latest() -> QuoteSnapshot | None:
         raw = transport.get_key(streams.quote_latest)
-        if not raw:
+        return QuoteSnapshot.model_validate_json(raw) if raw else None
+
+    def _read_latest(_today: date) -> tuple[dict[str, dict[str, float]], datetime | None]:
+        rec = getattr(market, "kpl_recorder", None)
+        snap = rec.read("themes", _load_latest) if rec is not None else _load_latest()
+        if snap is None:
             return {}, None
-        snap = QuoteSnapshot.model_validate_json(raw)
         out = {
             sym: {
                 "open": _pos_float(q.open, q.price),
