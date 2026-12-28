@@ -144,7 +144,7 @@ def request(role, command, consume):
             "-i", str(KEYS / role), "-oBatchMode=yes", "-oIdentitiesOnly=yes",
             "-oStrictHostKeyChecking=yes", "-oGlobalKnownHostsFile=/dev/null",
             f"-oUserKnownHostsFile={KEYS}/known_hosts", "-oConnectTimeout=8",
-            "-oServerAliveInterval=10", "-oServerAliveCountMax=2", "q250read@10.0.4.9", command]
+            "-oServerAliveInterval=10", "-oServerAliveCountMax=2", "q250native@10.0.4.9", command]
     with subprocess.Popen(args, stdout=subprocess.PIPE) as child:
         try:
             result = consume(child.stdout)
