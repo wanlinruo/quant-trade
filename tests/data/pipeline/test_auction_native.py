@@ -171,3 +171,15 @@ def test_out_of_order_same_time_is_adjacent_not_historical_max(bundle):
     report = native.archive(*bundle, digest(src))
     assert report["adjacent_same_timestamp"] == 1
     assert report["visible"]["09:20:15"] == 1
+
+
+def test_observation_change_blocks_publication(bundle):
+    src, root, _, day = bundle
+
+    def reject():
+        raise ValueError("observation changed")
+
+    with pytest.raises(ValueError, match="observation changed"):
+        native.archive(*bundle, digest(src), before_publish=reject)
+    assert not (root / day.isoformat() / "receipt.json").exists()
+    assert (root / day.isoformat() / "raw" / "manifest.json").is_file()
