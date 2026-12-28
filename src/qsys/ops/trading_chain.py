@@ -25,6 +25,20 @@ EVENTS = (
 )
 EVENT_WARN_AFTER_SECONDS = 10
 
+# #950：只识别已核对的受管包装器。监控不执行工作台源码，也不从已有事件反推应有事件。
+_KPL_STRATEGY_ID = "8d52c51793404369b1ca708ac2bb5d57"
+_KPL_VERSION_ID = "9865ca4ac167b823"
+
+
+def _kpl_events() -> tuple[tuple[str, time], ...]:
+    from qsys.strategy.kpl_auction_resonance import (
+        AUCTION_DECIDE_TIME, AUCTION_SAMPLE_TIMES, ENTRY_TIME, EXIT_MONITOR_TIMES,
+    )
+
+    points = (*AUCTION_SAMPLE_TIMES, AUCTION_DECIDE_TIME, ENTRY_TIME, *EXIT_MONITOR_TIMES)
+    return (("session_start", time(9, 15)), *(("checkpoint", at) for at in points),
+            ("bar", time(15)), ("session_end", time(15, 30)))
+
 
 def account_auction_time(config_json: str | None) -> time:
     """从模拟账户存档的配置里取 auction_at；取不到或不合法就用默认值。
@@ -78,10 +92,10 @@ def _key(day, phase: str, at: time) -> str:
     return f"{day}:{phase}:{at.isoformat()}"
 
 
-def _due(now: datetime, grace_seconds: float,
-         auction_at: time = DEFAULT_AUCTION) -> list[tuple[str, time, float]]:
+def _due(now: datetime, grace_seconds: float, auction_at: time = DEFAULT_AUCTION,
+         *, schedule: tuple[tuple[str, time], ...] = EVENTS) -> list[tuple[str, time, float]]:
     result = []
-    for phase, at in EVENTS:
+    for phase, at in schedule:
         at = auction_at if phase == "auction" else at
         age = (now - datetime.combine(now.date(), at)).total_seconds()
         if age >= EVENT_WARN_AFTER_SECONDS:
@@ -175,7 +189,7 @@ def assess_paper(path: Path, now: datetime, *, grace_seconds: float = 90) -> Cha
                     f"{failed_accounts} 个已生效模拟账户处于错误状态，请查看账户详情",
                 )
             accounts = con.execute(
-                "SELECT id,name,config_json FROM paper_accounts WHERE status='running' "
+                "SELECT id,name,config_json,strategy_id,version_id FROM paper_accounts WHERE status='running' "
                 "AND activation_date <= ?", (now.date().isoformat(),),
             ).fetchall()
             if not accounts:
@@ -193,12 +207,16 @@ def assess_paper(path: Path, now: datetime, *, grace_seconds: float = 90) -> Cha
     except (OSError, sqlite3.Error) as exc:
         return ChainAssessment(DOWN, "strategy_state_unavailable", str(exc))
     names = {row["id"]: row["name"] for row in accounts}
-    # 竞价时刻逐账户算：同时在跑的账户可以用不同的 auction_at
-    # （09-28 就是旧账户 09:30、新账户 09:25:10 并存）。
-    due_by_account = {
-        row["id"]: _due(now, grace_seconds, account_auction_time(row["config_json"]))
-        for row in accounts
-    }
+    due_by_account = {}
+    for row in accounts:
+        if row["strategy_id"] == _KPL_STRATEGY_ID:
+            if row["version_id"] != _KPL_VERSION_ID:
+                return ChainAssessment(
+                    DOWN, "strategy_schedule_unknown", f"{row['name']} 的 KPL 版本尚未核验事件日程",
+                )
+            due_by_account[row["id"]] = _due(now, grace_seconds, schedule=_kpl_events())
+        else:
+            due_by_account[row["id"]] = _due(now, grace_seconds, account_auction_time(row["config_json"]))
     if not any(due_by_account.values()):
         return ChainAssessment(HEALTHY, "strategy_events_not_due", "首个事件尚未到时")
     expected = [
