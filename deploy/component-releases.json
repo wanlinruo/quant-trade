@@ -174,7 +174,9 @@
         "MemoryMax=2G",
         "MemorySwapMax=1G",
         "CPUWeight=80",
-        "Environment=POLARS_MAX_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 QSYS_QUERY_MEMORY_MB=256 QSYS_QUERY_MAX_TEMP_MB=1024 QSYS_QUERY_THREADS=1 QSYS_QUERY_TEMP_ROOT=/tmp/qsys-paper-query PYTHONDONTWRITEBYTECODE=1"
+        "Environment=POLARS_MAX_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 QSYS_QUERY_MEMORY_MB=256 QSYS_QUERY_MAX_TEMP_MB=1024 QSYS_QUERY_THREADS=1 QSYS_QUERY_TEMP_ROOT=/tmp/qsys-paper-query PYTHONDONTWRITEBYTECODE=1",
+        "ReadOnlyPaths=/data/qsys/kpl-shadow",
+        "ReadWritePaths=/data/qsys/kpl-shadow/live"
       ]
     },
     "shadow-core": {
