@@ -256,7 +256,7 @@ class PublishedUnconfirmedError(RuntimeError):
     """正式收据已可见，必须先核对现场，禁止重放。"""
 
 
-def archive(src: Path, root: Path, warehouse: Path, day: date, digest: str):
+def archive(src: Path, root: Path, warehouse: Path, day: date, digest: str, *, before_publish=None):
     """root 为受信独占可写归档根。失败日保留现场，任何重跑均不得覆盖。"""
     for folder in (src, root, warehouse):
         _directory(folder)
@@ -292,6 +292,8 @@ def archive(src: Path, root: Path, warehouse: Path, day: date, digest: str):
     _write(tmp, json.dumps(report, sort_keys=True, allow_nan=False).encode())
     _sync(dest)
     _sync(root)
+    if before_publish is not None:
+        before_publish()
     # 发布硬链接是提交点。此后错误绝不能当作未归档重试，也不撤销已有收据。
     os.link(tmp, dest / "receipt.json")
     try:
