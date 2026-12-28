@@ -85,12 +85,15 @@ class RealtimeMarketFeed:
     def __init__(self, historical: MarketFeed, quotes: QuoteClient) -> None:
         self._historical, self._quotes = historical, quotes
         self._cache: dict[str, MarketQuote] = {}
+        self.kpl_recorder = None
 
     def bind(self, as_of: datetime):
         return RealtimeBoundMarket(self, self._historical.bind(as_of), as_of)
 
     def get(self, symbols: Sequence[str]) -> dict[str, MarketQuote]:
-        got = self._quotes.request(symbols)
+        rec = self.kpl_recorder
+        got = (rec.read("pool", self._quotes.request, symbols) if rec is not None
+               else self._quotes.request(symbols))
         self._cache.update(got)
         return got
 
@@ -131,6 +134,9 @@ class RealtimeBoundMarket:
         QMT get_full_tick 不给涨停价：早先读 quote.upper_limit，盘中永远为空，
         退出逻辑因此把封死涨停的持仓也当成「未涨停」卖掉（D-19）。
         """
+        rec = self._owner.kpl_recorder
+        if rec is not None:
+            return rec.read("limits", self._historical.limit_up_price, symbols, day)
         return self._historical.limit_up_price(symbols, day)
 
     def suspended_symbols(self, symbols, day):
@@ -184,8 +190,12 @@ class PaperRuntime:
         root = workspace / "paper" / account_id
         root.mkdir(parents=True, exist_ok=True)
         strategy_file = root / "strategy.py"
-        strategy_file.write_text(store.source(account_id), encoding="utf-8")
+        source = store.source(account_id)
+        strategy_file.write_text(source, encoding="utf-8")
         self.strategy = load_strategy(strategy_file, deps)
+        from qsys.paper.kpl_decision import recorder_for
+
+        self.market.kpl_recorder = recorder_for(account, self.strategy, source)
         self.feed, self.query = feed, query
         self.portfolio = store.portfolio(account_id)
         self.state = dict(account.state)
@@ -299,6 +309,8 @@ class PaperRuntime:
             elif phase is Phase.AUCTION:
                 self.strategy.on_auction(ctx)
             elif phase is Phase.CHECKPOINT:
+                if self.market.kpl_recorder is not None:
+                    self.market.kpl_recorder.start(moment)
                 self.strategy.on_checkpoint(ctx, moment.time())
             elif phase is Phase.BAR:
                 quotes = self.market.get([str(s) for s in self.universe])
@@ -321,11 +333,18 @@ class PaperRuntime:
                 self.id, key, self.portfolio, self.state, self.last_prices,
                 at=moment,
             )
+            if phase is Phase.CHECKPOINT and self.market.kpl_recorder is not None:
+                try:
+                    self.market.kpl_recorder.committed(key, self.strategy)
+                except Exception as exc:
+                    log.warning("kpl.decision_save_failed", event_key=key, error=str(exc))
             self._record_run(
                 key, moment, phase, report, started,
                 orders=orders, rejects=rejects, error="",
             )
         except Exception as exc:
+            if phase is Phase.CHECKPOINT and self.market.kpl_recorder is not None:
+                self.market.kpl_recorder.active = None
             try:
                 self.store.record_event_failure(self.id, key, str(exc))
             except Exception as store_exc:

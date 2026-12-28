@@ -16,6 +16,7 @@ SCRIPTS = [
     "auction_capture", "install_auction_capture", "archive_auction_native", "auction_transfer",
     "gen_frontend_contracts",
     "replay_public_minute_prefix",
+    "replay_kpl_decision",
     "known_warnings_baseline",
     "prune_component_releases",
     "live_stability_report",
