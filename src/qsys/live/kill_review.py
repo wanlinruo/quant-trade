@@ -123,9 +123,11 @@ def review(
     inputs: ReviewInputs, *, confirmed_by: str | None, now: datetime,
     run_id: str | None = None,
     trigger_cleared_confirmed: bool = False,
+    external_orders_confirmed: bool = False,
 ) -> KillReview:
     if now.tzinfo is None:
         raise ValueError("now 必须带时区")
+    confirmed = confirmed_by.strip() if isinstance(confirmed_by, str) and confirmed_by.strip() else None
     i = inputs
     gates = {
         "linux_local": i.local_kill_reason is not None,
@@ -184,10 +186,17 @@ def review(
         items["orders.broker_vs_own"] = _item("orders.broker_vs_own", "券商活动委托与本系统账本", "pass",
                                               f"一致（{broker} 笔）", broker=broker, own=i.own_pending)
     elif broker > i.own_pending:
-        items["orders.broker_vs_own"] = _item(
-            "orders.broker_vs_own", "券商活动委托与本系统账本", "confirm",
-            f"券商比本系统多 {broker - i.own_pending} 笔，须维护者确认来源（#666，不推断为人工委托）",
-            broker=broker, own=i.own_pending)
+        extra = broker - i.own_pending
+        if external_orders_confirmed and confirmed:
+            items["orders.broker_vs_own"] = _item(
+                "orders.broker_vs_own", "券商活动委托与本系统账本", "pass",
+                f"维护者（{confirmed}）已确认券商多出的 {extra} 笔活动委托为非本系统来源（#666）",
+                broker=broker, own=i.own_pending, external_orders_confirmed=True, confirmed_by=confirmed)
+        else:
+            items["orders.broker_vs_own"] = _item(
+                "orders.broker_vs_own", "券商活动委托与本系统账本", "confirm",
+                f"券商比本系统多 {extra} 笔，须维护者确认来源（#666，不推断为人工委托）",
+                broker=broker, own=i.own_pending)
     else:
         items["orders.broker_vs_own"] = _item(
             "orders.broker_vs_own", "券商活动委托与本系统账本", "fail",
@@ -220,11 +229,11 @@ def review(
         state = items["reconcile.positions_cash"].state
         trigger = _item("trigger.cleared", "触发原因是否消除", state if state in ("pass", "fail", "unknown") else "unknown",
                         f"对账不一致触发：以当前对账判定（{reason}）", reason=reason)
-    elif trigger_cleared_confirmed and confirmed_by:
+    elif trigger_cleared_confirmed and confirmed:
         trigger = _item(
             "trigger.cleared", "触发原因是否消除", "pass",
-            f"维护者（{confirmed_by}）已确认消除：{reason or '（无原因）'}",
-            reason=reason, confirmed_by=confirmed_by,
+            f"维护者（{confirmed}）已确认消除：{reason or '（无原因）'}",
+            reason=reason, confirmed_by=confirmed,
         )
     else:
         trigger = _item("trigger.cleared", "触发原因是否消除", "confirm",
@@ -233,8 +242,8 @@ def review(
     items["trigger.cleared"] = trigger
 
     items["maintainer.confirmation"] = (
-        _item("maintainer.confirmation", "维护者确认", "pass", f"已确认：{confirmed_by}", confirmed_by=confirmed_by)
-        if confirmed_by else
+        _item("maintainer.confirmation", "维护者确认", "pass", f"已确认：{confirmed}", confirmed_by=confirmed)
+        if confirmed else
         _item("maintainer.confirmation", "维护者确认", "confirm", "尚未确认（--confirmed-by）"))
 
     ordered = [items[k] for k in ITEM_IDS]
@@ -287,15 +296,19 @@ def gather(transport, *, redis_ok: bool, heartbeat_prefix: str, account_key: str
     dispatch_counts = None
     dispatch_error = None
     if portfolio is not None:
+        con = None
         try:
             db = state_path(Path(state)).resolve()
-            with sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True) as con:
-                rows = con.execute(
-                    "SELECT state, COUNT(*) FROM ("
-                    "SELECT substr(state, 9) AS state FROM live_order_transitions "
-                    "WHERE state LIKE 'dispatch:%' GROUP BY order_id HAVING MAX(id)"
-                    ") GROUP BY state"
-                ).fetchall()
+            cold = not db.with_name(db.name + "-wal").exists()
+            uri = db.as_uri() + ("?mode=ro&immutable=1" if cold else "?mode=ro")
+            con = sqlite3.connect(uri, uri=True, timeout=30)
+            con.execute("PRAGMA query_only=ON")
+            rows = con.execute(
+                "SELECT state, COUNT(*) FROM ("
+                "SELECT substr(state, 10) AS state FROM live_order_transitions "
+                "WHERE state LIKE 'dispatch:%' GROUP BY order_id HAVING MAX(id)"
+                ") GROUP BY state"
+            ).fetchall()
             dispatch_counts = {str(state): int(count) for state, count in rows}
         except sqlite3.OperationalError as exc:
             # N-1 状态库没有派发转移表时，若本身可读且没有委托记录，
@@ -306,6 +319,9 @@ def gather(transport, *, redis_ok: bool, heartbeat_prefix: str, account_key: str
                 dispatch_error = type(exc).__name__
         except OSError as exc:
             dispatch_error = type(exc).__name__
+        finally:
+            if con is not None:
+                con.close()
     else:
         dispatch_error = state_error
     return ReviewInputs(local_kill_reason=local_reason, redis_kill_reason=redis_reason, redis_ok=redis_ok,
