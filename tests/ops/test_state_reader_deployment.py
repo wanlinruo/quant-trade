@@ -628,3 +628,33 @@ def test_limit_up_shadow_maintenance_requires_paused_timer(monkeypatch):
     monkeypatch.setattr(entry, "_run", show)
     with pytest.raises(ValueError, match="limit_up_shadow maintenance requires inactive timer"):
         entry._limit_up_shadow_maintenance_identity(Path("."))
+
+
+def test_live_state_reader_unit_gates_on_kill_and_keeps_strict_readonly_paths():
+    """#544：无 KILL 文件时通过 [Unit] ConditionPathExists 优雅跳过，同时保留强制 ReadOnlyPaths 保护。"""
+    sections: dict[str, list[str]] = {}
+    current = ""
+    for raw in Path("deploy/systemd/qsys-live-state-reader.service").read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line
+            sections.setdefault(current, [])
+            continue
+        sections.setdefault(current, []).append(line)
+
+    unit_section = sections.get("[Unit]", [])
+    service_section = sections.get("[Service]", [])
+    assert "ConditionPathExists=/home/ubuntu/qsys/var/live-core/var/KILL" in unit_section
+    assert "ReadOnlyPaths=/home/ubuntu/qsys/var/live-core/var/live-state.sqlite3" in service_section
+    assert "ReadOnlyPaths=/home/ubuntu/qsys/var/live-core/var/KILL" in service_section
+    assert "ReadOnlyPaths=-/home/ubuntu/qsys/var/live-core/var/KILL" not in service_section
+    assert "ReadOnlyPaths=" not in service_section
+
+    manifest = json.loads(Path("deploy/component-releases.json").read_text(encoding="utf-8"))
+    dropin_lines = manifest["components"]["live-state-reader"]["dropin_lines"]
+    assert "ReadOnlyPaths=/home/ubuntu/qsys/var/live-core/var/live-state.sqlite3" in dropin_lines
+    assert "ReadOnlyPaths=/home/ubuntu/qsys/var/live-core/var/KILL" in dropin_lines
+    assert "ReadOnlyPaths=-/home/ubuntu/qsys/var/live-core/var/KILL" not in dropin_lines
+    assert "ReadOnlyPaths=" not in dropin_lines

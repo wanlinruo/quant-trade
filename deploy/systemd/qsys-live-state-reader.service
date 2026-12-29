@@ -1,6 +1,7 @@
 [Unit]
 Description=qsys historical Live state read-only SQLite sidecar keeper
 After=local-fs.target
+ConditionPathExists=/home/ubuntu/qsys/var/live-core/var/KILL
 StartLimitIntervalSec=60
 StartLimitBurst=3
 

@@ -124,3 +124,72 @@ def test_repeated_volume_deduction_blocks_performance(sample):
         sample.minutes[at, S] = Minute(at, price, lots)
     with pytest.raises(ValueError, match="同日已成交量"):
         replay(sample, 100_000)
+
+
+def test_independent_minute_releases_new_capacity(sample):
+    for t, price, lots in [(time(9, 35), 10.8, 1e5), (time(9, 40), 10.2, 1e5),
+                           (time(9, 41), 10.2, 100.), (time(9, 45), 10.2, 1e5),
+                           (time(9, 46), 10.2, 480.)]:
+        at = datetime.combine(SELL, t)
+        sample.minutes[at, S] = Minute(at, price, lots)
+    result, _ = replay(sample, 100_000, independent_minutes=True)
+    buy, first, second = result.fills[:3]
+    assert first.qty == 500 and first.filled_at.time() == time(9, 41)
+    assert second.qty == min(2400, buy.qty - 500) and second.filled_at.time() == time(9, 46)
+    assert sum(f.qty for f in result.fills[1:]) == buy.qty
+
+
+@pytest.mark.parametrize("lots", [0., 50., 100.])
+def test_minute_reconcile_rejects_forged_reports(sample, lots):
+    from qsys.research.kpl_auction_shadow.conditional import _reconcile
+
+    at = datetime.combine(BUY, time(9, 33))
+    sample.minutes[at, S] = Minute(at, 10., lots)
+    r, _ = replay(sample, 100_000, independent_minutes=True)
+    ledger = [replace(o, created_at=o.created_at - timedelta(minutes=1)) for o in r.orders]
+    closes = {(BUY, S): 10., (SELL, S): 10.}
+
+    def check(result):
+        _reconcile(sample, result, ledger, closes, 100_000, independent_minutes=True)
+
+    check(r)
+    with pytest.raises(ValueError, match="口径"):
+        check(replace(r, independent_minutes=False))
+    reject = r.rejects[0]
+    for bad in (replace(reject, reason="cash"), replace(reject, at=at + timedelta(minutes=1))):
+        with pytest.raises(ValueError, match="拒单"):
+            check(replace(r, rejects=(bad, *r.rejects[1:])))
+    if r.fills:
+        f = r.fills[0]
+        with pytest.raises(ValueError, match="成交"):
+            check(replace(r, fills=(replace(f, fee=f.fee + 1), *r.fills[1:])))
+        with pytest.raises(ValueError, match="拒单"):
+            check(replace(r, rejects=(replace(reject, qty=reject.qty + f.qty), *r.rejects[1:]),
+                          fills=r.fills[1:]))
+
+
+def test_minute_cash_and_minimum_fee():
+    from qsys.core.trading import Order, OrderType
+    from qsys.research.kpl_auction_shadow.conditional import _minute_execution
+
+    at = datetime.combine(BUY, time(9, 33))
+    order = Order("o1", S, Side.BUY, 400, OrderType.MARKET, None, at)
+    bar = Minute(at, 10., 10000.)
+    execution, rejected = _minute_execution(order, bar, (11., 9.), 1003., 0)
+    assert execution is None
+    assert rejected == [(300, "cash: clamped by cash to 100"),
+                        (100, "cash: insufficient cash after fees")]
+    execution, rejected = _minute_execution(order, bar, (11., 9.), 2500., 0)
+    assert execution[0] == 200
+    assert rejected == [(200, "lot_size: rounded down to lot multiple (100)")]
+
+
+def test_minute_fee_uses_cent_rounded_gross():
+    from qsys.core.trading import Order, OrderType
+    from qsys.research.kpl_auction_shadow.conditional import _minute_execution
+
+    at = datetime.combine(BUY, time(9, 33))
+    order = Order("o1", S, Side.BUY, 50_000, OrderType.MARKET, None, at)
+    execution, rejected = _minute_execution(order, Minute(at, 1.13, 1e5), (1.25, 1.), 100_000., 0)
+    assert execution == (50_000, 1.13, 5.57, -56505.57)
+    assert rejected == []

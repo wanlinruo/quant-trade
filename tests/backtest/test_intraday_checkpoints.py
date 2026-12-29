@@ -551,3 +551,94 @@ def test_unusable_volume_is_not_counted_as_continuous_or_missed():
     ).run(SESSIONS[0], SESSIONS[0])
     assert result.diagnostics == {"orders": 1, "unusable_volume": 1}
     assert not result.fills and result.rejects[0].qty == 1000
+
+
+def minute_engine(strategy, *, times=CHECKPOINTS, lots=100., **kwargs):
+    return BacktestEngine(
+        strategy, feed=StubFeed(), calendar=AShareCalendar(SESSIONS), universe=[Symbol.parse(SYMBOL)],
+        initial_cash=1_000_000.0, pipeline=ashare_pipeline(), fees=ZeroFeeModel(),
+        slippage=NoSlippage(), price_limits=LIMITS, checkpoints=times,
+        checkpoint_minute_lots=lambda d, t, symbols: {s: (10., lots) for s in symbols}, **kwargs,
+    )
+
+
+def test_minute_volume_shared_only_within_one_checkpoint():
+    class Orders(Strategy):
+        def on_checkpoint(self, ctx, at):
+            for qty in (50, 400, 400):
+                ctx.order.submit(Symbol.parse(SYMBOL), Side.BUY, qty)
+
+    r = minute_engine(Orders()).run(SESSIONS[0], SESSIONS[0])
+    assert [f.qty for f in r.fills] == [400, 100] * 3
+    assert [x.qty for x in r.rejects] == [50, 300] * 3
+    assert r.independent_minutes
+    assert r.run_id != engine_for(Orders(), checkpoints=CHECKPOINTS, intraday=intraday_at)._run_id(
+        SESSIONS[0], SESSIONS[0]
+    )
+
+
+def test_minute_volume_rounds_after_capacity():
+    class Orders(Strategy):
+        def on_checkpoint(self, ctx, at):
+            ctx.order.submit(Symbol.parse(SYMBOL), Side.BUY, 400)
+
+    r = minute_engine(Orders(), lots=50., times=CHECKPOINTS[:1]).run(SESSIONS[0], SESSIONS[0])
+    assert [f.qty for f in r.fills] == [200]
+    assert [(x.qty, x.reason.split(":")[0]) for x in r.rejects] == [
+        (150, "volume cap 5% of 5000.0 shares"), (50, "lot_size"),
+    ]
+
+
+@pytest.mark.parametrize("times", [
+    (), (time(9, 31),), (time(12),), (time(13),), (time(10, 0, 1),),
+    (time(10, 0, 0, 1),), (time(10), time(10)),
+])
+def test_minute_volume_invalid_schedule(times):
+    with pytest.raises(ValueError, match="独立分钟"):
+        minute_engine(DoNothing(), times=times).run(SESSIONS[0], SESSIONS[0])
+
+
+def test_minute_volume_rejects_strategy_override_and_opening_orders():
+    class Lunch(Strategy):
+        def on_init(self, ctx):
+            ctx.schedule.checkpoint(time(12))
+
+    for strategy in (Lunch(), BuyOnce()):
+        with pytest.raises(ValueError, match="独立分钟"):
+            minute_engine(strategy).run(SESSIONS[0], SESSIONS[0])
+
+
+@pytest.mark.parametrize("key", [
+    "intraday", "market", "opening_volume", "auction_at", "entry_fill", "entry_minutes", "entry_evidence",
+])
+def test_minute_volume_rejects_other_sources(key):
+    with pytest.raises(ValueError, match="独立分钟"):
+        minute_engine(DoNothing(), **{key: object()})
+
+
+def test_minute_volume_empty_sessions_rejected():
+    with pytest.raises(ValueError, match="独立分钟"):
+        minute_engine(DoNothing()).run(date(2024, 1, 6), date(2024, 1, 7))
+
+
+def test_minute_fixed_capacity_and_both_sides_share_one_bar():
+    sym = Symbol.parse(SYMBOL)
+
+    class BothSides(Strategy):
+        def on_checkpoint(self, ctx, at):
+            if ctx.now.date() == SESSIONS[0]:
+                if at == CHECKPOINTS[0]:
+                    ctx.order.submit(sym, Side.BUY, 400)
+            elif at == CHECKPOINTS[0]:
+                ctx.order.submit(sym, Side.SELL, 400)
+                ctx.order.submit(sym, Side.BUY, 400)
+            elif at == CHECKPOINTS[1]:
+                ctx.order.submit(sym, Side.BUY, 500)
+
+    with pytest.raises(ValueError, match="容量固定"):
+        minute_engine(BothSides(), volume_cap=1.)
+    result = minute_engine(BothSides()).run(SESSIONS[0], SESSIONS[1])
+    assert [(f.side, f.qty) for f in result.fills] == [
+        (Side.BUY, 400), (Side.SELL, 400), (Side.BUY, 100), (Side.BUY, 500),
+    ]
+    assert [r.qty for r in result.rejects] == [300]

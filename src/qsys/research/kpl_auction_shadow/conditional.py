@@ -184,7 +184,7 @@ class _Replay(Strategy):
             del self.peaks[s]
 
 
-def replay(history: History, cash: float) -> tuple[BacktestResult, list[Decision]]:
+def replay(history: History, cash: float, *, independent_minutes: bool = False) -> tuple[BacktestResult, list[Decision]]:
     days = history.calendar[1:]
     if (not days or history.calendar != sorted(set(history.calendar)) or not history.entries
             or not set(history.entries) <= set(days) or not isfinite(cash) or cash <= 0):
@@ -215,17 +215,70 @@ def replay(history: History, cash: float) -> tuple[BacktestResult, list[Decision
         strategy, feed=history, calendar=AShareCalendar(history.calendar),
         universe=sorted(symbols, key=str), initial_cash=cash, pipeline=ashare_pipeline(),
         fees=fees, slippage=slippage, price_limits=lambda start, end: history.limits,
-        intraday=history.prices, corporate_actions=history.actions,
+        intraday=None if independent_minutes else history.prices,
+        checkpoint_minute_lots=history.prices if independent_minutes else None,
+        corporate_actions=history.actions,
         boards={s: board_of(s.code) for s in symbols}, volume_cap=0.05,
     )
     result = engine.run(days[0], days[-1])
     if strategy.settled != len(strategy.ledger):
         raise ValueError("存在未结算的模拟委托")
-    _reconcile(history, result, strategy.ledger, closes, cash)
+    _reconcile(history, result, strategy.ledger, closes, cash, independent_minutes=independent_minutes)
     return result, strategy.decisions
 
 
-def _reconcile(history, result, ledger, closes, cash):
+def _minute_execution(order, bar, limits, cash, available):
+    """独立复算固定 KPL 股票费率的单笔成交及有序拒单。每分钟每股只允许一笔。"""
+    buy = order.side == Side.BUY
+    price = max(0.01, to_cents(bar.close * (1.0005 if buy else 0.9995)))
+    up, down = limits
+    qty = order.qty
+    rejects = []
+    if buy and price >= up:
+        return None, [(qty, f"price_limit: limit up at {up:.2f}: buy cannot fill")]
+    if not buy and price <= down:
+        return None, [(qty, f"price_limit: limit down at {down:.2f}: sell cannot fill")]
+    if not buy and qty > available:
+        raise ValueError("冻结卖出量超出 T+1 可用持仓")
+
+    def whole_lot(n):
+        if not buy or n % 100 == 0:
+            return n, ""
+        reason = (f"buy qty {n} below one lot (100)" if n < 100
+                  else "rounded down to lot multiple (100)")
+        return n // 100 * 100, "lot_size: " + reason
+
+    funded = min(qty, int(cash // (price * 1.001))) if buy else qty
+    allowed, reason = whole_lot(funded)
+    if allowed < qty:
+        if not reason:
+            reason = (f"cash: clamped by cash to {funded}" if funded else
+                      f"cash: insufficient cash: {cash:.2f} cannot buy one share")
+        rejects.append((qty - allowed, reason))
+    if not allowed:
+        return None, rejects
+    if not bar.lots:
+        return None, rejects + [(allowed, "volume cap: no executable visible volume")]
+    cap = int(bar.lots * 100 * 0.05)
+    if allowed > cap:
+        dropped = allowed - cap
+        rejects.append((dropped, f"volume cap 5% of {bar.lots * 100} shares: {dropped} shares dropped"))
+        allowed, reason = whole_lot(cap)
+        if allowed < cap:
+            rejects.append((cap - allowed, reason))
+    if not allowed:
+        return None, rejects
+    gross = to_cents(price * allowed)
+    fee = to_cents(max(5., gross * 0.000075) + gross * 0.00001 + (0. if buy else gross * 0.0005))
+    delta = to_cents((-gross if buy else gross) - fee)
+    if to_cents(cash + delta) < 0:
+        return None, rejects + [(allowed, "cash: insufficient cash after fees")]
+    return (allowed, price, fee, delta), rejects
+
+
+def _reconcile(history, result, ledger, closes, cash, *, independent_minutes=False):
+    if result.independent_minutes is not independent_minutes:
+        raise ValueError("回放与对账成交量口径不一致")
     orders = {o.order_id: o for o in result.orders}
     expected = [(o.created_at + DELAY, o.symbol, o.side, o.qty) for o in ledger]
     if len(orders) != len(result.orders) or len({(o.symbol, o.created_at) for o in ledger}) != len(ledger):
@@ -234,7 +287,9 @@ def _reconcile(history, result, ledger, closes, cash):
         raise ValueError("冻结意向与引擎委托不一致")
     outstanding = {k: o.qty for k, o in orders.items()}
     fills = defaultdict(list)
+    reasons = defaultdict(list)
     for reject in result.rejects:
+        reasons[reject.order_id].append((reject.qty, reject.reason))
         o = orders[reject.order_id]
         if reject.qty <= 0 or (reject.at, reject.symbol, reject.side) != (o.created_at, o.symbol, o.side):
             raise ValueError("拒单与委托不一致")
@@ -252,9 +307,13 @@ def _reconcile(history, result, ledger, closes, cash):
             raise ValueError("成交时点或容量异常")
         outstanding[f.order_id] -= f.qty
         fills[f.filled_at.date()].append(f)
-    # 通用引擎按日扣已成交股数。若重复扣减会改变独立分钟容量，禁止输出绩效。
+    # 累计模式保留原保护。独立模式在逐日账本中按单根手数核对每笔成交及拒单。
+    daily_orders = defaultdict(list)
     consumed = defaultdict(int)
     for order in result.orders:
+        if independent_minutes:
+            daily_orders[order.created_at.date()].append(order)
+            continue
         key = order.created_at.date(), order.symbol
         lots = history.quote(order.created_at, order.symbol).lots
         cap = int(lots * 100 * 0.05)
@@ -276,6 +335,25 @@ def _reconcile(history, result, ledger, closes, cash):
             cash = to_cents(cash + to_cents(n * action.cash_per_share))
             qty[action.symbol] += int(n * action.stock_per_share)
         available = qty.copy()
+        if independent_minutes:
+            expected_fills = []
+            balance = cash
+            sellable = available.copy()
+            for order in daily_orders[day]:
+                symbol = order.symbol
+                execution, rejected = _minute_execution(
+                    order, history.quote(order.created_at, symbol), history.limits[day][symbol],
+                    balance, sellable[symbol],
+                )
+                if rejected != reasons[order.order_id]:
+                    raise ValueError("单分钟拒单数量或原因不一致")
+                if execution:
+                    expected_fills.append((order.order_id, *execution))
+                    balance = to_cents(balance + execution[-1])
+                    if order.side == Side.SELL:
+                        sellable[symbol] -= execution[0]
+            if expected_fills != [(f.order_id, f.qty, f.price, f.fee, f.cash_delta) for f in fills[day]]:
+                raise ValueError("单分钟成交与独立复算不一致")
         for f in fills[day]:
             cash = to_cents(cash + f.cash_delta)
             if f.side == Side.SELL:
