@@ -15,11 +15,12 @@ import {
 } from '../../api/ailu'
 import { Hero, type Kpi } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
+import { ParallelPanel } from './ParallelPanel'
 import { setSearch, useSearch } from '../../shell/router'
 import { usePalette } from '../../theme/context'
 import type { Status } from '../../theme/status'
 
-type MainView = 'radar' | 'perf' | 'ledger'
+type MainView = 'radar' | 'perf' | 'ledger' | 'parallel'
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/
 
 function fmtPct(v: number | null | undefined, digits = 2): string {
@@ -273,7 +274,7 @@ export function AiluPage() {
     return { s, statusText, title, subtitle, kpis }
   }, [overview, p])
 
-  if (loading && !overview) {
+  if (view !== 'parallel' && loading && !overview) {
     return <div style={{ padding: 48, textAlign: 'center' }}><Spin /></div>
   }
 
@@ -284,20 +285,22 @@ export function AiluPage() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: p.head }}>AI 涨停</h1>
           <Tag color="orange" style={{ margin: 0 }}>主线共振 × 竞价微观 × E3 移动止盈</Tag>
-          {overview?.chain_verified && <Tag color="green" style={{ margin: 0 }}>09:00 零前视链 PASS</Tag>}
+          {view !== 'parallel' && overview?.chain_verified && <Tag color="green" style={{ margin: 0 }}>09:00 零前视链 PASS</Tag>}
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', maxWidth: '100%', overflowX: 'auto' }}>
           <Segmented
             size="small"
+            styles={{ label: { paddingInline: 4 } }}
             value={view}
             onChange={(v) => setView(v as MainView)}
             options={[
               { label: '当日竞价雷达', value: 'radar' },
               { label: '策略收益曲线', value: 'perf' },
               { label: '历史交割单', value: 'ledger' },
+              { label: '五组对照', value: 'parallel' },
             ]}
           />
-          {overview && overview.available_days.length > 0 && (
+          {view !== 'parallel' && overview && overview.available_days.length > 0 && (
             <Select
               size="small"
               aria-label="选择交易日"
@@ -307,7 +310,7 @@ export function AiluPage() {
               options={overview.available_days.map((d) => ({ label: d, value: d }))}
             />
           )}
-          <Segmented
+          {view !== 'parallel' && <Segmented
             size="small"
             value={bookParam}
             onChange={(v) => setSearch({ day: dayParam, book: v as AiluBook, tab: null })}
@@ -315,10 +318,11 @@ export function AiluPage() {
               { label: '扩大池 (Top200)', value: 'expanded' },
               { label: '原池对照 (昨涨停)', value: 'zt_only' },
             ]}
-          />
+          />}
         </div>
       </div>
 
+      {view === 'parallel' ? <ParallelPanel /> : <>
       {err && <Alert type="error" showIcon message={`请求失败：${err}`} style={{ marginBottom: 10 }} />}
       {overview?.degraded && (
         <Alert
@@ -336,6 +340,7 @@ export function AiluPage() {
         subtitle={heroMeta.subtitle}
         kpis={heroMeta.kpis}
       />
+      </>}
 
       {/* ============ 视图 1：当日竞价雷达 ============ */}
       {view === 'radar' && overview && (
