@@ -69,6 +69,8 @@ class BacktestResult:
     # 按买入委托号记录提交时的分支。None 仅供没有逐单快照的旧结果兼容。
     buy_tags: Mapping[str, str] | None = None
 
+    independent_minutes: bool = False
+
     @property
     def final_value(self) -> float:
         if self.equity.height == 0:
@@ -97,6 +99,9 @@ class BacktestEngine:
         checkpoints: Sequence[time] = (),
         auction_at: time | None = None,
         intraday: object | None = None,
+        checkpoint_minute_lots: Callable[
+            [date, time, Sequence[Symbol]], Mapping[Symbol, tuple[float, float]]
+        ] | None = None,
         market: object | None = None,
         progress: Callable[[int, int, date], None] | None = None,
         schedule_validator: Callable[[tuple[time, ...], time | None], None] | None = None,
@@ -127,7 +132,17 @@ class BacktestEngine:
         # 竞价价才能定量。不配则与原来完全一致。
         self._auction_at = auction_at
         # intraday(session, at, symbols) -> {symbol: (price, 截至该时刻的成交量)}
-        self._intraday = intraday
+        # 离线检查点专用输入为该时刻刚结束的一分钟 (收盘价, 单根手数)。
+        self._independent_minutes = checkpoint_minute_lots is not None
+        if self._independent_minutes and volume_cap != 0.05:
+            raise ValueError("独立分钟容量固定为 5%")
+        if self._independent_minutes and (
+            not callable(checkpoint_minute_lots) or any(x is not None for x in (
+                intraday, market, opening_volume, auction_at, entry_fill, entry_minutes, entry_evidence,
+            ))
+        ):
+            raise ValueError("独立分钟仅接受检查点分钟报价")
+        self._intraday = checkpoint_minute_lots if self._independent_minutes else intraday
         self._market = market
         self._progress = progress
         self._schedule_validator = schedule_validator
@@ -142,6 +157,7 @@ class BacktestEngine:
     def _run_id(self, start: date, end: date) -> str:
         payload = json.dumps(
             {
+                **({"checkpoint_volume": "minute-lots-v1"} if self._independent_minutes else {}),
                 "strategy": type(self._strategy).__name__,
                 "universe": sorted(str(s) for s in self._universe),
                 "start": str(start),
@@ -235,6 +251,8 @@ class BacktestEngine:
 
         sessions = self._calendar.sessions_in_range(start, end)
         if not sessions:
+            if self._independent_minutes:
+                raise ValueError("独立分钟需要非空交易区间")
             return BacktestResult(
                 pl.DataFrame(schema={"dt": pl.Date, "cash": pl.Float64,
                                      "market_value": pl.Float64,
@@ -309,10 +327,12 @@ class BacktestEngine:
         callbacks: list[Order] = []
         consumed: dict[Symbol, int] = {}
 
-        def collect(api, at: datetime, *, auction=False) -> list[Order]:
+        def collect(api, at: datetime, *, auction=False, checkpoint=False) -> list[Order]:
             nonlocal order_seq
             orders = []
             intents = api.drain_tagged()
+            if self._independent_minutes and intents and not checkpoint:
+                raise ValueError("独立分钟禁止非检查点委托")
             if auction:
                 intents.sort(key=lambda pair: pair[0].side is Side.BUY)
             for intent, tag in intents:
@@ -428,7 +448,10 @@ class BacktestEngine:
         # 策略可以在 on_init 里自己声明调度（对应聚宽的 run_daily）。
         # 声明了就按它重建时钟；没声明则沿用构造时给的值，老策略不受影响。
         schedule = Schedule()
-        self._strategy.on_init(make_ctx(last_close, schedule)[0])
+        init_ctx, init_api = make_ctx(last_close, schedule)
+        self._strategy.on_init(init_ctx)
+        if self._independent_minutes and init_api.drain():
+            raise ValueError("独立分钟禁止初始化委托")
         if schedule.declared:
             clock = BacktestClock(
                 self._calendar, start, end,
@@ -440,6 +463,13 @@ class BacktestEngine:
             self._checkpoints = clock.checkpoints
             self._auction_at = clock.auction_at
 
+        if self._independent_minutes:
+            times = clock.checkpoints
+            if (clock.auction_at is not None or not times or len(set(times)) != len(times)
+                    or any(t.tzinfo is not None or t.second or t.microsecond or not (
+                        time(9, 32) <= t <= time(11, 30) or time(13, 1) <= t <= time(15)
+                    ) for t in times)):
+                raise ValueError("独立分钟需要唯一、有效的完整交易分钟且不能配置竞价")
         if self._schedule_validator is not None:
             self._schedule_validator(clock.checkpoints, clock.auction_at)
 
@@ -494,7 +524,7 @@ class BacktestEngine:
                 self._strategy.on_checkpoint(ctx, moment.time())
                 new_orders = [o for o in callbacks if o.created_at < moment]
                 callbacks = [o for o in callbacks if o.created_at >= moment]
-                new_orders.extend(collect(api, moment))
+                new_orders.extend(collect(api, moment, checkpoint=True))
                 if new_orders:
                     for order in new_orders:
                         broker.submit(order)
@@ -511,7 +541,9 @@ class BacktestEngine:
                 broker.on_market_data(
                     self._checkpoint_snapshot(
                         session, quotes, prev_closes, limits_by_session.get(session, {})
-                    ), moment, consumed=consumed
+                    ), moment,
+                    # None 让 broker 在该批次内按标的共享额度，不跨分钟累计。
+                    consumed=None if self._independent_minutes else consumed,
                 )
                 settle(moment, {**last_close, **prices}, cumulative=True)
 
@@ -570,4 +602,5 @@ class BacktestEngine:
         })
         return BacktestResult(equity, tuple(all_fills), tuple(all_rejects),
                               self._run_id(start, end), self._params, state,
-                              tuple(all_orders), positions, dict(entry_stats), buy_tags=buy_tags)
+                              tuple(all_orders), positions, dict(entry_stats), buy_tags=buy_tags,
+                              independent_minutes=self._independent_minutes)
