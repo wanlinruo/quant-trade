@@ -157,3 +157,41 @@ def test_verification_baseline_and_referenced_research_snapshots_do_not_expire(t
     for path in (baseline.parent, jobs.parents[2], store):
         assert items[path].verdict == S.PERMANENT
     assert set(S.unregistered(base)) == {base / "test-env/unknown"}
+
+
+def test_archives_and_kpl_shadow_are_registered_permanent(tmp_path):
+    """#785 退役归档与 KPL 模拟盘留证目录均须登记为永久保留，同时仍拦截其他未登记顶层目录。"""
+    base = tmp_path / "qsys"
+    scratch = tmp_path / "scratch"
+    _file(base / "archives/issue-785-limit-up-shadow-20261206/manifest.json")
+    _file(base / "kpl-shadow/premarket_chain.jsonl")
+    _age_dir(base / "archives", 400)
+    _age_dir(base / "kpl-shadow", 400)
+    _file(scratch / "expired.json", age_days=30)
+
+    items = S.inventory(base, scratch, NOW)
+    by_path = {item.path: item for item in items}
+    assert sum(1 for item in items if item.path == base / "archives") == 1
+    assert sum(1 for item in items if item.path == base / "kpl-shadow") == 1
+
+    archives_item = by_path[base / "archives"]
+    kpl_item = by_path[base / "kpl-shadow"]
+    assert archives_item.category == "历史退役归档"
+    assert archives_item.policy == S.PERMANENT
+    assert archives_item.verdict == S.PERMANENT
+    assert archives_item.reason == "已退役组件的只读历史归档，如 #785 limit-up-shadow"
+    assert kpl_item.category == "KPL 模拟盘状态"
+    assert kpl_item.policy == S.PERMANENT
+    assert kpl_item.verdict == S.PERMANENT
+    assert kpl_item.reason == "KPL 主线竞价盘前快照、盘中采样、决策与结算留证"
+
+    # 与到期 scratch 共存时，仅到期 scratch 进入 ELIGIBLE，永久目录不计入
+    eligible_paths = {item.path for item in items if item.verdict == S.ELIGIBLE}
+    assert eligible_paths == {scratch / "expired.json"}
+    assert S.unregistered(base) == []
+
+    # 反例：前缀/近似名及其他未登记的顶层目录仍须报出
+    strays = ("unexpected-top-level", "archives-old", "archives.bak", "kpl-shadow-copy", "kpl-shadow2")
+    for name in strays:
+        (base / name).mkdir()
+    assert set(S.unregistered(base)) == {base / name for name in strays}
