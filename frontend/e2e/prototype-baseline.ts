@@ -140,6 +140,23 @@ export const BASELINE: Record<string, PageBaseline> = {
       [{ title: '哪些月份赚、哪些月份亏？', span: 1 / 2.4, el: ['chart'] }, { title: '交易明细', span: 1.4 / 2.4, el: ['table'] }],
     ],
   },
+  // KPL 只读首版沿用五页定稿中两页的区域与比例。仅有竞价主线评分，分时广度和轨迹保留缺证说明。
+  'kpl-overview': {
+    path: '/app/ailu?view=kpl-overview', hero: 4, strips: ['kpl-workbench'],
+    rows: [
+      [{ title: '全市场情绪 · 涨跌广度', span: T, el: ['region:kpl-breadth'] },
+        { title: '动态仓位', span: O, el: ['region:kpl-budget'] }],
+      [{ title: '板块热力图 · 竞价主线', span: T, el: ['region:kpl-heat'] },
+        { title: '核心领涨', span: O, el: ['region:kpl-leaders'] }],
+    ],
+  },
+  'kpl-selection': {
+    path: '/app/ailu?view=kpl-selection', hero: 4, strips: ['kpl-workbench', 'kpl-funnel'],
+    rows: [
+      [{ title: '监控标的', span: F3, el: ['table:证券代码|状态|主题|开盘涨幅|竞价额占昨额|依据'] },
+        { title: '个股竞价轨迹', span: F2, el: ['region:kpl-detail'] }],
+    ],
+  },
   ailu: {
     path: '/app/ailu', hero: 4, strips: ['ailu-funnel'],
     rows: [
