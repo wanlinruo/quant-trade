@@ -1,0 +1,342 @@
+"""KPL 截面留存以真实 SQLite、受管日历形状和落盘回读验收。"""
+
+import gzip
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+from contextlib import closing
+from datetime import datetime, time, timedelta
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from qsys.data.board import kpl_evidence as k
+from qsys.data.board.store import RAW_SCHEMA
+from qsys.ops.infra_watch import Severity, survey
+
+DAY = k.FIRST
+NOW = datetime.combine(DAY, time(15, 5, 20), k.ZONE)
+DUE = datetime.combine(DAY, time(15, 15), k.ZONE)
+INV = "a" * 32
+
+
+def _write_calendar(states, year=DAY.year):
+    path = k.CALENDAR / f"year={year}" / "part.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(states, schema={"market": pl.String, "dt": pl.Date, "is_open": pl.Boolean},
+                 orient="row").write_parquet(path)
+    return path
+
+
+@pytest.fixture
+def archive(tmp_path, monkeypatch):
+    for name in ("RAW", "DEST", "CALENDAR"):
+        root = tmp_path.resolve() / name
+        root.mkdir(mode=0o700)
+        monkeypatch.setattr(k, name, root)
+    monkeypatch.setattr(k, "_now", lambda: NOW)
+    monkeypatch.setattr(k, "MIN_FREE", 0)  # 隔离测试盘，只要有单包预算
+    monkeypatch.setattr(k, "MIN_ROWS", 2)
+    old = os.umask(0o077)
+    try:
+        _write_calendar([("SSE", DAY, True)])
+        yield k.DEST / f"{DAY:%Y%m%d}"
+    finally:
+        os.umask(old)
+
+
+def _row(stamp, name):
+    return (stamp, name, stamp, 11.25, 10., 11.25, 9., 10., 200, 2000., 11., 11.25, 12, 9, 0)
+
+
+def _seed():
+    db = k.RAW / f"{DAY:%Y%m%d}.sqlite3"
+    with closing(sqlite3.connect(db)) as con, con:
+        con.executescript(RAW_SCHEMA)
+        for clock in k.TIMES:
+            at = datetime.combine(DAY, clock)
+            for micros, names in [(1, ("A", "B")), (0, ("A", "B")), (-1, ("C",))]:
+                # 末帧是覆盖基准，额外加入一条晚 1 微秒的记录来检验不能拼入未来报价。
+                if clock == k.TIMES[-1] and micros < 0:
+                    continue
+                stamp = (at - timedelta(microseconds=micros)).isoformat()
+                con.executemany("INSERT INTO raw VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                [_row(stamp, name) for name in names])
+    return db
+
+
+def test_cutoff_contract():
+    am = [time(9, m) for m in range(29, 60)] + [time(10), time(10, 1)]
+    pm = [time(14, m) for m in range(29, 60)] + [time(15), time(15, 1)]
+    assert k.TIMES == [time(9, 25, 15), *am, time(10, 30), time(11), time(11, 30),
+                       time(13, 1), time(13, 30), time(14), *pm]
+    assert (k.MIN_ROWS, k.MIN_FREE, len(k.TIMES)) == (5000, 12 * 1024**3, 73)
+
+
+def test_whole_frame_roundtrip_survives_compaction(archive):
+    db = _seed()
+    before = db.read_bytes()
+    assert k._capture(DAY, INV) == 0
+    assert db.read_bytes() == before
+    payload, meta = archive / "frames.jsonl.gz", archive / "receipt.json"
+    receipt = json.loads(meta.read_bytes())
+    assert receipt["official"] is False and receipt["status"] == "pending_review"
+    assert receipt["received_at"] is receipt["available_at"] is None
+    assert receipt["invocation"] == INV
+    assert receipt["payload_sha256"] == hashlib.sha256(payload.read_bytes()).hexdigest()
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o700
+    assert {p.name for p in archive.iterdir()} == {"frames.jsonl.gz", "receipt.json"}
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in archive.iterdir())
+    with gzip.open(payload, "rb") as stream:
+        for clock, line, frame in zip(k.TIMES, stream, receipt["frames"], strict=True):
+            stamp = datetime.combine(DAY, clock).isoformat()
+            assert json.loads(line) == [clock.isoformat(), [list(_row(stamp, s)) for s in "AB"]]
+            assert frame["sha256"] == hashlib.sha256(line).hexdigest()
+    with pytest.raises(FileExistsError):
+        k._capture(DAY, INV)
+    db.unlink()  # 模拟看板合法压缩后，独立核验不能再查询原库
+    assert k._check(DUE) == 0
+    assert json.loads(meta.read_bytes()) == receipt
+
+
+@pytest.mark.parametrize("offset", [-1, 40, 220])
+def test_no_early_or_late_harvest(archive, monkeypatch, offset):
+    monkeypatch.setattr(k, "_now", lambda: NOW + timedelta(seconds=offset))
+    with pytest.raises(ValueError, match="超窗"):
+        k._capture(DAY, INV)
+    assert not archive.exists()
+
+
+def test_closed_or_ambiguous_calendar(archive):
+    _write_calendar([("SSE", DAY, False)])
+    assert k._capture(DAY, INV) == k._check(DUE) == 0
+    for states in [[("SZSE", DAY, True)], [("SSE", DAY, None)],
+                   [("SSE", DAY, False), ("SSE", DAY, True)]]:
+        _write_calendar(states)
+        with pytest.raises(ValueError, match="日历"):
+            k._capture(DAY, INV)
+    assert not archive.exists()
+
+
+def test_calendar_across_years(archive):
+    end = DAY.replace(month=12, day=31)
+    start = end + timedelta(days=1)
+    _write_calendar([("SSE", end, True)])
+    _write_calendar([("SSE", start, False)], start.year)
+    days, hashes = k._calendar(end, start)
+    assert days == [end] and set(hashes) == {end.year, start.year}
+
+
+def test_catchup_and_old_missing_even_after_long_closure(archive, capsys):
+    assert k._check(DUE - timedelta(seconds=1)) == 0
+    assert k._check(DUE) != 0
+    assert k._check(DUE + timedelta(hours=14)) != 0
+    _write_calendar([("SSE", DAY + timedelta(days=i), i == 0) for i in range(11)])
+    capsys.readouterr()
+    assert k._check(DUE + timedelta(days=10)) != 0
+    assert str(DAY) in capsys.readouterr().err
+    assert not archive.exists()
+
+
+@pytest.mark.parametrize("bad", ["missing", "stale", "source_time", "coverage_review"])
+def test_gaps_are_retained_and_fail(archive, bad):
+    db = _seed()
+    cutoff = datetime.combine(DAY, k.TIMES[0])
+    with closing(sqlite3.connect(db)) as con, con:
+        if bad in {"missing", "stale"}:
+            con.execute("DELETE FROM raw WHERE published_at<=?", (cutoff.isoformat(),))
+            if bad == "stale":
+                stamp = (cutoff - timedelta(seconds=31)).isoformat()
+                con.executemany("INSERT INTO raw VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                [_row(stamp, name) for name in "AB"])
+        elif bad == "source_time":
+            con.execute("UPDATE raw SET at=? WHERE published_at=?",
+                        ((cutoff + timedelta(seconds=1)).isoformat(), cutoff.isoformat()))
+        else:
+            con.execute("UPDATE raw SET symbol='D' WHERE symbol='B' AND published_at=?",
+                        (cutoff.isoformat(),))
+    assert k._capture(DAY, INV) == 2
+    r = json.loads((archive / "receipt.json").read_bytes())
+    assert r["status"] == "incomplete" and r["flagged"] == 1 and r["frames"][0]["flags"] == [bad]
+    assert r["payload"] == "incomplete.jsonl.gz" and (archive / r["payload"]).is_file()
+    assert not (archive / "frames.jsonl.gz").exists()
+    assert k._check(DUE) != 0
+
+
+@pytest.mark.parametrize("bad_at", [DAY.isoformat(), f"{DAY}T09:25:16"])
+def test_invalid_source_time_cannot_be_relabelled_as_good(archive, bad_at):
+    with closing(sqlite3.connect(_seed())) as con, con:
+        con.execute("UPDATE raw SET at=? WHERE published_at=?", (bad_at, f"{DAY}T09:25:15"))
+    assert k._capture(DAY, INV) == 2
+    meta = archive / "receipt.json"
+    r = json.loads(meta.read_bytes())
+    assert r["frames"][0]["invalid_source"] == ["A", "B"]
+    assert json.loads((archive / "quarantine.json").read_bytes()) == {"09:25:15": ["source_time"]}
+    assert not (archive / "frames.jsonl.gz").exists()
+    (archive / "incomplete.jsonl.gz").rename(archive / "frames.jsonl.gz")
+    r.update(payload="frames.jsonl.gz", status="pending_review", flagged=0)
+    r["frames"][0].update(flags=[], invalid_source=[])
+    meta.write_text(json.dumps(r))
+    assert k._check(DUE) == 2
+    for offset in (1, 10):
+        later = DAY + timedelta(days=offset)
+        with pytest.raises(ValueError, match="隔离"):
+            k._verify(DAY, later, later)
+    # 即使再移走隔离记录，最近交易日的整帧回读仍须识别原件异常。
+    (archive / "quarantine.json").rename(archive.parent / "moved.json")
+    assert k._check(DUE) == 2
+
+
+def test_old_receipt_must_include_raw_identity(archive):
+    _seed()
+    assert k._capture(DAY, INV) == 0
+    meta = archive / "receipt.json"
+    r = json.loads(meta.read_bytes())
+    r["identity"] = {"last_rows": r["identity"]["last_rows"]}
+    meta.write_text(json.dumps(r))
+    with pytest.raises((KeyError, ValueError)):
+        k._verify(DAY, DAY + timedelta(days=10), DAY + timedelta(days=10))
+
+
+@pytest.mark.parametrize("bad", ["mode", "symlink", "hardlink", "sidecar", "schema", "space", "root"])
+def test_refuse_unsafe_input_or_storage(archive, bad, monkeypatch):
+    db = _seed()
+    if bad == "mode":
+        db.chmod(0o666)
+    elif bad == "symlink":
+        db.symlink_to(db.rename(db.with_suffix(".other")))
+    elif bad == "hardlink":
+        os.link(db, db.with_suffix(".other"))
+    elif bad == "sidecar":
+        Path(str(db) + "-journal").touch()
+    elif bad == "schema":
+        with closing(sqlite3.connect(db)) as con:
+            con.execute("ALTER TABLE raw ADD COLUMN extra TEXT")
+    elif bad == "root":
+        k.DEST.chmod(0o750)
+    else:
+        monkeypatch.setattr(k, "MIN_FREE", 2**63)
+    with pytest.raises(ValueError):
+        k._capture(DAY, INV)
+    assert not archive.exists()
+
+
+@pytest.mark.parametrize("fault", ["clock", "calendar", "raw", "link"])
+def test_no_receipt_on_partial_failure(archive, monkeypatch, fault):
+    db = _seed()
+    readback = k._readback
+
+    def disrupt(*args):
+        readback(*args)
+        if fault == "clock":
+            monkeypatch.setattr(k, "_now", lambda: NOW.replace(minute=9))
+        elif fault == "calendar":
+            _write_calendar([("SSE", DAY, False)])
+        elif fault == "raw":
+            with closing(sqlite3.connect(db)) as con, con:
+                con.execute("UPDATE raw SET price=1")
+        else:
+            (archive / "receipt.json").write_bytes(b"existing")
+
+    monkeypatch.setattr(k, "_readback", disrupt)
+    with pytest.raises((ValueError, FileExistsError)):
+        k._capture(DAY, INV)
+    meta = archive / "receipt.json"
+    assert (archive / "frames.jsonl.gz").stat().st_size > 0
+    if fault == "link":
+        assert meta.read_bytes() == b"existing"
+    else:
+        assert not meta.exists()
+    if fault in ("raw", "link"):
+        with pytest.raises(FileExistsError):
+            k._capture(DAY, INV)
+
+
+@pytest.mark.parametrize("bad", ["payload", "digest", "frame", "official", "mode", "trailing"])
+def test_independent_check_rejects_tampering(archive, bad):
+    _seed()
+    assert k._capture(DAY, INV) == 0
+    package = archive / "frames.jsonl.gz"
+    meta = archive / "receipt.json"
+    r = json.loads(meta.read_bytes())
+    if bad == "payload":
+        data = package.read_bytes()
+        package.write_bytes(b"!" + data[1:])
+    elif bad == "digest":
+        r["payload_sha256"] = "0" * 64
+    elif bad == "frame":
+        r["frames"][0]["sha256"] = "0" * 64
+    elif bad == "official":
+        r["official"] = True
+    elif bad == "mode":
+        package.chmod(0o644)
+    else:
+        with gzip.open(package, "ab") as f:
+            f.write(b"trailing")
+        r.update(size=package.stat().st_size,
+                 payload_sha256=hashlib.sha256(package.read_bytes()).hexdigest())
+    meta.write_text(json.dumps(r))
+    assert k._check(DUE) == 2
+
+
+@pytest.mark.parametrize("action", ["capture", "check"])
+def test_timer_service_and_failed_unit_alert(action):
+    check = action == "check"
+    name = "qsys-kpl-evidence" + ("-check" if check else "")
+    root = Path("deploy/systemd")
+    timer = (root / f"{name}.timer").read_text().splitlines()
+    unit = (root / f"{name}.service").read_text().splitlines()
+    clock = k.CHECK if check else k.START
+    assert f"OnCalendar=*-*-* {clock} Asia/Shanghai" in timer
+    assert f"Unit={name}.service" in timer and "WantedBy=timers.target" in timer
+    assert "RandomizedDelaySec=0" in timer and "AccuracySec=1s" in timer
+    assert ("Persistent=yes" if check else "Persistent=no") in timer
+    assert "User=qsys-kpl-evidence" in unit and "UMask=0077" in unit
+    assert "PrivateNetwork=yes" in unit and "ProtectSystem=strict" in unit
+    assert ("ExecStart=/opt/qsys/components/limit-up-board/current/venv/bin/python "
+            f"-I -B -m qsys.data.board.kpl_evidence {action}") in unit
+    assert [s for s in unit if s.startswith("ReadWritePaths=")] == (
+        [] if check else [f"ReadWritePaths={k.DEST}"])
+    if not check:
+        assert "TimeoutStartSec=165s" in unit and "TimeoutStopSec=4s" in unit
+        assert datetime.combine(DAY, k.LATEST) + timedelta(seconds=169) < datetime.combine(DAY, k.END)
+    findings = survey({"failed_units": [f"{name}.service"]})
+    assert any(f.key == f"unit:{name}.service" and f.severity == Severity.CRITICAL for f in findings)
+
+
+def test_main_requires_correct_sandbox_and_dispatches_both_actions(archive, monkeypatch):
+    import pwd
+    from types import SimpleNamespace
+
+    _seed()
+    k.RAW.chmod(0o750)
+    monkeypatch.setattr(k.sys, "argv", ["kpl_evidence", "capture"])
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid()))
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    with pytest.raises(ValueError, match="身份"):
+        k.main()
+    monkeypatch.setenv("INVOCATION_ID", INV)
+    # 仅隔离测试的 tmp 祖先可能是全员可写目录。生产固定从 /data 开始。
+    safe = k._safe
+
+    def checked(path, **kwargs):
+        if path in k.DEST.parent.parents:
+            return path.stat()
+        return safe(path, **kwargs)
+
+    monkeypatch.setattr(k, "_safe", checked)
+    monkeypatch.setattr(os, "access", lambda path, mode: True)
+    with pytest.raises(ValueError, match="挂载"):
+        k.main()
+    assert not archive.exists()
+    monkeypatch.setattr(os, "access", lambda path, mode: path == k.DEST)
+    assert k.main() == 0
+    monkeypatch.setattr(k.sys, "argv", ["kpl_evidence", "check"])
+    monkeypatch.setattr(k, "_now", lambda: DUE)
+    with pytest.raises(ValueError, match="挂载"):
+        k.main()
+    monkeypatch.setattr(os, "access", lambda path, mode: False)
+    assert k.main() == 0
