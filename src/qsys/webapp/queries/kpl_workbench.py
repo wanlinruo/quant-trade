@@ -1,0 +1,245 @@
+"""按上海归档时刻回看 KPL。只读取指定日的冻结池和筛选记录，不推定策略实收、成交或结算。"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import stat
+from contextlib import contextmanager
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import Any
+
+from qsys.research.kpl_auction_shadow.io_guard import (
+    BJ_TZ, GENESIS_HASH, PREMARKET_CUTOFF, ShadowPathError, compute_payload_sha256, validate_managed_path,
+)
+from qsys.webapp.contracts.ailu import AiluBook, AiluSentimentSummary, AiluThemeItem, KplCandidate, KplWorkbench
+
+_INVALID = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, ShadowPathError)
+_SYMBOL = re.compile(r"[0-9]{6}\.(SH|SZ|BJ)")
+
+
+def _require(condition: bool) -> None:
+    if not condition:
+        raise ValueError("归档字段不一致")
+
+
+def _day(text: str) -> date:
+    day = date.fromisoformat(text)
+    _require(day.isoformat() == text)
+    return day
+
+
+def _stamp(text: str, day: date) -> datetime:
+    at = datetime.fromisoformat(text)
+    _require(at.date() == day and text == at.astimezone(BJ_TZ).isoformat(timespec="seconds"))
+    return at
+
+
+def _latest(root: Path | None, today: date) -> date:
+    if root is None:
+        return today
+    days = []
+    try:
+        folder = validate_managed_path(root, "snapshots")
+        for path in folder.glob("premarket_????????.json"):
+            try:
+                day = date.fromisoformat(path.stem.removeprefix("premarket_"))
+            except ValueError:
+                continue
+            if day <= today and path.name == f"premarket_{day:%Y%m%d}.json":
+                days.append(day)
+    except (OSError, ShadowPathError):
+        return today
+    return max(days, default=today)
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict:
+    obj = dict(pairs)
+    _require(len(obj) == len(pairs))
+    return obj
+
+
+@contextmanager
+def _open_archive(root: Path, path: str):
+    source = validate_managed_path(root, path)
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0)
+        _require(os.path.samestat(info, validate_managed_path(root, path).lstat()))
+        yield stream
+
+
+def _record(root: Path, path: str, day: date) -> dict:
+    with _open_archive(root, path) as stream:
+        # 单日三类 JSON 当前最大约 1 MiB。异常文件不做无界加载。
+        limit = 16 * 1024 * 1024
+        raw = stream.read(limit + 1)
+        _require(len(raw) <= limit)
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    _require(isinstance(obj, dict) and obj["session"] == day.isoformat())
+    _require(type(obj["schema_version"]) is int and obj["schema_version"] == 1)
+    return obj
+
+
+def _prefix(root: Path, day: date, snapshot: dict) -> str:
+    # 全链读取会把日后的追加或坏行带回旧日。按二进制行解码，到目标即停。
+    previous, digest = date.min, GENESIS_HASH
+    with _open_archive(root, "premarket_chain.jsonl") as stream:
+        while raw := stream.readline(4097):
+            _require(len(raw) <= 4096)
+            entry = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+            _require(isinstance(entry, dict) and entry["prev_hash"] == digest)
+            current = _day(entry["session"])
+            _require(previous < current <= day and _stamp(entry["frozen_at"], current).time() < PREMARKET_CUTOFF)
+            _require(re.fullmatch("[a-f0-9]{64}", entry["snapshot_sha256"]) is not None)
+            digest = entry.pop("chain_hash")
+            _require(set(entry) == {"session", "frozen_at", "snapshot_sha256", "prev_hash"})
+            _require(compute_payload_sha256(entry) == digest)
+            if current == day:
+                _require(entry["frozen_at"] == snapshot["frozen_at"])
+                _require(entry["snapshot_sha256"] == compute_payload_sha256(snapshot))
+                return digest
+            previous = current
+    raise ValueError("缺少目标日链记录")
+
+
+def _sentiment(raw: dict) -> AiluSentimentSummary:
+    _require(isinstance(raw, dict) and set(raw) == set(AiluSentimentSummary.model_fields))
+    s = AiluSentimentSummary.model_validate(raw, strict=True)
+    _require(s.regime != "unknown" and min(s.n_zt, s.n_dt, s.n_zb, s.max_slots) >= 0)
+    _require(0 <= s.max_exposure <= 1 and 0 <= s.per_slot_budget <= 1 and 0 <= s.zb_rate <= 1)
+    _require((s.regime == "frozen") == (s.max_slots == 0))
+    return s
+
+
+def _candidate(row: dict) -> KplCandidate:
+    data = {key: row[key] for key in KplCandidate.model_fields}
+    item = KplCandidate.model_validate(data, strict=True)
+    stage = item.stage_reached
+    _require(1 <= stage <= 5 and row["passed_final"] is (stage == 5))
+    _require(item.status == ("buy" if stage == 5 else "wait" if stage == 4 else "drop"))
+    _require(bool(item.reason.strip()))
+    for v in (item.open_pct, item.bid_amt_ratio_pct, item.rel_slope, item.rel_tail):
+        _require(v is None or math.isfinite(v))
+    if stage >= 2:
+        _require(item.open_pct is not None and item.bid_amt_ratio_pct is not None and item.bid_amt_ratio_pct > 0)
+    if stage >= 3:
+        _require(item.rel_slope is not None and item.rel_tail is not None)
+    if stage >= 4:
+        _require(row["hit_top5_theme"] is True)
+    # 缺行情和冰点分支会写入占位 0。没有分母与原报价时不能把这些零展示为实测值。
+    if stage == 1:
+        if item.open_pct == 0 and row.get("rel_bid_pct") is None:
+            data["open_pct"] = None
+        if item.bid_amt_ratio_pct == 0 and row.get("bid_amt_rmb") is None:
+            data["bid_amt_ratio_pct"] = None
+    if item.status != "drop":
+        data["reason"] = "入选" if item.status == "buy" else "名额已满，候补"
+    return KplCandidate.model_validate(data, strict=True)
+
+
+def _selection(
+    data: dict, pool: list[str], slots: int, themes: list[AiluThemeItem],
+) -> tuple[list[KplCandidate], list[int]]:
+    evaluated = data["evaluated"]
+    _require(isinstance(evaluated, list) and len(evaluated) == len(pool))
+    raw = {row["symbol"]: row for row in evaluated}
+    _require(set(raw) == set(pool))
+    rows = {symbol: _candidate(raw[symbol]) for symbol in pool}
+    top = {theme.code for theme in themes}
+    finalists = [row for row in rows.values() if row.stage_reached >= 4]
+    _require(all(row.theme_code in top for row in finalists))
+    finalists.sort(key=lambda row: (-row.rel_slope, row.symbol))
+    for key, status, expected in (("selected", "buy", finalists[:slots]), ("waitlist", "wait", finalists[slots:])):
+        group = data[key]
+        _require(isinstance(group, list) and len(group) == len(expected))
+        # 只核筛选投影，交易附加字段不参与排名或回看。
+        for member, row in zip(group, expected, strict=True):
+            _require(row.status == status and _candidate(member) == row)
+    ordered = finalists + [row for row in rows.values() if row.status == "drop"]
+    counts = [sum(r.stage_reached >= i for r in ordered) for i in range(1, 6)]
+    _require(counts[4] == min(slots, counts[3]) and (slots > 0 or counts[1] == 0))
+    steps = data["funnel_steps"]
+    _require(isinstance(steps, list) and len(steps) == 5)
+    for i, step in enumerate(steps):
+        passed = counts[min(i + 1, 4)]
+        expected = (i + 1, counts[i], passed, counts[i] - passed)
+        actual = tuple(step[k] for k in ("id", "count", "pass_count", "drop_count"))
+        _require(all(type(n) is int for n in actual) and actual == expected)
+    return ordered, counts
+
+
+def _themes(raw: list) -> list[AiluThemeItem]:
+    _require(isinstance(raw, list) and len(raw) <= 5)
+    themes = []
+    for row in raw:
+        _require(isinstance(row, dict) and set(row) == set(AiluThemeItem.model_fields))
+        theme = AiluThemeItem.model_validate(row, strict=True)
+        _require(bool(theme.code.strip() and theme.name.strip()))
+        _require(min(theme.score, theme.strong_count, theme.yiziban_count) >= 0)
+        themes.append(theme)
+    _require(len({t.code for t in themes}) == len(themes))
+    return themes
+
+
+def kpl_workbench(
+    root: Path | None, *, day: str | None, cutoff: str | None, book: AiluBook,
+) -> KplWorkbench:
+    now = datetime.now(BJ_TZ)
+    session = _day(day) if day is not None else _latest(root, now.date())
+    if cutoff is None:
+        clock = now.time().replace(microsecond=0) if session == now.date() else time(23, 59, 59)
+    else:
+        clock = time.fromisoformat(cutoff)
+        _require(day is not None and clock.tzinfo is None and clock.isoformat(timespec="seconds") == cutoff)
+    until = datetime.combine(session, clock, BJ_TZ)
+    _require(until <= now)
+    context = dict(session=session.isoformat(), cutoff=until.isoformat(), book=book)
+    missing = KplWorkbench(**context, stage="missing", message="截止前无可核验的当日盘前名单")
+    if root is None:
+        return missing
+    try:
+        snap = _record(root, f"snapshots/premarket_{session:%Y%m%d}.json", session)
+        frozen = _stamp(snap["frozen_at"], session)
+        _require(frozen < until and _day(snap["prev_day"]) < session)
+        digest = _prefix(root, session, snap)
+        pool = snap["pools"][book]
+        _require(isinstance(pool, list) and all(_SYMBOL.fullmatch(s) for s in pool))
+        _require(len(set(pool)) == len(pool))
+        sentiment = _sentiment(snap["sentiment"])
+    except _INVALID:
+        return missing
+    context.update(frozen_at=frozen.isoformat(), prev_day=snap["prev_day"], pool=pool, sentiment=sentiment)
+    # 不读 state、成交、全期权益和其他账本。后续或不可校验的记录不影响此前的视图。
+    for radar in (True, False):
+        earliest = time(15) if radar else time(9, 25, 15)
+        if clock <= earliest:
+            continue
+        try:
+            prefix = "radar/radar" if radar else "live/intraday"
+            record = _record(root, f"{prefix}_{session:%Y%m%d}.json", session)
+            at = _stamp(record["settled_at" if radar else "updated_at"], session)
+            _require(earliest <= at.time() and frozen < at < until)
+            _require(_sentiment(record["sentiment"]) == sentiment)
+            if radar:
+                _require(record["chain_hash"] == digest and record["frozen_at"] == snap["frozen_at"])
+                data = record["books"][book]
+            else:
+                _require(record["stage"] == "intraday_live" and record["degraded"] is False)
+                _require(record["theme_source"] == "full_market_quote_latest")
+                data = record
+            _require(data["book"] == book)
+            themes = _themes(record["top_themes"])
+            candidates, counts = _selection(data, pool, sentiment.max_slots, themes)
+            return KplWorkbench(
+                **context, stage="radar" if radar else "intraday", recorded_at=at.isoformat(),
+                message=("盘后雷达重算，仅为筛选记录，未核验账户结算" if radar else
+                         "仅展示留存的盘中记录，无冻结链标识，无法还原已覆盖版本或确认策略实收时间"),
+                candidates=candidates, funnel=counts, themes=themes,
+            )
+        except _INVALID:
+            continue
+    return KplWorkbench(**context, stage="premarket", message="仅有盘前名单，截止前缺少该账本可核验的筛选记录")

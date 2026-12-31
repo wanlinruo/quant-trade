@@ -165,3 +165,35 @@ class AiluTickTrace(Contract):
     found: bool = False
     points: list[AiluTickPoint] = []
     brothers: list[str] = []
+
+
+class KplCandidate(Contract):
+    symbol: str
+    status: Literal["buy", "wait", "drop"]
+    stage_reached: int
+    theme_code: str
+    theme_name: str
+    reason: str
+    open_pct: float | None
+    bid_amt_ratio_pct: float | None
+    rel_slope: float | None
+    rel_tail: float | None
+
+
+class KplWorkbench(Contract):
+    """只读归档时间视图。无筛选证据时整个结果为空值，不能推断为无人入选。"""
+
+    schema_version: Literal[1] = 1
+    session: str
+    cutoff: str
+    book: AiluBook
+    stage: Literal["missing", "premarket", "intraday", "radar"]
+    message: str
+    frozen_at: str | None = None
+    prev_day: str | None = None
+    sentiment: AiluSentimentSummary | None = None
+    pool: list[str] | None = None
+    recorded_at: str | None = None
+    candidates: list[KplCandidate] | None = None
+    themes: list[AiluThemeItem] | None = None
+    funnel: list[int] | None = None
