@@ -132,3 +132,124 @@ test('拒绝歧义参数，截止尚未到达时可以直接改正', async ({ pa
   await expect(page.getByTestId('hero-title')).toHaveText('仅有盘前名单')
   await expect(page).not.toHaveURL(/stock=/)
 })
+
+const entryURL = selectURL.replace('kpl-selection', 'kpl-entry')
+
+for (const width of [390, 1440]) {
+  test(`入场研究只读联查，五组规则和执行缺证分开 ${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 })
+    const calls: string[] = []
+    page.on('request', r => {
+      const path = new URL(r.url()).pathname
+      if (path.includes('/api/app/ailu/') || r.method() !== 'GET') calls.push(r.method() + ' ' + path)
+    })
+    await page.goto(selectURL + '&stock=990002.SH')
+    await page.getByRole('button', { name: '入场研究' }).click()
+    const detail = page.locator('[data-region=kpl-entry-detail]')
+    await expect(detail).toContainText('990002.SH')
+    await expect(detail).toContainText('盘中留存 · 09:25:16')
+    await expect(page.getByLabel('全局回看日期')).toBeDisabled()
+    await expect(page.locator('[data-region=kpl-entry-curve] [data-missing]')).toContainText('缺少逐时持仓')
+    await expect(page.locator('[data-region=kpl-entry-groups] tbody tr')).toHaveCount(5)
+    await page.getByRole('button', { name: 'E 组交割单' }).click()
+    await expect(page.getByRole('dialog')).toContainText('交割单缺证')
+    await page.keyboard.press('Escape')
+    await expect(detail).toContainText('E 组 · 动态分批')
+    await page.getByRole('button', { name: '入场规则', exact: true }).click()
+    await expect(page.getByRole('dialog')).toContainText('逐批确认')
+    await page.keyboard.press('Escape')
+    await detail.getByRole('button', { name: /核对筛选依据/ }).click()
+    await expect(page.locator('[data-region=kpl-detail]')).toContainText('990002.SH')
+    await page.getByRole('button', { name: '策略总览' }).click()
+    await page.getByRole('button', { name: '入场研究' }).click()
+    await expect(detail).toContainText('E 组 · 动态分批')
+    await expect(page.getByLabel('上海截止时间')).toHaveValue('15:00:00')
+    await page.getByLabel('上海截止时间').fill('09:25:16')
+    await page.getByRole('button', { name: '应用时间' }).click()
+    await expect(page.locator('[data-region=kpl-entry-list]')).toContainText('筛选缺证')
+    await expect(page.locator('.kpl-desk')).not.toContainText('990002.SH')
+    await expect(page).not.toHaveURL(/stock=/)
+    await page.goBack()
+    await expect(detail).toContainText('990002.SH')
+    await page.getByLabel('交易日', { exact: true }).fill('2026-11-16')
+    await expect(page.locator('[data-region=kpl-entry-list]')).toContainText('缺少名单')
+    await expect(page).not.toHaveURL(/stock=|cutoff=/)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    expect(new Set(calls)).toEqual(new Set(['GET /api/app/ailu/workbench']))
+  })
+}
+
+test('入场同股换池按当前筛选重新核对，候补可转入选，剔除不再选中', async ({ page }) => {
+  await page.route(api, route => {
+    const q = new URL(route.request().url()).searchParams
+    const data = kplResponse(new URLSearchParams({ book: 'expanded', cutoff: '23:59:59' }))
+    const first = data.candidates?.[0]
+    const second = data.candidates?.[1]
+    if (!first || !second) throw new Error('缺少双池夹具')
+    data.stage = 'radar'
+    data.recorded_at = data.session + 'T20:10:02+08:00'
+    data.message = '仅为盘后重算'
+    if (q.get('book') === 'zt_only') {
+      data.book = 'zt_only'
+      data.candidates = [{ ...first, symbol: second.symbol, theme_name: '原池主题' }, { ...second, symbol: first.symbol }]
+    } else {
+      data.candidates = [first, { ...first, symbol: second.symbol, status: 'wait', stage_reached: 4, reason: '名额已满，候补' }]
+      data.funnel = [2, 2, 2, 2, 1]
+    }
+    return route.fulfill({ json: data })
+  })
+  await page.goto(entryURL.replace('15:00:00', '23:59:59'))
+  const detail = page.locator('[data-region=kpl-entry-detail]')
+  const book = page.getByLabel('影子账本')
+  await page.getByRole('button', { name: '990001.SH' }).click()
+  await expect(page).toHaveURL(/view=kpl-entry.*stock=990001.SH/)
+  await expect(detail).toContainText('名额已满，候补')
+  await book.selectOption('zt_only')
+  await expect(detail).toContainText('原池主题')
+  await expect(detail).toContainText('盘后雷达重算 · 20:10:02')
+  await page.getByLabel('上海截止时间').fill('09:25:16')
+  await expect(page.getByTestId('hero-subtitle')).toContainText('当前截止 23:59:59 · 不含同秒')
+  await expect(detail).toContainText('盘后雷达重算 · 20:10:02')
+  await expect(detail).not.toContainText('候补')
+  await book.selectOption('expanded')
+  await page.getByRole('button', { name: '990002.SH' }).click()
+  await book.selectOption('zt_only')
+  await expect(page).not.toHaveURL(/stock=/)
+  await expect(detail).toContainText('选择证券代码')
+  await expect(detail).not.toContainText('990002.SH')
+})
+
+test('入场拒绝重复和未知参数，迟到请求不能覆盖零入选', async ({ page }) => {
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  await page.route(api, async route => {
+    const q = new URL(route.request().url()).searchParams
+    const data = kplResponse(q)
+    if (q.get('cutoff') === '15:00:00') await pending
+    else {
+      const rejected = data.candidates?.[1]
+      if (!rejected || !data.pool) throw new Error('缺少筛空夹具')
+      data.candidates = data.pool.map(symbol => ({ ...rejected, symbol }))
+      data.funnel = [2, 0, 0, 0, 0]
+    }
+    await route.fulfill({ json: data })
+  })
+  for (const suffix of ['&view=kpl-entry', '&stock=A&stock=B', '&group=E']) {
+    await page.goto(entryURL + suffix)
+    await expect(page.getByText('工作台查询参数冲突')).toBeVisible()
+  }
+  const started = page.waitForRequest(api)
+  await page.goto(entryURL + '&stock=990002.SH')
+  await started
+  await page.evaluate(() => {
+    history.pushState(null, '', location.href.replace('15:00:00', '09:35:00'))
+    dispatchEvent(new PopStateEvent('popstate'))
+  })
+  const list = page.locator('[data-region=kpl-entry-list]')
+  await expect(list).toContainText('不能据此判断是否空仓')
+  release()
+  await expect(page).not.toHaveURL(/stock=/)
+  await expect(page.locator('.kpl-desk')).toContainText('0 只')
+  await expect(page.locator('.kpl-desk')).not.toContainText('990002.SH')
+  await expect(page.getByLabel('上海截止时间')).toHaveValue('09:35:00')
+})
