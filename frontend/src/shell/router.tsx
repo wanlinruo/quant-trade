@@ -3,6 +3,11 @@ import { DEFAULT_PAGE } from './nav'
 
 export const BASE = '/app'
 
+/** 识别工作台查询意图，避免不完整的深链回落到没有截止隔离的旧页面。 */
+export function isKplQuery(query: URLSearchParams): boolean {
+  return ['view', 'session', 'cutoff', 'stock'].some(key => query.has(key))
+}
+
 /** /app/<key>[/...] → key；未知或空路径给默认页。 */
 export function keyFromPath(pathname: string): string {
   const rest = pathname.startsWith(BASE) ? pathname.slice(BASE.length) : ''

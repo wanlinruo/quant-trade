@@ -1,3 +1,4 @@
+import { kplResponse } from './kplFixture'
 import { stockResponse } from './stockFixture'
 import { sectorResponse } from './sectorFixture'
 import type { Page } from '@playwright/test'
@@ -51,6 +52,8 @@ export async function mockApi(page: Page) {
       ? { schema_version: 2, days, requested, selected_day: selected, result } : result })
   })
   await page.route('**/api/app/market', (r) => r.fulfill({ json: market }))
+  await page.route('**/api/app/ailu/workbench*', r =>
+    r.fulfill({ json: kplResponse(new URL(r.request().url()).searchParams) }))
   await page.route('**/api/app/ailu/overview*', (r) => r.fulfill({
     json: {
       schema_version: 2,

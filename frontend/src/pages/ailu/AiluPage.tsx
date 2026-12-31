@@ -15,8 +15,9 @@ import {
 } from '../../api/ailu'
 import { Hero, type Kpi } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
+import { KplWorkbenchPage } from './KplWorkbenchPage'
 import { ParallelPanel } from './ParallelPanel'
-import { setSearch, useSearch } from '../../shell/router'
+import { goTo, isKplQuery, setSearch, useSearch } from '../../shell/router'
 import { usePalette } from '../../theme/context'
 import type { Status } from '../../theme/status'
 
@@ -146,6 +147,9 @@ export function AiluPage() {
   const bookParam: AiluBook = q.get('book') === 'zt_only' ? 'zt_only' : 'expanded'
 
   const [view, setView] = useState<MainView>('radar')
+  if (isKplQuery(q)) {
+    return <KplWorkbenchPage query={q} />
+  }
   if (dayParam !== null && !validSession(dayParam)) {
     return <Alert type="error" showIcon message="交易日无效，请重新选择交易日" />
   }
@@ -320,6 +324,9 @@ function BookPage({ dayParam, bookParam, view, setView }: {
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: p.head }}>AI 涨停</h1>
+          <Button size="small" type="primary" onClick={() => goTo('ailu', {
+            view: 'kpl-overview', book: bookParam, ...(dayParam ? { session: dayParam } : {}),
+          })}>KPL 策略工作台 ↗</Button>
           <Tag color="orange" style={{ margin: 0 }}>主线共振 × 竞价微观 × E3 移动止盈</Tag>
           {view !== 'parallel' && overview?.chain_verified && <Tag color="green" style={{ margin: 0 }}>09:00 零前视链 PASS</Tag>}
           {view !== 'parallel' && overview?.stage === 'settled' && (
