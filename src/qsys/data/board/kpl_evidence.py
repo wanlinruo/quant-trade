@@ -53,12 +53,16 @@ def _window(day: date, until: time = END) -> None:
     _require(now.date() == day and START <= now.time() < until, "采集超窗")
 
 
-def _safe(path: Path, *, file: bool = False, private: bool = False) -> os.stat_result:
+def _safe(path: Path, *, file: bool = False, private: bool = False,
+          calendar_year: int | None = None) -> os.stat_result:
     _require(path.is_absolute() and path.resolve(strict=True) == path, f"路径异常 {path}")
     info = path.lstat()
     if file:
-        _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0,
-                 f"文件异常 {path}")
+        # 受管仓库快照会硬链接日历分区。原库和归档仍须独占 inode。
+        calendar = (calendar_year is not None and not private
+                    and path == CALENDAR / f"year={calendar_year}" / "part.parquet")
+        _require(stat.S_ISREG(info.st_mode) and info.st_size > 0
+                 and (info.st_nlink == 1 or (calendar and info.st_nlink > 1)), f"文件异常 {path}")
     else:
         _require(stat.S_ISDIR(info.st_mode), f"目录异常 {path}")
     _require(not info.st_mode & 0o002, f"可公开写入 {path}")
@@ -85,8 +89,15 @@ def _calendar(start: date, end: date) -> tuple[list[date], dict[int, str]]:
         partition = CALENDAR / f"year={year}"
         _safe(partition)
         path = partition / "part.parquet"
-        before = _safe(path, file=True)
-        data = path.read_bytes()
+        before = _safe(path, file=True, calendar_year=year)
+        # 防止检查后被替换为链接、阻塞式管道或另一份同内容文件。
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            opened = os.fstat(f.fileno())
+            _require(stat.S_ISREG(opened.st_mode) and _version(opened) == _version(before),
+                     "打开时日历变更")
+            data = f.read(before.st_size + 1)
+            _require(len(data) == before.st_size and _version(os.fstat(f.fileno())) == _version(before),
+                     "读取期间日历变更")
         hashes[year] = hashlib.sha256(data).hexdigest()
         frame = pl.read_parquet(data, columns=["market", "dt", "is_open"])
         _require(frame.schema == {"market": pl.String, "dt": pl.Date, "is_open": pl.Boolean},
@@ -96,7 +107,8 @@ def _calendar(start: date, end: date) -> tuple[list[date], dict[int, str]]:
                 _require(day.year == year and day not in states and type(opened) is bool,
                          f"日历冲突 {day}")
                 states[day] = opened
-        _require(_version(before) == _version(_safe(path, file=True)), "读取期间日历变更")
+        after = _safe(path, file=True, calendar_year=year)
+        _require(_version(before) == _version(after), "读取期间日历变更")
     days = []
     for n in range((end - start).days + 1):
         day = start + timedelta(days=n)
