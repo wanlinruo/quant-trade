@@ -130,6 +130,60 @@ def test_calendar_across_years(archive):
     assert days == [end] and set(hashes) == {end.year, start.year}
 
 
+def test_calendar_shared_with_snapshot_is_read_only_for_capture_and_check(archive):
+    path = _write_calendar([("SSE", DAY, True)])
+    snapshot = archive.parent / "snapshot.parquet"
+    os.link(path, snapshot)
+    original = snapshot.read_bytes()
+    version = k._version(snapshot.stat())
+    _seed()
+    assert k._capture(DAY, INV) == 0
+    assert k._check(DUE) == 0
+    r = json.loads((archive / "receipt.json").read_bytes())
+    assert r["calendar_sha256"] == hashlib.sha256(original).hexdigest()
+    assert snapshot.samefile(path) and path.stat().st_nlink == 2
+    assert k._version(snapshot.stat()) == version and snapshot.read_bytes() == original
+
+
+@pytest.mark.parametrize("fault", ["symlink", "empty", "mode", "fifo", "replace"])
+def test_calendar_link_exception_rejects_invalid_or_swapped_files(archive, monkeypatch, fault):
+    path = _write_calendar([("SSE", DAY, True)])
+    snapshot = archive.parent / "snapshot.parquet"
+    os.link(path, snapshot)
+    if fault == "symlink":
+        path.unlink()
+        path.symlink_to(snapshot)
+    elif fault == "empty":
+        path.write_bytes(b"")
+    elif fault == "mode":
+        path.chmod(0o666)
+    else:
+        real_open = os.open
+
+        def swap(name, flags, *args, **kwargs):
+            if Path(name) == path:
+                assert flags & os.O_NONBLOCK and flags & os.O_NOFOLLOW
+                path.unlink()
+                if fault == "fifo":
+                    os.mkfifo(path)
+                else:
+                    path.write_bytes(snapshot.read_bytes())
+            return real_open(name, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", swap)
+    with pytest.raises(ValueError):
+        k._calendar(DAY, DAY)
+    assert not archive.exists()
+
+
+@pytest.mark.parametrize("filename", ["receipt.json", "frames.jsonl.gz"])
+def test_archived_files_still_reject_hardlinks(archive, filename):
+    _seed()
+    assert k._capture(DAY, INV) == 0
+    os.link(archive / filename, archive.parent / "alias")
+    assert k._check(DUE) != 0
+
+
 def test_catchup_and_old_missing_even_after_long_closure(archive, capsys):
     assert k._check(DUE - timedelta(seconds=1)) == 0
     assert k._check(DUE) != 0
