@@ -86,6 +86,7 @@ class AiluLiveReconcile(Contract):
 
 
 class AiluOverview(Contract):
+    schema_version: Literal[2] = 2
     stage: AiluStage
     message: str = ""
     book: AiluBook = "expanded"
@@ -156,6 +157,8 @@ class AiluTickPoint(Contract):
 
 
 class AiluTickTrace(Contract):
+    schema_version: Literal[2] = 2
+    book: AiluBook | None
     session: str | None = None
     symbol: str
     name: str = ""

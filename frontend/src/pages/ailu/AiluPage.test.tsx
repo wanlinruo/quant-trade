@@ -5,6 +5,7 @@ import { ModeProvider } from '../../theme/context'
 import { AiluPage } from './AiluPage'
 
 const MOCK_OVERVIEW: AiluOverview = {
+  schema_version: 2,
   stage: 'settled',
   message: '20:10 已完成盘后盲测结算与对账',
   book: 'expanded',
@@ -78,6 +79,8 @@ const MOCK_LEDGER: AiluLedger = {
 }
 
 const MOCK_TRACE: AiluTickTrace = {
+  schema_version: 2,
+  book: 'expanded',
   session: '2026-09-11',
   symbol: '000823.SZ',
   name: '超声电子',
@@ -123,6 +126,93 @@ describe('AiluPage v3', () => {
     await waitFor(() => expect(screen.getByTestId('trade-row-TR-20260911-000823-expanded')).toBeInTheDocument())
     fireEvent.click(screen.getByTestId('trade-row-TR-20260911-000823-expanded'))
     await waitFor(() => expect(screen.getByText('盘前零前视快照冻结')).toBeInTheDocument())
+  })
+
+  test('switching books drops expanded signals, drawer and trace when only the original snapshot exists', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(String(input), location.origin)
+      const original = url.searchParams.get('book') === 'zt_only'
+      if (url.pathname.endsWith('/ledger')) {
+        return Response.json(original ? { ...MOCK_LEDGER, book: 'zt_only', trades: [] } : MOCK_LEDGER)
+      }
+      if (url.pathname.endsWith('/tick-trace')) return Response.json(MOCK_TRACE)
+      return Response.json(original ? {
+        ...MOCK_OVERVIEW, book: 'zt_only', stage: 'premarket_ready', degraded: true,
+        message: '仅盘前名单，暂无该账本可核验的盘中结果', top_themes: [], current_signals: [],
+        all_pool: [{ ...MOCK_OVERVIEW.all_pool[0], name: '原池样本', stage_reached: 1, reason: '盘前已冻结' }],
+        funnel_steps: MOCK_OVERVIEW.funnel_steps.slice(0, 1),
+      } : MOCK_OVERVIEW)
+    })
+    render(<ModeProvider value="dark"><AiluPage /></ModeProvider>)
+    await screen.findByText(MOCK_TRACE.brothers[0])
+    fireEvent.click(screen.getByTestId('funnel-step-1'))
+    await screen.findByText('高开坑样本')
+    fireEvent.click(screen.getByText('原池对照 (昨涨停)'))
+    await waitFor(() => expect(screen.getByTestId('hero-title')).toHaveTextContent('仅盘前名单'))
+    expect(screen.queryByText('高开坑样本')).not.toBeInTheDocument()
+    expect(screen.queryByText(MOCK_TRACE.brothers[0])).not.toBeInTheDocument()
+    expect(spy.mock.calls.filter(([input]) => String(input).includes('tick-trace'))
+      .map(([input]) => new URL(String(input), location.origin).searchParams.get('book'))).toEqual(['expanded'])
+    fireEvent.click(screen.getByTestId('funnel-step-1'))
+    await screen.findByText('原池样本')
+    expect(screen.queryByText('✕ 本层淘汰')).not.toBeInTheDocument()
+  })
+
+  test('rejects a legacy response that only echoes the original book name', async () => {
+    history.replaceState(null, '', '/app/ailu?book=zt_only')
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => Response.json(
+      String(input).includes('/ledger') ? { ...MOCK_LEDGER, book: 'zt_only' }
+        : { ...MOCK_OVERVIEW, book: 'zt_only', schema_version: undefined },
+    ))
+    render(<ModeProvider value="dark"><AiluPage /></ModeProvider>)
+    expect(await screen.findByText(/当前接口版本无法核实账本归属/)).toBeInTheDocument()
+    expect(screen.queryByTestId('funnel-step-1')).not.toBeInTheDocument()
+  })
+
+  test.each([
+    ['?day=2026-09-11', null],
+    ['?day=2026-09-11', '2026-09-10'],
+    ['', null],
+    ['', '2026-02-30'],
+  ] as const)('rejects unverifiable trading dates for %s, session %s', async (query, session) => {
+    history.replaceState(null, '', '/app/ailu' + query)
+    mockFetch({ ...MOCK_OVERVIEW, session, all_pool: [], current_signals: [] })
+    render(<ModeProvider value="dark"><AiluPage /></ModeProvider>)
+    expect(await screen.findByText(/返回的交易日或账本不匹配/)).toBeInTheDocument()
+    expect(screen.queryByTestId('funnel-step-1')).not.toBeInTheDocument()
+  })
+
+  test('does not fall back to the latest book for an invalid day in a link', async () => {
+    history.replaceState(null, '', '/app/ailu?day=invalid')
+    const spy = mockFetch()
+    render(<ModeProvider value="dark"><AiluPage /></ModeProvider>)
+    expect(await screen.findByText(/交易日无效/)).toBeInTheDocument()
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  test.each([
+    [true, '名单一致'],
+    [false, '名单不一致'],
+    [null, '盘中对账缺证'],
+  ] as const)('distinguishes reconciliation result %s', async (matched, label) => {
+    const live_reconcile = matched == null ? null : {
+      live_selected: matched ? ['000823.SZ'] : [], settled_selected: ['000823.SZ'],
+      live_theme_source: 'full_market_quote_latest', matched,
+    }
+    mockFetch({ ...MOCK_OVERVIEW, live_reconcile })
+    render(<ModeProvider value="dark"><AiluPage /></ModeProvider>)
+    expect(await screen.findByText(`已记账 · ${label}`)).toBeInTheDocument()
+  })
+
+  test('requests the original book and ignores an expanded trace for the same stock', async () => {
+    history.replaceState(null, '', '/app/ailu?book=zt_only')
+    const spy = mockFetch({ ...MOCK_OVERVIEW, book: 'zt_only' }, { ...MOCK_LEDGER, book: 'zt_only', trades: [] })
+    render(<ModeProvider value="dark"><AiluPage /></ModeProvider>)
+    await waitFor(() => expect(spy.mock.calls.some(([input]) =>
+      String(input).includes('tick-trace') && String(input).includes('book=zt_only'))).toBe(true))
+    expect(screen.getByTestId('hero-title')).toHaveTextContent('强情绪')
+    expect(screen.getByText('已记账 · 盘中对账缺证')).toBeInTheDocument()
+    expect(screen.queryByText(MOCK_TRACE.brothers[0])).not.toBeInTheDocument()
   })
 
   test('renders premarket_ready stage gracefully without crashing', async () => {

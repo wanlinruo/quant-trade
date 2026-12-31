@@ -23,7 +23,7 @@ def ailu_router(kpl_shadow_root: Path | None = None, name_lookup=None) -> APIRou
         return no_store(ailu_ledger(kpl_shadow_root, book=book, name_lookup=name_lookup))
 
     @router.get("/api/app/ailu/tick-trace", response_model=AiluTickTrace)
-    def get_ailu_tick_trace(day: date, symbol: str):
-        return no_store(ailu_tick_trace(kpl_shadow_root, day=day, symbol=symbol, name_lookup=name_lookup))
+    def get_ailu_tick_trace(day: date, symbol: str, book: AiluBook | None = None):
+        return no_store(ailu_tick_trace(kpl_shadow_root, day=day, symbol=symbol, book=book, name_lookup=name_lookup))
 
     return router

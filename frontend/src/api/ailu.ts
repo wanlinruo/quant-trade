@@ -35,7 +35,7 @@ export const fetchAiluLedger = (book: AiluBook = 'expanded', signal?: AbortSigna
   return getJson<AiluLedger>(`/api/app/ailu/ledger?book=${encodeURIComponent(book)}`, signal)
 }
 
-export const fetchAiluTickTrace = (day: string, symbol: string, signal?: AbortSignal) => {
-  const params = new URLSearchParams({ day, symbol })
+export const fetchAiluTickTrace = (day: string, symbol: string, book: AiluBook, signal?: AbortSignal) => {
+  const params = new URLSearchParams({ day, symbol, book })
   return getJson<AiluTickTrace>(`/api/app/ailu/tick-trace?${params.toString()}`, signal)
 }

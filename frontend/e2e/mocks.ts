@@ -53,6 +53,7 @@ export async function mockApi(page: Page) {
   await page.route('**/api/app/market', (r) => r.fulfill({ json: market }))
   await page.route('**/api/app/ailu/overview*', (r) => r.fulfill({
     json: {
+      schema_version: 2,
       stage: 'settled',
       message: '20:10 已完成盘后盲测结算与对账',
       book: 'expanded',
@@ -94,6 +95,7 @@ export async function mockApi(page: Page) {
   }))
   await page.route('**/api/app/ailu/tick-trace*', (r) => r.fulfill({
     json: {
+      schema_version: 2, book: 'expanded',
       session: '2026-09-11', symbol: '000823.SZ', name: '超声电子', found: true,
       points: [{ t: '09:15:00', price: 17.8, vol: 1200 }, { t: '09:20:00', price: 17.95, vol: 2500 }, { t: '09:25:00', price: 18.26, vol: 6800 }],
       brothers: ['沪电股份 (+10.00% · 一字助攻)'],

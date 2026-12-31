@@ -539,6 +539,43 @@ def test_web_component_has_an_isolated_release_and_minimal_write_boundary() -> N
     assert "scripts/run_monitor.py" not in dropin
 
 
+def test_web_component_reads_kpl_shadow_without_paper_write_access() -> None:
+    import shlex
+
+    specs = json.loads(Path("deploy/component-releases.json").read_text(encoding="utf-8"))
+    lines = specs["components"]["web"]["dropin_lines"]
+
+    def values(key: str) -> list[str]:
+        result = []
+        for line in lines:
+            name, sep, value = line.partition("=")
+            if sep and name.strip() == key:
+                result.append(value.strip())
+        return result
+
+    assert values("ReadOnlyPaths") == [
+        "/home/ubuntu/qsys/var/alerts",
+        "-/home/ubuntu/qsys/var/ops-snapshots",
+        "-/home/ubuntu/limit-up-arena",
+        "/data/qsys/kpl-shadow",
+    ]
+    assert values("ReadWritePaths") == [
+        "",
+        "/home/ubuntu/qsys/var/workbench",
+        "/home/ubuntu/qsys/var/web",
+    ]
+    commands = values("ExecStart")
+    assert len(commands) == 2 and commands[0] == ""
+    args = shlex.split(commands[1])
+    # argparse 默认接受无歧义的长选项缩写，后置缩写也会覆盖已指定的目录。
+    kpl_options = [
+        arg for arg in args
+        if arg.startswith("--") and "--kpl-shadow-root".startswith(arg.partition("=")[0])
+    ]
+    assert kpl_options == ["--kpl-shadow-root"]
+    assert args[args.index("--kpl-shadow-root") + 1] == "/data/qsys/kpl-shadow"
+
+
 def test_paper_and_shadow_components_have_independent_release_boundaries() -> None:
     specs = json.loads(Path("deploy/component-releases.json").read_text(encoding="utf-8"))
     paper = specs["components"]["paper"]
