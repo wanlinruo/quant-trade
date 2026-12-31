@@ -169,6 +169,41 @@ describe('AiluPage v3', () => {
     expect(screen.queryByTestId('funnel-step-1')).not.toBeInTheDocument()
   })
 
+  test.each([
+    ['?day=2026-09-11', null],
+    ['?day=2026-09-11', '2026-09-10'],
+    ['', null],
+    ['', '2026-02-30'],
+  ] as const)('rejects unverifiable trading dates for %s, session %s', async (query, session) => {
+    history.replaceState(null, '', '/app/ailu' + query)
+    mockFetch({ ...MOCK_OVERVIEW, session, all_pool: [], current_signals: [] })
+    render(<ModeProvider value="dark"><AiluPage /></ModeProvider>)
+    expect(await screen.findByText(/返回的交易日或账本不匹配/)).toBeInTheDocument()
+    expect(screen.queryByTestId('funnel-step-1')).not.toBeInTheDocument()
+  })
+
+  test('does not fall back to the latest book for an invalid day in a link', async () => {
+    history.replaceState(null, '', '/app/ailu?day=invalid')
+    const spy = mockFetch()
+    render(<ModeProvider value="dark"><AiluPage /></ModeProvider>)
+    expect(await screen.findByText(/交易日无效/)).toBeInTheDocument()
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  test.each([
+    [true, '名单一致'],
+    [false, '名单不一致'],
+    [null, '盘中对账缺证'],
+  ] as const)('distinguishes reconciliation result %s', async (matched, label) => {
+    const live_reconcile = matched == null ? null : {
+      live_selected: matched ? ['000823.SZ'] : [], settled_selected: ['000823.SZ'],
+      live_theme_source: 'full_market_quote_latest', matched,
+    }
+    mockFetch({ ...MOCK_OVERVIEW, live_reconcile })
+    render(<ModeProvider value="dark"><AiluPage /></ModeProvider>)
+    expect(await screen.findByText(`已记账 · ${label}`)).toBeInTheDocument()
+  })
+
   test('requests the original book and ignores an expanded trace for the same stock', async () => {
     history.replaceState(null, '', '/app/ailu?book=zt_only')
     const spy = mockFetch({ ...MOCK_OVERVIEW, book: 'zt_only' }, { ...MOCK_LEDGER, book: 'zt_only', trades: [] })

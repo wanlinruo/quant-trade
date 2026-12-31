@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
 import structlog
+from pydantic import ValidationError
 
 from qsys.research.kpl_auction_shadow.io_guard import (
     ShadowPathError,
@@ -132,23 +134,47 @@ class _BookView:
     warning: str = ""
 
 
+def _valid_evaluation(row: Any) -> bool:
+    if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+        return False
+    stage = row.get("stage_reached")
+    if type(stage) is not int or not 1 <= stage <= 5:
+        return False
+    expected = "buy" if stage == 5 else "wait" if stage == 4 else "drop"
+    return (row.get("status") == expected
+            and ("passed_final" not in row or row["passed_final"] is (stage == 5)))
+
+
+def _valid_totals(data: dict[str, Any]) -> bool:
+    days, closed, equity = data.get("settled_days"), data.get("closed_trades"), data.get("total_equity")
+    # 布尔值与 0/1 可以相等，先验证雷达和终态各自的类型及范围。
+    return (type(days) is int and days >= 1 and type(closed) is int and closed >= 0
+            and (type(equity) is int or (type(equity) is float and isfinite(equity))) and equity >= 0)
+
+
 def _book_view(root: Path, day: date, book: AiluBook) -> _BookView:
     """总览和轨迹共用同一交易日、账本和冻结名单，禁止用另一账本填空。"""
     session, ymd = day.isoformat(), day.strftime("%Y%m%d")
+
+    def same_session_v1(record: dict[str, Any]) -> bool:
+        version = record.get("schema_version")
+        return record.get("session") == session and type(version) is int and version == 1
+
     ok, _, entry = verify_premarket_chain(root, session=day)
     snap = read_json_safe(root, f"snapshots/premarket_{ymd}.json")
-    if (not ok or not entry or not snap or snap.get("session") != session
-            or snap.get("schema_version") != 1 or compute_payload_sha256(snap) != entry["snapshot_sha256"]):
+    if (not ok or not entry or not snap or not same_session_v1(snap)
+            or compute_payload_sha256(snap) != entry["snapshot_sha256"]):
         return _BookView(None, warning="盘前快照缺失或与当日链不匹配")
-    symbols = snap.get("pools", {}).get(book)
-    if not isinstance(symbols, list) or len(set(symbols)) != len(symbols):
+    pools = snap.get("pools")
+    symbols = pools.get(book) if isinstance(pools, dict) else None
+    if (not isinstance(symbols, list) or not all(isinstance(s, str) and s.strip() for s in symbols)
+            or len(set(symbols)) != len(symbols)):
         return _BookView(None, warning="缺少有效的当日盘前名单")
 
     def matches(data: dict[str, Any]) -> bool:
         rows = data.get("evaluated")
         return (isinstance(rows, list) and len(rows) == len(symbols)
-                and all(isinstance(r, dict) and isinstance(r.get("symbol"), str)
-                        and (r.get("status") != "buy" or r.get("stage_reached") == 5) for r in rows)
+                and all(_valid_evaluation(r) for r in rows)
                 and {r["symbol"] for r in rows} == set(symbols))
 
     warning = ""
@@ -159,8 +185,8 @@ def _book_view(root: Path, day: date, book: AiluBook) -> _BookView:
         live = None
         warning = "仅盘前名单，盘中记录不可读"
     if live is not None and not (
-        live.get("session") == session and live.get("book") == book
-        and live.get("schema_version") == 1 and live.get("stage") == "intraday_live" and matches(live)
+        same_session_v1(live) and live.get("book") == book
+        and live.get("stage") == "intraday_live" and matches(live)
     ):
         live = None
         warning = "仅盘前名单，暂无该账本可核验的盘中结果"
@@ -168,16 +194,18 @@ def _book_view(root: Path, day: date, book: AiluBook) -> _BookView:
     radar = read_json_safe(root, f"radar/radar_{ymd}.json")
     if radar is None:
         return _BookView(snap, live, warning=warning)
-    data = radar.get("books", {}).get(book)
-    if (radar.get("session") != session or radar.get("schema_version") != 1
-            or not data or data.get("book") != book or not matches(data)):
+    books = radar.get("books")
+    data = books.get(book) if isinstance(books, dict) else None
+    if (not same_session_v1(radar) or not isinstance(data, dict)
+            or data.get("book") != book or not matches(data)):
         return _BookView(snap, warning="仅盘前名单，缺少该账本有效的盘后结果")
     state = read_json_safe(root, f"state/book_state_{ymd}.json") or {}
-    final = state.get("books", {}).get(book)
+    states = state.get("books")
+    final = states.get(book) if isinstance(states, dict) else None
     if (radar.get("chain_hash") != entry["chain_hash"]
-            or state.get("session") != session or not final
-            or any(data.get(k) is None or data[k] != final.get(k)
-                   for k in ("settled_days", "total_equity", "closed_trades"))):
+            or state.get("session") != session or not isinstance(final, dict)
+            or not _valid_totals(data) or not _valid_totals(final)
+            or any(data[k] != final[k] for k in ("settled_days", "total_equity", "closed_trades"))):
         return _BookView(snap, warning="仅盘前名单，尚未核实该账本的结算状态")
     return _BookView(snap, live, radar)
 
@@ -193,8 +221,18 @@ def _reconcile(view: _BookView, book: AiluBook) -> AiluLiveReconcile | None:
 
     def selected(data: dict[str, Any]) -> list[str] | None:
         rows = data["selected"]
-        if not isinstance(rows, list) or not all(isinstance(x, dict) and isinstance(x.get("symbol"), str) for x in rows):
+        if not isinstance(rows, list):
             return None
+        # 允许只含证券代码的名单。若同时给出筛选字段，则必须明确指向最终买入。
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+                return None
+            if "status" in row and row["status"] != "buy":
+                return None
+            if "stage_reached" in row and (type(row["stage_reached"]) is not int or row["stage_reached"] != 5):
+                return None
+            if "passed_final" in row and row["passed_final"] is not True:
+                return None
         names = sorted(x["symbol"] for x in rows)
         buys = [x for x in data["evaluated"] if x.get("status") == "buy"]
         return names if names == sorted(x["symbol"] for x in buys) else None
@@ -205,7 +243,11 @@ def _reconcile(view: _BookView, book: AiluBook) -> AiluLiveReconcile | None:
     if (rec.get("live_selected") != before or rec.get("settled_selected") != after
             or rec.get("matched") is not (before == after)):
         return None
-    return AiluLiveReconcile(**rec)
+    try:
+        return AiluLiveReconcile(**rec)
+    except ValidationError:
+        # 对账附属字段无效不影响已独立核实的盘后结算。
+        return None
 
 
 def ailu_overview(
@@ -255,9 +297,9 @@ def ailu_overview(
                 AiluSignalItem(
                     symbol=x["symbol"],
                     name=_display_name(x["symbol"], name_lookup, x.get("name", "")),
-                    stage_reached=int(x.get("stage_reached", 1)),
-                    passed_final=bool(x.get("passed_final", False)),
-                    status=x.get("status", "drop"),
+                    stage_reached=x["stage_reached"],
+                    passed_final=x["stage_reached"] == 5,
+                    status=x["status"],
                     theme_code=str(x.get("theme_code", "")),
                     theme_name=str(x.get("theme_name", "")),
                     open_pct=float(x.get("open_pct", 0.0)),
@@ -315,9 +357,9 @@ def ailu_overview(
                 AiluSignalItem(
                     symbol=x["symbol"],
                     name=_display_name(x["symbol"], name_lookup, x.get("name", "")),
-                    stage_reached=int(x.get("stage_reached", 1)),
-                    passed_final=bool(x.get("passed_final", False)),
-                    status=x.get("status", "drop"),
+                    stage_reached=x["stage_reached"],
+                    passed_final=x["stage_reached"] == 5,
+                    status=x["status"],
                     theme_code=str(x.get("theme_code", "")),
                     theme_name=str(x.get("theme_name", "")),
                     open_pct=float(x.get("open_pct", 0.0)),

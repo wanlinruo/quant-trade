@@ -23,6 +23,12 @@ import type { Status } from '../../theme/status'
 type MainView = 'radar' | 'perf' | 'ledger' | 'parallel'
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/
 
+function validSession(day: unknown): boolean {
+  if (typeof day !== 'string' || !DAY_RE.test(day)) return false
+  const stamp = Date.parse(day)
+  return Number.isFinite(stamp) && new Date(stamp).toISOString().slice(0, 10) === day
+}
+
 function fmtPct(v: number | null | undefined, digits = 2): string {
   if (v === null || v === undefined || Number.isNaN(v)) return '—'
   return `${v >= 0 ? '+' : ''}${(v * 100).toFixed(digits)}%`
@@ -136,11 +142,13 @@ function EquityChart({ series }: { series: AiluOverview['equity_curve'] }) {
 /** 新版 AI 涨停（KPL 主线共振 × 竞价微观 × E3 移动止盈，严格 T+1，全时段实时 + 盘后对账）。 */
 export function AiluPage() {
   const q = useSearch()
-  const rawDay = q.get('day')
-  const dayParam = rawDay && DAY_RE.test(rawDay) ? rawDay : null
+  const dayParam = q.get('day')
   const bookParam: AiluBook = q.get('book') === 'zt_only' ? 'zt_only' : 'expanded'
 
   const [view, setView] = useState<MainView>('radar')
+  if (dayParam !== null && !validSession(dayParam)) {
+    return <Alert type="error" showIcon message="交易日无效，请重新选择交易日" />
+  }
   // 换日或换账时同步卸载旧选择、抽屉与请求，保留当前页签。
   return <BookPage key={`${dayParam}:${bookParam}`} {...{ dayParam, bookParam, view, setView }} />
 }
@@ -183,7 +191,9 @@ function BookPage({ dayParam, bookParam, view, setView }: {
       .then(([ov, lg]) => {
         if (ctrl.signal.aborted) return
         if (ov.schema_version !== 2) throw new Error('当前接口版本无法核实账本归属')
-        if (ov.book !== bookParam || lg.book !== bookParam || (dayParam && ov.session && ov.session !== dayParam)) {
+        const needsDay = ov.stage !== 'uninitialized' && ov.stage !== 'degraded'
+        if (ov.book !== bookParam || lg.book !== bookParam || (dayParam && ov.session !== dayParam)
+            || (needsDay && !validSession(ov.session))) {
           throw new Error('返回的交易日或账本不匹配')
         }
         setOverview(ov)
