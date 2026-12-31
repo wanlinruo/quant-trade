@@ -157,6 +157,15 @@ export const BASELINE: Record<string, PageBaseline> = {
         { title: '个股竞价轨迹', span: F2, el: ['region:kpl-detail'] }],
     ],
   },
+  'kpl-entry': {
+    path: '/app/ailu?view=kpl-entry', hero: 4, strips: ['kpl-workbench'],
+    rows: [
+      [{ title: '日内仓位与执行', span: 1, el: ['chart'] }],
+      [{ title: '五组执行对照', span: 1, el: ['table:组别|早盘预算占比|早盘方式|尾盘方式|执行记录|交割单'] }],
+      [{ title: '竞价入选与候补', span: F3, el: ['table:证券代码|筛选状态|竞价主题|开盘涨幅|竞价额占昨额'] },
+        { title: '执行明细', span: F2, el: ['region:kpl-entry-detail'] }],
+    ],
+  },
   ailu: {
     path: '/app/ailu', hero: 4, strips: ['ailu-funnel'],
     rows: [

@@ -7,6 +7,7 @@ import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
 import { goTo, setSearch } from '../../shell/router'
 import { usePalette } from '../../theme/context'
+import { KplEntry, isFinalist } from './KplEntry'
 import './kpl.css'
 
 const books = { expanded: '扩大池', zt_only: '原涨停池' }
@@ -19,32 +20,37 @@ const at = (stamp: string | null) => stamp?.slice(11, 19) ?? '—'
 const latest = () => goTo('ailu', { view: 'kpl-overview' })
 
 export function KplWorkbenchPage({ query }: { query: URLSearchParams }) {
+  const [group, choose] = useState('A')
+  const view = query.get('view')
   const book = query.get('book') ?? 'expanded'
   const day = query.get('session')
   const cutoff = query.get('cutoff')
   const stock = query.get('stock')
   const fields = ['view', 'session', 'cutoff', 'book', 'stock']
-  if (!['kpl-overview', 'kpl-selection'].includes(query.get('view') ?? '')
+  if ((view !== 'kpl-overview' && view !== 'kpl-selection' && view !== 'kpl-entry')
     || (book !== 'expanded' && book !== 'zt_only')
     || [...query.keys()].some(k => !fields.includes(k) || query.getAll(k).length > 1)
     || (cutoff !== null && !day)) {
     return <Panel title="工作台查询参数冲突"><Button onClick={latest}>回到最新记录</Button></Panel>
   }
-  return <Archive key={JSON.stringify([day, cutoff, book])} {...{ day, cutoff, book, stock }}
-    selection={query.get('view') === 'kpl-selection'} />
+  return <Archive key={JSON.stringify([day, cutoff, book])} {...{ day, cutoff, book, stock, view, group, choose }} />
 }
 
-function Archive({ day, cutoff, book, stock, selection }: {
-  day: string | null; cutoff: string | null; book: AiluBook; stock: string | null; selection: boolean
+function Archive({ day, cutoff, book, stock, view, group, choose }: {
+  day: string | null; cutoff: string | null; book: AiluBook; stock: string | null
+  group: string; choose(id: string): void
+  view: 'kpl-overview' | 'kpl-selection' | 'kpl-entry'
 }) {
   const { data, error, refresh } = useFetch(signal => fetchKplWorkbench(day, cutoff, book, signal), [day, cutoff, book])
   const p = usePalette()
   const [help, setHelp] = useState(false)
   const [draft, setDraft] = useState<string | null>(null)
-  const selected = stock && data?.pool?.includes(stock) ? stock : null
+  const entry = view === 'kpl-entry'
+  const eligible = !entry || data?.candidates?.some(r => r.symbol === stock && isFinalist(r))
+  const selected = stock && data?.pool?.includes(stock) && eligible ? stock : null
   const address = location.pathname + location.search
   const current = new URLSearchParams(location.search)
-  const matches = current.get('session') === day && current.get('cutoff') === cutoff
+  const matches = current.get('view') === view && current.get('session') === day && current.get('cutoff') === cutoff
     && (current.get('book') ?? 'expanded') === book && current.get('stock') === stock
   useEffect(() => {
     // 只清当前工作台地址中的无效选择，保留后台挂载来源页时不得改写其他页面。
@@ -95,9 +101,10 @@ function Archive({ day, cutoff, book, stock, selection }: {
     </div>
     <div className="kp-bar kp-controls">
       <nav aria-label="工作台页面">
-        <button aria-pressed={!selection} onClick={() => change({ view: 'kpl-overview' })}>策略总览</button>
-        <button aria-pressed={selection} onClick={() => change({ view: 'kpl-selection' })}>选股中心</button>
-        {['入场研究', '退出研究', '策略验收'].map(x => <button key={x} disabled title="尚未接入正式账本">{x}</button>)}
+        <button aria-pressed={view === 'kpl-overview'} onClick={() => change({ view: 'kpl-overview' })}>策略总览</button>
+        <button aria-pressed={view === 'kpl-selection'} onClick={() => change({ view: 'kpl-selection' })}>选股中心</button>
+        <button aria-pressed={entry} onClick={() => change({ view: 'kpl-entry' })}>入场研究</button>
+        {['退出研究', '策略验收'].map(x => <button key={x} disabled title="尚未接入正式账本">{x}</button>)}
       </nav>
       <select aria-label="影子账本" value={book} onChange={e => change({ book: e.target.value })}>
         {Object.entries(books).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
@@ -124,16 +131,20 @@ function Archive({ day, cutoff, book, stock, selection }: {
         if (!day) refresh()
       }}>最新记录</button>
     </div>
-    <Hero s={n == null ? 'warn' : 'idle'} statusText={stages[data.stage]} title={conclusion}
-      subtitle={data.message} kpis={[
-        { k: 'T−1 情绪', v: s ? regimes[s.regime] : '缺证', sub: data.prev_day ?? '无前序日期' },
-        { k: '回看截止', v: clock, sub: data.session + ' · 不含同秒' },
-        { k: '原策略仓位上限', v: cap, sub: '实际可用金额未知', color: p.accent },
-        { k: books[book] + '入选', v: `${n ?? '缺证'} / ${data.pool?.length ?? '缺证'}`, sub: '查看选股中心 ↗',
-          onClick: () => change({ view: 'kpl-selection' }) },
-      ]} />
-    {selection ? <Selection data={data} stock={selected} pick={pick} />
-      : <Overview data={data} stock={selected} pick={pick} />}
+    {entry ? <KplEntry data={data} source={stages[data.stage]} stock={selected} group={group} choose={choose}
+      select={symbol => change({ stock: symbol })} review={() => change({ view: 'kpl-selection' })} />
+      : <>
+        <Hero s={n == null ? 'warn' : 'idle'} statusText={stages[data.stage]} title={conclusion}
+          subtitle={data.message} kpis={[
+            { k: 'T−1 情绪', v: s ? regimes[s.regime] : '缺证', sub: data.prev_day ?? '无前序日期' },
+            { k: '回看截止', v: clock, sub: data.session + ' · 不含同秒' },
+            { k: '原策略仓位上限', v: cap, sub: '实际可用金额未知', color: p.accent },
+            { k: books[book] + '入选', v: `${n ?? '缺证'} / ${data.pool?.length ?? '缺证'}`, sub: '查看选股中心 ↗',
+              onClick: () => change({ view: 'kpl-selection' }) },
+          ]} />
+        {view === 'kpl-selection' ? <Selection data={data} stock={selected} pick={pick} />
+          : <Overview data={data} stock={selected} pick={pick} />}
+      </>}
     <footer>影子账 · {books[book]}　盘前冻结 {at(data.frozen_at)}　筛选记录 {at(data.recorded_at)}　{data.session} · 归档口径 v{data.schema_version}</footer>
     <Drawer title="数据来源与使用边界" open={help} onClose={() => setHelp(false)}>
       <p>交易日与截止时间均用上海时间，只展示严格早于截止秒的记录。切换账本会重新核验当日成员。</p>
