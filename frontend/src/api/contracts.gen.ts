@@ -67,6 +67,7 @@ export interface AiluLiveReconcile {
 }
 
 export interface AiluOverview {
+  schema_version: 2
   stage: "uninitialized" | "premarket_ready" | "intraday_live" | "settled" | "degraded"
   message: string
   book: "expanded" | "zt_only"
@@ -134,6 +135,8 @@ export interface AiluTickPoint {
 }
 
 export interface AiluTickTrace {
+  schema_version: 2
+  book: "expanded" | "zt_only" | null
   session: string | null
   symbol: string
   name: string

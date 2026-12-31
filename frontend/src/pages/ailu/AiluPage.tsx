@@ -135,13 +135,23 @@ function EquityChart({ series }: { series: AiluOverview['equity_curve'] }) {
 
 /** 新版 AI 涨停（KPL 主线共振 × 竞价微观 × E3 移动止盈，严格 T+1，全时段实时 + 盘后对账）。 */
 export function AiluPage() {
-  const p = usePalette()
   const q = useSearch()
   const rawDay = q.get('day')
   const dayParam = rawDay && DAY_RE.test(rawDay) ? rawDay : null
   const bookParam: AiluBook = q.get('book') === 'zt_only' ? 'zt_only' : 'expanded'
 
   const [view, setView] = useState<MainView>('radar')
+  // 换日或换账时同步卸载旧选择、抽屉与请求，保留当前页签。
+  return <BookPage key={`${dayParam}:${bookParam}`} {...{ dayParam, bookParam, view, setView }} />
+}
+
+function BookPage({ dayParam, bookParam, view, setView }: {
+  dayParam: string | null
+  bookParam: AiluBook
+  view: MainView
+  setView: (next: MainView) => void
+}) {
+  const p = usePalette()
   const [overview, setOverview] = useState<AiluOverview | null>(null)
   const [ledger, setLedger] = useState<AiluLedger | null>(null)
   const [loading, setLoading] = useState(true)
@@ -151,7 +161,11 @@ export function AiluPage() {
   const [progressFilter, setProgressFilter] = useState<'all' | 'buy' | 'wait'>('all')
   const [ledgerFilter, setLedgerFilter] = useState<'all' | 'open' | 'win' | 'loss'>('all')
   const [focusedSymbol, setFocusedSymbol] = useState<string | null>(null)
-  const [trace, setTrace] = useState<AiluTickTrace | null>(null)
+  const [traceResult, setTrace] = useState<AiluTickTrace | null>(null)
+  const trace = traceResult?.symbol === focusedSymbol ? traceResult : null
+  const premarket = overview?.stage === 'premarket_ready'
+  const unavailable = overview?.stage === 'degraded' || overview?.stage === 'uninitialized'
+  const matched = overview?.live_reconcile?.matched
 
   // 侧边抽屉：漏斗单层明细 / 历史交割单买卖行动路线
   const [funnelDrawerStep, setFunnelDrawerStep] = useState<AiluFunnelStep | null>(null)
@@ -167,6 +181,11 @@ export function AiluPage() {
       fetchAiluLedger(bookParam, ctrl.signal),
     ])
       .then(([ov, lg]) => {
+        if (ctrl.signal.aborted) return
+        if (ov.schema_version !== 2) throw new Error('当前接口版本无法核实账本归属')
+        if (ov.book !== bookParam || lg.book !== bookParam || (dayParam && ov.session && ov.session !== dayParam)) {
+          throw new Error('返回的交易日或账本不匹配')
+        }
         setOverview(ov)
         setLedger(lg)
         setSelectedTheme(null)
@@ -183,18 +202,22 @@ export function AiluPage() {
   }, [dayParam, bookParam])
 
   useEffect(() => {
-    if (!overview?.session || !focusedSymbol) {
+    if (!overview?.session || !focusedSymbol || premarket || overview.stage === 'degraded') {
       setTrace(null)
       return
     }
     const ctrl = new AbortController()
-    fetchAiluTickTrace(overview.session, focusedSymbol, ctrl.signal)
-      .then((res) => setTrace(res))
+    setTrace(null)
+    fetchAiluTickTrace(overview.session, focusedSymbol, bookParam, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted && res.schema_version === 2 && res.book === bookParam
+            && res.session === overview.session && res.symbol === focusedSymbol) setTrace(res)
+      })
       .catch(() => {
         if (!ctrl.signal.aborted) setTrace(null)
       })
     return () => ctrl.abort()
-  }, [overview?.session, focusedSymbol])
+  }, [overview, focusedSymbol, bookParam, premarket])
 
   const currentRows = useMemo(() => {
     if (!overview) return []
@@ -243,9 +266,12 @@ export function AiluPage() {
     let s: Status = 'idle'
     let statusText = '未初始化'
     let title = overview.message || '尚未生成数据'
-    if (overview.stage === 'settled') {
+    if (overview.degraded && overview.stage === 'premarket_ready') {
+      s = 'warn'
+      statusText = '证据不完整'
+    } else if (overview.stage === 'settled') {
       s = sent.regime === 'frozen' ? 'bad' : sent.regime === 'neutral' ? 'warn' : 'ok'
-      statusText = '20:10 已记账'
+      statusText = '盘后'
       title = `${regimeText} · ${Math.round(sent.max_exposure * 100)}% 仓位上限 · 09:25 绿灯命中 ${buyCnt} 只`
     } else if (overview.stage === 'intraday_live') {
       s = overview.degraded ? 'warn' : 'running'
@@ -286,6 +312,11 @@ export function AiluPage() {
           <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: p.head }}>AI 涨停</h1>
           <Tag color="orange" style={{ margin: 0 }}>主线共振 × 竞价微观 × E3 移动止盈</Tag>
           {view !== 'parallel' && overview?.chain_verified && <Tag color="green" style={{ margin: 0 }}>09:00 零前视链 PASS</Tag>}
+          {view !== 'parallel' && overview?.stage === 'settled' && (
+            <Tag color={matched == null ? 'default' : matched ? 'green' : 'red'} style={{ margin: 0 }}>
+              {matched == null ? '已记账 · 盘中对账缺证' : matched ? '已记账 · 名单一致' : '已记账 · 名单不一致'}
+            </Tag>
+          )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', maxWidth: '100%', overflowX: 'auto' }}>
           <Segmented
@@ -328,7 +359,7 @@ export function AiluPage() {
         <Alert
           type="warning"
           showIcon
-          message={`当前处于降级模式（风口来源：${overview.theme_source}），请以 20:10 盘后全市场结算终版为准。`}
+          message={overview.stage !== 'intraday_live' ? overview.message : `当前处于降级模式（风口来源：${overview.theme_source}），请以 20:10 盘后全市场结算终版为准。`}
           style={{ marginBottom: 10 }}
         />
       )}
@@ -387,7 +418,7 @@ export function AiluPage() {
           >
             {overview.top_themes.length === 0 ? (
               <div style={{ color: p.muted, fontSize: 12, padding: '6px 0' }}>
-                {overview.stage === 'premarket_ready' ? '等待 09:25 集合竞价结束后自动聚合今日主线风口' : '当日无达标（≥3分）主线风口或处于冰点防守'}
+                {premarket || unavailable ? overview.message : '当日无达标（≥3分）主线风口或处于冰点防守'}
               </div>
             ) : (
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8 }}>
@@ -446,8 +477,8 @@ export function AiluPage() {
             >
               {currentRows.length === 0 ? (
                 <div style={{ padding: 24, textAlign: 'center', color: p.muted, fontSize: 12 }}>
-                  {overview.stage === 'premarket_ready'
-                    ? '09:00 盘前快照已冻结，可点击上方「① 监控池」卡片查看今日监控名单；09:25 竞价结束后此处自动亮出绿灯标的。'
+                  {unavailable ? overview.message : premarket
+                    ? '可点击「① 监控池」查看盘前名单，暂未取得该账本的筛选结果。'
                     : '当前条件下无进入最终进度的标的（可点击上方漏斗卡片查看各层筛选与淘汰明细）。'}
                 </div>
               ) : (
@@ -511,7 +542,7 @@ export function AiluPage() {
                 slope={focusedItem?.rel_slope}
                 isDrop={focusedItem?.status === 'drop'}
               />
-              {focusedItem && (
+              {focusedItem && !premarket && (
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginTop: 8 }}>
                   <div style={{ background: p.panel2, border: `1px solid ${p.border}`, borderRadius: 3, padding: '6px 8px', fontSize: 11.5 }}>
                     <div style={{ color: p.muted }}>① 静态量比排雷</div>
@@ -663,7 +694,7 @@ export function AiluPage() {
         {funnelDrawerStep && (
           <div data-region="ailu-funnel-drawer">
             <div style={{ color: p.muted, fontSize: 12, marginBottom: 10 }}>筛选规则：{funnelDrawerStep.rule || funnelDrawerStep.desc}</div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            {!premarket && <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
               <span style={{ fontSize: 12 }}>
                 晋级下一层：<b style={{ color: p.up }}>{funnelDrawerStep.pass_count} 只</b> · 本层淘汰：<b style={{ color: p.muted }}>{funnelDrawerStep.drop_count} 只</b>
               </span>
@@ -677,7 +708,7 @@ export function AiluPage() {
                   { label: '本层淘汰', value: 'drop' },
                 ]}
               />
-            </div>
+            </div>}
             {funnelDrawerRows.length === 0 ? (
               <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="该筛选条件下无样本" />
             ) : (
@@ -702,10 +733,10 @@ export function AiluPage() {
                       >
                         <td style={{ padding: '6px 8px' }}><b style={{ color: p.head }}>{row.name}</b> <span style={{ color: p.muted, fontSize: 11 }}>{row.symbol}</span></td>
                         <td style={{ padding: '6px 8px' }}>{row.theme_name || '—'}</td>
-                        <td style={{ padding: '6px 8px', textAlign: 'right', color: row.open_pct >= 0 ? p.up : p.down }}>{fmtSigned(row.open_pct)}</td>
+                        <td style={{ padding: '6px 8px', textAlign: 'right', color: row.open_pct >= 0 ? p.up : p.down }}>{premarket ? '—' : fmtSigned(row.open_pct)}</td>
                         <td style={{ padding: '6px 8px', textAlign: 'right' }}>{row.rel_slope != null ? row.rel_slope.toFixed(3) : '—'}</td>
                         <td style={{ padding: '6px 8px' }}>
-                          <Tag color={passed ? 'green' : 'red'} style={{ margin: 0 }}>{passed ? '✓ 晋级' : '✕ 本层淘汰'}</Tag>
+                          {!premarket && <Tag color={passed ? 'green' : 'red'} style={{ margin: 0 }}>{passed ? '✓ 晋级' : '✕ 本层淘汰'}</Tag>}
                           <div style={{ color: p.muted, fontSize: 11, marginTop: 2 }}>{row.drop_note || row.reason}</div>
                         </td>
                       </tr>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import date, datetime
 from pathlib import Path
 
@@ -50,7 +51,7 @@ def test_premarket_intraday_and_settled_stages_priority_and_tick_trace(tmp_path:
         "prev_amount": {"000823.SZ": 300_000_000.0},
     }
     atomic_write_json(root, "snapshots/premarket_20260911.json", snap)
-    append_premarket_chain(root, session=d1, frozen_at=datetime(2026, 9, 11, 9, 0, 10, tzinfo=BJ_TZ), snapshot_payload=snap)
+    entry = append_premarket_chain(root, session=d1, frozen_at=datetime(2026, 9, 11, 9, 0, 10, tzinfo=BJ_TZ), snapshot_payload=snap)
 
     client = _make_client(root)
 
@@ -83,11 +84,13 @@ def test_premarket_intraday_and_settled_stages_priority_and_tick_trace(tmp_path:
     assert r2.json()["stage"] == "intraday_live"
     assert len(r2.json()["current_signals"]) == 1
 
-    tr = client.get("/api/app/ailu/tick-trace", params={"day": "2026-09-11", "symbol": "000823.SZ"})
+    tr = client.get("/api/app/ailu/tick-trace", params={"day": "2026-09-11", "symbol": "000823.SZ", "book": "expanded"})
     assert tr.status_code == 200 and tr.json()["found"] is True
 
     # 3) Settled radar overrides intraday live
+    final = {"total_equity": 100000, "settled_days": 1, "closed_trades": 0}
     atomic_write_json(root, "radar/radar_20260911.json", {
+        "chain_hash": entry["chain_hash"],
         "schema_version": 1,
         "session": "2026-09-11",
         "settled_at": "2026-09-11T20:10:02+08:00",
@@ -96,12 +99,139 @@ def test_premarket_intraday_and_settled_stages_priority_and_tick_trace(tmp_path:
         "top_themes": [{"code": "PCB", "name": "PCB / AI硬件", "score": 10, "yiziban_count": 2, "strong_count": 4, "leader_text": ""}],
         "books": {
             "expanded": {
+                "book": "expanded", **final,
                 "hot_threshold": 1200.0,
                 "funnel_steps": [{"id": 1, "step": "① 监控池", "count": 1, "pass_count": 1, "drop_count": 0, "desc": "settled"}],
                 "evaluated": [{"symbol": "000823.SZ", "name": "超声电子", "stage_reached": 5, "passed_final": True, "status": "buy", "theme_code": "PCB", "theme_name": "PCB / AI硬件", "open_pct": 3.5, "bid_amt_ratio_pct": 8.0, "rel_slope": 0.2, "rel_tail": 0.05, "hot_num": 4820, "reason": "绿灯买入 #1", "drop_note": "ok"}],
             }
         },
     })
+    atomic_write_json(root, "state/book_state_20260911.json", {
+        "session": str(d1), "books": {"expanded": final},
+    })
     r3 = client.get("/api/app/ailu/overview")
     assert r3.status_code == 200
     assert r3.json()["stage"] == "settled"
+
+
+def _two_books(root: Path):
+    day = date(2026, 12, 30)
+    frozen = datetime(2026, 12, 30, 9, tzinfo=BJ_TZ)
+    pools = {"expanded": ["A", "B", "C"], "zt_only": ["A", "B"]}
+    snap = {"schema_version": 1, "session": str(day), "frozen_at": frozen.isoformat(), "pools": pools}
+    atomic_write_json(root, "snapshots/premarket_20261230.json", snap)
+    entry = append_premarket_chain(root, session=day, frozen_at=frozen, snapshot_payload=snap)
+    books = {
+        book: {"book": book, "evaluated": [{"symbol": s, "theme_code": "T", "status": "buy" if s == symbols[-1] else "drop",
+                                       "stage_reached": 5 if s == symbols[-1] else 1} for s in symbols],
+               "selected": [{"symbol": symbols[-1]}], "total_equity": 100, "settled_days": 1, "closed_trades": 0}
+        for book, symbols in pools.items()
+    }
+    live = {"schema_version": 1, "session": str(day), "stage": "intraday_live", **deepcopy(books["expanded"]),
+            "traces": {"A": [{"t": "09:22", "price": 10}]}}
+    atomic_write_json(root, "live/intraday_20261230.json", live)
+    radar = {"schema_version": 1, "session": str(day), "books": books, "chain_hash": entry["chain_hash"],
+             "live_reconcile": {"live_selected": ["C"], "settled_selected": ["C"], "matched": True}}
+    return _make_client(root), live, radar
+
+
+def test_original_pool_has_no_expanded_intraday_signals_or_trace(tmp_path):
+    client, live, _ = _two_books(tmp_path)
+    ov = client.get("/api/app/ailu/overview?book=zt_only").json()
+    assert ov["stage"] == "premarket_ready" and ov["degraded"]
+    assert ov["schema_version"] == 2
+    assert "仅盘前" in ov["message"]
+    assert [x["symbol"] for x in ov["all_pool"]] == ["A", "B"]
+    assert not ov["current_signals"] and not ov["top_themes"]
+    assert [s["count"] for s in ov["funnel_steps"]] == [2]
+    request = "/api/app/ailu/tick-trace?day=2026-12-30&symbol=A"
+    legacy = client.get(request)
+    assert legacy.status_code == 200
+    assert legacy.json()["book"] is None and not legacy.json()["found"]
+    assert not legacy.json()["points"] and not legacy.json()["brothers"]
+    trace = request + "&book=expanded"
+    assert client.get(trace).json()["found"]
+    missing = client.get(request + "&book=zt_only").json()
+    assert not missing["found"] and not missing["brothers"]
+    for patch in ({"book": None}, {"session": "2026-12-29"}, {"schema_version": 2},
+                  {"book": "zt_only"}, {"evaluated": [{"symbol": "C"}]}):
+        atomic_write_json(tmp_path, "live/intraday_20261230.json", live | patch)
+        assert client.get("/api/app/ailu/overview").json()["stage"] != "intraday_live"
+        assert not client.get(trace).json()["found"]
+
+
+def test_settled_reconciliation_and_brothers_are_scoped_to_the_actual_book(tmp_path):
+    client, _, radar = _two_books(tmp_path)
+    atomic_write_json(tmp_path, "radar/radar_20261230.json", radar)
+    assert client.get("/api/app/ailu/overview?book=zt_only").json()["stage"] != "settled"
+    state = {"total_equity": 100, "settled_days": 1, "closed_trades": 0}
+    atomic_write_json(tmp_path, "state/book_state_20261230.json",
+                      {"session": radar["session"], "books": dict.fromkeys(radar["books"], state)})
+    atomic_write_json(tmp_path, "traces/tick_trace_20261230.json",
+                      {"session": radar["session"], "traces": {"A": [{"t": "09:24", "price": 11}]}})
+    assert client.get("/api/app/ailu/overview").json()["live_reconcile"]["matched"]
+    original = client.get("/api/app/ailu/overview?book=zt_only").json()
+    assert original["stage"] == "settled" and original["live_reconcile"] is None
+    assert {x["symbol"] for x in original["all_pool"]} == {"A", "B"}
+    trace = "/api/app/ailu/tick-trace?day=2026-12-30&book=zt_only&symbol="
+    result = client.get(trace + "A").json()
+    assert result["schema_version"] == 2 and result["book"] == "zt_only"
+    assert result["points"][0]["price"] == 11
+    assert len(result["brothers"]) == 1 and result["brothers"][0].startswith("B ")
+    assert not client.get(trace + "C").json()["found"]
+    radar["live_reconcile"]["settled_selected"] = ["B"]
+    atomic_write_json(tmp_path, "radar/radar_20261230.json", radar)
+    assert client.get("/api/app/ailu/overview").json()["live_reconcile"] is None
+    del radar["books"]["zt_only"]
+    atomic_write_json(tmp_path, "radar/radar_20261230.json", radar)
+    assert client.get("/api/app/ailu/overview?book=zt_only").json()["stage"] != "settled"
+
+
+def test_missing_or_changed_snapshot_cannot_supply_a_book(tmp_path):
+    client, _, _ = _two_books(tmp_path)
+    missing = client.get("/api/app/ailu/overview?day=2026-12-29").json()
+    assert missing["stage"] == "degraded" and not missing["chain_verified"]
+    assert missing["available_days"] == ["2026-12-30"]
+    atomic_write_json(tmp_path, "snapshots/premarket_20261230.json",
+                      {"schema_version": 1, "session": "2026-12-30", "pools": {"expanded": ["A", "B", "C"]}})
+    ov = client.get("/api/app/ailu/overview").json()
+    assert not ov["chain_verified"] and not ov["all_pool"]
+    assert not client.get("/api/app/ailu/tick-trace?day=2026-12-30&symbol=A").json()["found"]
+    assert not client.get("/api/app/ailu/tick-trace?day=2026-12-30&symbol=A&book=expanded").json()["found"]
+
+
+def test_incomplete_radar_cannot_claim_settlement_even_with_a_state_file(tmp_path):
+    client, _, radar = _two_books(tmp_path)
+    state = {"total_equity": 100, "settled_days": 1, "closed_trades": 0}
+    atomic_write_json(tmp_path, "state/book_state_20261230.json",
+                      {"session": radar["session"], "books": {"expanded": state}})
+    for patch in ({"chain_hash": "stale"}, {"session": "2026-12-29"},
+                  {"books": {"expanded": radar["books"]["zt_only"]}}):
+        atomic_write_json(tmp_path, "radar/radar_20261230.json", radar | patch)
+        assert client.get("/api/app/ailu/overview").json()["stage"] != "settled"
+    del radar["chain_hash"]
+    del radar["books"]["expanded"]["book"]
+    atomic_write_json(tmp_path, "radar/radar_20261230.json", radar)
+    ov = client.get("/api/app/ailu/overview").json()
+    assert ov["stage"] == "premarket_ready" and ov["degraded"] and ov["live_reconcile"] is None
+
+
+def test_unusable_live_evidence_does_not_invalidate_verified_radar(tmp_path):
+    client, live, radar = _two_books(tmp_path)
+    live["evaluated"][0].update(status="buy", stage_reached=4)
+    atomic_write_json(tmp_path, "live/intraday_20261230.json", live)
+    pending = client.get("/api/app/ailu/overview").json()
+    assert pending["stage"] == "premarket_ready" and not pending["current_signals"]
+    state = {"total_equity": 100, "settled_days": 1, "closed_trades": 0}
+    atomic_write_json(tmp_path, "state/book_state_20261230.json",
+                      {"session": radar["session"], "books": {"expanded": state}})
+    atomic_write_json(tmp_path, "radar/radar_20261230.json", radar)
+    assert client.get("/api/app/ailu/overview").json()["live_reconcile"] is None
+    live["evaluated"][0].update(status="drop", stage_reached=1)
+    live["evaluated"][-1]["status"] = "drop"
+    atomic_write_json(tmp_path, "live/intraday_20261230.json", live)
+    assert client.get("/api/app/ailu/overview").json()["live_reconcile"] is None
+    (tmp_path / "live/intraday_20261230.json").write_text("{", encoding="utf-8")
+    ov = client.get("/api/app/ailu/overview").json()
+    assert ov["stage"] == "settled" and ov["live_reconcile"] is None
+    assert [item["symbol"] for item in ov["current_signals"]] == ["C"]

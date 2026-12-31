@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,8 @@ from typing import Any
 import structlog
 
 from qsys.research.kpl_auction_shadow.io_guard import (
+    ShadowPathError,
+    compute_payload_sha256,
     read_json_safe,
     read_jsonl_safe,
     verify_premarket_chain,
@@ -121,6 +124,90 @@ def _build_equity_series(eq_rows: list[dict[str, Any]]) -> list[AiluEquityPoint]
     return [AiluEquityPoint(**by_day[k]) for k in sorted(by_day.keys())]
 
 
+@dataclass(frozen=True)
+class _BookView:
+    snapshot: dict[str, Any] | None
+    live: dict[str, Any] | None = None
+    radar: dict[str, Any] | None = None
+    warning: str = ""
+
+
+def _book_view(root: Path, day: date, book: AiluBook) -> _BookView:
+    """总览和轨迹共用同一交易日、账本和冻结名单，禁止用另一账本填空。"""
+    session, ymd = day.isoformat(), day.strftime("%Y%m%d")
+    ok, _, entry = verify_premarket_chain(root, session=day)
+    snap = read_json_safe(root, f"snapshots/premarket_{ymd}.json")
+    if (not ok or not entry or not snap or snap.get("session") != session
+            or snap.get("schema_version") != 1 or compute_payload_sha256(snap) != entry["snapshot_sha256"]):
+        return _BookView(None, warning="盘前快照缺失或与当日链不匹配")
+    symbols = snap.get("pools", {}).get(book)
+    if not isinstance(symbols, list) or len(set(symbols)) != len(symbols):
+        return _BookView(None, warning="缺少有效的当日盘前名单")
+
+    def matches(data: dict[str, Any]) -> bool:
+        rows = data.get("evaluated")
+        return (isinstance(rows, list) and len(rows) == len(symbols)
+                and all(isinstance(r, dict) and isinstance(r.get("symbol"), str)
+                        and (r.get("status") != "buy" or r.get("stage_reached") == 5) for r in rows)
+                and {r["symbol"] for r in rows} == set(symbols))
+
+    warning = ""
+    try:
+        live = read_json_safe(root, f"live/intraday_{ymd}.json")
+    except (OSError, ValueError, ShadowPathError):
+        # 盘中证据不可用时仍可单独验收盘后账本，不再提供盘中对账。
+        live = None
+        warning = "仅盘前名单，盘中记录不可读"
+    if live is not None and not (
+        live.get("session") == session and live.get("book") == book
+        and live.get("schema_version") == 1 and live.get("stage") == "intraday_live" and matches(live)
+    ):
+        live = None
+        warning = "仅盘前名单，暂无该账本可核验的盘中结果"
+
+    radar = read_json_safe(root, f"radar/radar_{ymd}.json")
+    if radar is None:
+        return _BookView(snap, live, warning=warning)
+    data = radar.get("books", {}).get(book)
+    if (radar.get("session") != session or radar.get("schema_version") != 1
+            or not data or data.get("book") != book or not matches(data)):
+        return _BookView(snap, warning="仅盘前名单，缺少该账本有效的盘后结果")
+    state = read_json_safe(root, f"state/book_state_{ymd}.json") or {}
+    final = state.get("books", {}).get(book)
+    if (radar.get("chain_hash") != entry["chain_hash"]
+            or state.get("session") != session or not final
+            or any(data.get(k) is None or data[k] != final.get(k)
+                   for k in ("settled_days", "total_equity", "closed_trades"))):
+        return _BookView(snap, warning="仅盘前名单，尚未核实该账本的结算状态")
+    return _BookView(snap, live, radar)
+
+
+def _reconcile(view: _BookView, book: AiluBook) -> AiluLiveReconcile | None:
+    # settle 写入的顶层对账只比较 expanded。原池没有独立的盘中对账凭据。
+    if book != "expanded" or not view.live or not view.radar:
+        return None
+    rec = view.radar.get("live_reconcile")
+    settled = view.radar["books"][book]
+    if not isinstance(rec, dict) or "selected" not in view.live or "selected" not in settled:
+        return None
+
+    def selected(data: dict[str, Any]) -> list[str] | None:
+        rows = data["selected"]
+        if not isinstance(rows, list) or not all(isinstance(x, dict) and isinstance(x.get("symbol"), str) for x in rows):
+            return None
+        names = sorted(x["symbol"] for x in rows)
+        buys = [x for x in data["evaluated"] if x.get("status") == "buy"]
+        return names if names == sorted(x["symbol"] for x in buys) else None
+
+    before, after = selected(view.live), selected(settled)
+    if before is None or after is None:
+        return None
+    if (rec.get("live_selected") != before or rec.get("settled_selected") != after
+            or rec.get("matched") is not (before == after)):
+        return None
+    return AiluLiveReconcile(**rec)
+
+
 def ailu_overview(
     shadow_root: Path | None,
     *,
@@ -137,13 +224,13 @@ def ailu_overview(
 
     try:
         available_days = _discover_days(shadow_root)
-        chain_ok, chain_msg, _ = verify_premarket_chain(shadow_root)
         eq_rows = read_jsonl_safe(shadow_root, "equity/equity_curve.jsonl")
         trades_rows = read_jsonl_safe(shadow_root, "ledger/trades.jsonl")
         eq_series = _build_equity_series(eq_rows)
         gate = _compute_gate(book, eq_rows, trades_rows)
 
         if not available_days:
+            chain_ok, chain_msg, _ = verify_premarket_chain(shadow_root)
             return AiluOverview(
                 stage="uninitialized",
                 book=book,
@@ -155,10 +242,13 @@ def ailu_overview(
             )
 
         target_str = day.isoformat() if day is not None else available_days[0]
-        ymd = target_str.replace("-", "")
+        view = _book_view(shadow_root, date.fromisoformat(target_str), book)
 
+        chain_ok = view.snapshot is not None
+        chain_msg = "PASS" if chain_ok else view.warning
+        rules = _FUNNEL_RULES if book == "expanded" else {**_FUNNEL_RULES, 1: "昨日自然涨停池"}
         # Deterministic merge priority (INT-H-1): settled radar > intraday live > premarket snapshot
-        radar = read_json_safe(shadow_root, f"radar/radar_{ymd}.json")
+        radar = view.radar
         if radar is not None:
             b_data = (radar.get("books") or {}).get(book) or {}
             all_pool = [
@@ -189,17 +279,16 @@ def ailu_overview(
                     count=int(s["count"]),
                     pass_count=int(s["pass_count"]),
                     drop_count=int(s["drop_count"]),
-                    desc=str(s.get("desc", "")),
-                    rule=_FUNNEL_RULES.get(int(s["id"]), ""),
+                    desc=rules[1] if book == "zt_only" and int(s["id"]) == 1 else str(s.get("desc", "")),
+                    rule=rules.get(int(s["id"]), ""),
                 )
                 for s in (b_data.get("funnel_steps") or [])
             ]
             themes = [AiluThemeItem(**t) for t in (radar.get("top_themes") or [])]
-            rec_raw = radar.get("live_reconcile")
-            reconcile = AiluLiveReconcile(**rec_raw) if isinstance(rec_raw, dict) else None
+            reconcile = _reconcile(view, book)
             return AiluOverview(
                 stage="settled",
-                message="20:10 已完成盘后盲测结算与对账",
+                message="已结算，暂无同账本盘中对账凭据" if reconcile is None else "已完成盘后结算与对账",
                 book=book,
                 session=target_str,
                 available_days=available_days,
@@ -220,7 +309,7 @@ def ailu_overview(
                 live_reconcile=reconcile,
             )
 
-        live = read_json_safe(shadow_root, f"live/intraday_{ymd}.json")
+        live = view.live
         if live is not None:
             all_pool = [
                 AiluSignalItem(
@@ -250,8 +339,8 @@ def ailu_overview(
                     count=int(s["count"]),
                     pass_count=int(s["pass_count"]),
                     drop_count=int(s["drop_count"]),
-                    desc=str(s.get("desc", "")),
-                    rule=_FUNNEL_RULES.get(int(s["id"]), ""),
+                    desc=rules[1] if book == "zt_only" and int(s["id"]) == 1 else str(s.get("desc", "")),
+                    rule=rules.get(int(s["id"]), ""),
                 )
                 for s in (live.get("funnel_steps") or [])
             ]
@@ -276,7 +365,7 @@ def ailu_overview(
                 gate=gate,
             )
 
-        snap = read_json_safe(shadow_root, f"snapshots/premarket_{ymd}.json")
+        snap = view.snapshot
         if snap is not None:
             pool_syms: list[str] = list((snap.get("pools") or {}).get(book, []))
             t1_hot = snap.get("t1_hot") or {}
@@ -291,12 +380,12 @@ def ailu_overview(
                     theme_name=t1_themes[sym][0][1] if t1_themes.get(sym) else "待 09:25 聚合",
                     hot_num=int(t1_hot.get(sym, 0)),
                     reason="盘前已冻结",
-                    drop_note="等待 09:25 集合竞价微观筛选",
+                    drop_note=view.warning or "等待 09:25 集合竞价微观筛选",
                 )
                 for sym in pool_syms
             ]
             steps = [
-                AiluFunnelStep(id=1, step="① 监控池", count=len(pool_syms), pass_count=0, drop_count=0, desc="09:00 已冻结，点此查看名单", rule=_FUNNEL_RULES[1]),
+                AiluFunnelStep(id=1, step="① 监控池", count=len(pool_syms), pass_count=0, drop_count=0, desc="09:00 已冻结，点此查看名单", rule=rules[1]),
                 AiluFunnelStep(id=2, step="② 静态量比排雷", count=0, pass_count=0, drop_count=0, desc="等待 09:25 集合竞价", rule=_FUNNEL_RULES[2]),
                 AiluFunnelStep(id=3, step="③ 09:20→25 微观", count=0, pass_count=0, drop_count=0, desc="等待 09:20–09:25 采样", rule=_FUNNEL_RULES[3]),
                 AiluFunnelStep(id=4, step="④ Top5主线+人气", count=0, pass_count=0, drop_count=0, desc="等待 09:25 主线聚合", rule=_FUNNEL_RULES[4]),
@@ -304,7 +393,8 @@ def ailu_overview(
             ]
             return AiluOverview(
                 stage="premarket_ready",
-                message="09:00 盘前快照已冻结，等待 09:25 竞价实时筛选或 20:10 盘后结算",
+                degraded=bool(view.warning),
+                message=view.warning or "09:00 盘前快照已冻结，等待 09:25 竞价实时筛选或 20:10 盘后结算",
                 book=book,
                 session=target_str,
                 available_days=available_days,
@@ -313,7 +403,7 @@ def ailu_overview(
                 chain_message=chain_msg,
                 hot_threshold=float(snap.get("hot_p80_threshold", 0.0)),
                 sentiment=AiluSentimentSummary(**(snap.get("sentiment") or {})),
-                funnel_steps=steps,
+                funnel_steps=steps[:1] if view.warning else steps,
                 all_pool=pool_items,
                 equity_curve=eq_series,
                 gate=gate,
@@ -324,7 +414,7 @@ def ailu_overview(
             book=book,
             session=target_str,
             available_days=available_days,
-            message=f"未找到交易日 {target_str} 的快照或结算数据",
+            message=view.warning,
             chain_verified=chain_ok,
             chain_message=chain_msg,
             equity_curve=eq_series,
@@ -428,32 +518,29 @@ def ailu_tick_trace(
     *,
     day: date,
     symbol: str,
+    book: AiluBook | None = None,
     name_lookup: Any = None,
 ) -> AiluTickTrace:
     disp = _display_name(symbol, name_lookup)
-    if shadow_root is None or not shadow_root.exists():
-        return AiluTickTrace(session=day.isoformat(), symbol=symbol, name=disp, found=False)
+    # 旧客户端未传账本，无法判断选择的是原池还是扩大池。
+    if book is None or shadow_root is None or not shadow_root.exists():
+        return AiluTickTrace(book=book, session=day.isoformat(), symbol=symbol, name=disp, found=False)
     try:
         ymd = f"{day:%Y%m%d}"
-        pts_raw: list[dict[str, Any]] = []
-        trace_doc = read_json_safe(shadow_root, f"traces/tick_trace_{ymd}.json")
-        if trace_doc and symbol in (trace_doc.get("traces") or {}):
-            pts_raw = trace_doc["traces"][symbol]
+        view = _book_view(shadow_root, day, book)
+        missing = AiluTickTrace(book=book, session=day.isoformat(), symbol=symbol, name=disp, found=False)
+        if view.warning or not view.snapshot or symbol not in view.snapshot["pools"][book]:
+            return missing
+        if view.radar:
+            pool_list = view.radar["books"][book]["evaluated"]
+            source = read_json_safe(shadow_root, f"traces/tick_trace_{ymd}.json")
         else:
-            live_doc = read_json_safe(shadow_root, f"live/intraday_{ymd}.json")
-            if live_doc and symbol in (live_doc.get("traces") or {}):
-                pts_raw = live_doc["traces"][symbol]
-
-        # Extract same-theme brothers from radar or live
+            source = view.live
+            pool_list = source["evaluated"] if source else []
+        if not source or source.get("session") != day.isoformat():
+            return missing
+        pts_raw = source.get("traces", {}).get(symbol, [])
         brothers: list[str] = []
-        radar = read_json_safe(shadow_root, f"radar/radar_{ymd}.json")
-        pool_list = []
-        if radar:
-            pool_list = ((radar.get("books") or {}).get("expanded") or {}).get("evaluated") or []
-        else:
-            live_doc = read_json_safe(shadow_root, f"live/intraday_{ymd}.json")
-            if live_doc:
-                pool_list = live_doc.get("evaluated") or []
         target_row = next((x for x in pool_list if x.get("symbol") == symbol), None)
         if target_row and target_row.get("theme_code"):
             tc = target_row["theme_code"]
@@ -465,6 +552,7 @@ def ailu_tick_trace(
                     break
 
         return AiluTickTrace(
+            book=book,
             session=day.isoformat(),
             symbol=symbol,
             name=disp,
@@ -474,4 +562,4 @@ def ailu_tick_trace(
         )
     except Exception as exc:
         log.warning("webapp.ailu.tick_trace_degraded", error=str(exc))
-        return AiluTickTrace(session=day.isoformat(), symbol=symbol, name=disp, found=False)
+        return AiluTickTrace(book=book, session=day.isoformat(), symbol=symbol, name=disp, found=False)
