@@ -932,6 +932,36 @@ export interface KillStatus {
   sources: KillSource[]
 }
 
+export interface KplCandidate {
+  symbol: string
+  status: "buy" | "wait" | "drop"
+  stage_reached: number
+  theme_code: string
+  theme_name: string
+  reason: string
+  open_pct: number | null
+  bid_amt_ratio_pct: number | null
+  rel_slope: number | null
+  rel_tail: number | null
+}
+
+export interface KplWorkbench {
+  schema_version: 1
+  session: string
+  cutoff: string
+  book: "expanded" | "zt_only"
+  stage: "missing" | "premarket" | "intraday" | "radar"
+  message: string
+  frozen_at: string | null
+  prev_day: string | null
+  sentiment: AiluSentimentSummary | null
+  pool: string[] | null
+  recorded_at: string | null
+  candidates: KplCandidate[] | null
+  themes: AiluThemeItem[] | null
+  funnel: number[] | null
+}
+
 export interface LadderRow {
   key: string
   label: string
