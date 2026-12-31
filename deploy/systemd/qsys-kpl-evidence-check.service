@@ -1,0 +1,33 @@
+[Unit]
+Description=qsys KPL research snapshots check
+RequiresMountsFor=/data/qsys /opt/qsys
+
+[Service]
+Type=oneshot
+User=qsys-kpl-evidence
+Group=qsys-kpl-evidence
+WorkingDirectory=/
+UMask=0077
+Environment=POLARS_MAX_THREADS=1
+ExecStart=/opt/qsys/components/limit-up-board/current/venv/bin/python -I -B -m qsys.data.board.kpl_evidence check
+TimeoutStartSec=240s
+TimeoutStopSec=4s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+SystemCallFilter=~@network-io
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/run/qsys-redis-reader.sock -/etc/qsys -/data/qsys/kpl-shadow -/data/qsys/var-prod/limit-up-board
+ReadOnlyPaths=/data/qsys/warehouse/trading_calendar /data/qsys/research/kpl-evidence
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=65%
+MemoryMax=512M
+TasksMax=16

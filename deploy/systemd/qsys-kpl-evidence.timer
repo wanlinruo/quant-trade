@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily qsys KPL research snapshots capture (Shanghai)
+
+[Timer]
+OnCalendar=*-*-* 15:05:20 Asia/Shanghai
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=no
+Unit=qsys-kpl-evidence.service
+
+[Install]
+WantedBy=timers.target
