@@ -249,6 +249,12 @@ def test_tampering_blocks_read_and_append(db, archive, sql):
         archive.append("demo-A", events("A")[2])
 
 
+def clear_fault(db):
+    # SQLite 3.43.2 直接清空回调仍会复用被 IGNORE 的语句。先换回正常回调使缓存失效。
+    db.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
+    db.set_authorizer(None)
+
+
 def test_competing_writer_and_rollback_between_writes(tmp_path, archive, db):
     before = archive.read()
     with closing(connect(tmp_path / "source.sqlite")) as writer:
@@ -260,7 +266,7 @@ def test_competing_writer_and_rollback_between_writes(tmp_path, archive, db):
                       if op == sqlite3.SQLITE_UPDATE and table == "entry_head" else sqlite3.SQLITE_OK)
     with pytest.raises(sqlite3.DatabaseError):
         archive.append("demo-A", events("A")[0])
-    db.set_authorizer(None)
+    clear_fault(db)
     assert not db.in_transaction and archive.read() == before
     assert db.execute("SELECT count(*) FROM entry_v1").fetchone() == (1,)
 
@@ -339,7 +345,7 @@ def test_seal_rollback_keeps_all_evidence(db, archive):
                       if op == sqlite3.SQLITE_UPDATE and table == "entry_head" else sqlite3.SQLITE_OK)
     with pytest.raises(sqlite3.DatabaseError):
         archive.seal(FIRST, journals())
-    db.set_authorizer(None)
+    clear_fault(db)
     assert archive.read() == pending
     assert archive.seal(FIRST, journals()).spans[0] == (1, 8, 8)
 
@@ -377,7 +383,7 @@ def test_silently_ignored_insert_never_advances_head(db, archive):
                       if op == sqlite3.SQLITE_INSERT and table == "entry_v1" else sqlite3.SQLITE_OK)
     with pytest.raises(ValueError):
         archive.append("demo-A", events("A")[0])
-    db.set_authorizer(None)
+    clear_fault(db)
     assert archive.read() == initial
 
 
@@ -388,7 +394,7 @@ def test_silently_ignored_transaction_boundary_is_not_success(db, archive, state
                       if op == sqlite3.SQLITE_TRANSACTION and command == statement else sqlite3.SQLITE_OK)
     with pytest.raises(ValueError, match="事务"):
         archive.append("demo-A", events("A")[0])
-    db.set_authorizer(None)
+    clear_fault(db)
     assert not db.in_transaction
     assert archive.read() == saved
 
