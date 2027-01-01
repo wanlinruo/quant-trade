@@ -33,7 +33,9 @@ export function KplEntry({ data, stock, source, select, review, group, choose }:
     <Hero s="warn" statusText={source} title="原策略竞价筛选"
       subtitle={<>{data.session} · 当前截止 {data.cutoff.slice(11, 19)} · 不含同秒<br />{data.message}</>} kpis={[
       { k: '竞价入选', v: count == null ? '缺证' : count + ' 只', sub: wait == null ? '候补缺证' : '候补 ' + wait + ' 只' },
-      { k: '尾盘入选', v: early ? '未到时点' : '缺证', sub: early ? '14:45 终筛' : '缺少独立尾盘名单' },
+      { k: '尾盘入选', v: data.tail ? (data.tail.selected == null ? '未确定' : data.tail.selected.length + ' 只')
+        : early ? '未到时点' : '缺证',
+        sub: data.tail ? '盘后重建 · ' + data.tail.state : early ? '14:45 终筛' : '缺少独立尾盘名单' },
       { k: '五组共同仓位上限', v: '缺证', sub: '无共同预算记录' },
       { k: title, v: '执行缺证', sub: '未接入新版账本' },
     ]} />

@@ -1,0 +1,36 @@
+[Unit]
+Description=qsys KPL post-close tail research
+RequiresMountsFor=/data/qsys /opt/qsys
+
+[Service]
+Type=oneshot
+User=qsys-kpl-evidence
+Group=qsys-kpl-evidence
+WorkingDirectory=/
+UMask=0027
+Environment=POLARS_MAX_THREADS=1
+ExecStart=/opt/qsys/components/web/current/venv/bin/python -I -B -m qsys.research.kpl_auction_shadow.tail_result
+TimeoutStartSec=10min
+TimeoutStopSec=4s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+SystemCallFilter=~@network-io
+SystemCallErrorNumber=EPERM
+InaccessiblePaths=-/run/qsys-redis-reader.sock -/etc/qsys -/data/qsys/var-prod
+InaccessiblePaths=-/data/qsys/kpl-shadow/live -/data/qsys/kpl-shadow/radar -/data/qsys/kpl-shadow/traces
+InaccessiblePaths=-/data/qsys/kpl-shadow/state -/data/qsys/kpl-shadow/ledger -/data/qsys/kpl-shadow/equity
+ReadOnlyPaths=/data/qsys/warehouse /data/qsys/research/kpl-evidence /data/qsys/kpl-shadow/snapshots /data/qsys/kpl-shadow/premarket_chain.jsonl
+ReadWritePaths=/data/qsys/kpl-shadow/tail
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=65%
+MemoryMax=1536M
+TasksMax=16

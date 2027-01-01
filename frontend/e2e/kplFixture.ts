@@ -7,7 +7,7 @@ export function kplResponse(q: URLSearchParams): KplWorkbench {
   const book = q.get('book') === 'zt_only' ? 'zt_only' : 'expanded'
   const base = { session, cutoff, book, schema_version: 1, stage: 'missing', message: '缺少名单', pool: null,
     recorded_at: null, candidates: null, themes: null, funnel: null, frozen_at: null, prev_day: null,
-    sentiment: null } satisfies KplWorkbench
+    sentiment: null, tail: null } satisfies KplWorkbench
   if (session !== '2026-11-17' || cutoff <= session + 'T09:00:00+08:00') return base
   const pool = book === 'expanded' ? ['990001.SH', '990002.SH'] : ['990001.SH']
   const frozen = { ...base, stage: 'premarket', message: '筛选缺证', pool, prev_day: '2026-11-16',

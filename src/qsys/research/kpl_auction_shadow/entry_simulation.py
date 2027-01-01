@@ -158,6 +158,93 @@ def _quote(q, symbol, day, minute, reference=None):
     return low, high
 
 
+def _reserve(fees, t, qty):
+    gross = t.limit * qty
+    return gross + _cents(fees.fee_for(Side.BUY, gross / 100, symbol=str(t.symbol)))
+
+
+def _submit_buys(d, tickets, broker, fees, events, emit, budget, held=(), prefix=""):
+    plans = {}
+    for t in tickets:
+        qty = t.target // t.reference // LOT_SIZE * LOT_SIZE
+        plans[t.symbol] = qty
+        basis = f"{d.rule}/{d.regime}/{d.budget}/{t.target}/{t.reference}/{t.limit}"
+        if prefix:
+            basis += f"/可用上限={budget}"
+        emit(f"{prefix}plan:{t.symbol}", d.planned, ledger.Plan(t.symbol, Side.BUY, qty, prefix + "selection", basis))
+
+    pending = {}
+    frozen = {}
+    for t in tickets:
+        s, q = t.symbol, t.baseline
+        low, high = _quote(q, s, d.day, 32, t.reference)
+        # 成功与受阻都会消费前一笔后的剩余预算，统一在分支前校验。
+        _require(events[-1].available < q.at.replace(microsecond=0), "前序计划或冻结尚不可用")
+        _require(q.at == q.received_at and low <= t.reference <= high and low <= t.limit < high,
+                 "提交基线不同步或价格越界")
+        qty = plans[s]
+        required = _reserve(fees, t, qty)
+        reason = ""
+        if s in held:
+            reason = "当日已有隔夜批次，不重复买入"
+        elif q.suspended or _cents(q.price) == high:
+            reason = "停牌或涨停"
+        elif required > budget - sum(frozen.values()):
+            reason = "含费冻结超过剩余预算"
+        if reason:
+            emit(f"{prefix}blocked:{s}", q.at, ledger.Blocked(f"{prefix}plan:{s}", reason))
+            continue
+        broker.on_quote(q, limits=(q.upper_limit, q.lower_limit), board=board_of(s.code))
+        key = f"{prefix}order:{s}"
+        broker.submit(Order(key, s, Side.BUY, qty, OrderType.LIMIT, t.limit / 100, q.at))
+        _require(not broker.poll_rejects() and broker.remaining(key) == qty, "提交拒绝，无法核账")
+        emit(key, q.at, ledger.Submitted(f"{prefix}plan:{s}", required))
+        pending[str(s)] = t
+        frozen[key] = required
+    return pending, frozen
+
+
+def _match_buys(d, quotes, broker, fees, pending, frozen, emit, prefix=""):
+    bought = {}
+    _require(type(quotes) is tuple and len(quotes) == len(pending), "下一分钟行情缺证")
+    for q in quotes:
+        _require(isinstance(q, MarketQuote) and q.symbol in pending, "撮合行情重复或错配")
+        t = pending.pop(q.symbol)
+        s, base = t.symbol, t.baseline
+        _quote(q, s, d.day, 33)
+        _require((q.upper_limit, q.lower_limit) == (base.upper_limit, base.lower_limit), "直取限价变更")
+        _turnover(q, base)
+        broker.on_quote(q, limits=(q.upper_limit, q.lower_limit), board=board_of(s.code))
+        _require(not broker.poll_rejects(), "提交后拒单，无法核账")
+        for fill in broker.poll_fills():
+            key = fill.order_id
+            _require(fill.symbol == s and fill.side == Side.BUY and key == f"{prefix}order:{s}"
+                     and fill.filled_at == q.at and s not in bought, "买入成交错配")
+            price, fee = _cents(fill.price), _cents(fill.fee)
+            left = broker.remaining(key)
+            # 仅剩撤单，不会再次成交。部分成交后留足剩余本金，费用不足时保留全部余款。
+            balance = frozen[key] - price * fill.qty - fee
+            remaining = min(balance, _reserve(fees, t, left)) if left else 0
+            frozen[key] = remaining
+            trade = f"{prefix}fill:{s}"
+            bought[s] = (trade, fill.qty, price * fill.qty + fee)
+            emit(trade, fill.filled_at, ledger.Execution(
+                key, fill.qty, price, fee, balance - remaining, remaining,
+            ), q.received_at)
+    return bought
+
+
+def _cancel_buys(broker, cancel, frozen, emit, prefix=""):
+    for order in broker.pending():
+        emit(f"{prefix}request:{order.symbol}", cancel, ledger.CancelRequested(order.order_id))
+    broker.cancel_all(cancel, "下一分钟撮合结束")
+    for ack in broker.poll_rejects():
+        key = ack.order_id
+        emit(f"{prefix}cancel:{ack.symbol}", ack.at, ledger.Cancelled(key, frozen[key], ack.reason))
+        frozen[key] = 0
+    _require(not broker.pending() and not any(frozen.values()), "未决委托或冻结未释放")
+
+
 def simulate(calendar: TradingCalendar, decision: Decision, tickets: tuple[Ticket, ...],
              quotes: tuple[MarketQuote, ...], closes: tuple[tuple[Symbol, int], ...]) -> Simulation:
     """quotes 只含已提交各股的下一分钟快照。模拟撮合器同步消费网关返回值。
@@ -182,77 +269,11 @@ def simulate(calendar: TradingCalendar, decision: Decision, tickets: tuple[Ticke
     def emit(key, moment, payload, available=None):
         events.append(ledger.Receipt(book, len(events) + 1, key, moment, available or moment, payload))
 
-    def reserve(t, qty):
-        gross = t.limit * qty
-        return gross + _cents(fees.fee_for(Side.BUY, gross / 100, symbol=str(t.symbol)))
-
     emit("open", stamp(9), ledger.Open(CAPITAL, ()))
     emit("selection", d.frozen, ledger.Selection("am", d.source, d.symbols), d.available)
-    plans = {}
-    for t in tickets:
-        qty = t.target // t.reference // LOT_SIZE * LOT_SIZE
-        plans[t.symbol] = qty
-        basis = f"{d.rule}/{d.regime}/{d.budget}/{t.target}/{t.reference}/{t.limit}"
-        emit(f"plan:{t.symbol}", d.planned, ledger.Plan(t.symbol, Side.BUY, qty, "selection", basis))
-
-    pending = {}
-    frozen = {}
-    for t in tickets:
-        s, q = t.symbol, t.baseline
-        low, high = _quote(q, s, d.day, 32, t.reference)
-        # 成功与受阻都会消费前一笔后的剩余预算，统一在分支前校验。
-        _require(events[-1].available < q.at.replace(microsecond=0), "前序计划或冻结尚不可用")
-        _require(q.at == q.received_at and low <= t.reference <= high and low <= t.limit < high,
-                 "提交基线不同步或价格越界")
-        qty = plans[s]
-        required = reserve(t, qty)
-        reason = ""
-        if q.suspended or _cents(q.price) == high:
-            reason = "停牌或涨停"
-        elif required > d.budget - sum(frozen.values()):
-            reason = "含费冻结超过剩余预算"
-        if reason:
-            emit(f"blocked:{s}", q.at, ledger.Blocked(f"plan:{s}", reason))
-            continue
-        broker.on_quote(q, limits=(q.upper_limit, q.lower_limit), board=board_of(s.code))
-        key = f"order:{s}"
-        broker.submit(Order(key, s, Side.BUY, qty, OrderType.LIMIT, t.limit / 100, q.at))
-        _require(not broker.poll_rejects() and broker.remaining(key) == qty, "提交拒绝，无法核账")
-        emit(key, q.at, ledger.Submitted(f"plan:{s}", required))
-        pending[str(s)] = t
-        frozen[key] = required
-
-    _require(type(quotes) is tuple and len(quotes) == len(pending), "下一分钟行情缺证")
-    for q in quotes:
-        _require(isinstance(q, MarketQuote) and q.symbol in pending, "撮合行情重复或错配")
-        t = pending.pop(q.symbol)
-        s, base = t.symbol, t.baseline
-        _quote(q, s, d.day, 33)
-        _require((q.upper_limit, q.lower_limit) == (base.upper_limit, base.lower_limit), "直取限价变更")
-        _turnover(q, base)
-        broker.on_quote(q, limits=(q.upper_limit, q.lower_limit), board=board_of(s.code))
-        _require(not broker.poll_rejects(), "提交后拒单，无法核账")
-        for fill in broker.poll_fills():
-            key = fill.order_id
-            price, fee = _cents(fill.price), _cents(fill.fee)
-            left = broker.remaining(key)
-            # 仅剩撤单，不会再次成交。部分成交后留足剩余本金，费用不足时保留全部余款。
-            balance = frozen[key] - price * fill.qty - fee
-            remaining = min(balance, reserve(t, left)) if left else 0
-            frozen[key] = remaining
-            emit(f"fill:{s}", fill.filled_at, ledger.Execution(
-                key, fill.qty, price, fee, balance - remaining, remaining,
-            ), q.received_at)
-
-    cancel = stamp(9, 34)
-    for order in broker.pending():
-        emit(f"request:{order.symbol}", cancel, ledger.CancelRequested(order.order_id))
-    broker.cancel_all(cancel, "下一分钟撮合结束")
-    for ack in broker.poll_rejects():
-        key = ack.order_id
-        emit(f"cancel:{ack.symbol}", ack.at, ledger.Cancelled(key, frozen[key], ack.reason))
-        frozen[key] = 0
-    _require(not broker.pending() and not any(frozen.values()), "未决委托或冻结未释放")
+    pending, frozen = _submit_buys(d, tickets, broker, fees, events, emit, d.budget)
+    _match_buys(d, quotes, broker, fees, pending, frozen, emit)
+    _cancel_buys(broker, stamp(9, 34), frozen, emit)
 
     def positions():
         _require(all(s == p.symbol for s, p in account.positions.items()), "账户持仓标识不符")

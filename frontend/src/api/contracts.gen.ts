@@ -945,6 +945,24 @@ export interface KplCandidate {
   rel_tail: number | null
 }
 
+export interface KplTail {
+  generated_at: string
+  state: "冻结缺证" | "门禁拦截" | "终筛未决" | "部分缺证" | "完成"
+  selected: string[] | null
+  rows: KplTailRow[]
+  freeze_gaps: number
+  fade: ("Y" | "N" | "?")[]
+}
+
+export interface KplTailRow {
+  symbol: string
+  tags: boolean[]
+  sector: string
+  status: "门禁拦截" | "微观缺证" | "微观淘汰" | "主线缺证" | "主线淘汰" | "终筛缺证" | "终筛淘汰" | "入选"
+  main: string | null
+  gap: string | null
+}
+
 export interface KplWorkbench {
   schema_version: 1
   session: string
@@ -960,6 +978,7 @@ export interface KplWorkbench {
   candidates: KplCandidate[] | null
   themes: AiluThemeItem[] | null
   funnel: number[] | null
+  tail: KplTail | null
 }
 
 export interface LadderRow {
