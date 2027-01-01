@@ -298,3 +298,45 @@ test('从尾盘离开后联查竞价标的，显示对应的竞价依据', async
   await page.getByRole('button', { name: /990002.SH · 查看依据/ }).click()
   await expect(detail).toContainText('990002.SH')
 })
+
+test('原影子日结区分池外持股与空仓，联查限当日，回拨后隐藏金额', async ({ page }) => {
+  await page.route(api, route => {
+    const q = new URL(route.request().url()).searchParams
+    const data = kplResponse(q)
+    if (q.get('cutoff') === '23:59:59') {
+      const expanded = data.book === 'expanded'
+      const row = { buy_date: '2026-11-16', qty: 100, avg_cost: 11, last_price: 12, market_value: 1200 }
+      data.stage = 'radar'
+      data.recorded_at = data.session + 'T20:10:02+08:00'
+      data.shadow_balance = {
+        cash: expanded ? 998600 : 1000000, market_value: expanded ? 2400 : 0,
+        total_equity: expanded ? 1001000 : 1000000, cum_return: expanded ? 0.001 : 0,
+        settled_days: 2, closed_trades: 0,
+        positions: expanded ? [{ ...row, symbol: '990003.SH' }, { ...row, symbol: '990002.SH' }] : [],
+      }
+    }
+    return route.fulfill({ json: data })
+  })
+  const url = '/app/ailu?view=kpl-overview&session=2026-11-17&cutoff=23:59:59&book=expanded'
+  await page.goto(url)
+  const panel = page.locator('.kp-balance')
+  await expect(panel).toContainText('总权益 ¥1,001,000.00')
+  await panel.locator('summary').click()
+  await expect(panel).toContainText('当日池外')
+  await expect(panel).toContainText('0.1000%')
+  await expect(panel.getByRole('button')).toHaveCount(1)
+  await panel.getByRole('button', { name: /查 2026-11-17 筛选/ }).click()
+  await expect(page).toHaveURL(/view=kpl-selection.*stock=990002.SH/)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(url)
+  await panel.locator('summary').click()
+  await expect(panel.getByText('当日池外')).toBeVisible()
+  expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+  await page.getByLabel('影子账本').selectOption('zt_only')
+  await expect(panel).not.toContainText('990003.SH')
+  await panel.locator('summary').click()
+  await expect(panel.getByText('日结空仓')).toBeVisible()
+  await page.getByLabel('快捷时点').selectOption('15:00:00')
+  await expect(panel).toContainText('缺证')
+  await expect(panel).not.toContainText('¥')
+})

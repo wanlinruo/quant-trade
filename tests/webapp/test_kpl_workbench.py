@@ -1,6 +1,8 @@
 """KPL 归档查询的隔离、时点边界与证据缺失。"""
 
+import os
 from datetime import datetime
+from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -265,3 +267,184 @@ def test_damaged_earlier_chain_record_is_not_ignored(tmp_path, archive):
     append_premarket_chain(prior, session=frozen.date(), frozen_at=frozen, snapshot_payload={})
     chain.write_bytes((prior / chain.name).read_bytes() + chain.read_bytes())
     assert _read(tmp_path).stage == "missing"
+
+
+_CLOSE_DAY = "2099-12-31"
+_CLOSE_STATE = "state/book_state_20991231.json"
+_CLOSE_RADAR = "radar/radar_20991231.json"
+
+
+@pytest.fixture
+def closing(tmp_path, archive, monkeypatch):
+    # 只前移查询时钟，保留真实文件 ctime 和纳秒比较。
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2100, 1, 1, tzinfo=tz)
+
+    module = import_module("qsys.webapp.queries.kpl_workbench")
+    monkeypatch.setattr(module, "datetime", Clock)
+    _, radar = archive
+    frozen = datetime(2099, 12, 31, 9, tzinfo=BJ_TZ)
+    snap = dict(session=_CLOSE_DAY, schema_version=1, frozen_at=frozen.isoformat(), prev_day="2099-12-30",
+                pools={"expanded": [_A, _B, _C], "zt_only": [_A]}, sentiment=radar["sentiment"])
+    atomic_write_json(tmp_path, "snapshots/premarket_20991231.json", snap)
+    entry = append_premarket_chain(tmp_path, session=frozen.date(), frozen_at=frozen, snapshot_payload=snap)
+    radar.update(session=_CLOSE_DAY, frozen_at=frozen.isoformat(), settled_at=_CLOSE_DAY + "T20:10:02+08:00",
+                 chain_hash=entry["chain_hash"])
+    pos = dict(symbol="600002.SH", snapshot_hash="a" * 12, buy_date="2099-12-30", qty=100, avg_cost=11.2345, last_price=12.34)
+    counts = dict(settled_days=2, closed_trades=1)
+    radar["books"]["expanded"].update(**counts, total_equity=1000023.45, cum_return=0.000023, open_positions=[pos])
+    radar["books"]["zt_only"].update(**counts, total_equity=999900, cum_return=-0.0001, open_positions=[])
+    state = dict(session=_CLOSE_DAY, books={
+        "expanded": dict(**counts, cash=998789.45, total_equity=1000023.45, positions={pos["symbol"]: pos.copy()}),
+        "zt_only": dict(**counts, cash=999900, total_equity=999900, positions={}),
+    })
+    atomic_write_json(tmp_path, _CLOSE_STATE, state)
+    atomic_write_json(tmp_path, _CLOSE_RADAR, radar)
+    return module, radar, state
+
+
+def _close(root, cutoff="23:59:59", book="expanded"):
+    return kpl_workbench(root, day=_CLOSE_DAY, cutoff=cutoff, book=book)
+
+
+def test_shadow_balance_same_day_only(tmp_path, closing):
+    assert _close(tmp_path, "20:10:02").shadow_balance is None
+    data = _client(tmp_path).get(_API, params=dict(day=_CLOSE_DAY, cutoff="20:10:03", book="expanded")).json()
+    assert data["stage"] == "radar" and "600002.SH" not in data["pool"]
+    assert data["message"] == "盘后雷达重算，原影子日结账面相符，未独立核验成交"
+    assert data["shadow_balance"] == dict(
+        cash=998789.45, market_value=1234, total_equity=1000023.45, settled_days=2, closed_trades=1,
+        cum_return=0.000023, positions=[dict(symbol="600002.SH", buy_date="2099-12-30", qty=100,
+                                             avg_cost=11.2345, last_price=12.34, market_value=1234)])
+    empty = _close(tmp_path, book="zt_only").shadow_balance
+    assert empty.positions == [] and empty.market_value == 0 and empty.cash == empty.total_equity == 999900
+
+
+@pytest.mark.parametrize("part,key,bad", [
+    ("book", "book", "zt_only"), ("book", "positions", []),
+    ("book", "cash", 998789.46), ("book", "cash", 998789.451), ("book", "cash", float("inf")),
+    ("book", "closed_trades", True), ("book", "settled_days", 1), ("book", "total_equity", 1000023.44),
+    ("radar", "total_equity", 1000023.46), ("radar", "cum_return", 0.000024), ("radar", "open_positions", []),
+    ("position", "qty", True), ("position", "qty", 100.0), ("position", "symbol", _A),
+    ("position", "avg_cost", 11.2346), ("position", "last_price", float("nan")),
+    ("position", "buy_date", "2099-12-29"), ("position", "snapshot_hash", "b" * 12),
+])
+def test_shadow_balance_rejects_mismatch_without_losing_radar(tmp_path, closing, part, key, bad):
+    _, radar, state = closing
+    book = state["books"]["expanded"]
+    target = dict(book=book, radar=radar["books"]["expanded"], position=book["positions"]["600002.SH"])
+    target[part][key] = bad
+    atomic_write_json(tmp_path, _CLOSE_STATE, state)
+    atomic_write_json(tmp_path, _CLOSE_RADAR, radar)
+    result = _close(tmp_path)
+    assert result.stage == "radar" and result.shadow_balance is None
+    assert _close(tmp_path, book="zt_only").shadow_balance is not None
+
+
+@pytest.mark.parametrize("kind", ["duplicate", "future", "wrong_key", "unbalanced", "precision"])
+def test_shadow_balance_rejects_consistent_but_invalid_pair(tmp_path, closing, kind):
+    _, radar, state = closing
+    book = state["books"]["expanded"]
+    positions = book["positions"]
+    row = radar["books"]["expanded"]["open_positions"][0]
+    if kind == "duplicate":
+        radar["books"]["expanded"]["open_positions"].append(row)
+        positions[_A] = dict(row, symbol=_A)
+        book["cash"] -= 1234
+    elif kind == "wrong_key":
+        positions[_A] = positions.pop(row["symbol"])
+    else:
+        field, value = {"future": ("buy_date", "2100-01-01"), "unbalanced": ("last_price", 12.35),
+                        "precision": ("last_price", 12.34001)}[kind]
+        positions[row["symbol"]][field] = row[field] = value
+    atomic_write_json(tmp_path, _CLOSE_STATE, state)
+    atomic_write_json(tmp_path, _CLOSE_RADAR, radar)
+    assert _close(tmp_path).shadow_balance is None
+
+
+@pytest.mark.parametrize("path", [_CLOSE_RADAR, _CLOSE_STATE])
+def test_shadow_balance_requires_both_files_before_cutoff(tmp_path, closing, path):
+    stamp = int(datetime(2099, 12, 31, 21, tzinfo=BJ_TZ).timestamp()) * 10**9
+    os.utime(tmp_path / path, ns=(stamp, stamp))
+    assert _close(tmp_path, "21:00:00").shadow_balance is None
+    assert _close(tmp_path, "21:00:01").shadow_balance.total_equity == 1000023.45
+
+
+@pytest.mark.parametrize("path", [_CLOSE_RADAR, _CLOSE_STATE])
+def test_shadow_balance_rechecks_both_files_after_read(tmp_path, closing, monkeypatch, path):
+    module, radar, state = closing
+    original = module._balance
+
+    def replace(*args):
+        result = original(*args)
+        atomic_write_json(tmp_path, path, radar if path == _CLOSE_RADAR else state)
+        return result
+
+    monkeypatch.setattr(module, "_balance", replace)
+    result = _close(tmp_path)
+    assert result.stage == "radar" and result.shadow_balance is None
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty", "duplicate", "hardlink", "symlink", "parent", "oversized"])
+def test_shadow_balance_unreadable_state_is_isolated(tmp_path, closing, kind):
+    path = tmp_path / _CLOSE_STATE
+    if kind == "missing":
+        path.unlink()
+    elif kind == "empty":
+        path.write_bytes(b"")
+    elif kind == "duplicate":
+        path.write_text('{"session":"2099-12-31",' + path.read_text()[1:])
+    elif kind == "hardlink":
+        (tmp_path / "other").hardlink_to(path)
+    elif kind in ("symlink", "parent"):
+        source = path if kind == "symlink" else path.parent
+        source.symlink_to(source.rename(tmp_path / "other"))
+    else:
+        with path.open("ab") as stream:
+            stream.truncate(16 * 1024**2 + 1)
+    result = _close(tmp_path)
+    assert result.stage == "radar" and result.shadow_balance is None
+
+
+def test_shadow_balance_wrong_file_date_invalidates_both_books(tmp_path, closing):
+    _, _, state = closing
+    state["session"] = _DAY
+    atomic_write_json(tmp_path, _CLOSE_STATE, state)
+    for book in ("expanded", "zt_only"):
+        result = _close(tmp_path, book=book)
+        assert result.stage == "radar" and result.shadow_balance is None
+
+
+def test_shadow_balance_binds_exact_screening_bytes(tmp_path, closing, monkeypatch):
+    module, radar, _ = closing
+    original = module._selection
+
+    def replace(*args):
+        selection = original(*args)
+        radar["chain_hash"] = "0" * 64
+        atomic_write_json(tmp_path, _CLOSE_RADAR, radar)
+        return selection
+
+    monkeypatch.setattr(module, "_selection", replace)
+    result = _close(tmp_path)
+    assert result.stage == "radar" and result.shadow_balance is None
+
+
+@pytest.mark.parametrize("symbol,correct_hash", [(_A, True), (_B, True), (_A, False)])
+def test_shadow_new_position_requires_same_chain_and_selection(tmp_path, closing, symbol, correct_hash):
+    _, radar, state = closing
+    row = radar["books"]["expanded"]["open_positions"][0]
+    prefix = radar["chain_hash"][:12]
+    wrong = ("a" if prefix[0] != "a" else "b") + prefix[1:]
+    row.update(symbol=symbol, buy_date=_CLOSE_DAY, snapshot_hash=prefix if correct_hash else wrong)
+    state["books"]["expanded"]["positions"] = {symbol: row}
+    atomic_write_json(tmp_path, _CLOSE_STATE, state)
+    atomic_write_json(tmp_path, _CLOSE_RADAR, radar)
+    result = _close(tmp_path)
+    assert result.stage == "radar"
+    if symbol == _A and correct_hash:
+        assert result.shadow_balance.positions[0].symbol == _A
+    else:
+        assert result.shadow_balance is None and "账面相符" not in result.message

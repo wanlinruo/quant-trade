@@ -62,3 +62,7 @@
   .kp-controls nav button { padding: 7px 6px; }
   .kp-controls { gap: 6px; }
 }
+
+.kp-balance { margin-bottom: 12px; padding: 10px 12px; background: var(--kp-soft); border-radius: 4px; }
+.kp-balance summary { cursor: pointer; font-weight: 600; color: var(--kp-head); line-height: 1.7; }
+.kp-balance .kp-note { line-height: 1.65; margin: 8px 0 0; }

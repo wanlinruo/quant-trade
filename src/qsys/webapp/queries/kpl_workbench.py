@@ -1,4 +1,4 @@
-"""按上海归档时刻回看 KPL。只读取指定日的冻结池和筛选记录，不推定策略实收、成交或结算。"""
+"""按上海归档时刻回看 KPL。只核对当日名单、筛选及原影子日结，不推定实收或成交。"""
 
 from __future__ import annotations
 
@@ -9,13 +9,16 @@ import re
 import stat
 from contextlib import contextmanager
 from datetime import date, datetime, time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from qsys.research.kpl_auction_shadow.io_guard import (
     BJ_TZ, GENESIS_HASH, PREMARKET_CUTOFF, ShadowPathError, compute_payload_sha256, validate_managed_path,
 )
-from qsys.webapp.contracts.ailu import AiluBook, AiluSentimentSummary, AiluThemeItem, KplCandidate, KplTail, KplWorkbench
+from qsys.webapp.contracts.ailu import (
+    AiluBook, AiluSentimentSummary, AiluThemeItem, KplCandidate, KplShadowBalance, KplShadowPosition, KplTail, KplWorkbench,
+)
 
 _INVALID = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, ShadowPathError)
 _SYMBOL = re.compile(r"[0-9]{6}\.(SH|SZ|BJ)")
@@ -72,7 +75,7 @@ def _open_archive(root: Path, path: str):
         yield stream
 
 
-def _record(root: Path, path: str, day: date) -> dict:
+def _record(root: Path, path: str, day: date) -> tuple[dict, bytes]:
     with _open_archive(root, path) as stream:
         # 单日三类 JSON 当前最大约 1 MiB。异常文件不做无界加载。
         limit = 16 * 1024 * 1024
@@ -81,7 +84,7 @@ def _record(root: Path, path: str, day: date) -> dict:
     obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
     _require(isinstance(obj, dict) and obj["session"] == day.isoformat())
     _require(type(obj["schema_version"]) is int and obj["schema_version"] == 1)
-    return obj
+    return obj, raw
 
 
 def _prefix(root: Path, day: date, snapshot: dict) -> str:
@@ -252,6 +255,89 @@ def _check_tail(tail: KplTail):
         _require((tail.state == "部分缺证") == gaps and tail.selected == (hits if hits or not gaps else None))
 
 
+def _number(value: Any, places: int) -> Decimal:
+    # 仅接受原始 JSON 数字。限制精度和量级，保证逐笔乘法及按分比较不丢精度。
+    _require(type(value) in (int, Decimal))
+    number = Decimal(value)
+    _require(number.is_finite() and abs(number) < 10**12 and number.as_tuple().exponent >= -places)
+    return number
+
+
+def _position(row: dict, day: date) -> KplShadowPosition:
+    symbol, qty = row["symbol"], row["qty"]
+    _require(_SYMBOL.fullmatch(symbol) is not None and _day(row["buy_date"]) <= day)
+    _require(type(qty) is int and 0 < qty < 10**12)
+    cost, price = _number(row["avg_cost"], 4), _number(row["last_price"], 4)
+    _require(0 < min(cost, price) and max(cost, price) < 10**10)
+    value = price * qty
+    _require(value < 10**12 and value == value.quantize(Decimal("0.01")))
+    return KplShadowPosition(symbol=symbol, buy_date=row["buy_date"], qty=qty,
+                             avg_cost=float(cost), last_price=float(price), market_value=float(value))
+
+
+def _balance(radar: dict, state: dict, day: date, chain: str) -> KplShadowBalance:
+    holdings, rows = state["positions"], radar["open_positions"]
+    _require(type(holdings) is dict and type(rows) is list and len(holdings) == len(rows))
+    positions = []
+    seen = set()
+    market = Decimal(0)
+    selected = {r["symbol"] for r in radar["selected"]}
+    for row in rows:
+        item = _position(row, day)
+        _require(item.symbol not in seen and _position(holdings[item.symbol], day) == item)
+        source = row["snapshot_hash"]
+        _require(re.fullmatch("[0-9a-f]{12}", source) and source == holdings[item.symbol]["snapshot_hash"])
+        # 隔夜持仓不要求仍在当日池内，也不借当日名单推断买入依据。
+        if item.buy_date == day.isoformat():
+            _require(source == chain[:12] and item.symbol in selected)
+        seen.add(item.symbol)
+        positions.append(item)
+        market += Decimal(row["last_price"]) * item.qty
+    for key, minimum in (("settled_days", 1), ("closed_trades", 0)):
+        _require(type(state[key]) is int and type(radar[key]) is int
+                 and minimum <= state[key] == radar[key] < 10**12)
+    cash = _number(state["cash"], 2)
+    equity = _number(state["total_equity"], 2)
+    _require(cash >= 0 and cash + market == equity == _number(radar["total_equity"], 2))
+    # 沿用原影子 settle 的百万起点与六位舍入，不能套用新版十万元模拟本金。
+    result = round(float(equity) / 1_000_000 - 1, 6)
+    _require(_number(radar["cum_return"], 6) == Decimal(str(result)))
+    return KplShadowBalance(cash=float(cash), market_value=float(market), total_equity=float(equity),
+                            cum_return=result, settled_days=state["settled_days"],
+                            closed_trades=state["closed_trades"], positions=positions)
+
+
+def _version(info: os.stat_result, until: datetime) -> tuple[int, ...]:
+    _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= 16 * 1024**2)
+    _require(max(info.st_mtime_ns, info.st_ctime_ns) < int(until.timestamp()) * 10**9)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _shadow_balance(root: Path, until: datetime, book: AiluBook, verified: bytes) -> KplShadowBalance | None:
+    # state 无链摘要或业务时刻。仅附于已过冻结链、筛选和结算时间校验的同一份雷达。
+    day = until.date()
+    radar = f"radar/radar_{day:%Y%m%d}.json"
+    state = f"state/book_state_{day:%Y%m%d}.json"
+    try:
+        with _open_archive(root, radar) as first, _open_archive(root, state) as second:
+            files = [(radar, first), (state, second)]
+            versions = [_version(os.fstat(f.fileno()), until) for _, f in files]
+            _require(first.read(versions[0][2] + 1) == verified and len(verified) == versions[0][2])
+            raw = second.read(versions[1][2] + 1)
+            _require(len(raw) == versions[1][2])
+            report, closing = (json.loads(blob.decode("utf-8"), object_pairs_hook=_unique, parse_float=Decimal)
+                               for blob in (verified, raw))
+            _require(closing["session"] == day.isoformat() and type(closing["books"][book]) is dict
+                     and closing["books"][book].get("book", book) == book)
+            balance = _balance(report["books"][book], closing["books"][book], day, report["chain_hash"])
+            for (path, stream), before in zip(files, versions, strict=True):
+                _require(_version(os.fstat(stream.fileno()), until) == before
+                         and _version(validate_managed_path(root, path).lstat(), until) == before)
+            return balance
+    except (*_INVALID, ArithmeticError):
+        return None
+
+
 def kpl_workbench(
     root: Path | None, *, day: str | None, cutoff: str | None, book: AiluBook,
 ) -> KplWorkbench:
@@ -269,7 +355,7 @@ def kpl_workbench(
     if root is None:
         return missing
     try:
-        snap = _record(root, f"snapshots/premarket_{session:%Y%m%d}.json", session)
+        snap, _ = _record(root, f"snapshots/premarket_{session:%Y%m%d}.json", session)
         frozen = _stamp(snap["frozen_at"], session)
         _require(frozen < until and _day(snap["prev_day"]) < session)
         digest = _prefix(root, session, snap)
@@ -281,14 +367,14 @@ def kpl_workbench(
         return missing
     context.update(frozen_at=frozen.isoformat(), prev_day=snap["prev_day"], pool=pool, sentiment=sentiment)
     context["tail"] = _tail(root, until, digest, snap["prev_day"])
-    # 不读 state、成交、全期权益和其他账本。后续或不可校验的记录不影响此前的视图。
+    # 只在盘后雷达核验成功后附加同日影子日结。后续或不可校验的记录不影响此前的视图。
     for radar in (True, False):
         earliest = time(15) if radar else time(9, 25, 15)
         if clock <= earliest:
             continue
         try:
             prefix = "radar/radar" if radar else "live/intraday"
-            record = _record(root, f"{prefix}_{session:%Y%m%d}.json", session)
+            record, raw = _record(root, f"{prefix}_{session:%Y%m%d}.json", session)
             at = _stamp(record["settled_at" if radar else "updated_at"], session)
             _require(earliest <= at.time() and frozen < at < until)
             _require(_sentiment(record["sentiment"]) == sentiment)
@@ -302,7 +388,7 @@ def kpl_workbench(
             _require(data["book"] == book)
             themes = _themes(record["top_themes"])
             candidates, counts = _selection(data, pool, sentiment.max_slots, themes)
-            return KplWorkbench(
+            result = KplWorkbench(
                 **context, stage="radar" if radar else "intraday", recorded_at=at.isoformat(),
                 message=("盘后雷达重算，仅为筛选记录，未核验账户结算" if radar else
                          "仅展示留存的盘中记录，无冻结链标识，无法还原已覆盖版本或确认策略实收时间"),
@@ -310,4 +396,12 @@ def kpl_workbench(
             )
         except _INVALID:
             continue
+        if radar:
+            balance = _shadow_balance(root, until, book, raw)
+            if balance is not None:
+                return result.model_copy(update={
+                    "shadow_balance": balance,
+                    "message": "盘后雷达重算，原影子日结账面相符，未独立核验成交",
+                })
+        return result
     return KplWorkbench(**context, stage="premarket", message="仅有盘前名单，截止前缺少该账本可核验的筛选记录")

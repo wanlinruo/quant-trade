@@ -198,6 +198,27 @@ class KplTail(Contract):
     fade: list[Literal["Y", "N", "?"]]
 
 
+class KplShadowPosition(Contract):
+    symbol: str
+    buy_date: str
+    qty: int
+    avg_cost: float
+    last_price: float
+    market_value: float
+
+
+class KplShadowBalance(Contract):
+    """原策略雷达和同日影子状态对照，不证明委托或成交。"""
+
+    cash: float
+    market_value: float
+    total_equity: float
+    cum_return: float
+    settled_days: int
+    closed_trades: int
+    positions: list[KplShadowPosition]
+
+
 class KplWorkbench(Contract):
     """只读归档时间视图。无筛选证据时整个结果为空值，不能推断为无人入选。"""
 
@@ -216,3 +237,4 @@ class KplWorkbench(Contract):
     themes: list[AiluThemeItem] | None = None
     funnel: list[int] | None = None
     tail: KplTail | None = None
+    shadow_balance: KplShadowBalance | None = None
