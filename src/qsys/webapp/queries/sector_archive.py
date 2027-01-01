@@ -318,8 +318,32 @@ def _names(history: pl.DataFrame, day: date, symbols: dict):
     return names, sorted(rows, key=lambda r: (*r[:3], r[3] or date.max))
 
 
+def _candidate_names(history: pl.DataFrame, day: date, symbols: dict):
+    """动态研究日展示名称读取：不篡改或猜测重叠更名，冲突个股展示名留空，全量区间仍纳入摘要。"""
+    names: dict[str, str] = {}
+    seen: set[str] = set()
+    conflicted: set[str] = set()
+    rows = []
+    for symbol, name, start, end in history.select("symbol", "name", "start_date", "end_date").iter_rows():
+        if symbol in symbols and start <= day and (end is None or day <= end):
+            if not name or not name.strip():
+                raise ValueError("ambiguous historical name")
+            seen.add(symbol)
+            if symbol in conflicted:
+                pass
+            elif symbol not in names:
+                names[symbol] = name
+            elif names[symbol] != name:
+                conflicted.add(symbol)
+                del names[symbol]
+            rows.append((symbol, name, start, end))
+    if seen != symbols.keys() or len(set(rows)) != len(rows):
+        raise ValueError("invalid name coverage")
+    return names, sorted(rows, key=lambda r: (*r[:3], r[3] or date.max))
+
+
 def _archive_names(history: pl.DataFrame, day: date, symbols: dict):
-    """仅供完整归档校验使用。动态研究日仍严格调用 _names。"""
+    """仅供完整归档校验使用。动态研究日调用 _candidate_names。"""
     decision = _RENAMED_DAYS.get(day)
     if decision is None:
         names, rows = _names(history, day, symbols)
