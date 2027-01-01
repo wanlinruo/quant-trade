@@ -23,7 +23,7 @@ import polars as pl
 from qsys.data.board.store import RAW_FIELDS
 
 ZONE = ZoneInfo("Asia/Shanghai")
-FIRST = date(2027, 1, 11)  # 临时采集至 1 月 8 日，独立保存，不纳入本任务验收。
+FIRST = date(2027, 1, 4)  # 正式采集与缺档核验共用起点，临时样本独立保存。
 START, LATEST, END = time(15, 5, 20), time(15, 6), time(15, 9)
 CHECK = time(15, 15)
 RAW = Path("/data/qsys/var-prod/limit-up-board/raw")
