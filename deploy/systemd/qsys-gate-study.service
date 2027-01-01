@@ -12,7 +12,7 @@ WorkingDirectory=/home/ubuntu/qsys
 # 再对它的判定留痕做逐笔反事实。只读仓库，不取写锁。
 ExecStart=/bin/sh -c '/usr/bin/nice /usr/bin/ionice -c3 /home/ubuntu/qsys/.venv/bin/python -u \
           scripts/run_structural_backtest.py --warehouse /home/ubuntu/qsys/warehouse \
-          --start $(date +%%Y)-01-01 --end $(date -d "yesterday" +%%Y-%%m-%%d) \
+          --start $(date -d "yesterday" +%%Y)-01-01 --end $(date -d "yesterday" +%%Y-%%m-%%d) \
           --entry-fill continuous --entry-price-buffer 0.03 --sizing-price-buffer 0.005 \
           --auction-at 09:25:10 \
           --out var/runs/研究-月度-gate-$(date +%%Y-%%m)/equity.csv \

@@ -5221,3 +5221,15 @@ def test_component_rejects_unidentified_active_peer(tmp_path, pid, started):
     gateway._run = lambda *a, **kw: subprocess.CompletedProcess([], 0, output)
     with pytest.raises(ValueError, match="identity"):
         gateway._unit_identity_token("qsys-monitor.service", tmp_path)
+
+
+def test_gate_study_unit_uses_yesterday_year_for_start_date() -> None:
+    """#980：1 月 1 日触发时 --start 须与 --end 同源取 yesterday 年份，避免跨年区间倒挂。"""
+    unit_path = Path(__file__).resolve().parents[2] / "deploy/systemd/qsys-gate-study.service"
+    active_lines = "\n".join(
+        line for line in unit_path.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert '--start $(date -d "yesterday" +%%Y)-01-01' in active_lines
+    assert '--end $(date -d "yesterday" +%%Y-%%m-%%d)' in active_lines
+    assert "--start $(date +%%Y)-01-01" not in active_lines
