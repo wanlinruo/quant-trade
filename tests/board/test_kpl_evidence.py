@@ -7,7 +7,7 @@ import os
 import sqlite3
 import stat
 from contextlib import closing
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -74,6 +74,28 @@ def test_cutoff_contract():
     assert k.TIMES == [time(9, 25, 15), *am, time(10, 30), time(11), time(11, 30),
                        time(13, 1), time(13, 30), time(14), *pm]
     assert (k.MIN_ROWS, k.MIN_FREE, len(k.TIMES)) == (5000, 12 * 1024**3, 73)
+
+
+def test_first_week_missing_archives_remain_due(archive, capsys):
+    first = date(2027, 1, 4)
+    assert k.FIRST == first
+    _write_calendar([("SSE", date(2027, 1, d), d <= 8) for d in range(4, 11)])
+    due = datetime(2027, 1, 4, 15, 15, tzinfo=k.ZONE)
+    assert k._check(due - timedelta(seconds=1)) == 0
+    assert k._check(due) == 2
+    assert "2027-01-04" in capsys.readouterr().err
+    _seed()
+    assert k._capture(first, INV) == 0
+    assert (archive / "receipt.json").is_file()
+    assert k._check(due) == 0
+    assert k._check(datetime(2027, 1, 5, 9, tzinfo=k.ZONE)) == 0
+    for now in (datetime(2027, 1, 9, 16, tzinfo=k.ZONE),
+                datetime(2027, 1, 11, 9, tzinfo=k.ZONE)):
+        assert k._check(now) == 2
+        failures = capsys.readouterr().err.splitlines()
+        assert [line.split()[0] for line in failures] == [
+            "2027-01-05", "2027-01-06", "2027-01-07", "2027-01-08",
+        ]
 
 
 def test_whole_frame_roundtrip_survives_compaction(archive):
@@ -387,7 +409,12 @@ def test_main_requires_correct_sandbox_and_dispatches_both_actions(archive, monk
         k.main()
     assert not archive.exists()
     monkeypatch.setattr(os, "access", lambda path, mode: path == k.DEST)
+    monkeypatch.setattr(k, "_now", lambda: datetime(2027, 1, 3, 15, 5, 20, tzinfo=k.ZONE))
     assert k.main() == 0
+    assert not archive.exists()
+    monkeypatch.setattr(k, "_now", lambda: datetime(2027, 1, 4, 15, 5, 20, tzinfo=k.ZONE))
+    assert k.main() == 0
+    assert (k.DEST / "20270104" / "receipt.json").is_file()
     monkeypatch.setattr(k.sys, "argv", ["kpl_evidence", "check"])
     monkeypatch.setattr(k, "_now", lambda: DUE)
     with pytest.raises(ValueError, match="挂载"):
