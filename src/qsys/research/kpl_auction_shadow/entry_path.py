@@ -129,6 +129,7 @@ class _Lot:
     initial_qty: int
     initial_cost: int
     remaining_cost: int
+    qty: int
     peak: int = 0
     trigger: Trigger | None = None
 
@@ -176,9 +177,9 @@ def _positions(account):
 
 
 class _Run:
-    def __init__(self, calendar, first):
+    def __init__(self, calendar, first, group="A", experiment="path"):
         self.calendar = calendar
-        self.book = ledger.Book(f"path:{first.rule}", first.day, "expanded", "A",
+        self.book = ledger.Book(f"{experiment}:{first.rule}", first.day, "expanded", group,
                                 sim.CAPITAL, ledger.VERSION, "X0")
         self.account = Portfolio(sim.CAPITAL / 100)
         self.fees, slip, _ = cost_model(False, decimal_slippage=True)
@@ -186,7 +187,8 @@ class _Run:
         self.sell = PaperBroker(self.account, ashare_pipeline(), self.fees, slip, volume_cap=.05)
         self.events = []
         self.triggers = []
-        self.lots = {}
+        self.lots: dict[Symbol, dict[str, _Lot]] = {}
+        self.basis = {}  # Portfolio 对同股按均价分摊，交割单则按成交批次分摊。
         self.closes = {}
 
     def emit(self, key, moment, payload, available=None):
@@ -198,12 +200,38 @@ class _Run:
         _require(state and bool(state.settled_at) == settled and not state.frozen_cash
                  and state.cash == _cents(self.account.cash), "现金或结算不符")
         _, costs = _slips(state)
-        _require(self.account.positions.keys() == self.lots.keys()
-                 and set(state.lots) == costs.keys() == {lot.ref for lot in self.lots.values()}, "批次不符")
-        for s, lot in self.lots.items():
+        _require(self.account.positions.keys() == self.lots.keys() == self.basis.keys()
+                 and set(state.lots) == costs.keys() == {k for lots in self.lots.values() for k in lots}, "批次不符")
+        for s, lots in self.lots.items():
             p = self.account.position(s)
-            _require(state.lots[lot.ref] == ledger.Lot(s, lot.bought, p.total_qty, p.available_qty)
-                     and _cents(p.cost_basis) == costs[lot.ref], "批次成本或可卖量不符")
+            total = available = 0
+            for ref, lot in lots.items():
+                sellable = lot.qty if lot.bought < cutoff.date() else 0
+                _require(state.lots[ref] == ledger.Lot(s, lot.bought, lot.qty, sellable)
+                         and costs[ref] == lot.remaining_cost, "批次成本或可卖量不符")
+                total += lot.qty
+                available += sellable
+            _require((p.total_qty, p.available_qty, _cents(p.cost_basis)) == (total, available, self.basis[s]),
+                     "批次成本或可卖量不符")
+
+    def record_buys(self, index, day, bought):
+        for s, (trade, qty, cost) in bought.items():
+            lots = self.lots.setdefault(s, {})
+            _require(trade not in lots and all(lot.bought == day for lot in lots.values()), "重复成交或隔夜加仓")
+            lots[trade] = _Lot(trade, index, day, qty, cost, cost, qty)
+            self.basis[s] = self.basis.get(s, 0) + cost
+
+    def observe(self, index, quotes):
+        for s, q in quotes.items():
+            for lot in self.lots.get(s, {}).values():
+                signal = lot.observe(q, index - lot.entered + 1)
+                if signal:
+                    self.triggers.append(signal)
+
+    def due(self, s):
+        # 同股只排一单。触发同秒由成交插入顺序决定，未成交部分保留原优先级。
+        return min((lot for lot in self.lots.get(s, {}).values() if lot.trigger),
+                   key=lambda lot: lot.trigger.at, default=None)
 
     def match_sales(self, stamp, quotes):
         for order in self.sell.pending():
@@ -217,13 +245,19 @@ class _Run:
                          and fill.filled_at == stamp and left + fill.qty == order.qty, "卖出成交错配")
                 self.emit(key + "/fill", stamp, ledger.Execution(
                     key, fill.qty, _cents(fill.price), _cents(fill.fee), 0, left))
-                lot = self.lots[s]
+                lot = self.due(s)
+                _require(lot and lot.qty == order.qty, "卖出批次错配")
+                total = sum(item.qty for item in self.lots[s].values())
+                self.basis[s] = _residual(self.basis[s], total, total - fill.qty)
                 lot.remaining_cost = _residual(lot.remaining_cost, order.qty, left)
+                lot.qty = left
                 pos = self.account.position(s)
-                _require(pos.total_qty == pos.available_qty == left
-                         and _cents(pos.cost_basis) == lot.remaining_cost, "卖出余量或成本舍入不符")
+                _require(pos.total_qty == pos.available_qty == total - fill.qty
+                         and _cents(pos.cost_basis) == self.basis[s], "卖出余量或成本舍入不符")
                 if not left:
-                    del self.lots[s]
+                    del self.lots[s][lot.ref]
+                    if not self.lots[s]:
+                        del self.lots[s], self.basis[s]
         remaining = {o.order_id: self.sell.remaining(o.order_id) for o in self.sell.pending()}
         for key in remaining:
             self.emit(key + "/request", stamp, ledger.CancelRequested(key))
@@ -233,17 +267,21 @@ class _Run:
             self.emit(ack.order_id + "/cancel", stamp, ledger.Cancelled(ack.order_id, ack.qty, ack.reason))
         _require(not remaining and not self.sell.pending(), "卖单仍有未决冻结")
 
-    def submit_sales(self, stamp, quotes, previous, submissions, ready_at):
-        due = [s for s in quotes if s in self.lots and self.lots[s].trigger]
+    def sale_bases(self, stamp, ready, submissions):
+        # 单本接口仍按原输入顺序严格消费，证券与秒位分别核对。
+        return ((s, next(submissions, None)) for s in ready)
+
+    def submit_sales(self, stamp, quotes, previous, submissions, ready_at, prefix=""):
+        due = {s: lot for s in quotes if (lot := self.due(s))}
         if not due:
             return
         plan_at = max(ready_at, self.events[-1].available).replace(microsecond=0) + timedelta(seconds=1)
         _require(plan_at < stamp + timedelta(minutes=1), "无可用决策秒")
         plans = {}
-        for s in due:
-            lot = self.lots[s]
-            key = f"{stamp.isoformat()}/sell/{s}"
-            qty = self.account.position(s).available_qty
+        for s, lot in due.items():
+            key = f"{prefix}{stamp.isoformat()}/sell/{s}"
+            qty = lot.qty
+            _require(qty <= self.account.position(s).available_qty, "卖出批次未解冻")
             plans[s] = (key, qty)
             self.emit(key, plan_at, ledger.Plan(s, Side.SELL, qty, lot.ref,
                                                 f"{lot.trigger.reason}/{lot.trigger.at.isoformat()}"))
@@ -254,10 +292,8 @@ class _Run:
                 self.emit(key + "/blocked", plan_at, ledger.Blocked(key, "停牌、无量或跌停"))
                 continue
             ready.append(s)
-        for s in ready:
+        for s, base in self.sale_bases(stamp, ready, submissions):
             key, qty = plans[s]
-            q = quotes[s]
-            base = next(submissions, None)
             _require(isinstance(base, MarketQuote) and base.at.utcoffset() is not None
                      and stamp < base.at < stamp + timedelta(minutes=1)
                      and self.events[-1].available < base.at.replace(microsecond=0), "卖单提交基线缺失或同秒")
@@ -274,6 +310,22 @@ class _Run:
             _require(not self.sell.poll_rejects() and self.sell.remaining(order_id) == qty, "卖单提交拒绝")
             self.emit(order_id, base.at, ledger.Submitted(key, qty))
 
+    def open_day(self, at, prefix):
+        self.buy.begin_session()
+        self.sell.begin_session()
+        self.account.unfreeze()
+        self.emit(prefix + "open", at(time(9)), ledger.Open(_cents(self.account.cash), _positions(self.account)))
+        self.check(at(time(9, 1)), False)
+
+    def settle(self, at, prefix, closes):
+        prices = ledger._map(closes)
+        self.emit(prefix + "mark", at(time(15, 1)), ledger.Mark(closes, at(time(15))))
+        equity = self.account.total_value({s: p / 100 for s, p in prices.items()})
+        self.emit(prefix + "settled", at(time(20, 10)), ledger.Settlement(
+            _cents(self.account.cash), _positions(self.account), _cents(equity), prefix + "portfolio"))
+        self.check(at(time(20, 11)), True)
+        self.closes = prices
+
     def session(self, index, data):
         d, tickets = data.decision, data.tickets
         sim._validate(d, tickets)
@@ -287,11 +339,7 @@ class _Run:
             return datetime.combine(day, clock, BJ_TZ)
 
         prefix = f"{day}/"
-        self.buy.begin_session()
-        self.sell.begin_session()
-        self.account.unfreeze()
-        self.emit(prefix + "open", at(time(9)), ledger.Open(_cents(self.account.cash), _positions(self.account)))
-        self.check(at(time(9, 1)), False)
+        self.open_day(at, prefix)
         self.emit(prefix + "selection", d.frozen, ledger.Selection("am", d.source, d.symbols), d.available)
 
         held = sorted(self.lots, key=str)
@@ -306,13 +354,7 @@ class _Run:
                 _check_quote(q, s, stamp, self.closes[s], previous.get(s))
                 previous[s] = quotes[s] = q
             self.match_sales(stamp, quotes)
-            for s, q in quotes.items():
-                if s in self.lots:
-                    lot = self.lots[s]
-                    age = index - lot.entered + 1
-                    signal = lot.observe(q, age)
-                    if signal:
-                        self.triggers.append(signal)
+            self.observe(index, quotes)
             if clock == time(9, 32):
                 _require(stamp < d.planned.replace(microsecond=0), "持仓估值尚不可用")
                 cash = _cents(self.account.cash)
@@ -332,9 +374,7 @@ class _Run:
                 bought = sim._match_buys(d, data.buys, self.buy, self.fees, pending, frozen, self.emit, prefix)
                 # 无成交也必须等到撮合报价实收，避免事后成交与否改变早先可见的卖单。
                 ready_at = max((q.received_at.astimezone(BJ_TZ) for q in data.buys), default=stamp)
-                for s, (trade, qty, cost) in bought.items():
-                    _require(s not in self.lots, "同股重复买入")
-                    self.lots[s] = _Lot(trade, index, day, qty, cost, cost)
+                self.record_buys(index, day, bought)
             elif clock == time(9, 34):
                 sim._cancel_buys(self.buy, stamp, frozen, self.emit, prefix)
             # 午休和尾盘边界只锁定退出意图，下一可提交点重取基线。
@@ -347,12 +387,7 @@ class _Run:
         limits = {t.symbol: t.baseline for t in tickets} | previous
         for s, price in prices.items():
             _require(_cents(limits[s].lower_limit) <= price <= _cents(limits[s].upper_limit), "收盘越界")
-        self.emit(prefix + "mark", at(time(15, 1)), ledger.Mark(data.closes, at(time(15))))
-        equity = self.account.total_value({s: p / 100 for s, p in prices.items()})
-        self.emit(prefix + "settled", at(time(20, 10)), ledger.Settlement(
-            _cents(self.account.cash), _positions(self.account), _cents(equity), prefix + "portfolio"))
-        self.check(at(time(20, 11)), True)
-        self.closes = prices
+        self.settle(at, prefix, data.closes)
 
 
 def simulate_path(calendar: TradingCalendar, sessions: tuple[Session, ...]) -> Path:
