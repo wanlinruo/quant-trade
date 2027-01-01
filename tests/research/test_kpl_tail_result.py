@@ -37,7 +37,7 @@ def _capture():
     db = e.RAW / f"{DAY:%Y%m%d}.sqlite3"
     with closing(sqlite3.connect(db)) as con, con:
         con.executescript(RAW_SCHEMA)
-        for clock in e.TIMES:
+        for clock in [*e.TIMES, time(10, 15)]:
             stamp = datetime.combine(DAY, clock).isoformat()
             con.executemany("INSERT INTO raw VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
                 (stamp, s, stamp, 10., 10., 10., 10., 10., 100, 1000., 10., 10., 1, 1, 0) for s in SYMS
@@ -295,3 +295,16 @@ def test_above_limit_quote_cannot_trigger_fade():
     morning = datetime.combine(DAY, time(9, 32))
     row[0] = row[2] = morning.isoformat()
     assert t._quote(row, morning, 1100) is None
+
+
+def test_review_gap_does_not_hide_independent_tail(lab):
+    review = e.DEST / "review-20990105"
+    (review / "receipt.json").rename(e.DEST / "detached")
+    with pytest.raises(ValueError, match="非完整归档"):
+        e._verify_day(DAY, DAY, DAY)
+    review.rename(e.DEST / "detached-review")
+    with pytest.raises(FileNotFoundError):
+        e._verify_day(DAY, DAY, DAY)
+    t.main()
+    summary = json.loads(lab.read_bytes())["summary"]
+    assert summary["state"] == "完成" and summary["selected"] == SYMS[:20]

@@ -56,7 +56,7 @@ def _seed():
     db = k.RAW / f"{DAY:%Y%m%d}.sqlite3"
     with closing(sqlite3.connect(db)) as con, con:
         con.executescript(RAW_SCHEMA)
-        for clock in k.TIMES:
+        for clock in [*k.TIMES, time(10, 15)]:
             at = datetime.combine(DAY, clock)
             for micros, names in [(1, ("A", "B")), (0, ("A", "B")), (-1, ("C",))]:
                 # 末帧是覆盖基准，额外加入一条晚 1 微秒的记录来检验不能拼入未来报价。
@@ -421,3 +421,213 @@ def test_main_requires_correct_sandbox_and_dispatches_both_actions(archive, monk
         k.main()
     monkeypatch.setattr(os, "access", lambda path, mode: False)
     assert k.main() == 0
+
+
+def test_review_independent_single_frame_and_no_forward_fill(archive):
+    db = _seed()
+    assert k.REVIEW_FIRST == DAY and k.REVIEW_TIME == time(10, 15)
+    assert k._capture(DAY, INV) == 0
+    review = archive.parent / "review-20270104"
+    assert stat.S_IMODE(review.stat().st_mode) == 0o700
+    assert {p.name for p in review.iterdir()} == {"frames.jsonl.gz", "receipt.json"}
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 and p.stat().st_nlink == 1 for p in review.iterdir())
+    primary = json.loads((archive / "receipt.json").read_bytes())
+    extra = json.loads((review / "receipt.json").read_bytes())
+    assert len(primary["frames"]) == 73 and len(extra["frames"]) == 1
+    for field in ("session", "identity", "invocation", "calendar_sha256", "script_sha256"):
+        assert primary[field] == extra[field]
+    assert extra["status"] == "pending_review" and extra["official"] is False
+    assert extra["received_at"] is extra["available_at"] is None
+    stamp = "2027-01-04T10:15:00"
+    line = gzip.decompress((review / "frames.jsonl.gz").read_bytes())
+    assert json.loads(line) == ["10:15:00", [list(_row(stamp, name)) for name in "AB"]]
+    assert hashlib.sha256(line).hexdigest() == extra["frames"][0]["sha256"]
+    db.unlink()
+    assert k._check(DUE) == 0
+
+
+def test_review_activation_uses_day_not_presence(archive, monkeypatch):
+    _seed()
+    monkeypatch.setattr(k, "REVIEW_FIRST", DAY + timedelta(days=1))
+    assert k._capture(DAY, INV) == 0
+    assert list(k.DEST.iterdir()) == [archive]
+    assert k._check(DUE) == 0
+    monkeypatch.setattr(k, "REVIEW_FIRST", DAY)
+    assert k._check(DUE) == 2
+    assert k._verify(DAY, DAY, DAY)["status"] == "pending_review"
+
+
+@pytest.mark.parametrize("seconds", [30, 31])
+def test_review_age_and_isolated_failure(archive, seconds):
+    db = _seed()
+    cutoff = datetime.combine(DAY, time(10, 15))
+    stamp = (cutoff - timedelta(seconds=seconds)).isoformat()
+    with closing(sqlite3.connect(db)) as con, con:
+        con.execute("DELETE FROM raw WHERE published_at BETWEEN ? AND ?",
+                    ((cutoff - timedelta(seconds=60)).isoformat(), cutoff.isoformat()))
+        con.executemany("INSERT INTO raw VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        [_row(stamp, name) for name in "AB"])
+    code = 0 if seconds == 30 else 2
+    assert k._capture(DAY, INV) == k._check(DUE) == code
+    assert k._verify(DAY, DAY, DAY)["status"] == "pending_review"
+    review = archive.parent / "review-20270104"
+    extra = json.loads((review / "receipt.json").read_bytes())
+    assert extra["frames"][0]["published"] == stamp
+    if seconds == 31:
+        assert extra["status"] == "incomplete" and not (review / "frames.jsonl.gz").exists()
+        assert json.loads((review / "quarantine.json").read_bytes()) == {"10:15:00": ["stale"]}
+        with pytest.raises(FileExistsError):
+            k._capture(DAY, INV)
+
+
+@pytest.mark.parametrize("fault", [
+    "invocation", "identity", "calendar_sha256", "script_sha256", "captured_at", "cutoff",
+    "hardlink", "symlink", "permissions", "trailing", "primary_swap",
+])
+def test_review_rejects_invalid_pair(archive, monkeypatch, fault):
+    _seed()
+    assert k._capture(DAY, INV) == 0
+    review = archive.parent / "review-20270104"
+    package = review / "frames.jsonl.gz"
+    meta = review / "receipt.json"
+    data = json.loads(meta.read_bytes())
+    if fault == "identity":
+        data["identity"]["inode"] += 1
+    elif fault in ("invocation", "calendar_sha256", "script_sha256"):
+        data[fault] = "b" * len(data[fault])
+    elif fault == "captured_at":
+        data[fault] = (NOW + timedelta(seconds=10)).isoformat()
+        main = archive / "receipt.json"
+        primary = json.loads(main.read_bytes())
+        primary["captured_at"] = (NOW + timedelta(seconds=20)).isoformat()
+        main.write_text(json.dumps(primary))
+    elif fault == "cutoff":
+        data["frames"][0]["cutoff"] = "10:15:01"
+    elif fault == "hardlink":
+        os.link(package, review.parent / "alias")
+    elif fault == "symlink":
+        package.symlink_to(package.rename(review.parent / "other"))
+    elif fault == "permissions":
+        package.chmod(0o640)
+    elif fault == "trailing":
+        with gzip.open(package, "ab") as f:
+            f.write(b"trailing")
+        data.update(size=package.stat().st_size, payload_sha256=hashlib.sha256(package.read_bytes()).hexdigest())
+    else:
+        verify = k._verify
+
+        def replace(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            if kwargs.get("review"):
+                main = archive / "receipt.json"
+                saved = main.rename(archive.parent / "original")
+                main.write_bytes(saved.read_bytes())
+                main.chmod(0o600)
+            return result
+
+        monkeypatch.setattr(k, "_verify", replace)
+    meta.write_text(json.dumps(data))
+    assert k._check(DUE) == 2
+    assert k._verify(DAY, DAY, DAY)["status"] == "pending_review"
+
+
+@pytest.mark.parametrize("fault", ["after_start", "end", "raw", "calendar", "script", "space", "occupied"])
+def test_review_failure_never_overwrites_primary(archive, monkeypatch, fault):
+    db = _seed()
+    review = archive.parent / "review-20270104"
+    if fault == "occupied":
+        review.mkdir()
+        (review / "receipt.json").write_bytes(b"existing")
+    readback = k._readback
+
+    def disrupt(*args):
+        readback(*args)
+        if not review.exists():
+            if fault == "after_start":
+                monkeypatch.setattr(k, "_now", lambda: NOW.replace(minute=6))
+            if fault == "space":
+                monkeypatch.setattr(k, "MIN_FREE", 2**63)
+            return
+        if fault == "end":
+            monkeypatch.setattr(k, "_now", lambda: NOW.replace(minute=9))
+        elif fault == "raw":
+            with closing(sqlite3.connect(db)) as con, con:
+                con.execute("UPDATE raw SET price=1")
+        elif fault == "calendar":
+            _write_calendar([("SSE", DAY, False)])
+        elif fault == "script":
+            monkeypatch.setattr(k, "__file__", str(db))
+
+    monkeypatch.setattr(k, "_readback", disrupt)
+    if fault == "after_start":
+        assert k._capture(DAY, INV) == k._check(DUE) == 0
+    else:
+        with pytest.raises((ValueError, FileExistsError)):
+            k._capture(DAY, INV)
+        if fault == "occupied":
+            assert (review / "receipt.json").read_bytes() == b"existing"
+        else:
+            assert not (review / "receipt.json").exists()
+    monkeypatch.setattr(k, "_readback", readback)
+    assert k._verify(DAY, DAY, DAY)["status"] == "pending_review"
+
+
+def test_review_clock_rollback_rejected_before_receipt(archive, monkeypatch):
+    _seed()
+    readback = k._readback
+    monkeypatch.setattr(k, "_now", lambda: NOW.replace(second=50))
+
+    def rewind(*args):
+        readback(*args)
+        if args[-1] == [time(10, 15)]:
+            monkeypatch.setattr(k, "_now", lambda: NOW.replace(second=40))
+
+    monkeypatch.setattr(k, "_readback", rewind)
+    with pytest.raises(ValueError, match="早于主包封存"):
+        k._capture(DAY, INV)
+    assert (archive / "receipt.json").exists()
+    assert not (archive.parent / "review-20270104" / "receipt.json").exists()
+    assert k._check(DUE) == 2
+
+
+@pytest.mark.parametrize("fault", ["quarantine", "permission"])
+def test_primary_directory_change_during_review_fails(archive, monkeypatch, fault):
+    _seed()
+    assert k._capture(DAY, INV) == 0
+    verify = k._verify
+
+    def mutate(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        if kwargs.get("review"):
+            if fault == "quarantine":
+                (archive / "quarantine.json").write_text("{}")
+            else:
+                archive.chmod(0o750)
+        return result
+
+    monkeypatch.setattr(k, "_verify", mutate)
+    assert k._check(DUE) == 2
+
+
+def test_review_cannot_predate_primary_directory_sync(archive, monkeypatch):
+    _seed()
+    sync, readback = k._sync_dir, k._readback
+    monkeypatch.setattr(k, "_now", lambda: NOW.replace(second=40))
+
+    def finish(path):
+        sync(path)
+        if path == archive and (path / "receipt.json").is_file():
+            monkeypatch.setattr(k, "_now", lambda: NOW.replace(second=50))
+
+    def rewind(*args):
+        readback(*args)
+        if args[-1] == [time(10, 15)]:
+            monkeypatch.setattr(k, "_now", lambda: NOW.replace(second=45))
+
+    monkeypatch.setattr(k, "_sync_dir", finish)
+    monkeypatch.setattr(k, "_readback", rewind)
+    with pytest.raises(ValueError, match="早于主包封存"):
+        k._capture(DAY, INV)
+    assert json.loads((archive / "receipt.json").read_bytes())["captured_at"] == NOW.replace(second=40).isoformat()
+    assert not (archive.parent / "review-20270104" / "receipt.json").exists()
+    assert k._check(DUE) == 2

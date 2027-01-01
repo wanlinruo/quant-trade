@@ -24,6 +24,8 @@ from qsys.data.board.store import RAW_FIELDS
 
 ZONE = ZoneInfo("Asia/Shanghai")
 FIRST = date(2027, 1, 4)  # 正式采集与缺档核验共用起点，临时样本独立保存。
+REVIEW_FIRST = date(2027, 1, 4)  # 首次启用前需核实，不能追溯要求旧主包存在复核帧。
+REVIEW_TIME = time(10, 15)
 START, LATEST, END = time(15, 5, 20), time(15, 6), time(15, 9)
 CHECK = time(15, 15)
 RAW = Path("/data/qsys/var-prod/limit-up-board/raw")
@@ -48,9 +50,10 @@ def _now() -> datetime:
     return datetime.now(ZONE)
 
 
-def _window(day: date, until: time = END) -> None:
+def _window(day: date, until: time = END) -> datetime:
     now = _now()
     _require(now.date() == day and START <= now.time() < until, "采集超窗")
+    return now
 
 
 def _safe(path: Path, *, file: bool = False, private: bool = False,
@@ -207,9 +210,16 @@ def _inspect(cut: datetime, rows: list, source: dict, line: bytes) -> dict:
                 sha256=hashlib.sha256(line).hexdigest())
 
 
-def _readback(day: date, path: Path, frames: list, source: dict) -> None:
+def _layout(day: date, review: bool) -> tuple[Path, list[time]]:
+    # 路径和截止序列由消费者指定，不接受回执自报角色或删减时点。
+    if review:
+        return DEST / f"review-{day:%Y%m%d}", [REVIEW_TIME]
+    return DEST / f"{day:%Y%m%d}", TIMES
+
+
+def _readback(day: date, path: Path, frames: list, source: dict, clocks: list[time]) -> None:
     with gzip.open(path, "rb") as package:
-        for clock, expected in zip(TIMES, frames, strict=True):
+        for clock, expected in zip(clocks, frames, strict=True):
             line = package.readline(MAX_LINE + 1)
             _require(line.endswith(b"\n") and len(line) <= MAX_LINE, "截面行不完整")
             actual, rows = json.loads(line)
@@ -236,20 +246,34 @@ def _capture(day: date, invocation: str) -> int:
     if not days:
         print(day, "休市")
         return 0
+    db = RAW / f"{day:%Y%m%d}.sqlite3"
+    source = _source(db, day)
+    script = _sha(Path(__file__))
+    status, sealed = _capture_pack(day, invocation, source, hashes, script)
+    if status == 0 and day >= REVIEW_FIRST:
+        # 主包已经独立封存。补包失败保留主包，任务非零，不能重新开采。
+        _require(sealed <= _window(day), "复核采集前时钟回拨")
+        _require(source == _source(db, day), "复核采集前原库变更")
+        status, _ = _capture_pack(day, invocation, source, hashes, script, primary_at=sealed)
+    return status
+
+
+def _capture_pack(day: date, invocation: str, source: dict, hashes: dict[int, str],
+                  script: str, *, primary_at: datetime | None = None) -> tuple[int, datetime]:
+    review = primary_at is not None
     session = day.strftime("%Y%m%d")
     db = RAW / f"{session}.sqlite3"
-    source = _source(db, day)
+    out, clocks = _layout(day, review)
     _safe(DEST, private=True)
     _space()
-    _window(day, LATEST)
-    out = DEST / session
+    _window(day, END if review else LATEST)
     out.mkdir(mode=0o700)  # 目录本身是排他锁。中断留下现场，不能自动重放。
     _safe(out, private=True)
     partial = out / "frames.part"
     frames = []
     with partial.open("xb") as f:
         with gzip.GzipFile(filename="", fileobj=f, mode="wb", compresslevel=1, mtime=0) as package:
-            for clock in TIMES:
+            for clock in clocks:
                 _window(day)
                 cut = datetime.combine(day, clock)
                 rows = _frame(db, cut)
@@ -276,43 +300,56 @@ def _capture(day: date, invocation: str) -> int:
     partial.unlink()
     info = _safe(path, file=True, private=True)
     digest = _sha(path)
-    _readback(day, path, frames, source)
-    _window(day)
-    _require(source == _source(db, day), "采集期间原库变更")
-    _require((days, hashes) == _calendar(day, day), "采集期间日历变更")
+    _readback(day, path, frames, source, clocks)
+    captured = _window(day)
+    _require(primary_at is None or primary_at <= captured, "10:15 复核早于主包封存")
     receipt = dict(session=session, source=str(db), identity=source, invocation=invocation,
                    zone=ZONE.key, columns=COLUMNS, frames=frames, calendar_sha256=hashes[day.year],
-                   script_sha256=_sha(Path(__file__)), payload=path.name,
+                   script_sha256=script, payload=path.name,
                    payload_sha256=digest, size=info.st_size,
                    status="incomplete" if flagged else "pending_review", flagged=flagged,
-                   official=False, received_at=None, available_at=None, captured_at=_now().isoformat())
+                   official=False, received_at=None, available_at=None, captured_at=captured.isoformat())
     staged = out / "receipt.part"
     with staged.open("x") as f:
         json.dump(receipt, f, allow_nan=False)
         f.flush()
         os.fsync(f.fileno())
-    _safe(staged, file=True, private=True)
+    staged_info = _safe(staged, file=True, private=True)
     _require(json.loads(staged.read_bytes()) == receipt, "回执回读失败")
-    _require(_version(info) == _version(_safe(path, file=True, private=True)), "归档包变更")
     _sync_dir(out)
     _sync_dir(DEST)
-    _window(day)
+    _require(source == _source(db, day), "采集期间原库变更")
+    _require(([day], hashes) == _calendar(day, day), "采集期间日历变更")
+    _require(script == _sha(Path(__file__)), "采集期间脚本变更")
+    _require(_version(info) == _version(_safe(path, file=True, private=True))
+             and _version(staged_info) == _version(_safe(staged, file=True, private=True)), "归档包变更")
+    publishing = _window(day)
+    _require(captured <= publishing, "发布前时钟回拨")
     final = out / "receipt.json"
     os.link(staged, final)
     staged.unlink()
     _safe(final, file=True, private=True)
     _sync_dir(out)
-    print(session, receipt["status"], flagged, info.st_size, digest, flush=True)
-    return 2 if flagged else 0
+    # captured_at 早于回执提交；主包目录同步完成后才能确定补包的时间下界。
+    sealed = _window(day)
+    _require(publishing <= sealed, "发布期间时钟回拨")
+    print(out.name, receipt["status"], flagged, info.st_size, digest, flush=True)
+    return (2 if flagged else 0), sealed
 
 
-def _verify(day: date, due: date, latest: date) -> None:
+def _directory_version(out: Path) -> tuple[int, ...]:
+    info = _safe(out, private=True)
+    _require({p.name for p in out.iterdir()} == {"frames.jsonl.gz", "receipt.json"}, "隔离、缺档或非完整归档")
+    return _version(info)
+
+
+def _verify(day: date, due: date, latest: date, *, review: bool = False) -> dict:
+    """默认仅核验主包，18:30 尾盘研究不消费 10:15 补包。"""
     session = day.strftime("%Y%m%d")
-    out = DEST / session
-    _safe(out, private=True)
+    out, clocks = _layout(day, review)
+    directory = _directory_version(out)
     path = out / "frames.jsonl.gz"
     meta = out / "receipt.json"
-    _require({p.name for p in out.iterdir()} == {path.name, meta.name}, "隔离、缺档或非完整归档")
     info = _safe(path, file=True, private=True)
     m = _safe(meta, file=True, private=True)
     _require(m.st_size <= MAX_LINE and info.st_size <= MAX_PACKAGE, "归档过大")
@@ -336,7 +373,7 @@ def _verify(day: date, due: date, latest: date) -> None:
              and last.isoformat() == source["last"] and last.date() == day
              and last <= datetime.combine(day, START)
              and re.fullmatch("[0-9a-f]{64}", source["symbols_sha256"]), "原库身份异常")
-    for clock, frame in zip(TIMES, r["frames"], strict=True):
+    for clock, frame in zip(clocks, r["frames"], strict=True):
         published = datetime.fromisoformat(frame["published"])
         age = (datetime.combine(day, clock) - published).total_seconds()
         _require(frame["cutoff"] == clock.isoformat() and frame["flags"] == []
@@ -347,9 +384,30 @@ def _verify(day: date, due: date, latest: date) -> None:
     if day == latest or (due - day).days < 7:
         _require(r["payload_sha256"] == _sha(path), "归档包摘要不符")
     if day == latest:
-        _readback(day, path, r["frames"], source)
+        _readback(day, path, r["frames"], source, clocks)
     _require(_version(info) == _version(_safe(path, file=True, private=True))
-             and _version(m) == _version(_safe(meta, file=True, private=True)), "核验期间文件变更")
+             and _version(m) == _version(_safe(meta, file=True, private=True))
+             and directory == _directory_version(out), "核验期间归档变更")
+    return r
+
+
+def _verify_day(day: date, due: date, latest: date) -> None:
+    if day < REVIEW_FIRST:
+        _verify(day, due, latest)
+        return
+    # 主包与补包按同一轮读取核对，防止两次校验之间主包被替换。
+    base, _ = _layout(day, review=False)
+    directory = _directory_version(base)
+    paths = (base / "receipt.json", base / "frames.jsonl.gz")
+    before = [_version(_safe(p, file=True, private=True)) for p in paths]
+    primary = _verify(day, due, latest)
+    extra = _verify(day, due, latest, review=True)
+    _require(directory == _directory_version(base)
+             and before == [_version(_safe(p, file=True, private=True)) for p in paths], "复核期间主包变更")
+    for key in ("invocation", "identity", "calendar_sha256", "script_sha256"):
+        _require(primary[key] == extra[key], f"10:15 复核与主包不一致 {key}")
+    _require(datetime.fromisoformat(primary["captured_at"]) <= datetime.fromisoformat(extra["captured_at"]),
+             "10:15 复核早于主包封存")
 
 
 def _check(now: datetime) -> int:
@@ -362,7 +420,7 @@ def _check(now: datetime) -> int:
     failed = []
     for day in days:
         try:
-            _verify(day, due, days[-1])
+            _verify_day(day, due, days[-1])
         except (OSError, EOFError, ValueError, TypeError, KeyError, IndexError, OverflowError,
                 zlib.error) as exc:
             print(day, "留存核验失败", type(exc).__name__, str(exc)[:160], file=sys.stderr, flush=True)
