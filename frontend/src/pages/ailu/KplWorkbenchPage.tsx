@@ -45,6 +45,9 @@ function Archive({ day, cutoff, book, stock, view, group, choose }: {
   const p = usePalette()
   const [showTail, setTail] = useState(false)
   const tail = view === 'kpl-selection' && showTail
+  useEffect(() => {
+    if (view !== 'kpl-selection') setTail(false)
+  }, [view])
   const [help, setHelp] = useState(false)
   const [draft, setDraft] = useState<string | null>(null)
   const entry = view === 'kpl-entry'

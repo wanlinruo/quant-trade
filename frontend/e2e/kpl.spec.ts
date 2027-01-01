@@ -284,3 +284,17 @@ test('盘后独立尾盘名单支持分池检索，回拨不保留结果', async
   await expect(page.locator('.kpl-desk')).toContainText('没有可核验的盘后重建结果')
   await expect(page.locator('.kpl-desk')).not.toContainText('990003.SH')
 })
+
+test('从尾盘离开后联查竞价标的，显示对应的竞价依据', async ({ page }) => {
+  await page.goto(selectURL + '&stock=990002.SH')
+  const openTail = page.getByRole('button', { name: '尾盘终筛' })
+  const detail = page.locator('[data-region=kpl-detail]')
+  await openTail.click()
+  await page.getByRole('button', { name: '入场研究' }).click()
+  await page.getByRole('button', { name: /核对筛选依据/ }).click()
+  await expect(detail).toContainText('990002.SH')
+  await openTail.click()
+  await page.getByRole('button', { name: '策略总览' }).click()
+  await page.getByRole('button', { name: /990002.SH · 查看依据/ }).click()
+  await expect(detail).toContainText('990002.SH')
+})

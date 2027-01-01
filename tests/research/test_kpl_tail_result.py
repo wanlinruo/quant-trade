@@ -280,3 +280,18 @@ def test_same_source_omission_is_not_a_smaller_universe(lab, monkeypatch):
     with pytest.raises(ValueError, match="前日成交股票集合不符"):
         t.main()
     assert not lab.exists()
+
+
+def test_above_limit_quote_cannot_trigger_fade():
+    opening = datetime.combine(DAY, time(9, 25, 15))
+    row = [opening.isoformat(), SYMS[-1], opening.isoformat(), 11.01, 11.01, 11.01, 10., 10., 1, 100., 0]
+    invalid = t._quote(row, opening, 1100)
+    assert invalid is None
+    assert t._quote(row, opening, 1101) == 1101
+    stocks = [t.screen.Stock(s, (), 1000, 1000, 1100) for s in SYMS[:-1]]
+    stocks.append(t.screen.Stock(SYMS[-1], (), 1000, invalid, 1100))
+    current = {s: 990 if i < 59 else 1000 for i, s in enumerate(SYMS)}
+    assert t._fade(stocks, current) == "?"
+    morning = datetime.combine(DAY, time(9, 32))
+    row[0] = row[2] = morning.isoformat()
+    assert t._quote(row, morning, 1100) is None

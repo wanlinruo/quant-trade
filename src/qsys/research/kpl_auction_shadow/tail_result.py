@@ -178,13 +178,15 @@ def _fade(stocks, prices):
     return "?"
 
 
-def _quote(row, cutoff):
+def _quote(row, cutoff, upper=None):
     published, _, at, price, opening, _, _, _, volume, amount, *_, suspended = row
     stamp = datetime.fromisoformat(at)
     if (suspended or volume <= 0 or amount <= 0 or stamp > datetime.fromisoformat(published)
             or not 0 <= (cutoff - stamp).total_seconds() <= 60):
         return None
     price = _cents(price)
+    if price is not None and upper is not None and price > upper:
+        return None
     if cutoff.time() == time(9, 25, 15) and (stamp.time() < time(9, 25) or price != _cents(opening)):
         return None
     return price
@@ -207,13 +209,14 @@ def _sample(inputs, day, prev, themes):
             stocks.append(screen.Stock(s, tuple(codes), None, None, None, full_day_halt=True))
             continue
         row = frames[opening][s]
-        price = _quote(row, datetime.combine(day, opening))
         upper = _cents(limits[s], upper=True)
+        price = _quote(row, datetime.combine(day, opening), upper)
         stocks.append(screen.Stock(s, tuple(codes), _cents(row[7]), price, upper))
     fade = []
     for clock in MORNING:
         cut = datetime.combine(day, clock)
-        prices = {s: p for s in symbols if s not in halted and (p := _quote(frames[clock][s], cut))}
+        prices = {stock.symbol: p for stock in stocks if not stock.full_day_halt
+                  and (p := _quote(frames[clock][stock.symbol], cut, stock.upper))}
         fade.append(_fade(stocks, prices))
     return screen.Sample(day, prev, tuple(stocks), "Y" in fade), names, fade
 
