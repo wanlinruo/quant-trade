@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily qsys KPL post-close tail research (Shanghai)
+
+[Timer]
+OnCalendar=*-*-* 18:30:00 Asia/Shanghai
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=no
+Unit=qsys-kpl-tail.service
+
+[Install]
+WantedBy=timers.target

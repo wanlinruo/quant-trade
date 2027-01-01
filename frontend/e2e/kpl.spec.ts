@@ -253,3 +253,34 @@ test('入场拒绝重复和未知参数，迟到请求不能覆盖零入选', as
   await expect(page.locator('.kpl-desk')).not.toContainText('990002.SH')
   await expect(page.getByLabel('上海截止时间')).toHaveValue('09:35:00')
 })
+
+test('盘后独立尾盘名单支持分池检索，回拨不保留结果', async ({ page }) => {
+  await page.route(api, async route => {
+    const data = kplResponse(new URL(route.request().url()).searchParams)
+    if (data.cutoff.slice(11, 19) === '23:59:59') data.tail = {
+      generated_at: data.session + 'T18:30:13+08:00', fade: ['N', 'N', '?', 'N', 'N'],
+      state: '部分缺证', selected: ['990003.SH'], freeze_gaps: 1, rows: [
+        { symbol: '990003.SH', tags: [false, true, true], status: '入选', gap: null, sector: '示例一', main: '示例二' },
+        { symbol: '990004.SH', tags: [true, false, false], status: '微观缺证', gap: '14:42', sector: '示例三', main: null },
+      ],
+    }
+    await route.fulfill({ json: data })
+  })
+  await page.goto(selectURL.replace('15:00:00', '23:59:59'))
+  await page.getByRole('button', { name: '尾盘终筛' }).click()
+  const panel = page.locator('[data-region=kpl-tail]')
+  await expect(panel).toContainText('已确认入选 1 只')
+  await expect(panel).toContainText('09:40 不确定')
+  await expect(panel).toContainText('990003.SH')
+  await expect(panel).not.toContainText('990004.SH')
+  await panel.getByRole('button', { name: '涨停核心 1' }).click()
+  await expect(panel).toContainText('微观缺证 · 14:42')
+  await panel.getByRole('button', { name: '全部 2' }).click()
+  await page.getByLabel('搜索尾盘代码或题材').fill('示例二')
+  await expect(panel).toContainText('990003.SH')
+  await expect(panel).not.toContainText('990004.SH')
+  await page.getByLabel('快捷时点').selectOption('14:57:00')
+  await page.getByRole('button', { name: '尾盘终筛' }).click()
+  await expect(page.locator('.kpl-desk')).toContainText('没有可核验的盘后重建结果')
+  await expect(page.locator('.kpl-desk')).not.toContainText('990003.SH')
+})

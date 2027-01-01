@@ -28,6 +28,7 @@ class Stock:
     previous_close: int | None
     auction: int | None
     upper: int | None
+    full_day_halt: bool = False  # 只认受管全天停牌，仍计入全市场及题材分母。
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,8 @@ def _index(sample: Sample, calendar: TradingCalendar):
         if (type(stock.symbol) is not str or not re.fullmatch(r"[0-9]{6}\.(SH|SZ)", stock.symbol)
                 or stock.symbol in stocks or type(stock.themes) is not tuple):
             raise ValueError("沪深样本标识异常")
+        if type(stock.full_day_halt) is not bool or (stock.full_day_halt and stock.auction is not None):
+            raise ValueError("全天停牌标记与竞价冲突")
         stocks[stock.symbol] = stock
         for code in stock.themes:
             if type(code) is not str or not code or code.strip() != code:
@@ -199,6 +202,8 @@ def _freeze(stocks, series, market):
     rows, gaps = [], []
     eligible = 0
     for symbol, stock in sorted(stocks.items()):
+        if stock.full_day_halt:
+            continue
         data = series[symbol]
         matches = strong.keys() & stock.themes
         uncertain = not unknown.isdisjoint(stock.themes)
@@ -258,11 +263,14 @@ def reconstruct(sample: Sample, minutes: Iterable[Minute], calendar: TradingCale
             continue
         if bar.symbol not in stocks:
             raise ValueError("非本日样本")
+        if stocks[bar.symbol].full_day_halt:
+            raise ValueError("全天停牌与分钟归档冲突")
         series[bar.symbol].add(t, bar, stocks[bar.symbol].upper)
 
     freeze = _market(stocks, groups, {s: data.freeze for s, data in series.items()})
     # 总览两个时点均要求至少五个可排名板块；冻结用合格全榜，终筛才截取前五。
-    if len(freeze.ranking) < 5 or any(x.seen & _PREFIX != _PREFIX for x in series.values()):
+    incomplete = any(series[s].seen & _PREFIX != _PREFIX for s in stocks if not stocks[s].full_day_halt)
+    if len(freeze.ranking) < 5 or incomplete:
         return Result(day, "冻结缺证", None, freeze=freeze)
     rows, gaps, eligible = _freeze(stocks, series, freeze)
     base = Result(day, "待终筛", None, rows, freeze, freeze_gaps=gaps)

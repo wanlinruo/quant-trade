@@ -180,6 +180,24 @@ class KplCandidate(Contract):
     rel_tail: float | None
 
 
+class KplTailRow(Contract):
+    symbol: str
+    tags: list[bool]
+    sector: str
+    status: Literal["门禁拦截", "微观缺证", "微观淘汰", "主线缺证", "主线淘汰", "终筛缺证", "终筛淘汰", "入选"]
+    main: str | None
+    gap: str | None
+
+
+class KplTail(Contract):
+    generated_at: str
+    state: Literal["冻结缺证", "门禁拦截", "终筛未决", "部分缺证", "完成"]
+    selected: list[str] | None
+    rows: list[KplTailRow]
+    freeze_gaps: int
+    fade: list[Literal["Y", "N", "?"]]
+
+
 class KplWorkbench(Contract):
     """只读归档时间视图。无筛选证据时整个结果为空值，不能推断为无人入选。"""
 
@@ -197,3 +215,4 @@ class KplWorkbench(Contract):
     candidates: list[KplCandidate] | None = None
     themes: list[AiluThemeItem] | None = None
     funnel: list[int] | None = None
+    tail: KplTail | None = None

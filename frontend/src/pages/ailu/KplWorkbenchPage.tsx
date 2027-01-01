@@ -43,6 +43,8 @@ function Archive({ day, cutoff, book, stock, view, group, choose }: {
 }) {
   const { data, error, refresh } = useFetch(signal => fetchKplWorkbench(day, cutoff, book, signal), [day, cutoff, book])
   const p = usePalette()
+  const [showTail, setTail] = useState(false)
+  const tail = view === 'kpl-selection' && showTail
   const [help, setHelp] = useState(false)
   const [draft, setDraft] = useState<string | null>(null)
   const entry = view === 'kpl-entry'
@@ -134,18 +136,18 @@ function Archive({ day, cutoff, book, stock, view, group, choose }: {
     {entry ? <KplEntry data={data} source={stages[data.stage]} stock={selected} group={group} choose={choose}
       select={symbol => change({ stock: symbol })} review={() => change({ view: 'kpl-selection' })} />
       : <>
-        <Hero s={n == null ? 'warn' : 'idle'} statusText={stages[data.stage]} title={conclusion}
+        {!tail && <Hero s={n == null ? 'warn' : 'idle'} statusText={stages[data.stage]} title={conclusion}
           subtitle={data.message} kpis={[
             { k: 'T−1 情绪', v: s ? regimes[s.regime] : '缺证', sub: data.prev_day ?? '无前序日期' },
             { k: '回看截止', v: clock, sub: data.session + ' · 不含同秒' },
             { k: '原策略仓位上限', v: cap, sub: '实际可用金额未知', color: p.accent },
             { k: books[book] + '入选', v: `${n ?? '缺证'} / ${data.pool?.length ?? '缺证'}`, sub: '查看选股中心 ↗',
               onClick: () => change({ view: 'kpl-selection' }) },
-          ]} />
-        {view === 'kpl-selection' ? <Selection data={data} stock={selected} pick={pick} />
+          ]} />}
+        {view === 'kpl-selection' ? <Selection tail={tail} setTail={setTail} data={data} stock={selected} pick={pick} />
           : <Overview data={data} stock={selected} pick={pick} />}
       </>}
-    <footer>影子账 · {books[book]}　盘前冻结 {at(data.frozen_at)}　筛选记录 {at(data.recorded_at)}　{data.session} · 归档口径 v{data.schema_version}</footer>
+    {tail ? <footer>{data.session} · 上海时间 {clock} 前 · 仅盘后研究，无实收或执行记录</footer> : <footer>影子账 · {books[book]}　盘前冻结 {at(data.frozen_at)}　筛选记录 {at(data.recorded_at)}　{data.session} · 归档口径 v{data.schema_version}</footer>}
     <Drawer title="数据来源与使用边界" open={help} onClose={() => setHelp(false)}>
       <p>交易日与截止时间均用上海时间，只展示严格早于截止秒的记录。切换账本会重新核验当日成员。</p>
       <p>盘前名单按当日冻结链核对。盘中记录只保留一份，没有冻结链标识，不能恢复覆盖前版本或证明策略实收。盘后雷达单独重算，不用于回填盘中。</p>
@@ -200,11 +202,10 @@ function Overview({ data, stock, pick }: Pane) {
   </>
 }
 
-function Selection({ data, stock, pick }: Pane) {
+function Selection({ data, stock, pick, tail, setTail }: Pane & { tail: boolean; setTail(value: boolean): void }) {
   const [filter, setFilter] = useState('all')
   const [text, setText] = useState('')
   const [step, setStep] = useState<number | null>(null)
-  const [tail, setTail] = useState(false)
   const lookup = new Map(data.candidates?.map(row => [row.symbol, row]))
   const symbols = data.candidates?.map(row => row.symbol) ?? data.pool ?? []
   const visible = symbols.filter(symbol => {
@@ -221,9 +222,7 @@ function Selection({ data, stock, pick }: Pane) {
       <button aria-pressed={tail} onClick={() => setTail(true)}>尾盘终筛</button>
       <span className="kp-note">{tail ? '独立尾盘名单' : stages[data.stage] + ' · ' + at(data.recorded_at)}</span>
     </div>
-    {tail ? <Panel title="尾盘终筛 · 缺证">
-      {at(data.cutoff) <= '14:45:00' ? '截止前尚未到达尾盘终筛时点。' : '缺少独立三池与 14:45 冻结名单，不能用早盘结果推断尾盘入选。'}
-    </Panel> : <>
+    {tail ? <TailResults data={data} /> : <>
       <div className="kp-steps" data-region="kpl-funnel">
         {steps.map((label, i) => <button key={label} disabled={counts[i] == null} onClick={() => setStep(i)}>
           <span>0{i + 1}　{label}</span><strong>{counts[i] == null ? '缺证' : counts[i] + ' 只'}</strong>
@@ -286,4 +285,42 @@ function Details({ row }: { row: KplCandidate }) {
     <div className="kp-pair">归一化尾段变化<b>{row.rel_tail?.toFixed(4) ?? '—'}</b></div>
     <p>{row.reason}</p>
   </>
+}
+
+const pools = ['涨停核心', '主线趋势', '潜在启动']
+const fadeTimes = ['09:32', '09:35', '09:40', '09:45', '10:00']
+
+function TailResults({ data }: { data: KplWorkbench }) {
+  const t = data.tail
+  const [filter, setFilter] = useState(t?.selected?.length ? '入选' : '全部')
+  const [q, setQuery] = useState('')
+  if (!t) return <Panel title="尾盘终筛 · 缺证">
+    {at(data.cutoff) <= '14:45:00' ? '截止前尚未到达尾盘终筛时点。' :
+      '截止前没有可核验的盘后重建结果。计划在交易日 18:30 计算，可换到日终查看。'}
+  </Panel>
+  const rows = t.rows.filter(r => (filter === '全部' || filter === r.status || r.tags[pools.indexOf(filter)])
+    && [r.symbol, r.main, r.sector].some(v => v?.includes(q.trim().toUpperCase())))
+  const title = t.selected == null ? '名单未确定' : (t.state === '部分缺证' ? '已确认入选 ' : '入选 ') + t.selected.length + ' 只'
+  return <Panel title={'尾盘终筛 · ' + title} region="kpl-tail" extra={<span className="kp-note">{t.state}</span>}>
+    <p>盘后重建 · {at(t.generated_at)} 生成 · 全市场独立筛选，两个早盘账本共用。没有盘中实收或成交凭据。</p>
+    {t.state === '冻结缺证' ? <p>14:30 冻结证据不足，无法确认三池和入选数量。</p> :
+      <p>14:30 冻结 {t.rows.length} 只，另有 {t.freeze_gaps} 只无法确认入池。14:45 终筛，14:55 不重选。</p>}
+    <p>早盘退潮　{t.fade.map((x, i) => fadeTimes[i] + ' ' + (x === 'Y' ? '退潮' : x === '?' ? '不确定' : '否')).join('　')}</p>
+    {t.state === '门禁拦截' && <p>{t.fade.includes('Y') ? '早盘退潮锁定，停止新增。' : '14:30 高于竞价的比例下界不足 50%。'}</p>}
+    {t.state !== '冻结缺证' && <div className="kp-bar">
+      {['全部', '入选', ...pools].map((label, i) => <button key={label} aria-pressed={filter === label}
+        disabled={i === 1 && t.selected == null} onClick={() => setFilter(label)}>
+        {label} {i === 0 ? t.rows.length : i === 1 ? t.selected?.length ?? '未决' : t.rows.filter(r => r.tags[i - 2]).length}
+      </button>)}
+      <input aria-label="搜索尾盘代码或题材" placeholder="代码或题材" value={q} onChange={e => setQuery(e.target.value)} />
+    </div>}
+    {rows.length ? <div className="kp-scroll"><table>
+      <thead><tr>{['证券代码', '终筛结果', '所属池（可重叠）', '冻结题材', '终筛主线'].map(h => <th key={h}>{h}</th>)}</tr></thead>
+      <tbody>{rows.map(r => <tr key={r.symbol}>
+        <td>{r.symbol}</td><td data-result={r.status === '入选' && t.selected ? 'buy' : undefined}>
+          {r.status === '入选' && !t.selected ? '单股通过 · 名单未决' : r.status}{r.gap && ' · ' + r.gap}</td>
+        <td>{pools.filter((_, i) => r.tags[i]).join(' / ')}</td><td>{r.sector}</td><td>{r.main ?? '—'}</td>
+      </tr>)}</tbody>
+    </table></div> : <p>{t.rows.length ? '当前条件没有匹配的证券。' : '没有可展示的冻结明细。'}</p>}
+  </Panel>
 }

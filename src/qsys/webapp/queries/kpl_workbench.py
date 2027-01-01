@@ -15,7 +15,7 @@ from typing import Any
 from qsys.research.kpl_auction_shadow.io_guard import (
     BJ_TZ, GENESIS_HASH, PREMARKET_CUTOFF, ShadowPathError, compute_payload_sha256, validate_managed_path,
 )
-from qsys.webapp.contracts.ailu import AiluBook, AiluSentimentSummary, AiluThemeItem, KplCandidate, KplWorkbench
+from qsys.webapp.contracts.ailu import AiluBook, AiluSentimentSummary, AiluThemeItem, KplCandidate, KplTail, KplWorkbench
 
 _INVALID = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, ShadowPathError)
 _SYMBOL = re.compile(r"[0-9]{6}\.(SH|SZ|BJ)")
@@ -185,6 +185,73 @@ def _themes(raw: list) -> list[AiluThemeItem]:
     return themes
 
 
+def _tail(root: Path, until: datetime, chain: str, prev: str) -> KplTail | None:
+    if until.time() <= time(18, 30):
+        return None
+    day = until.date()
+    path = f"tail/tail_{day:%Y%m%d}.json"
+    try:
+        directory = validate_managed_path(root, "tail")
+        parent = directory.lstat()
+        _require(directory.resolve(strict=True) == directory and stat.S_IMODE(parent.st_mode) == 0o2750)
+        with _open_archive(root, path) as stream:
+            info = os.fstat(stream.fileno())
+            _require(stat.S_IMODE(info.st_mode) == 0o640 and info.st_uid == parent.st_uid
+                     and info.st_gid == parent.st_gid and info.st_size <= 4 * 1024**2)
+            # 同秒、晚到或事后替换的结果不能回填到过去。
+            _require(max(info.st_ctime_ns, info.st_mtime_ns) < int(until.timestamp()) * 10**9)
+            raw = stream.read(info.st_size + 1)
+            after = validate_managed_path(root, path).lstat()
+            _require(len(raw) == info.st_size and os.path.samestat(info, after)
+                     and info.st_ctime_ns == after.st_ctime_ns and info.st_mtime_ns == after.st_mtime_ns)
+        obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+        _require(type(obj) is dict and "sha256" in obj)
+        digest = obj.pop("sha256")
+        _require(digest == compute_payload_sha256(obj) and obj["chain_hash"] == chain
+                 and type(obj["schema_version"]) is int and obj["schema_version"] == 1
+                 and obj["session"] == day.isoformat() and obj["official"] is False
+                 and obj["received_at"] is None and obj["available_at"] is None)
+        previous = _day(prev)
+        keys = {"chain", "snapshot", "receipt", "frames", "price_limits_daily", "stock_st_daily",
+                "suspend_daily", "tushare_daily", f"bar_minute_1m_{day:%Y%m%d}",
+                f"bar_minute_1m_{previous:%Y%m%d}", f"calendar_{day.year}", f"calendar_{previous.year}"}
+        hashes = obj["inputs"]
+        _require(type(hashes) is dict and set(hashes) == keys
+                 and all(re.fullmatch("[0-9a-f]{64}", v) for v in hashes.values()))
+        tail = KplTail.model_validate(obj["summary"], strict=True)
+        at = datetime.fromisoformat(tail.generated_at)
+        _require(at.tzinfo is not None and at.astimezone(BJ_TZ).isoformat() == tail.generated_at
+                 and datetime.combine(day, time(18, 30), BJ_TZ) <= at < until)
+        _check_tail(tail)
+        return tail
+    except _INVALID:
+        return None
+
+
+def _check_tail(tail: KplTail):
+    _require(len(tail.fade) == 5 and tail.freeze_gaps >= 0)
+    symbols = [r.symbol for r in tail.rows]
+    _require(symbols == sorted(set(symbols)))
+    blocked = tail.state == "门禁拦截"
+    _require("Y" not in tail.fade or blocked or tail.state == "冻结缺证")
+    for row in tail.rows:
+        _require(re.fullmatch(r"[0-9]{6}\.(SH|SZ)", row.symbol) and len(row.tags) == 3
+                 and any(row.tags) and not all(row.tags[:2]) and row.sector.strip()
+                 and (row.status == "门禁拦截") == blocked
+                 and (row.status == "微观缺证") == (row.gap is not None)
+                 and (row.gap is None or re.fullmatch("14:(3[1-9]|4[0-5])", row.gap))
+                 and (row.status in ("入选", "终筛淘汰", "终筛缺证")) == bool(row.main))
+    hits = [r.symbol for r in tail.rows if r.status == "入选"]
+    gaps = bool(tail.freeze_gaps or any(r.status == "微观缺证" for r in tail.rows))
+    if tail.state in ("终筛未决", "冻结缺证"):
+        _require(tail.selected is None and (tail.state != "冻结缺证" or not tail.rows))
+    elif blocked:
+        _require(tail.selected == [])
+    else:
+        _require(not any(r.status in ("终筛缺证", "主线缺证") for r in tail.rows))
+        _require((tail.state == "部分缺证") == gaps and tail.selected == (hits if hits or not gaps else None))
+
+
 def kpl_workbench(
     root: Path | None, *, day: str | None, cutoff: str | None, book: AiluBook,
 ) -> KplWorkbench:
@@ -213,6 +280,7 @@ def kpl_workbench(
     except _INVALID:
         return missing
     context.update(frozen_at=frozen.isoformat(), prev_day=snap["prev_day"], pool=pool, sentiment=sentiment)
+    context["tail"] = _tail(root, until, digest, snap["prev_day"])
     # 不读 state、成交、全期权益和其他账本。后续或不可校验的记录不影响此前的视图。
     for radar in (True, False):
         earliest = time(15) if radar else time(9, 25, 15)
