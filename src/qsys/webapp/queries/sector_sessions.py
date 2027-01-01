@@ -30,9 +30,10 @@ def _validate_history(observed: dict, day: date, cutoff: datetime):
         if _time(run["finished_at"]) > cutoff:
             raise ValueError("future attempt")
         if run["session"] == day.isoformat():
-            if start.date() != day:
+            if start.date() < day:
                 raise ValueError("cross-day retry")
-            starts.append(start)
+            if start.date() == day:
+                starts.append(start)
         elif run["session"] is None and _before_sync(run):
             continue
         else:
