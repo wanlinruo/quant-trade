@@ -101,11 +101,13 @@ function Archive({ day, cutoff, book, stock, view, group, choose, method, setMet
   // 历史日默认读取完整日终归档。显式 15:00:00 仍严格排除同秒和盘后重建。
   const daily = cutoff === null && clock === '23:59:59'
   const archiveKey = data.cutoff + '/' + data.book
-  const early = earlyKey === archiveKey
-  const tail = view === 'kpl-selection' && clock >= '14:30:00' && !(data.review && (early || selected))
+  const canReview = view === 'kpl-selection' && data.review != null
+  const observation = canReview && earlyKey === archiveKey ? 'review-09:35' : daily ? 'daily' : clock
+  const tail = view === 'kpl-selection' && observation !== 'review-09:35' && clock >= '14:30:00'
   // 仅用于禁用尚未到达的选项，最终截止校验由归档接口执行。
   const future = (time: string) => data.session + ' ' + time > now
   const change = (updates: Record<string, string | null>) => {
+    if ('session' in updates || 'book' in updates || 'cutoff' in updates) setEarlyKey(null)
     setSearch({ session: data.session, cutoff: daily ? null : clock, book, stock: selected, ...updates })
   }
   const morning = (symbol: string | null) => {
@@ -133,9 +135,13 @@ function Archive({ day, cutoff, book, stock, view, group, choose, method, setMet
       <label title="换日会清除旧截止和选股，历史日默认查看日终归档">手动回看 <input type="date" aria-label="交易日" value={data.session} onChange={e => {
         if (e.target.value) change({ session: e.target.value, cutoff: null, stock: null })
       }} /></label>
-      <select aria-label="观察时点" onFocus={syncClock} onPointerDown={syncClock} value={daily ? 'daily' : clock}
-        onChange={e => change({ cutoff: e.target.value === 'daily' ? null : e.target.value, stock: null })}>
-        {!daily && !clocks.some(t => t + ':00' === clock) && <option disabled value={clock}>{clock}</option>}
+      <select aria-label="观察时点" onFocus={syncClock} onPointerDown={syncClock} value={observation}
+        onChange={e => {
+          if (e.target.value === 'review-09:35') return morning(null)
+          change({ cutoff: e.target.value === 'daily' ? null : e.target.value, stock: null })
+        }}>
+        {!daily && !clocks.some(t => t + ':00' === clock) && <option disabled={!canReview} value={clock}>{clock}</option>}
+        {canReview && <option value="review-09:35">09:35 早盘复核 · 日终归档</option>}
         {clocks.map(t => <option key={t} disabled={future(t + ':00')} value={t + ':00'}>{t}{t === '15:00' && ' 收盘复核'}</option>)}
         {!future('23:59:59') && <option value="daily">15:00 收盘复核 · 日终归档</option>}
       </select>
@@ -154,9 +160,7 @@ function Archive({ day, cutoff, book, stock, view, group, choose, method, setMet
         setSearch({ view: 'kpl-selection', stock: null })
       }} />
       : <>
-        {data.review && view === 'kpl-selection' && <div className="kp-bar kp-quick">
-          <button aria-pressed={!tail} onClick={() => morning(null)}>早盘竞价</button>
-          <button aria-pressed={tail} onClick={() => { setEarlyKey(null); change({ stock: null }) }}>尾盘终筛</button>
+        {canReview && data.review && <div className="kp-bar">
           <small>{data.review.source} · 当日涨幅、近 15 分与成交额均截至 15:00</small>
         </div>}
         {!tail && <Hero s={n == null ? 'warn' : 'idle'} statusText={stages[data.stage]} title={conclusion}
@@ -352,16 +356,9 @@ function Selection({ data, stock: requested, rejected, pick }: Pane & { rejected
       </div>
       <div className="kp-grid kp-selection">
         <Panel title="监控标的" region="kpl-list" extra={<span className="kp-note">{data.pool ? visible.length + ' / ' + data.pool.length : '缺证'}</span>}>
-          {data.review && <div className="kp-bar kp-quick">{Object.entries({ all: '全部', ...status }).map(([key, label]) =>
+          <div className="kp-bar kp-quick">{Object.entries({ all: '全部', ...status }).map(([key, label]) =>
             <button key={key} aria-pressed={filter === key} disabled={key !== 'all' && !data.candidates}
-              onClick={() => setFilter(key)}>{label} {key === 'all' ? symbols.length : data.candidates?.filter(r => r.status === key).length ?? '—'}</button>)}</div>}
-          <div className="kp-bar">
-            <select aria-label="筛选状态" value={filter} onChange={e => setFilter(e.target.value)}>
-              <option value="all">全部状态</option>
-              {Object.entries(status).map(([key, name]) => <option key={key} value={key} disabled={!data.candidates}>
-                {name} · {data.candidates?.filter(x => x.status === key).length ?? '缺证'}
-              </option>)}
-            </select>
+              onClick={() => setFilter(key)}>{label} {key === 'all' ? data.pool?.length ?? '—' : data.candidates?.filter(r => r.status === key).length ?? '—'}</button>)}
             <input aria-label="搜索股票或主题" type="search" placeholder="证券代码 / 主题" value={text} onChange={e => setText(e.target.value)} />
           </div>
           <div className="kp-scroll">
