@@ -442,3 +442,78 @@ test('上海时钟只允许选择已到达的观察时点', async ({ page }) => 
   await select.focus()
   await expect(select.locator('option:enabled')).toHaveCount(3)
 })
+
+for (const width of [1280, 390]) for (const mode of ['light', 'dark']) {
+  test(`五组与退出法跨页联动，缺证不补值 ${width} ${mode}`, async ({ page }, info) => {
+    await page.addInitScript(m => localStorage.setItem('qs-theme', m), mode)
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(entryURL + '&stock=990002.SH')
+    const desk = page.locator('.kpl-desk')
+    const region = (name: string) => desk.locator('[data-region=kpl-' + name + ']')
+    const tab = (name: string) => desk.locator('nav').getByRole('button', { name }).click()
+    const capture = async (name: string) => {
+      await expect(page.getByLabel('上海截止时间')).toHaveValue('15:00:00')
+      await expect(page.getByLabel('影子账本')).toHaveValue('expanded')
+      await expect(page.getByLabel('交易日', { exact: true })).toHaveValue('2026-11-17')
+      expect(await desk.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+      await page.evaluate(() => window.scrollTo(0, 0))
+      await page.screenshot({ path: info.outputPath(name + '-' + width + '-' + mode + '.png'), fullPage: true, animations: 'disabled' })
+    }
+    await region('entry-curve').getByRole('button', { name: /E 动态分批/ }).click()
+    await expect(region('entry-groups').locator('[data-current=true]')).toContainText('动态分批')
+    await region('entry-curve').getByRole('button', { name: '回撤', exact: true }).click()
+    await expect(region('entry-curve').locator('[data-missing]')).toContainText('回撤')
+    await region('entry-curve').getByRole('button', { name: '仓位', exact: true }).click()
+    await capture('入场')
+    await tab('退出研究')
+    await expect(region('path')).toContainText('990002.SH')
+    await region('exit-plan').getByRole('button', { name: 'X3 三级联动' }).click()
+    await expect(region('path')).toContainText('E–X3')
+    await expect(region('exit-plan')).toContainText('卖后观察 · E–X3')
+    await capture('退出')
+    await tab('策略验收')
+    const cells = region('matrix').locator('.kp-matrix button')
+    await expect(cells).toHaveCount(25)
+    await expect(cells.filter({ hasText: '缺证' })).toHaveCount(25)
+    await expect(region('returns')).toContainText('E–X3 · 收益曲线')
+    await expect(region('rank').locator('tbody tr')).toHaveCount(5)
+    await capture('验收')
+    await cells.filter({ hasText: 'C–X4' }).click()
+    await expect(region('rank').locator('[data-current=true]')).toContainText('双窗各一次')
+    await expect(region('returns')).toContainText('C–X4 · 收益曲线')
+    await region('returns').getByRole('button', { name: '当日分时' }).click()
+    await expect(region('returns').locator('[data-missing]')).toContainText('昨收权益')
+    await tab('策略总览')
+    await tab('退出研究')
+    await expect(region('exit-plan').locator('[data-current=true]')).toContainText('X4 动态分批')
+    await expect(region('path')).toContainText('C–X4')
+    await page.getByLabel('影子账本').selectOption('zt_only')
+    await expect(region('path')).toContainText('未选筛选标的')
+    await expect(page).not.toHaveURL(/stock=/)
+    await tab('入场研究')
+    await expect(region('entry-detail')).toContainText('C 组')
+    await expect(page.getByLabel('影子账本')).toHaveValue('zt_only')
+  })
+}
+
+test('验收页换池后清除仍在池内但已剔除的筛选标的', async ({ page }) => {
+  await page.route(api, route => {
+    const q = new URL(route.request().url()).searchParams
+    const data = kplResponse(new URLSearchParams({ book: 'expanded' }))
+    if (q.get('book') === 'zt_only') {
+      const rejected = data.candidates?.find(r => r.status === 'drop')
+      if (!rejected) throw new Error('缺少剔除夹具')
+      data.book = 'zt_only'
+      data.pool = ['990002.SH']
+      data.candidates = [{ ...rejected, symbol: '990002.SH' }]
+      data.funnel = [1, 0, 0, 0, 0]
+    }
+    return route.fulfill({ json: data })
+  })
+  await page.goto(entryURL + '&stock=990002.SH')
+  await page.locator('nav').getByRole('button', { name: '策略验收' }).click()
+  await expect(page).toHaveURL(/view=kpl-acceptance.*stock=990002.SH/)
+  await page.getByLabel('影子账本').selectOption('zt_only')
+  await expect(page).not.toHaveURL(/stock=/)
+  await expect(page.locator('[data-region=kpl-matrix] button[aria-pressed=true]')).toContainText('A–X0')
+})

@@ -9,6 +9,7 @@ import { goTo, setSearch } from '../../shell/router'
 import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { KplEntry, isFinalist } from './KplEntry'
+import { KplAcceptance, KplExit } from './KplResearch'
 import './kpl.css'
 
 const tabs = {
@@ -29,6 +30,7 @@ const latest = () => goTo('ailu', { view: 'kpl-overview' })
 
 export function KplWorkbenchPage({ query }: { query: URLSearchParams }) {
   const [group, choose] = useState('A')
+  const [method, setMethod] = useState('X0')
   const view = query.get('view')
   const book = query.get('book') ?? 'expanded'
   const day = query.get('session')
@@ -41,12 +43,13 @@ export function KplWorkbenchPage({ query }: { query: URLSearchParams }) {
     || (cutoff !== null && !day)) {
     return <Panel title="工作台查询参数冲突"><Button onClick={latest}>回到最新记录</Button></Panel>
   }
-  return <Archive key={JSON.stringify([day, cutoff, book])} {...{ day, cutoff, book, stock, view, group, choose }} />
+  return <Archive key={JSON.stringify([day, cutoff, book])} {...{ day, cutoff, book, stock, view, group, choose, method, setMethod }} />
 }
 
-function Archive({ day, cutoff, book, stock, view, group, choose }: {
+function Archive({ day, cutoff, book, stock, view, group, choose, method, setMethod }: {
   day: string | null; cutoff: string | null; book: AiluBook; stock: string | null
   group: string; choose(id: string): void
+  method: string; setMethod(id: string): void
   view: View
 }) {
   const { data, error, refresh } = useFetch(signal => fetchKplWorkbench(day, cutoff, book, signal), [day, cutoff, book])
@@ -61,7 +64,8 @@ function Archive({ day, cutoff, book, stock, view, group, choose }: {
   const [help, setHelp] = useState<'判定依据' | '进出规则' | null>(null)
   const [draft, setDraft] = useState<string | null>(null)
   const entry = view === 'kpl-entry'
-  const eligible = !entry || data?.candidates?.some(r => r.symbol === stock && isFinalist(r))
+  const eligible = view === 'kpl-overview' || view === 'kpl-selection'
+    || data?.candidates?.some(r => r.symbol === stock && isFinalist(r))
   const selected = stock && data?.pool?.includes(stock) && eligible ? stock : null
   const address = location.pathname + location.search
   const current = new URLSearchParams(location.search)
@@ -125,9 +129,9 @@ function Archive({ day, cutoff, book, stock, view, group, choose }: {
       <button onClick={() => setHelp('判定依据')}>判定依据</button>
       <button onClick={() => setHelp('进出规则')}>进出规则</button>
     </div>
-    {view === 'kpl-exit' || view === 'kpl-acceptance' ?
-      <Panel title={tabs[view]}><p className="kp-gap">缺证 · 当前归档未提供{view === 'kpl-exit'
-        ? '退出委托、成交及持仓批次，无法复核退出路径' : '组合执行账本与连续估值，无法计算验收收益'}。#971</p></Panel>
+    {view === 'kpl-exit' ? <KplExit {...{ data, group, choose, method, setMethod }} stock={selected}
+      review={() => change({ view: 'kpl-entry' })} />
+      : view === 'kpl-acceptance' ? <KplAcceptance {...{ data, group, choose, method, setMethod }} />
       : entry ? <KplEntry data={data} source={stages[data.stage]} stock={selected} group={group} choose={choose}
       select={symbol => change({ stock: symbol })} review={() => change({ view: 'kpl-selection' })} />
       : <>
