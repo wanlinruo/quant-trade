@@ -2364,7 +2364,7 @@ def test_systemd_verify_rejects_repository_unit_not_installed_to_etc(tmp_path) -
         entrypoint._verify_systemd_artifacts({target: source}, [], {}, tmp_path)
 
 
-def _fake_systemd_run(command, *, cwd, check=True):
+def _fake_systemd_run(command, *, cwd, check=True, env=None):
     if command[:4] == ["sudo", "-n", "install", "-D"]:
         source, target = Path(command[-2]), Path(command[-1])
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2380,6 +2380,57 @@ def _fake_systemd_run(command, *, cwd, check=True):
                  "loaded\n" if "--property=LoadState" in command else "simple\n")
         return subprocess.CompletedProcess(command, 0, value, "")
     return subprocess.CompletedProcess(command, 0, "", "")
+
+
+@pytest.mark.parametrize("fail_at", [None, 1, 2])
+def test_systemd_verify_uses_existing_generated_units_and_fails_closed(
+    monkeypatch, tmp_path, fail_at,
+) -> None:
+    entrypoint = _production_entrypoint_module()
+    source = tmp_path / "deploy/systemd/qsys-example.service"
+    source.parent.mkdir(parents=True)
+    source.write_text("[Service]\nExecStart=/bin/true\n")
+    target = tmp_path / "etc/systemd/system" / source.name
+    target.parent.mkdir(parents=True)
+    old = b"[Service]\nExecStart=/bin/false\n"
+    target.write_bytes(old)
+    monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target.parent)
+    monkeypatch.setattr(entrypoint, "QSYS_ETC_ROOT", tmp_path / "etc/qsys")
+    monkeypatch.setenv("SYSTEMD_UNIT_PATH", "/untrusted")
+    parent = dict(os.environ)
+    expected = {
+        **parent,
+        "SYSTEMD_UNIT_PATH": (
+            "/etc/systemd/system:/run/systemd/system:/run/systemd/generator:"
+            "/usr/local/lib/systemd/system:/lib/systemd/system:/usr/lib/systemd/system"
+        ),
+    }
+    calls = []
+
+    def run(command, *, cwd, check=True, env=None):
+        if command[0] == "systemd-analyze":
+            assert command == ["systemd-analyze", "verify", str(target)]
+            assert check is True and env == expected
+            calls.append(command)
+            if len(calls) == fail_at:
+                raise subprocess.CalledProcessError(1, command, stderr="missing mount")
+        else:
+            assert env is None
+        return _fake_systemd_run(command, cwd=cwd, check=check, env=env)
+
+    monkeypatch.setattr(entrypoint, "_run", run)
+    config = {"production_record_root": str(tmp_path / "records/github")}
+    args = (config, tmp_path, "github-generator", [str(source.relative_to(tmp_path))])
+    if fail_at is None:
+        result, _ = entrypoint._apply_systemd(*args)
+        assert result["status"] == "passed"
+        assert target.read_bytes() == source.read_bytes()
+    else:
+        with pytest.raises(entrypoint.SystemdApplyError, match="rollback=succeeded"):
+            entrypoint._apply_systemd(*args)
+        assert target.read_bytes() == old
+    assert len(calls) == (fail_at or 2)
+    assert dict(os.environ) == parent
 
 
 def test_systemd_apply_installs_reloads_verifies_and_preserves_backup(
@@ -2427,7 +2478,7 @@ def test_systemd_apply_enables_and_starts_declared_new_timer(
     state = {"active": False, "enabled": False}
     commands: list[list[str]] = []
 
-    def fake_run(command, *, cwd, check=True):
+    def fake_run(command, *, cwd, check=True, env=None):
         commands.append(command)
         if command[:4] == ["sudo", "-n", "install", "-D"]:
             target = Path(command[-1])
@@ -2474,7 +2525,7 @@ def test_systemd_apply_failure_restores_new_timer_disabled_and_inactive(
     state = {"active": False, "enabled": False}
     failed = False
 
-    def fake_run(command, *, cwd, check=True):
+    def fake_run(command, *, cwd, check=True, env=None):
         nonlocal failed
         if command[:4] == ["sudo", "-n", "install", "-D"]:
             target = Path(command[-1])
@@ -2530,9 +2581,9 @@ def test_systemd_verify_failure_restores_installed_files(monkeypatch, tmp_path) 
     monkeypatch.setattr(entrypoint, "QSYS_ETC_ROOT", tmp_path / "etc" / "qsys")
     failed = False
 
-    def fail_verify_once(command, *, cwd, check=True):
+    def fail_verify_once(command, *, cwd, check=True, env=None):
         nonlocal failed
-        result = _fake_systemd_run(command, cwd=cwd, check=check)
+        result = _fake_systemd_run(command, cwd=cwd, check=check, env=env)
         if command[0] == "systemd-analyze" and not failed:
             failed = True
             raise subprocess.CalledProcessError(1, command, stderr="invalid unit")
@@ -2569,7 +2620,7 @@ def _strict_systemd_runner(
     jobs_rc = dict(jobs_rc_by_unit or {})
     post_props = dict(post_delete_props or {})
 
-    def fake_run(command: list[str], *, cwd, check: bool = True):
+    def fake_run(command: list[str], *, cwd, check: bool = True, env=None):
         commands.append(list(command))
         if command[:4] == ["sudo", "-n", "install", "-D"]:
             target = Path(command[-1])
@@ -2986,13 +3037,13 @@ def test_systemd_rollback_disables_newly_installed_timer_before_removing_unit_fi
     runner = _strict_systemd_runner(target_root, commands=commands, props_by_unit={})
     verify_calls = 0
 
-    def fail_post_enable_verify(command: list[str], *, cwd, check: bool = True):
+    def fail_post_enable_verify(command: list[str], *, cwd, check: bool = True, env=None):
         nonlocal verify_calls
         if command[:2] == ["systemd-analyze", "verify"]:
             verify_calls += 1
             if verify_calls == 2:
                 raise subprocess.CalledProcessError(1, command, stderr="post-enable check failed")
-        return runner(command, cwd=cwd, check=check)
+        return runner(command, cwd=cwd, check=check, env=env)
 
     monkeypatch.setattr(entrypoint, "SYSTEMD_UNIT_ROOT", target_root)
     monkeypatch.setattr(entrypoint, "SYSTEMD_RUNTIME_ROOT", runtime_root)
@@ -3742,14 +3793,14 @@ def test_systemd_apply_prepares_archive_before_loading_inactive_oneshot(monkeypa
     monkeypatch.setattr(entrypoint, '_systemd_artifacts', lambda *a: {target: source})
     monkeypatch.setattr(entrypoint, '_active', lambda *a: False)
     monkeypatch.setattr(entrypoint, '_enabled', lambda *a: False)
-    def run(command, *, cwd, check=True):
+    def run(command, *, cwd, check=True, env=None):
         if command[:4] == ['sudo', '-n', 'install', '-d']:
             Path(command[-1]).mkdir()
         if command[:4] == ['sudo', '-n', 'systemctl', 'daemon-reload']:
             assert work.is_dir() and records.is_dir()
         if '--property=ReadWritePaths' in command:
             return subprocess.CompletedProcess(command, 0, f'{work} {records}', '')
-        return _fake_systemd_run(command, cwd=cwd, check=check)
+        return _fake_systemd_run(command, cwd=cwd, check=check, env=env)
     monkeypatch.setattr(entrypoint, '_run', run)
     result, _ = entrypoint._apply_systemd(
         {'production_record_root': str(tmp_path / 'records' / 'github')},

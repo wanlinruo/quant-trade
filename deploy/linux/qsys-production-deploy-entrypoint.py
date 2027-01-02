@@ -1891,6 +1891,17 @@ def _verify_retired_units_absent(
                 raise ValueError(f"deleted systemd unit still has queued jobs: {name}")
 
 
+def _systemd_verify_env() -> dict[str, str]:
+    # Read existing fstab-generated mounts without running generators during verification.
+    return {
+        **os.environ,
+        "SYSTEMD_UNIT_PATH": (
+            "/etc/systemd/system:/run/systemd/system:/run/systemd/generator:"
+            "/usr/local/lib/systemd/system:/lib/systemd/system:/usr/lib/systemd/system"
+        ),
+    }
+
+
 def _verify_systemd_artifacts(
     artifacts: dict[Path, Path | None], units: list[str],
     active: dict[str, bool], repo: Path,
@@ -1916,7 +1927,7 @@ def _verify_systemd_artifacts(
         ),
     })
     if verify_targets:
-        _run(["systemd-analyze", "verify", *verify_targets], cwd=repo)
+        _run(["systemd-analyze", "verify", *verify_targets], cwd=repo, env=_systemd_verify_env())
     for unit in units:
         _verify_systemd_runtime(unit, repo)
         load_state = _systemd_show_value(unit, "LoadState", repo)
@@ -2391,7 +2402,7 @@ def _apply_systemd(
             ),
         })
         if pre_verify_targets:
-            _run(["systemd-analyze", "verify", *pre_verify_targets], cwd=repo)
+            _run(["systemd-analyze", "verify", *pre_verify_targets], cwd=repo, env=_systemd_verify_env())
         _restart_previously_active(
             units, active, repo, window_guard=window_guard, restarted_out=restarted_units,
         )
