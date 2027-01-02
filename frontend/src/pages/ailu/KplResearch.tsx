@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Drawer } from 'antd'
 import type { KplWorkbench } from '../../api/contracts.gen'
 import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
@@ -29,9 +30,18 @@ function Summary({ data, group, method, acceptance = false }: Pick<Selection, 'd
 
 const intraday = ['09:30', '10:30', '11:30', '14:00', '15:00']
 
+export function ExitRules() {
+  return <>
+    {methods.map(m => <p key={m.id}>{m.id} {m.name} · {m.rule}</p>)}
+    <p>仅按可卖批次核对退出。缺少持仓和成交账本，无法判断锁定、卖出或盈亏。#971</p>
+  </>
+}
+
 export function KplExit({ data, group, choose, method, setMethod, stock, review }: Selection & {
   stock: string | null; review(): void
 }) {
+  const [filter, setFilter] = useState('全部')
+  const [lots, setLots] = useState(false)
   const context = stock ? '筛选联查 · ' + stock : '未选筛选标的'
   const path = group + '–' + method
   return <div className="kp-study">
@@ -39,17 +49,26 @@ export function KplExit({ data, group, choose, method, setMethod, stock, review 
     <DayPlot {...{ data, group, choose }} />
     <div className="kp-grid kp-holdings">
       <Panel title={'持仓监控 · ' + group + ' 组'} flush region="kpl-holdings"
-        extra={<button className="kp-link" onClick={review}>入场研究 ↗</button>}>
+        extra={<><div className="kp-modes">{['全部', '可卖', '锁定', '已退出'].map(label =>
+          <button key={label} aria-pressed={filter === label} onClick={() => setFilter(label)}>{label}</button>)}</div>
+          <button className="kp-link" onClick={review}>入场研究 ↗</button></>}>
         <div className="kp-scroll"><table>
           <thead><tr>{['标的', '持股 / 可卖', '成本 / 现价', '浮动盈亏', '最大回撤', '退出状态', '交割单'].map(h => <th key={h}>{h}</th>)}</tr></thead>
-          <tbody><tr><td colSpan={7} className="kp-empty">持仓缺证 · 未接入买入成交和可卖批次，无法确认是否空仓。#971</td></tr></tbody>
+          <tbody><tr><td colSpan={7} className="kp-empty">{filter} · 持仓缺证 · 未接入买入成交和可卖批次，无法确认是否空仓。#971</td></tr></tbody>
         </table></div>
         <p className="kp-caption">{context} · 筛选记录不能证明持仓</p>
       </Panel>
-      <Panel title={'同笔入场退出路径 · ' + path} region="kpl-path" extra={<span>{context}</span>}>
+      <Panel title={'同笔入场退出路径 · ' + path} region="kpl-path" extra={<button className="kp-link" onClick={() => setLots(true)}>成交批次 ↗</button>}>
+        <div className="kp-caption">{context}<span>相对入场涨幅</span></div>
         <EmptyPlot scale={['10%', '5%', '0%', '−5%', '−10%']} labels={intraday}
           why="缺少入场批次、持仓期间行情及退出成交，无法配对。" />
-        <div className="kp-caption">相对入场涨幅 · 市场 / 板块 / 个股<span>联动依据缺证</span></div>
+        <div className="kp-caption">持有期最高浮盈　缺证<span>价格最大回撤　缺证</span></div>
+        <div className="kp-batch">{['市场', '板块', '个股'].map(k =>
+          <div className="kp-pair" key={k}><b>{k}</b>联动依据缺证</div>)}</div>
+        <Drawer title={path + ' · 成交批次'} open={lots} onClose={() => setLots(false)}>
+          <p>{context} · {data.session} · 截至 {data.cutoff.slice(11, 19)} 前</p>
+          <p>成交批次缺证，无法核对持仓来源、可卖数量及已退出股数。#971</p>
+        </Drawer>
       </Panel>
     </div>
     <Panel title="退出对照与卖后跟踪" region="kpl-exit-plan" flush extra={<span>{group} 组 · {context}</span>}>
@@ -67,7 +86,9 @@ export function KplExit({ data, group, choose, method, setMethod, stock, review 
   </div>
 }
 
-export function KplAcceptance({ data, group, choose, method, setMethod }: Selection) {
+export function KplAcceptance({ data, group, choose, method, setMethod, period, navigate }: Selection & {
+  period: string; navigate(view: 'kpl-entry' | 'kpl-exit'): void
+}) {
   const [intra, setIntra] = useState(false)
   const pair = group + '–' + method
   return <div className="kp-study">
@@ -90,11 +111,15 @@ export function KplAcceptance({ data, group, choose, method, setMethod }: Select
       <Panel title={pair + ' · 收益曲线'} region="kpl-returns" extra={<div className="kp-modes">
         <button aria-pressed={!intra} onClick={() => setIntra(false)}>累计净值</button>
         <button aria-pressed={intra} onClick={() => setIntra(true)}>当日分时</button></div>}>
-        <div className="kp-caption"><b>{pair}　·　A–X0（参照）</b><span>区间收益缺证</span></div>
+        <div className="kp-caption"><b>{pair}　·　A–X0（参照）</b><span>{intra ? data.session : period} · 区间收益缺证</span></div>
         <EmptyPlot scale={intra ? ['5%', '2.5%', '0%', '−2.5%', '−5%'] : ['1.10', '1.05', '1.00', '0.95', '0.90']}
           labels={intra ? intraday : ['期初', '交易日', data.session.slice(5)]}
           why={intra ? '缺少昨收权益和盘中估值，无法绘制当日分时。' : '缺少连续结算记录，无法绘制累计净值。'} />
         <div className="kp-caption kp-observe">截至 {data.cutoff.slice(11, 19)} 前<span>买入 / 卖出　缺证</span></div>
+        <div className="kp-jumps">
+          <button className="kp-link" onClick={() => navigate('kpl-entry')}>入场研究 ↗</button>
+          <button className="kp-link" onClick={() => navigate('kpl-exit')}>退出研究 ↗</button>
+        </div>
       </Panel>
     </div>
     <Panel title="入场组绩效排名" region="kpl-rank" flush extra={method + ' · 按组别展示，缺证不排名 · #971'}>

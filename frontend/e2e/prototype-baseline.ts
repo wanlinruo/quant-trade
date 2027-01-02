@@ -151,7 +151,7 @@ export const BASELINE: Record<string, PageBaseline> = {
     ],
   },
   'kpl-selection': {
-    path: '/app/ailu?view=kpl-selection', hero: 4, strips: ['kpl-workbench', 'kpl-funnel'],
+    path: '/app/ailu?view=kpl-selection&session=2026-11-17&cutoff=09:35:00', hero: 4, strips: ['kpl-workbench', 'kpl-funnel'],
     rows: [
       [{ title: '监控标的', span: F3, el: ['table:证券代码|状态|主题|开盘涨幅|竞价额占昨额|依据'] },
         { title: '个股竞价轨迹', span: F2, el: ['region:kpl-detail'] }],
@@ -161,8 +161,8 @@ export const BASELINE: Record<string, PageBaseline> = {
     path: '/app/ailu?view=kpl-entry', hero: 4, strips: ['kpl-workbench'],
     rows: [
       [{ title: '日内仓位与执行', span: 1, el: ['chart'] }],
-      [{ title: '五组执行对照', span: 1, el: ['table:组别|早盘预算占比|早盘方式|尾盘方式|执行记录|交割单'] }],
-      [{ title: '竞价入选与候补', span: F3, el: ['table:证券代码|筛选状态|竞价主题|开盘涨幅|竞价额占昨额'] },
+      [{ title: '五组执行对照', span: 1, el: ['table:组别|早盘预算占比|尾盘方式|早盘买入|尾盘买入|执行记录|仓位|单位净值|收益率|当前回撤|交割单'] }],
+      [{ title: '入选标的', span: F3, el: ['table:证券代码|筛选状态|竞价主题|开盘涨幅|竞价额占昨额'] },
         { title: '执行明细', span: F2, el: ['region:kpl-entry-detail'] }],
     ],
   },
