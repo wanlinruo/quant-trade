@@ -240,6 +240,19 @@ def _space() -> None:
     _require(shutil.disk_usage(DEST).free >= MIN_FREE + MAX_PACKAGE, "归档盘余量不足")
 
 
+def _check_linked_receipt(staged: Path, final: Path, original: os.stat_result, content: bytes) -> None:
+    # 只在提交内部允许两个名字。link 会更新 ctime，其余身份和内容必须保持不变。
+    current = final.lstat()
+    _require(current.st_nlink == 2 and _version(staged.lstat()) == _version(current)
+             and _version(current)[:-1] == _version(original)[:-1]
+             and current.st_mode == original.st_mode and current.st_uid == original.st_uid
+             and current.st_gid == original.st_gid, "提交时回执身份变更")
+    with os.fdopen(os.open(final, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        _require(_version(os.fstat(f.fileno())) == _version(current)
+                 and f.read(len(content) + 1) == content
+                 and _version(os.fstat(f.fileno())) == _version(current), "提交时回执变更")
+
+
 def _capture(day: date, invocation: str) -> int:
     _window(day, LATEST)
     days, hashes = _calendar(day, day)
@@ -315,7 +328,8 @@ def _capture_pack(day: date, invocation: str, source: dict, hashes: dict[int, st
         f.flush()
         os.fsync(f.fileno())
     staged_info = _safe(staged, file=True, private=True)
-    _require(json.loads(staged.read_bytes()) == receipt, "回执回读失败")
+    content = staged.read_bytes()
+    _require(json.loads(content) == receipt, "回执回读失败")
     _sync_dir(out)
     _sync_dir(DEST)
     _require(source == _source(db, day), "采集期间原库变更")
@@ -326,13 +340,19 @@ def _capture_pack(day: date, invocation: str, source: dict, hashes: dict[int, st
     publishing = _window(day)
     _require(captured <= publishing, "发布前时钟回拨")
     final = out / "receipt.json"
-    os.link(staged, final)
-    staged.unlink()
-    _safe(final, file=True, private=True)
+    os.link(staged, final, follow_symlinks=False)
     _sync_dir(out)
-    # captured_at 早于回执提交；主包目录同步完成后才能确定补包的时间下界。
+    # 两个名字并存时读端一律拒绝，目录同步及末次时窗校验通过才提交可见性。
+    _check_linked_receipt(staged, final, staged_info, content)
+    _require(_version(info) == _version(_safe(path, file=True, private=True)), "提交时行情包变更")
     sealed = _window(day)
     _require(publishing <= sealed, "发布期间时钟回拨")
+    staged.unlink()
+    _safe(final, file=True, private=True)
+    try:
+        _sync_dir(out)
+    except OSError as exc:
+        raise OSError(f"{out.name} 回执可见但持久化未确认，禁止重采") from exc
     print(out.name, receipt["status"], flagged, info.st_size, digest, flush=True)
     return (2 if flagged else 0), sealed
 

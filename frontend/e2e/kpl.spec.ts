@@ -323,6 +323,7 @@ test('原影子日结区分池外持股与空仓，联查限当日，回拨后�
   await expect(panel).toContainText('总权益 ¥1,001,000.00')
   await panel.locator('summary').click()
   await expect(panel).toContainText('当日池外')
+  await expect(panel).toContainText('无法证明两份归档来自同一次执行或发生了实际成交')
   await expect(panel).toContainText('0.1000%')
   await expect(panel.getByRole('button')).toHaveCount(1)
   await panel.getByRole('button', { name: /查 2026-11-17 筛选/ }).click()

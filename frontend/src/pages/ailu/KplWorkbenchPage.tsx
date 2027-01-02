@@ -170,7 +170,7 @@ function ShadowBalance({ data, pick }: Pick<Pane, 'data' | 'pick'>) {
     <summary>原策略影子日结 · {books[data.book]}　{balance
       ? `账面相符 · 总权益 ¥${money(balance.total_equity)}`
       : '缺证 · 截止前未取得相符的雷达与日结状态（#971）'}</summary>
-    <p className="kp-note">{data.session} · 上海时间 {at(data.cutoff)} 前。两份归档来自同一结算任务，只核对账面一致性，无法证明实际成交。新版五组验收仍缺执行回执（#971）。</p>
+    <p className="kp-note">{data.session} · 上海时间 {at(data.cutoff)} 前。仅核对同日账面数据，无法证明两份归档来自同一次执行或发生了实际成交。新版五组验收仍缺执行回执（#971）。</p>
     {balance && <>
       <div className="kp-pair">
         <span>现金 <b>¥{money(balance.cash)}</b></span>

@@ -269,7 +269,8 @@ class _Copy:
             priority.append("个股硬止损")
         if priority:
             return "、".join(priority), self.qty
-        if (self.rule != "X0" and r and r.red and not self.target and valid
+        # match 已撤销上一分钟的余单，尚未完成的减仓目标仍可升级为全退。
+        if (self.rule != "X0" and r and r.red and self.pending is None and self.target < self.qty and valid
                 and q.price < q.upper_limit and price * self.buy.qty * 100 <= -self.buy.net_cash * 98):
             return "红灯止损", self.qty
         if self.rule in ("X0", "X1"):

@@ -518,3 +518,20 @@ def test_trading_day_guard_fails_closed_on_missing_or_corrupt_calendar(tmp_path:
     (cal_2027 / "part.parquet").symlink_to(outside)
     with pytest.raises(ShadowPathError):
         run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+
+
+@pytest.mark.parametrize("directory", ["state", "snapshots"])
+def test_holiday_rejects_file_in_place_of_artifact_directory(tmp_path, directory):
+    wh = tmp_path / "warehouse"
+    kpl = wh / "kpl_concept_cons"
+    _build_synthetic_warehouse(wh, kpl)
+    holiday = date(2026, 9, 12)
+    shadow = tmp_path / "shadow"
+    shadow.mkdir()
+    invalid = shadow / directory
+    invalid.write_text("invalid")
+    with pytest.raises(ShadowPathError):
+        run_prepare(warehouse=wh, kpl_concept_root=kpl, shadow_root=shadow, session=holiday)
+    with pytest.raises(ShadowPathError):
+        run_settle(warehouse=wh, shadow_root=shadow, session=holiday)
+    assert list(shadow.iterdir()) == [invalid] and invalid.read_text() == "invalid"

@@ -631,3 +631,67 @@ def test_review_cannot_predate_primary_directory_sync(archive, monkeypatch):
     assert json.loads((archive / "receipt.json").read_bytes())["captured_at"] == NOW.replace(second=40).isoformat()
     assert not (archive.parent / "review-20270104" / "receipt.json").exists()
     assert k._check(DUE) == 2
+
+
+@pytest.mark.parametrize("review", [False, True])
+@pytest.mark.parametrize("fault", ["timeout", "rewind", "extra_link", "replace", "write", "payload", "sync"])
+def test_unsealed_receipt_is_not_consumable(archive, monkeypatch, review, fault):
+    _seed()
+    out, _ = k._layout(DAY, review)
+    sync = k._sync_dir
+    final = out / "receipt.json"
+    staged = out / "receipt.part"
+
+    def interrupt(path):
+        sync(path)
+        if path != out or not final.exists():
+            return
+        if fault == "timeout":
+            monkeypatch.setattr(k, "_now", lambda: NOW.replace(minute=9))
+        elif fault == "rewind":
+            monkeypatch.setattr(k, "_now", lambda: NOW.replace(second=19))
+        elif fault == "extra_link":
+            os.link(final, out.parent / "alias")
+        elif fault == "replace":
+            final.unlink()
+            final.write_bytes(staged.read_bytes())
+        elif fault == "write":
+            final.write_bytes(b"{}")
+        elif fault == "payload":
+            payload = out / "frames.jsonl.gz"
+            data = payload.read_bytes()
+            payload.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+        else:
+            raise OSError("同步中断")
+
+    monkeypatch.setattr(k, "_sync_dir", interrupt)
+    with pytest.raises((ValueError, OSError)):
+        k._capture(DAY, INV)
+    assert staged.exists() and final.exists()
+    with pytest.raises(ValueError, match="非完整归档"):
+        k._verify(DAY, DAY, DAY, review=review)
+    assert k._check(DUE) == 2
+    if review:
+        assert k._verify(DAY, DAY, DAY)["invocation"] == INV
+    else:
+        assert not k._layout(DAY, True)[0].exists()
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_post_commit_sync_failure_is_not_task_success(archive, monkeypatch, review):
+    _seed()
+    out, _ = k._layout(DAY, review)
+    sync = k._sync_dir
+
+    def fail_last_sync(path):
+        if path == out and (path / "receipt.json").exists() and not (path / "receipt.part").exists():
+            raise OSError("磁盘异常")
+        sync(path)
+
+    monkeypatch.setattr(k, "_sync_dir", fail_last_sync)
+    with pytest.raises(OSError, match="可见但持久化未确认"):
+        k._capture(DAY, INV)
+    assert k._verify(DAY, DAY, DAY, review=review)["invocation"] == INV
+    assert k._check(DUE) == (0 if review else 2)
+    with pytest.raises(FileExistsError):
+        k._capture(DAY, INV)

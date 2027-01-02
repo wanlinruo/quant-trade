@@ -415,3 +415,18 @@ def test_same_trade_id_cannot_hide_different_fill_facts(changed):
     altered = replace(r, buy=replace(r.buy, **changed))
     with pytest.raises(ValueError, match="批次错配|字段类型"):
         run(replace(d, risks=(altered, *rest)))
+
+
+@pytest.mark.parametrize("filled", [0, 80])
+def test_red_upgrades_unfinished_reduction_after_cancel(filled):
+    result = run(session(risks={"09:45": WEAK, "09:46": dict(red=True)},
+                         prices={"09:31": 970}, increments={"09:46": filled * 20}))
+    canceled = view(result, 1, "09:46:05")[4].events[-1]
+    assert (canceled.kind, canceled.target, canceled.held, canceled.frozen) == ("撤余", 200-filled, 400-filled, 0)
+    pending = view(result, 1, "09:46:11")[4]
+    assert events(pending, "触发")[-1].reason == "红灯止损"
+    assert pending.events[-1].frozen == 400-filled
+    assert sum(s.sale.qty for s in pending.sales) == filled
+    end = view(result)[4]
+    assert (end.sales[-1].sale.at, end.sales[-1].sale.qty) == (at(1, "09:47"), 400-filled)
+    assert sum(s.sale.qty for s in end.sales) == 400 and end.sellable == 0

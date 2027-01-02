@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from datetime import date, datetime, time
 from pathlib import Path
@@ -362,8 +363,14 @@ def assert_no_holiday_artifacts(shadow_root: Path, session: date) -> None:
         f"snapshots/premarket_{session:%Y%m%d}.json",
         f"state/book_state_{session:%Y%m%d}.json",
     ):
-        if read_json_safe(shadow_root, rel) is not None:
-            raise PremarketChainError(f"休市日 {session} 已存在运行产物 {rel}，与交易日历冲突")
+        target = validate_managed_path(shadow_root, rel)
+        try:
+            if not stat.S_ISDIR(target.parent.lstat().st_mode):
+                raise ShadowPathError(f"休市产物父路径不是目录: {target.parent}")
+            target.lstat()
+        except FileNotFoundError:
+            continue
+        raise PremarketChainError(f"休市日 {session} 已存在运行产物 {rel}，与交易日历冲突")
 
 
 def resolve_trading_day(
