@@ -41,10 +41,12 @@ export const PAGES: (NavPage & { group: string })[] = NAV.flatMap((g) => g.pages
 
 // 原迁移清单保持独立，后续原生功能在应用导航中注册。
 const news: NavPage = { key: 'news', label: '资讯中心', legacy: null, phase: 3, kw: '财经 日历 政策 资讯' }
+// 工作台是 ailu 的查询入口，不注册独立路径。
+export const kplMenu: NavPage = { key: 'kpl', label: 'KPL 策略工作台', legacy: null, phase: 3, kw: '竞价 选股' }
 export const APP_NAV = NAV.map(g => ({
-  ...g, pages: g.pages.flatMap(page => page.key === 'sector' ? [news, page] : [page]),
+  ...g, pages: g.pages.flatMap(page => page.key === 'sector' ? [news, page] : page.key === 'ailu' ? [kplMenu, page] : [page]),
 }))
-export const APP_PAGES = APP_NAV.flatMap(g => g.pages.map(page => ({ ...page, group: g.group })))
+export const APP_PAGES = APP_NAV.flatMap(g => g.pages.filter(page => page.key !== kplMenu.key).map(page => ({ ...page, group: g.group })))
 
 export const DEFAULT_PAGE = 'today'
 

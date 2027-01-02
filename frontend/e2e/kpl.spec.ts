@@ -341,3 +341,179 @@ test('原影子日结区分池外持股与空仓，联查限当日，回拨后�
   await expect(panel).toContainText('缺证')
   await expect(panel).not.toContainText('¥')
 })
+
+test('研究菜单切换工作台与 AI 涨停，缺证页和规则不复用选股结果', async ({ page }) => {
+  await page.goto('/app/ailu')
+  const menu = page.getByRole('menuitem', { name: /KPL 策略工作台/ })
+  await menu.click()
+  await expect(page).toHaveURL(/ailu\?view=kpl-overview$/)
+  await expect(menu).toHaveClass(/ant-menu-item-selected/)
+  const desk = page.locator('.kpl-desk')
+  for (const name of ['判定依据', '进出规则', '额度明细']) {
+    await desk.getByRole('button', { name, exact: true }).click()
+    await expect(page.getByRole('dialog')).toContainText(name)
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('dialog')).toBeHidden()
+  }
+  for (const name of ['退出研究', '策略验收']) {
+    await desk.getByRole('button', { name, exact: true }).click()
+    await expect(desk.getByRole('heading', { name })).toBeVisible()
+    await expect(desk).toContainText('#971')
+    await expect(desk).not.toContainText('990002.SH')
+  }
+  await page.getByRole('menuitem', { name: /AI 涨停/ }).click()
+  await expect(page).toHaveURL(/\/app\/ailu$/)
+  await expect(page.locator('[data-region=ailu-v3]')).toBeVisible()
+})
+
+for (const width of [1280, 390]) for (const mode of ['light', 'dark']) {
+  test(`工作台九时点、板块搜索与选股布局 ${width} ${mode}`, async ({ page }, info) => {
+    await page.addInitScript(m => localStorage.setItem('qs-theme', m), mode)
+    await page.setViewportSize({ width, height: 898 })
+    await page.route(api, route => {
+      const data = kplResponse(new URL(route.request().url()).searchParams)
+      const theme = data.themes?.[0]
+      // 09:35 使用长榜测试两端截取与搜索，10:00 按接口实际最多五项验收布局。
+      const length = data.cutoff.includes('T09:35:00') ? 20 : 4
+      if (theme) data.themes = [theme, ...Array.from({ length }, (_, i) => ({
+        ...theme, code: 'TEST' + i, name: '测试板块' + i, score: i + 4, leader_text: '',
+      }))]
+      return route.fulfill({ json: data })
+    })
+    await page.goto('/app/ailu?view=kpl-overview')
+    const desk = page.locator('.kpl-desk')
+    const clock = page.getByLabel('观察时点')
+    await expect(clock.locator('option:enabled')).toHaveCount(9)
+    await clock.selectOption('09:35:00')
+    await expect(page.getByLabel('上海截止时间')).toHaveValue('09:35:00')
+    await expect(desk.locator('.kp-times span')).toHaveCount(9)
+    await expect(desk.locator('.kp-scale').first()).toContainText('100%')
+    await expect(desk).toContainText('盘中板块涨幅占比缺证')
+    const tabs = desk.locator('nav button')
+    await expect(tabs).toHaveCount(5)
+    expect(await tabs.evaluateAll(nodes => new Set(nodes.map(node => node.getBoundingClientRect().top)).size)).toBe(1)
+    const tiles = desk.locator('.kp-heat button')
+    await expect(tiles).toHaveCount(20)
+    const colors = await tiles.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).backgroundColor))
+    expect(colors[0]).not.toBe(colors.at(-1))
+    await desk.getByRole('button', { name: '全部', exact: true }).click()
+    await expect(tiles).toHaveCount(21)
+    const search = page.getByLabel('搜索板块')
+    await search.fill('不存在')
+    await expect(desk).toContainText('无匹配板块')
+    await expect(desk).not.toContainText('先锋：')
+    await search.fill('示例')
+    await desk.getByRole('button', { name: /示例主题/ }).click()
+    await expect(desk.locator('[data-region=kpl-leaders]')).toContainText('先锋：990002.SH')
+    await desk.getByRole('button', { name: '强弱两端' }).click()
+    await clock.selectOption('10:00:00')
+    await expect(tiles).toHaveCount(5)
+    await expect(desk).toContainText('榜内竞价评分')
+    await expect(tiles.first()).toContainText('7 分')
+    await expect(tiles.last()).toContainText('3 分')
+    const channels = await tiles.evaluateAll(nodes => nodes.map(node => {
+      // Chromium 对普通颜色返回 rgb(...)，对混色返回 color(srgb ...)。
+      const [red, green] = (getComputedStyle(node).backgroundColor.match(/[0-9.]+/g) ?? []).map(Number)
+      return red - green
+    }))
+    expect(channels[0]).toBeGreaterThan(0)
+    expect(channels[4]).toBeLessThan(0)
+    for (const tab of ['策略总览', '选股中心']) {
+      if (tab === '选股中心') {
+        await desk.getByRole('button', { name: tab, exact: true }).click()
+        await expect(desk.locator('.kp-steps button')).toHaveCount(5)
+        await desk.getByRole('button', { name: '990002.SH', exact: true }).click()
+        await expect(desk).toContainText('逐时轨迹缺证')
+      }
+      expect(await desk.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+      await page.evaluate(() => window.scrollTo(0, 0))
+      await page.screenshot({ path: info.outputPath(tab + '.png'), fullPage: true, animations: 'disabled' })
+    }
+  })
+}
+
+test('上海时钟只允许选择已到达的观察时点', async ({ page }) => {
+  await page.clock.setFixedTime('2026-11-17T09:35:00+08:00')
+  await page.goto('/app/ailu?view=kpl-overview&session=2026-11-17&cutoff=09:35:00')
+  const select = page.getByLabel('观察时点')
+  await expect(select.locator('option:enabled')).toHaveCount(2)
+  await expect(select.locator('option[value="09:40:00"]')).toBeDisabled()
+  await page.clock.setFixedTime('2026-11-17T09:40:00+08:00')
+  await select.focus()
+  await expect(select.locator('option:enabled')).toHaveCount(3)
+})
+
+for (const width of [1280, 390]) for (const mode of ['light', 'dark']) {
+  test(`五组与退出法跨页联动，缺证不补值 ${width} ${mode}`, async ({ page }, info) => {
+    await page.addInitScript(m => localStorage.setItem('qs-theme', m), mode)
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(entryURL + '&stock=990002.SH')
+    const desk = page.locator('.kpl-desk')
+    const region = (name: string) => desk.locator('[data-region=kpl-' + name + ']')
+    const tab = (name: string) => desk.locator('nav').getByRole('button', { name }).click()
+    const capture = async (name: string) => {
+      await expect(page.getByLabel('上海截止时间')).toHaveValue('15:00:00')
+      await expect(page.getByLabel('影子账本')).toHaveValue('expanded')
+      await expect(page.getByLabel('交易日', { exact: true })).toHaveValue('2026-11-17')
+      expect(await desk.evaluate(el => el.scrollWidth <= el.clientWidth && document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+      await page.evaluate(() => window.scrollTo(0, 0))
+      await page.screenshot({ path: info.outputPath(name + '-' + width + '-' + mode + '.png'), fullPage: true, animations: 'disabled' })
+    }
+    await region('entry-curve').getByRole('button', { name: /E 动态分批/ }).click()
+    await expect(region('entry-groups').locator('[data-current=true]')).toContainText('动态分批')
+    await region('entry-curve').getByRole('button', { name: '回撤', exact: true }).click()
+    await expect(region('entry-curve').locator('[data-missing]')).toContainText('回撤')
+    await region('entry-curve').getByRole('button', { name: '仓位', exact: true }).click()
+    await capture('入场')
+    await tab('退出研究')
+    await expect(region('path')).toContainText('990002.SH')
+    await region('exit-plan').getByRole('button', { name: 'X3 三级联动' }).click()
+    await expect(region('path')).toContainText('E–X3')
+    await expect(region('exit-plan')).toContainText('卖后观察 · E–X3')
+    await capture('退出')
+    await tab('策略验收')
+    const cells = region('matrix').locator('.kp-matrix button')
+    await expect(cells).toHaveCount(25)
+    await expect(cells.filter({ hasText: '缺证' })).toHaveCount(25)
+    await expect(region('returns')).toContainText('E–X3 · 收益曲线')
+    await expect(region('rank').locator('tbody tr')).toHaveCount(5)
+    await capture('验收')
+    await cells.filter({ hasText: 'C–X4' }).click()
+    await expect(region('rank').locator('[data-current=true]')).toContainText('双窗各一次')
+    await expect(region('returns')).toContainText('C–X4 · 收益曲线')
+    await region('returns').getByRole('button', { name: '当日分时' }).click()
+    await expect(region('returns').locator('[data-missing]')).toContainText('昨收权益')
+    await tab('策略总览')
+    await tab('退出研究')
+    await expect(region('exit-plan').locator('[data-current=true]')).toContainText('X4 动态分批')
+    await expect(region('path')).toContainText('C–X4')
+    await page.getByLabel('影子账本').selectOption('zt_only')
+    await expect(region('path')).toContainText('未选筛选标的')
+    await expect(page).not.toHaveURL(/stock=/)
+    await tab('入场研究')
+    await expect(region('entry-detail')).toContainText('C 组')
+    await expect(page.getByLabel('影子账本')).toHaveValue('zt_only')
+  })
+}
+
+test('验收页换池后清除仍在池内但已剔除的筛选标的', async ({ page }) => {
+  await page.route(api, route => {
+    const q = new URL(route.request().url()).searchParams
+    const data = kplResponse(new URLSearchParams({ book: 'expanded' }))
+    if (q.get('book') === 'zt_only') {
+      const rejected = data.candidates?.find(r => r.status === 'drop')
+      if (!rejected) throw new Error('缺少剔除夹具')
+      data.book = 'zt_only'
+      data.pool = ['990002.SH']
+      data.candidates = [{ ...rejected, symbol: '990002.SH' }]
+      data.funnel = [1, 0, 0, 0, 0]
+    }
+    return route.fulfill({ json: data })
+  })
+  await page.goto(entryURL + '&stock=990002.SH')
+  await page.locator('nav').getByRole('button', { name: '策略验收' }).click()
+  await expect(page).toHaveURL(/view=kpl-acceptance.*stock=990002.SH/)
+  await page.getByLabel('影子账本').selectOption('zt_only')
+  await expect(page).not.toHaveURL(/stock=/)
+  await expect(page.locator('[data-region=kpl-matrix] button[aria-pressed=true]')).toContainText('A–X0')
+})

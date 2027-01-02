@@ -6,10 +6,19 @@ import { Hero } from '../../page/Hero'
 import { Panel } from '../../page/Panel'
 import { useFetch } from '../../page/useFetch'
 import { goTo, setSearch } from '../../shell/router'
+import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { KplEntry, isFinalist } from './KplEntry'
+import { KplAcceptance, KplExit } from './KplResearch'
 import './kpl.css'
 
+const tabs = {
+  'kpl-overview': '策略总览', 'kpl-selection': '选股中心', 'kpl-entry': '入场研究',
+  'kpl-exit': '退出研究', 'kpl-acceptance': '策略验收',
+}
+type View = keyof typeof tabs
+const isView = (view: string | null): view is View => view !== null && Object.hasOwn(tabs, view)
+const times = ['09:32', '09:35', '09:40', '09:45', '10:00', '14:30', '14:55', '14:57', '15:00']
 const books = { expanded: '扩大池', zt_only: '原涨停池' }
 const stages = { missing: '缺证', premarket: '盘前名单', intraday: '盘中留存', radar: '盘后雷达重算' }
 const regimes = { strong: '强势', neutral: '中性', frozen: '冰点', unknown: '缺证' }
@@ -21,37 +30,42 @@ const latest = () => goTo('ailu', { view: 'kpl-overview' })
 
 export function KplWorkbenchPage({ query }: { query: URLSearchParams }) {
   const [group, choose] = useState('A')
+  const [method, setMethod] = useState('X0')
   const view = query.get('view')
   const book = query.get('book') ?? 'expanded'
   const day = query.get('session')
   const cutoff = query.get('cutoff')
   const stock = query.get('stock')
   const fields = ['view', 'session', 'cutoff', 'book', 'stock']
-  if ((view !== 'kpl-overview' && view !== 'kpl-selection' && view !== 'kpl-entry')
+  if (!isView(view)
     || (book !== 'expanded' && book !== 'zt_only')
     || [...query.keys()].some(k => !fields.includes(k) || query.getAll(k).length > 1)
     || (cutoff !== null && !day)) {
     return <Panel title="工作台查询参数冲突"><Button onClick={latest}>回到最新记录</Button></Panel>
   }
-  return <Archive key={JSON.stringify([day, cutoff, book])} {...{ day, cutoff, book, stock, view, group, choose }} />
+  return <Archive key={JSON.stringify([day, cutoff, book])} {...{ day, cutoff, book, stock, view, group, choose, method, setMethod }} />
 }
 
-function Archive({ day, cutoff, book, stock, view, group, choose }: {
+function Archive({ day, cutoff, book, stock, view, group, choose, method, setMethod }: {
   day: string | null; cutoff: string | null; book: AiluBook; stock: string | null
   group: string; choose(id: string): void
-  view: 'kpl-overview' | 'kpl-selection' | 'kpl-entry'
+  method: string; setMethod(id: string): void
+  view: View
 }) {
   const { data, error, refresh } = useFetch(signal => fetchKplWorkbench(day, cutoff, book, signal), [day, cutoff, book])
   const p = usePalette()
+  const [now, setNow] = useState(() => dateTime(new Date().toISOString()))
+  const syncClock = () => setNow(dateTime(new Date().toISOString()))
   const [showTail, setTail] = useState(false)
   const tail = view === 'kpl-selection' && showTail
   useEffect(() => {
     if (view !== 'kpl-selection') setTail(false)
   }, [view])
-  const [help, setHelp] = useState(false)
+  const [help, setHelp] = useState<'判定依据' | '进出规则' | null>(null)
   const [draft, setDraft] = useState<string | null>(null)
   const entry = view === 'kpl-entry'
-  const eligible = !entry || data?.candidates?.some(r => r.symbol === stock && isFinalist(r))
+  const eligible = view === 'kpl-overview' || view === 'kpl-selection'
+    || data?.candidates?.some(r => r.symbol === stock && isFinalist(r))
   const selected = stock && data?.pool?.includes(stock) && eligible ? stock : null
   const address = location.pathname + location.search
   const current = new URLSearchParams(location.search)
@@ -83,6 +97,8 @@ function Archive({ day, cutoff, book, stock, view, group, choose }: {
         <Button onClick={refresh}>重试</Button> <Button onClick={latest}>回到最新记录</Button></Panel>
     : <Spin aria-label="读取工作台归档" />
   const clock = at(data.cutoff)
+  // 仅用于禁用尚未到达的选项，最终截止校验由归档接口执行。
+  const future = (time: string) => data.session + ' ' + time > now
   const change = (updates: Record<string, string | null>) => {
     setDraft(null)
     setSearch({ session: data.session, cutoff: clock, book, stock: selected, ...updates })
@@ -98,50 +114,30 @@ function Archive({ day, cutoff, book, stock, view, group, choose }: {
     '--kp-line': p.border, '--kp-soft': p.panel2, '--kp-bg': p.panel, '--kp-fg': p.text, '--kp-head': p.head,
     '--kp-muted': p.muted, '--kp-action': p.line, '--kp-accent': p.accent, '--kp-warn': p.warn,
   } as CSSProperties}>
-    <div className="kp-bar">
-      <h1>KPL 策略工作台</h1>
-      <span className="kp-note">只读归档 · 上海时间 · 入选不代表成交</span>
-      <button className="kp-link" onClick={() => setHelp(true)}>查看口径</button>
-      <button className="kp-link" onClick={() => goTo('ailu', { book, ...(day ? { day } : {}) })}>返回 AI 涨停</button>
-    </div>
     <div className="kp-bar kp-controls">
       <nav aria-label="工作台页面">
-        <button aria-pressed={view === 'kpl-overview'} onClick={() => change({ view: 'kpl-overview' })}>策略总览</button>
-        <button aria-pressed={view === 'kpl-selection'} onClick={() => change({ view: 'kpl-selection' })}>选股中心</button>
-        <button aria-pressed={entry} onClick={() => change({ view: 'kpl-entry' })}>入场研究</button>
-        {['退出研究', '策略验收'].map(x => <button key={x} disabled title="尚未接入正式账本">{x}</button>)}
+        {Object.entries(tabs).map(([key, label]) =>
+          <button key={key} aria-pressed={view === key} onClick={() => change({ view: key })}>{label}</button>)}
       </nav>
-      <select aria-label="影子账本" value={book} onChange={e => change({ book: e.target.value })}>
-        {Object.entries(books).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-      </select>
-      <label title="换日会清除旧截止和选股，历史日默认查看日终归档">换日看最新 <input type="date" aria-label="交易日" value={data.session} onChange={e => {
+      <label title="换日会清除旧截止和选股，历史日默认查看日终归档">手动回看 <input type="date" aria-label="交易日" value={data.session} onChange={e => {
         if (e.target.value) change({ session: e.target.value, cutoff: null, stock: null })
       }} /></label>
-      <form onSubmit={e => {
-        e.preventDefault()
-        if (draft) change({ cutoff: draft.length === 5 ? draft + ':00' : draft, stock: null })
-      }}>
-        <label>截止前 <input type="time" step="1" required aria-label="上海截止时间" value={draft ?? clock}
-          onChange={e => setDraft(e.target.value)} /></label>
-        {draft !== null && <button className="kp-link" type="submit">应用时间</button>}
-      </form>
-      <select aria-label="快捷时点" value="" onChange={e => change({ cutoff: e.target.value, stock: null })}>
-        <option value="" disabled>快捷时点</option>
-        {['09:20:00', '09:25:15', '09:25:17', '09:35:00', '14:45:00', '14:57:00', '15:00:00', '23:59:59']
-          .map(t => <option key={t}>{t}</option>)}
+      <select aria-label="观察时点" onFocus={syncClock} onPointerDown={syncClock} value={clock} onChange={e => change({ cutoff: e.target.value, stock: null })}>
+        {!times.some(t => t + ':00' === clock) && <option disabled value={clock}>{clock}</option>}
+        {times.map(t => <option key={t} disabled={future(t + ':00')} value={t + ':00'}>{t}</option>)}
       </select>
-      <button className="kp-link" onClick={() => {
-        setDraft(null)
-        setSearch({ session: null, cutoff: null, stock: null })
-        if (!day) refresh()
-      }}>最新记录</button>
+      <button onClick={() => setHelp('判定依据')}>判定依据</button>
+      <button onClick={() => setHelp('进出规则')}>进出规则</button>
     </div>
-    {entry ? <KplEntry data={data} source={stages[data.stage]} stock={selected} group={group} choose={choose}
+    {view === 'kpl-exit' ? <KplExit {...{ data, group, choose, method, setMethod }} stock={selected}
+      review={() => change({ view: 'kpl-entry' })} />
+      : view === 'kpl-acceptance' ? <KplAcceptance {...{ data, group, choose, method, setMethod }} />
+      : entry ? <KplEntry data={data} source={stages[data.stage]} stock={selected} group={group} choose={choose}
       select={symbol => change({ stock: symbol })} review={() => change({ view: 'kpl-selection' })} />
       : <>
         {!tail && <Hero s={n == null ? 'warn' : 'idle'} statusText={stages[data.stage]} title={conclusion}
           subtitle={data.message} kpis={[
-            { k: 'T−1 情绪', v: s ? regimes[s.regime] : '缺证', sub: data.prev_day ?? '无前序日期' },
+            { k: 'T−1 情绪', v: s ? regimes[s.regime] : '缺证', sub: s ? `跌停 ${s.n_dt} 家 · 涨停 ${s.n_zt} 家` : data.prev_day ?? '无前序日期' },
             { k: '回看截止', v: clock, sub: data.session + ' · 不含同秒' },
             { k: '原策略仓位上限', v: cap, sub: '实际可用金额未知', color: p.accent },
             { k: books[book] + '入选', v: `${n ?? '缺证'} / ${data.pool?.length ?? '缺证'}`, sub: '查看选股中心 ↗',
@@ -150,12 +146,43 @@ function Archive({ day, cutoff, book, stock, view, group, choose }: {
         {view === 'kpl-selection' ? <Selection tail={tail} setTail={setTail} data={data} stock={selected} pick={pick} />
           : <Overview data={data} stock={selected} pick={pick} />}
       </>}
+    <div className="kp-bar kp-archive">
+      <span className="kp-note">只读归档 · 上海时间 · 入选不代表成交</span>
+      <select aria-label="影子账本" value={book} onChange={e => change({ book: e.target.value })}>
+        {Object.entries(books).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+      </select>
+      <form onSubmit={e => {
+        e.preventDefault()
+        if (draft) change({ cutoff: draft.length === 5 ? draft + ':00' : draft, stock: null })
+      }}>
+        <label>截止前 <input type="time" step="1" required aria-label="上海截止时间" value={draft ?? clock}
+          onChange={e => setDraft(e.target.value)} /></label>
+        {draft !== null && <button className="kp-link" type="submit">应用时间</button>}
+      </form>
+      <select aria-label="快捷时点" onFocus={syncClock} onPointerDown={syncClock} value="" onChange={e => change({ cutoff: e.target.value, stock: null })}>
+        <option value="" disabled>快捷时点</option>
+        {['09:20:00', '09:25:15', '09:25:17', '09:35:00', '14:45:00', '14:57:00', '15:00:00', '23:59:59']
+          .map(t => <option key={t} disabled={future(t)}>{t}</option>)}
+      </select>
+      <button className="kp-link" onClick={() => {
+        setDraft(null)
+        setSearch({ session: null, cutoff: null, stock: null })
+        if (!day) refresh()
+      }}>最新记录</button>
+      <button className="kp-link" onClick={() => goTo('ailu', { book, ...(day ? { day } : {}) })}>返回 AI 涨停</button>
+    </div>
     {tail ? <footer>{data.session} · 上海时间 {clock} 前 · 仅盘后研究，无实收或执行记录</footer> : <footer>影子账 · {books[book]}　盘前冻结 {at(data.frozen_at)}　筛选记录 {at(data.recorded_at)}　{data.session} · 归档口径 v{data.schema_version}</footer>}
-    <Drawer title="数据来源与使用边界" open={help} onClose={() => setHelp(false)}>
+    <Drawer title={help} open={help !== null} onClose={() => setHelp(null)}>
+      {help === '进出规则' ? <>
+        <p>早盘依次核对监控池、静态量比、竞价微观、主线与人气和最终入选。候补不计入入选。</p>
+        <p>尾盘单独核对 14:30 冻结与 14:45 终筛。入场研究按组展示规则，缺少执行账本时无法推定买入、退出或收益。#971</p>
+      </> : <>
+      <p>原策略仓位上限来自前一交易日情绪分档。竞价主题评分不能用于判断盘中涨幅占比。</p>
       <p>交易日与截止时间均用上海时间，只展示严格早于截止秒的记录。切换账本会重新核验当日成员。</p>
       <p>盘前名单按当日冻结链核对。盘中记录只保留一份，没有冻结链标识，不能恢复覆盖前版本或证明策略实收。盘后雷达单独重算，不用于回填盘中。</p>
       <p>缺证表示缺少可核验的输入，0 只表示有完整的筛选记录且无人入选。档案没有当日名称时只显示证券代码。</p>
       <p>工作台不连接交易。入场、退出和验收尚未接入正式账本。旧数据见 AI 涨停，筛选记录不等于模拟委托、成交或账户结算。</p>
+      </>}
     </Drawer>
   </div>
 }
@@ -198,38 +225,66 @@ function ShadowBalance({ data, pick }: Pick<Pane, 'data' | 'pick'>) {
 
 function Overview({ data, stock, pick }: Pane) {
   const [focus, setFocus] = useState<string | null>(null)
+  const [search, setSearch] = useState('')
+  const [all, setAll] = useState(false)
+  const [budget, setBudget] = useState(false)
   const s = data.sentiment
-  const themes = data.themes?.filter(t => !focus || t.code === focus)
-  const counts = s && [['涨停', s.n_zt], ['炸板', s.n_zb], ['跌停', s.n_dt]] as const
-  const peak = s ? Math.max(s.n_zt, s.n_zb, s.n_dt, 1) : 1
+  const ranked = [...(data.themes ?? [])].sort((a, b) => b.score - a.score)
+  const high = ranked.at(0)?.score
+  const low = ranked.at(-1)?.score
+  const query = search.trim().toUpperCase()
+  const matches = ranked.filter(t => [t.name, t.code].some(value => value.toUpperCase().includes(query)))
+  const tiles = all || query || matches.length <= 20 ? matches : [...matches.slice(0, 10), ...matches.slice(-10)]
+  const leaders = focus ? matches.filter(t => t.code === focus) : matches.slice(0, 5)
   return <>
     <div className="kp-grid">
-      <Panel title="全市场情绪 · 涨跌广度" region="kpl-breadth" extra={<span className="kp-note">{data.prev_day} · T−1 分档依据</span>}>
-        {counts?.map(([name, value]) => <div className="kp-meter" key={name}>
-          <span>{name}</span><div><i style={{ width: value / peak * 100 + '%' }} /></div><b>{value} 家</b>
-        </div>)}
-        <div className="kp-gap">当日分时广度缺证 · 未接入截止前的全市场序列，不能判定盘中七态。</div>
+      <Panel title="全市场情绪 · 涨跌广度" region="kpl-breadth" extra={<span className="kp-note">截至 {at(data.cutoff)} 前</span>}>
+        <div className="kp-legend"><span>高于竞价 —</span><span>低于竞价 —</span></div>
+        <div className="kp-axis" role="img" aria-label="九时点涨跌广度，缺少分时序列">
+          <div className="kp-period"><span>早盘</span><span>尾盘</span></div>
+          {[100, 75, 50, 25, 0].map(n => <div key={n} className="kp-guide" style={{ top: 100 - n + '%' }}><span>{n}%</span></div>)}
+          <div className="kp-times">{times.map(t => <span key={t} data-active={at(data.cutoff) === t + ':00'}>{t}</span>)}</div>
+        </div>
+        <div className="kp-note">当日分时广度缺证 · 未接入截止前的全市场序列，不能判定盘中七态。#971</div>
       </Panel>
-      <Panel title="动态仓位" region="kpl-budget">
-        <div className="kp-pair">原策略上限 <strong>{s ? Math.round(s.max_exposure * 100) + '%' : '缺证'}</strong></div>
-        {s && <div className="kp-track"><i style={{ width: s.max_exposure * 100 + '%' }} /></div>}
+      <Panel title="动态仓位" region="kpl-budget" extra={<button className="kp-link" onClick={() => setBudget(true)}>额度明细</button>}>
+        <div className="kp-limit">原策略上限 <strong>{s ? Math.round(s.max_exposure * 100) + '%' : '缺证'}</strong></div>
+        <div className="kp-track">{s && <i style={{ width: s.max_exposure * 100 + '%' }} />}</div>
+        <div className="kp-scale">{[0, 25, 50, 75, 100].map(n => <span key={n}>{n}%</span>)}</div>
+        <div className="kp-amounts">{['持仓占用', '待成交买单', '实际可新增'].map(label =>
+          <span key={label}>{label}<b>—</b></span>)}</div>
+        <p className="kp-note">实际可新增金额缺证 · 缺当时的委托和可用资金记录。#971</p>
         <div className="kp-pair">最多名额<b>{s?.max_slots ?? '—'}</b></div>
         <div className="kp-pair">每个名额预算占比<b>{s ? Math.round(s.per_slot_budget * 100) + '%' : '—'}</b></div>
-        <div className="kp-gap">实际可新增金额缺证 · 缺当时的委托和可用资金记录。</div>
+        <Drawer title="额度明细" open={budget} onClose={() => setBudget(false)}>
+          <p>{data.prev_day ?? '前序日期缺证'} · 原策略情绪分档 {s ? regimes[s.regime] : '缺证'}</p>
+          <p>原策略上限 {s ? pct(s.max_exposure * 100) : '缺证'}，缺少账户实收、持仓占用及待成交委托，无法核算可新增额度。#971</p>
+        </Drawer>
       </Panel>
     </div>
     <div className="kp-grid">
-      <Panel title="板块热力图 · 竞价主线" region="kpl-heat" extra={<span className="kp-note">{stages[data.stage]} · {at(data.recorded_at)}</span>}>
-        {data.themes?.length ? <div className="kp-heat">{data.themes.map(t =>
-          <button key={t.code} aria-pressed={t.code === focus} onClick={() => setFocus(t.code === focus ? null : t.code)}
-            style={{ background: `color-mix(in srgb, var(--kp-accent) ${Math.round(10 + t.score * 22 / Math.max(1, data.themes?.[0]?.score ?? 1))}%, var(--kp-bg))` }}>
-            {t.name}<strong>{t.score} 分</strong><small>一字 {t.yiziban_count} · 强势 {t.strong_count}</small>
-          </button>)}</div> : <p>{data.themes ? '归档主题榜为空' : '缺少可核验的竞价主题榜'}</p>}
-        <p className="kp-note">颜色按竞价主线分值显示。点击板块联查领涨记录，盘中板块涨幅占比缺证。</p>
+      <Panel title="板块热力图 · 竞价主线" region="kpl-heat" extra={<div className="kp-tools">
+        <input type="search" aria-label="搜索板块" placeholder={data.themes ? `搜索 ${ranked.length} 个板块` : '板块缺证'} value={search}
+          onChange={e => { setSearch(e.target.value); setFocus(null) }} />
+        {['强弱两端', '全部'].map((label, i) => <button key={label} aria-pressed={all === Boolean(i)}
+          onClick={() => { setAll(Boolean(i)); setFocus(null); setSearch('') }}>{label}</button>)}
+      </div>}>
+        <div className="kp-scale"><span>竞价评分 · {stages[data.stage]} · {at(data.recorded_at)}</span><span>低 <i /> 高</span></div>
+        {tiles.length ? <div className="kp-heat">{tiles.map(t => {
+          const position = low == null || high == null || high === low ? 0.5 : (t.score - low) / (high - low)
+          return <button key={t.code} aria-pressed={t.code === focus} onClick={() => setFocus(t.code === focus ? null : t.code)}
+            style={{ background: position === 0.5 ? '#586676' :
+              `color-mix(in srgb, ${position > 0.5 ? '#ac2937' : '#006c55'} ${70 + Math.abs(position - 0.5) * 60}%, #586676)` }}>
+            {t.name}<strong>{t.score} 分</strong>
+          </button>
+        })}</div> : <p>{ranked.length ? '无匹配板块' : data.themes ? '归档主题榜为空' : '缺少可核验的竞价主题榜'}</p>}
+        <p className="kp-note">仅展示归档榜单（最多 5 个）。红绿表示榜内竞价评分相对高低，盘中板块涨幅占比缺证。#971</p>
       </Panel>
-      <Panel title="核心领涨" region="kpl-leaders">
-        {themes?.length ? themes.map(t => <div className="kp-pair" key={t.code}><b>{t.name}</b>{t.leader_text || '缺证'}</div>)
-          : <p>暂无领涨记录</p>}
+      <Panel title="核心领涨" region="kpl-leaders" extra={<span className="kp-note">{focus ? '所选板块' : '竞价评分前五板块'}</span>}>
+        {leaders.length ? leaders.map(t => <div className="kp-leader" key={t.code}>
+          <div><b>{t.name}</b><small>一字 {t.yiziban_count} · 强势 {t.strong_count}</small></div>
+          <span>{t.leader_text || '缺证'}</span>
+        </div>) : <p>暂无领涨记录</p>}
       </Panel>
     </div>
     <ShadowBalance data={data} pick={pick} />
@@ -296,8 +351,8 @@ function Selection({ data, stock, pick, tail, setTail }: Pane & { tail: boolean;
           {stock ? <><h2>{stock}</h2>
             {!visible.includes(stock) && <p className="kp-note">当前选股不在筛选列表内</p>}
             {detail ? <Details row={detail} /> : <p>仅有盘前成员资格，筛选结果缺证。</p>}
-            <div className="kp-gap">逐时轨迹缺证 · 暂无可按截止核验的逐笔采样。</div>
-          </> : <p>选择证券代码，联查竞价指标和筛选依据。</p>}
+            <div className="kp-trace">逐时轨迹缺证 · 暂无可按截止核验的逐笔采样。#971</div>
+          </> : <div className="kp-trace">选择证券代码，联查竞价指标和筛选依据。</div>}
         </Panel>
       </div>
       <Drawer size={440} title={step === null ? '筛选明细' : steps[step] + ' · ' + stageRows.length + ' 只'}
@@ -317,16 +372,18 @@ function Details({ row }: { row: KplCandidate }) {
   return <>
     <div className="kp-pair">筛选结果<b>{status[row.status]} · {steps[row.stage_reached - 1]}</b></div>
     <div className="kp-pair">竞价主题<b>{row.theme_name || '—'}</b></div>
-    <div className="kp-pair">开盘涨幅<b>{pct(row.open_pct)}</b></div>
-    <div className="kp-pair">竞价额占昨额<b>{pct(row.bid_amt_ratio_pct)}</b></div>
-    <div className="kp-pair">归一化斜率<b>{row.rel_slope?.toFixed(4) ?? '—'}</b></div>
-    <div className="kp-pair">归一化尾段变化<b>{row.rel_tail?.toFixed(4) ?? '—'}</b></div>
+    <div className="kp-metrics">
+      <div className="kp-pair">开盘涨幅<b>{pct(row.open_pct)}</b></div>
+      <div className="kp-pair">竞价额占昨额<b>{pct(row.bid_amt_ratio_pct)}</b></div>
+      <div className="kp-pair">归一化斜率<b>{row.rel_slope?.toFixed(4) ?? '—'}</b></div>
+      <div className="kp-pair">归一化尾段变化<b>{row.rel_tail?.toFixed(4) ?? '—'}</b></div>
+    </div>
     <p>{row.reason}</p>
   </>
 }
 
 const pools = ['涨停核心', '主线趋势', '潜在启动']
-const fadeTimes = ['09:32', '09:35', '09:40', '09:45', '10:00']
+const fadeTimes = times.slice(0, 5)
 
 function TailResults({ data }: { data: KplWorkbench }) {
   const t = data.tail
