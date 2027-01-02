@@ -51,8 +51,12 @@ def _read(path, day, digest):
 
 
 def minutes(root, day, digest, symbol):
-    path = root.absolute() / f"bar_minute_1m/year={day.year}/date={day:%Y%m%d}/part.parquet"
     try:
+        base = root.resolve(strict=True)
+        mode = base.lstat().st_mode
+        if not stat.S_ISDIR(mode) or mode & stat.S_IWOTH:
+            return None
+        path = base / f"bar_minute_1m/year={day.year}/date={day:%Y%m%d}/part.parquet"
         selected = _read(path, day, digest).filter(pl.col("symbol") == symbol)
         bars = valid_bars(selected, day).select("symbol", "clock", "close", "volume", "amount")
         values = {}

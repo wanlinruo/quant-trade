@@ -464,3 +464,26 @@ def test_minute_duplicates_are_isolated_by_symbol(lab):
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     assert minutes(t.WAREHOUSE, DAY, digest, SYMS[0]) is None
     assert minutes(t.WAREHOUSE, DAY, digest, SYMS[1])[1].price == 10.4
+
+
+@pytest.mark.parametrize("unsafe", ["directory", "file", "world_writable"])
+def test_minutes_trust_only_warehouse_root_symlink(lab, unsafe):
+    import hashlib
+
+    from qsys.webapp.queries.kpl_minutes import minutes
+
+    root = t.WAREHOUSE.parent / "warehouse-link"
+    root.symlink_to(t.WAREHOUSE, target_is_directory=True)
+    path = t.WAREHOUSE / "bar_minute_1m/year=2099/date=20990105/part.parquet"
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    trace = minutes(root, DAY, digest, SYMS[1])
+    assert trace is not None and len(trace) == 241 and trace[1].price == 10.4
+
+    if unsafe == "world_writable":
+        t.WAREHOUSE.chmod(0o777)
+    else:
+        target = path.parent if unsafe == "directory" else path
+        outside = t.WAREHOUSE.parent / target.name
+        target.rename(outside)
+        target.symlink_to(outside, target_is_directory=unsafe == "directory")
+    assert minutes(root, DAY, digest, SYMS[1]) is None
