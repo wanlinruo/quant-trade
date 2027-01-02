@@ -209,6 +209,27 @@ def verify_premarket_chain(
     except Exception as exc:
         return False, f"读取盘前哈希链失败: {exc}", None
 
+    ok, message, target_entry = verify_chain_entries(entries, session)
+    if not ok or session is None or target_entry is None:
+        return ok, message, target_entry
+
+    snap_rel = f"snapshots/premarket_{session:%Y%m%d}.json"
+    try:
+        snap = read_json_safe(root, snap_rel)
+    except Exception as exc:
+        return False, f"读取盘前快照失败: {exc}", None
+    if snap is None:
+        return False, f"盘前快照文件缺失: {snap_rel}", None
+    actual_sha = compute_payload_sha256(snap)
+    if actual_sha != target_entry["snapshot_sha256"]:
+        return False, f"盘前快照 {snap_rel} 内容哈希与链不匹配（疑似被篡改）", None
+    return True, "PASS", target_entry
+
+
+def verify_chain_entries(
+    entries: list[dict[str, Any]], session: date | None,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """仅验证链和目标条目。调用方须另验冻结快照摘要。"""
     if not entries:
         return False, "盘前哈希链为空", None
 
@@ -247,17 +268,6 @@ def verify_premarket_chain(
 
     if target_entry is None:
         return False, f"哈希链中缺少交易日 {session} 记录", None
-
-    snap_rel = f"snapshots/premarket_{session:%Y%m%d}.json"
-    try:
-        snap = read_json_safe(root, snap_rel)
-    except Exception as exc:
-        return False, f"读取盘前快照失败: {exc}", None
-    if snap is None:
-        return False, f"盘前快照文件缺失: {snap_rel}", None
-    actual_sha = compute_payload_sha256(snap)
-    if actual_sha != target_entry["snapshot_sha256"]:
-        return False, f"盘前快照 {snap_rel} 内容哈希与链不匹配（疑似被篡改）", None
     return True, "PASS", target_entry
 
 
