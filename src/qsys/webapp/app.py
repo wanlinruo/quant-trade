@@ -55,6 +55,7 @@ class WebappDeps:
     news_root: Path | None = None
     news_monitor: Any | None = None
     kpl_shadow_root: Path | None = None
+    kpl_warehouse: Path | None = None
 
 
 def create_app(deps: WebappDeps, config: WebConfig | None = None) -> FastAPI:
@@ -108,7 +109,8 @@ def mount_webapp(app: FastAPI, deps: WebappDeps) -> None:
         nodes=deps.operations.nodes if deps.operations is not None else None)))
     app.include_router(alerts_router(alerts))
     app.include_router(market_router(deps.market))
-    app.include_router(ailu_router(kpl_shadow_root=deps.kpl_shadow_root, name_lookup=deps.name_lookup))
+    app.include_router(ailu_router(kpl_shadow_root=deps.kpl_shadow_root, name_lookup=deps.name_lookup,
+                                   warehouse=deps.kpl_warehouse))
     app.include_router(stock_router(deps.sector, deps.news_root))
     app.include_router(sector_router(deps.sector))
     app.include_router(news_router(deps.news_root))

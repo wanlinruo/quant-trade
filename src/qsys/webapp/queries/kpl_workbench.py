@@ -16,7 +16,10 @@ from typing import Any
 from qsys.research.kpl_auction_shadow.io_guard import (
     BJ_TZ, GENESIS_HASH, PREMARKET_CUTOFF, ShadowPathError, compute_payload_sha256, validate_managed_path,
 )
+from qsys.research.kpl_auction_shadow.workbench_review import CLOCKS
+from qsys.webapp.queries.kpl_minutes import minutes
 from qsys.webapp.contracts.ailu import (
+    KplReview,
     AiluBook, AiluSentimentSummary, AiluThemeItem, KplCandidate, KplShadowBalance, KplShadowPosition, KplTail, KplWorkbench,
 )
 
@@ -188,7 +191,42 @@ def _themes(raw: list) -> list[AiluThemeItem]:
     return themes
 
 
-def _tail(root: Path, until: datetime, chain: str, prev: str) -> KplTail | None:
+def _review(raw, book, pool, tail):
+    allowed = set(pool) | {r.symbol for r in tail.rows}
+    points = []
+    for item in raw["points"]:
+        signal = item["signals"][book]
+        points.append({**{k: v for k, v in item.items() if k != "signals"}, **signal})
+    review = KplReview.model_validate(dict(total=raw["total"], points=points,
+        metrics={s: raw["metrics"][s] for s in sorted(allowed)}), strict=True)
+    _require(review.total > 0 and tuple(p.clock for p in review.points) == CLOCKS)
+    for metric in review.metrics.values():
+        if metric.name is not None:
+            _require(metric.name.strip() and re.fullmatch("[0-9a-f]{64}", raw["names_sha256"]))
+        _require(all(x is None or math.isfinite(x)
+                 for x in (metric.amount, metric.recent, metric.day_change)))
+    for i, point in enumerate(review.points):
+        prefix = tail.fade[:i+1]
+        _require(point.locked is (True if "Y" in prefix else None if "?" in prefix else False))
+        _require(point.cap is None or (i < 4 and len(point.cap) == 2 and
+                 0 <= point.cap[0] <= point.cap[1] <= 90 and (not point.locked or point.cap == [0, 0])))
+        _require(point.seen is None or 0 < point.seen <= review.total)
+        if not point.seen or point.seen * 10 <= review.total * 9:
+            _require(point.rise is point.fall is point.leaders is None and not point.sectors)
+            continue
+        _require(0 <= point.rise <= 1 and 0 <= point.fall <= 1 and point.rise + point.fall <= 1)
+        _require(len({x.code for x in point.sectors}) == len(point.sectors))
+        for x in point.sectors:
+            _require(x.name and x.code and 20 <= x.size <= review.total and x.seen <= x.size
+                     and x.seen * 10 > x.size * 9 and 0 <= x.rise <= 1)
+        strong = {x.code for x in point.sectors[:5] if x.strong}
+        for leader in point.leaders or []:
+            _require(leader.symbol in pool and leader.code in strong and math.isfinite(leader.change)
+                     and leader.change > 0 and math.isfinite(leader.edge) and leader.edge >= 1)
+    return review
+
+
+def _tail(root: Path, until: datetime, chain: str, prev: str, book, pool, context, warehouse, trace) -> KplTail | None:
     if until.time() <= time(18, 30):
         return None
     day = until.date()
@@ -226,6 +264,14 @@ def _tail(root: Path, until: datetime, chain: str, prev: str) -> KplTail | None:
         _require(at.tzinfo is not None and at.astimezone(BJ_TZ).isoformat() == tail.generated_at
                  and datetime.combine(day, time(18, 30), BJ_TZ) <= at < until)
         _check_tail(tail)
+        if "review" in obj:
+            try:
+                review = _review(obj["review"], book, pool, tail)
+            except _INVALID:
+                return tail
+            if warehouse is not None and trace is not None and trace["symbol"] in review.metrics:
+                trace["minutes"] = minutes(warehouse, day, hashes[f"bar_minute_1m_{day:%Y%m%d}"], trace["symbol"])
+            context["review"] = review
         return tail
     except _INVALID:
         return None
@@ -340,6 +386,7 @@ def _shadow_balance(root: Path, until: datetime, book: AiluBook, verified: bytes
 
 def kpl_workbench(
     root: Path | None, *, day: str | None, cutoff: str | None, book: AiluBook,
+    warehouse: Path | None = None, trace: dict | None = None,
 ) -> KplWorkbench:
     now = datetime.now(BJ_TZ)
     session = _day(day) if day is not None else _latest(root, now.date())
@@ -366,7 +413,7 @@ def kpl_workbench(
     except _INVALID:
         return missing
     context.update(frozen_at=frozen.isoformat(), prev_day=snap["prev_day"], pool=pool, sentiment=sentiment)
-    context["tail"] = _tail(root, until, digest, snap["prev_day"])
+    context["tail"] = _tail(root, until, digest, snap["prev_day"], book, pool, context, warehouse, trace)
     # 只在盘后雷达核验成功后附加同日影子日结。后续或不可校验的记录不影响此前的视图。
     for radar in (True, False):
         earliest = time(15) if radar else time(9, 25, 15)

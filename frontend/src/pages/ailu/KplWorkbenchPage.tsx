@@ -10,6 +10,7 @@ import { dateTime } from '../../shell/time'
 import { usePalette } from '../../theme/context'
 import { KplEntry, EntryRules, isFinalist } from './KplEntry'
 import { KplAcceptance, KplExit, ExitRules } from './KplResearch'
+import { MarketReview, MinuteChart, useMetrics } from './KplReview'
 import './kpl.css'
 
 const tabs = {
@@ -32,6 +33,8 @@ const latest = () => goTo('ailu', { view: 'kpl-overview' })
 export function KplWorkbenchPage({ query }: { query: URLSearchParams }) {
   const [group, choose] = useState('A')
   const [method, setMethod] = useState('X0')
+  // 最新归档补齐 URL 日期会重新挂载 Archive，早尾选择绑定已核验的实际日期和截止。
+  const [earlyKey, setEarlyKey] = useState<string | null>(null)
   const view = query.get('view')
   const book = query.get('book') ?? 'expanded'
   const day = query.get('session')
@@ -44,13 +47,14 @@ export function KplWorkbenchPage({ query }: { query: URLSearchParams }) {
     || (cutoff !== null && !day)) {
     return <Panel title="工作台查询参数冲突"><Button onClick={latest}>回到最新记录</Button></Panel>
   }
-  return <Archive key={JSON.stringify([day, cutoff, book])} {...{ day, cutoff, book, stock, view, group, choose, method, setMethod }} />
+  return <Archive key={JSON.stringify([day, cutoff, book])} {...{ day, cutoff, book, stock, view, group, choose, method, setMethod, earlyKey, setEarlyKey }} />
 }
 
-function Archive({ day, cutoff, book, stock, view, group, choose, method, setMethod }: {
+function Archive({ day, cutoff, book, stock, view, group, choose, method, setMethod, earlyKey, setEarlyKey }: {
   day: string | null; cutoff: string | null; book: AiluBook; stock: string | null
   group: string; choose(id: string): void
   method: string; setMethod(id: string): void
+  earlyKey: string | null; setEarlyKey(key: string | null): void
   view: View
 }) {
   const { data, error, refresh } = useFetch(signal => fetchKplWorkbench(day, cutoff, book, signal), [day, cutoff, book])
@@ -96,14 +100,19 @@ function Archive({ day, cutoff, book, stock, view, group, choose, method, setMet
   const clock = at(data.cutoff)
   // 历史日默认读取完整日终归档。显式 15:00:00 仍严格排除同秒和盘后重建。
   const daily = cutoff === null && clock === '23:59:59'
-  const tail = view === 'kpl-selection' && clock >= '14:30:00'
+  const archiveKey = data.cutoff + '/' + data.book
+  const early = earlyKey === archiveKey
+  const tail = view === 'kpl-selection' && clock >= '14:30:00' && !(data.review && (early || selected))
   // 仅用于禁用尚未到达的选项，最终截止校验由归档接口执行。
   const future = (time: string) => data.session + ' ' + time > now
   const change = (updates: Record<string, string | null>) => {
     setSearch({ session: data.session, cutoff: daily ? null : clock, book, stock: selected, ...updates })
   }
-  const morning = (symbol: string | null) => change({ view: 'kpl-selection', stock: symbol,
-    ...(clock >= '14:30:00' ? { cutoff: '09:35:00' } : {}) })
+  const morning = (symbol: string | null) => {
+    setEarlyKey(data.review ? archiveKey : null)
+    change({ view: 'kpl-selection', stock: symbol,
+      ...(!data.review && clock >= '14:30:00' ? { cutoff: '09:35:00' } : {}) })
+  }
   const rules = entry ? ['入场规则'] : view === 'kpl-exit' ? ['退出规则']
     : view === 'kpl-acceptance' ? ['验收口径'] : ['判定依据', '进出规则']
   const s = data.sentiment
@@ -139,8 +148,17 @@ function Archive({ day, cutoff, book, stock, view, group, choose, method, setMet
       review={() => change({ view: 'kpl-entry' })} />
       : view === 'kpl-acceptance' ? <KplAcceptance {...{ data, group, choose, method, setMethod, period }} navigate={view => change({ view })} />
       : entry ? <KplEntry {...{ lateSymbol, chooseLate }} data={data} source={stages[data.stage]} stock={selected} group={group} choose={choose}
-      select={symbol => change({ stock: symbol })} review={late => late ? setSearch({ view: 'kpl-selection', stock: null }) : morning(selected)} />
+      select={symbol => change({ stock: symbol })} review={late => {
+        if (!late) return morning(selected)
+        setEarlyKey(null)
+        setSearch({ view: 'kpl-selection', stock: null })
+      }} />
       : <>
+        {data.review && view === 'kpl-selection' && <div className="kp-bar kp-quick">
+          <button aria-pressed={!tail} onClick={() => morning(null)}>早盘竞价</button>
+          <button aria-pressed={tail} onClick={() => { setEarlyKey(null); change({ stock: null }) }}>尾盘终筛</button>
+          <small>{data.review.source} · 当日涨幅、近 15 分与成交额均截至 15:00</small>
+        </div>}
         {!tail && <Hero s={n == null ? 'warn' : 'idle'} statusText={stages[data.stage]} title={conclusion}
           subtitle={data.message} kpis={[
             { k: 'T−1 情绪', v: s ? regimes[s.regime] : '缺证', sub: s ? `跌停 ${s.n_dt} 家 · 涨停 ${s.n_zt} 家` : data.prev_day ?? '无前序日期' },
@@ -219,6 +237,10 @@ function Overview({ data, stock, pick }: Pane) {
   const [all, setAll] = useState(false)
   const [budget, setBudget] = useState(false)
   const s = data.sentiment
+  if (data.review) return <>
+    <MarketReview review={data.review} pick={pick} />
+    <ShadowBalance data={data} pick={pick} />
+  </>
   const ranked = [...(data.themes ?? [])].sort((a, b) => b.score - a.score)
   const high = ranked.at(0)?.score
   const low = ranked.at(-1)?.score
@@ -301,17 +323,24 @@ function Selection({ data, stock: requested, rejected, pick }: Pane & { rejected
   const [filter, setFilter] = useState('all')
   const [text, setText] = useState('')
   const [step, setStep] = useState<number | null>(null)
+  const metrics = useMetrics(data.review)
   const lookup = new Map(data.candidates?.map(row => [row.symbol, row]))
   const symbols = data.candidates?.map(row => row.symbol) ?? data.pool ?? []
   const visible = symbols.filter(symbol => {
     const r = lookup.get(symbol)
     return (filter === 'all' || r?.status === filter) &&
-      [symbol, r?.theme_name].some(x => x?.toUpperCase().includes(text.trim().toUpperCase()))
-  })
+      [symbol, metrics.metric(symbol)?.name, r?.theme_name].some(x => x?.toUpperCase().includes(text.trim().toUpperCase()))
+  }).sort(metrics.compare)
   const counts = data.funnel ?? [data.pool?.length, null, null, null, null]
   const missed = rejected || (unavailable && !requested)
   const stock = missed ? null : requested ?? visible[0]
   const detail = stock ? lookup.get(stock) : undefined
+  useEffect(() => {
+    if (requested && data.review) {
+      document.querySelector<HTMLElement>('.kpl-desk [data-region="kpl-list"] tr[data-current="true"]')
+        ?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [requested, data.review])
   const stageRows = step === null ? [] : symbols.filter(code => step === 0 || (lookup.get(code)?.stage_reached ?? 0) > step)
   return <>
     <div className="kp-caption"><b>早盘竞价 · 筛选漏斗</b>{stages[data.stage]} · 记录 {at(data.recorded_at)} · 截至 {at(data.cutoff)} 前</div>
@@ -323,6 +352,9 @@ function Selection({ data, stock: requested, rejected, pick }: Pane & { rejected
       </div>
       <div className="kp-grid kp-selection">
         <Panel title="监控标的" region="kpl-list" extra={<span className="kp-note">{data.pool ? visible.length + ' / ' + data.pool.length : '缺证'}</span>}>
+          {data.review && <div className="kp-bar kp-quick">{Object.entries({ all: '全部', ...status }).map(([key, label]) =>
+            <button key={key} aria-pressed={filter === key} disabled={key !== 'all' && !data.candidates}
+              onClick={() => setFilter(key)}>{label} {key === 'all' ? symbols.length : data.candidates?.filter(r => r.status === key).length ?? '—'}</button>)}</div>}
           <div className="kp-bar">
             <select aria-label="筛选状态" value={filter} onChange={e => setFilter(e.target.value)}>
               <option value="all">全部状态</option>
@@ -333,11 +365,13 @@ function Selection({ data, stock: requested, rejected, pick }: Pane & { rejected
             <input aria-label="搜索股票或主题" type="search" placeholder="证券代码 / 主题" value={text} onChange={e => setText(e.target.value)} />
           </div>
           <div className="kp-scroll">
-            <table><thead><tr>{['证券代码', '状态', '主题', '开盘涨幅', '竞价额占昨额', '依据'].map(h => <th key={h}>{h}</th>)}</tr></thead>
+            <table><thead><tr><th>证券代码</th>{metrics.headers}{['状态', '主题', '开盘涨幅', '竞价额占昨额', '依据'].map(h => <th key={h}>{h}</th>)}</tr></thead>
               <tbody>{visible.map(symbol => {
                 const r = lookup.get(symbol)
                 return <tr key={symbol} data-current={stock === symbol}>
-                  <td><button className="kp-link" aria-pressed={stock === symbol} onClick={() => pick(symbol)}>{symbol}</button></td>
+                  <td><button className="kp-link" aria-pressed={stock === symbol} onClick={() => pick(symbol)}>{metrics.metric(symbol)?.name} {symbol}</button>
+                    {data.review && data.tail?.rows.some(x => x.symbol === symbol) && <span className="kp-tag">尾盘交集</span>}</td>
+                  {metrics.cells(symbol)}
                   <td data-result={r?.status}>{r ? auctionResult(r) : '缺证'}</td>
                   <td>{r?.theme_name || '—'}</td><td>{pct(r?.open_pct)}</td><td>{pct(r?.bid_amt_ratio_pct)}</td><td>{r?.reason ?? '—'}</td>
                 </tr>
@@ -347,10 +381,12 @@ function Selection({ data, stock: requested, rejected, pick }: Pane & { rejected
           </div>
         </Panel>
         <Panel title="个股竞价轨迹" region="kpl-detail">
-          {stock ? <><h2>{stock}</h2>
+          {stock ? <><h2>{metrics.metric(stock)?.name} {stock}</h2>
+            {data.review && <><MinuteChart key={stock} data={data} symbol={stock} /><h3>入池依据</h3>
+              <div className="kp-pair">09:35 主题广度排名<b>{(data.review.points[1].sectors.findIndex(x => x.code === detail?.theme_code) + 1) || '—'}</b></div></>}
             {!visible.includes(stock) && <p className="kp-note">当前选股不在筛选列表内</p>}
             {detail ? <Details row={detail} /> : <p>仅有盘前成员资格，筛选结果缺证。</p>}
-            <div className="kp-trace">逐时轨迹缺证 · 暂无可按截止核验的逐笔采样。#971</div>
+            {!data.review && <div className="kp-trace">逐时轨迹缺证 · 暂无可按截止核验的逐笔采样。#971</div>}
           </> : <div className="kp-trace">{missed
             ? '回查标的不在当前早盘池或名单缺证，请重新选择证券代码。'
             : '选择证券代码，联查竞价指标和筛选依据。'}</div>}
@@ -387,6 +423,7 @@ const fadeTimes = times.slice(0, 5)
 
 function TailResults({ data, back, initial }: { data: KplWorkbench; back(symbol: string | null): void; initial: string | null }) {
   const t = data.tail
+  const metrics = useMetrics(data.review)
   const [filter, setFilter] = useState(t?.selected?.length ? '入选' : '全部')
   const [q, setQuery] = useState('')
   const [choice, setChoice] = useState(initial && t?.selected?.includes(initial) ? initial : null)
@@ -408,12 +445,12 @@ function TailResults({ data, back, initial }: { data: KplWorkbench; back(symbol:
     ['主线与人气', count(confirmed?.filter(r => r.main).length), '终筛主线 · 确认通过'],
     ['最终入选', t && !t.selected ? '未确定' : count(t?.selected?.length), t?.state ?? '无终筛记录'],
   ]
-  const rows = frozen?.filter(r => (filter === '全部' || filter === r.status || r.tags[pools.indexOf(filter)])
-    && [r.symbol, r.main, r.sector].some(v => v?.includes(q.trim().toUpperCase()))) ?? []
+  const rows = frozen?.filter(r => (filter === '全部' || filter === r.status || (filter === '早盘交集' && data.pool?.includes(r.symbol)) || r.tags[pools.indexOf(filter)])
+    && [r.symbol, metrics.metric(r.symbol)?.name, r.main, r.sector].some(v => v?.includes(q.trim().toUpperCase()))).sort((a, b) => metrics.compare(a.symbol, b.symbol)) ?? []
   const current = rows.find(r => r.symbol === choice) ?? rows[0]
   const result = (status: string) => status === '入选' && !t?.selected ? '单股通过 · 名单未决' : status
   return <>
-    <Hero s="idle" title={'尾盘终筛 · ' + title} subtitle={t ? '盘后重建 · ' + at(t.generated_at) + ' 生成 · 无盘中实收或成交凭据' : reason}
+    <Hero s="idle" title={'尾盘终筛 · ' + title} subtitle={data.review?.source ?? (t ? '盘后重建 · ' + at(t.generated_at) + ' 生成 · 无盘中实收或成交凭据' : reason)}
       kpis={[
         { k: '冻结监控池', v: count(frozen?.length), sub: '14:30 · 三池去重' },
         { k: '待核入池', v: count(frozen ? t?.freeze_gaps : undefined), sub: '冻结证据不足' },
@@ -430,19 +467,22 @@ function TailResults({ data, back, initial }: { data: KplWorkbench; back(symbol:
       <Panel title={'尾盘终筛 · ' + title} region="kpl-list" extra={<span className="kp-note">{t?.state}</span>}>
         {t && <p className="kp-note">早盘退潮　{t.fade.map((x, i) => fadeTimes[i] + ' ' + (x === 'Y' ? '退潮' : x === '?' ? '不确定' : '否')).join('　')}</p>}
         {blocked && <p>{t.fade.includes('Y') ? '早盘退潮锁定，停止新增。' : '14:30 高于竞价的比例下界不足 50%。'}</p>}
-        {frozen && <div className="kp-bar">
-          {['全部', '入选', ...pools].map((label, i) => <button key={label} aria-pressed={filter === label}
+        {frozen && <div className={data.review ? "kp-bar kp-quick" : "kp-bar"}>
+          {['全部', '入选', ...pools, ...(data.review ? ['早盘交集'] : [])].map((label, i) => <button key={label} aria-pressed={filter === label}
             disabled={i === 1 && t?.selected == null} onClick={() => { setFilter(label); setChoice(null) }}>
-            {label} {i === 0 ? frozen.length : i === 1 ? t?.selected?.length ?? '未决' : tags[i - 2]}
+            {label} {i === 0 ? frozen.length : i === 1 ? t?.selected?.length ?? '未决' : i === 5 ? frozen.filter(x => data.pool?.includes(x.symbol)).length : tags[i - 2]}
           </button>)}
           <input aria-label="搜索尾盘代码或题材" placeholder="代码或题材" value={q} onChange={e => { setQuery(e.target.value); setChoice(null) }} />
         </div>}
         <div className="kp-scroll"><table>
-          <thead><tr>{['证券代码', '终筛结果', '所属池（可重叠）', '冻结题材', '终筛主线'].map(h => <th key={h}>{h}</th>)}</tr></thead>
+          <thead><tr><th>证券代码</th><th>所属池（可重叠）</th>{metrics.headers}{['终筛结果', '冻结题材', '终筛主线'].map(h => <th key={h}>{h}</th>)}</tr></thead>
           <tbody>{rows.map(r => <tr key={r.symbol} data-current={current === r}>
-            <td><button className="kp-link" aria-pressed={current === r} onClick={() => setChoice(r.symbol)}>{r.symbol}</button></td>
+            <td><button className="kp-link" aria-pressed={current === r} onClick={() => setChoice(r.symbol)}>{metrics.metric(r.symbol)?.name} {r.symbol}</button>
+              {data.review && data.pool?.includes(r.symbol) && <span className="kp-tag">早盘</span>}</td>
+            <td>{pools.map((label, i) => r.tags[i] && <span key={label} className={'kp-tag kp-tag-' + i}>{label}</span>)}</td>
+            {metrics.cells(r.symbol)}
             <td data-result={r.status === '入选' && t?.selected ? 'buy' : undefined}>{result(r.status)}{r.gap && ' · ' + r.gap}</td>
-            <td>{pools.filter((_, i) => r.tags[i]).join(' / ')}</td><td>{r.sector}</td><td>{r.main ?? '—'}</td>
+            <td>{r.sector}</td><td>{r.main ?? '—'}</td>
           </tr>)}</tbody>
         </table></div>
         {!rows.length && <p>{!t ? reason : !frozen ? '14:30 冻结证据不足，无法确认三池和入选数量。'
@@ -450,12 +490,17 @@ function TailResults({ data, back, initial }: { data: KplWorkbench; back(symbol:
       </Panel>
       <Panel title="个股尾盘轨迹" region="kpl-detail" extra={<button className="kp-link" onClick={() => back(current?.symbol ?? null)}>回查早盘竞价 ↗</button>}>
         {current ? <>
-          <h2>{current.symbol}</h2>
+          <h2>{metrics.metric(current.symbol)?.name} {current.symbol}</h2>
+          {data.review && <><MinuteChart key={current.symbol} data={data} symbol={current.symbol} />
+            <h3>入池依据</h3>
+            <div className="kp-pair">14:30 板块广度排名<b>{metrics.metric(current.symbol)?.rank ?? '—'}</b></div>
+            <p>{current.status === '微观淘汰' ? '14:45 价格未高于 14:30 冻结价' : current.status === '入选'
+              ? '14:45 高于冻结价，主线位列前五且确认强势，终筛价低于涨停价。' : current.status}</p></>}
           <div className="kp-pair">14:30 冻结题材<b>{current.sector}</b></div>
           <div className="kp-pair">14:45 终筛主线<b>{current.main ?? '—'}</b></div>
           <div className="kp-pair">筛选结果<b>{result(current.status)} {current.gap}</b></div>
         </> : <p>暂无可联查的尾盘标的。</p>}
-        <div className="kp-trace">分钟价量轨迹缺证 · #971</div>
+        {!data.review && <div className="kp-trace">分钟价量轨迹缺证 · #971</div>}
       </Panel>
     </div>
   </>

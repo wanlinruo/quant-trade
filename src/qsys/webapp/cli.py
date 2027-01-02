@@ -201,7 +201,7 @@ def build_app(
         health=health_reader,
         spa_root=spa_root,
         news_root=news_root, news_monitor=monitor,
-        kpl_shadow_root=kpl_shadow_root,
+        kpl_shadow_root=kpl_shadow_root, kpl_warehouse=warehouse_root,
     )
     return create_app(webapp, config)
 

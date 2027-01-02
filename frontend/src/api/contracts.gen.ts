@@ -945,6 +945,54 @@ export interface KplCandidate {
   rel_tail: number | null
 }
 
+export interface KplLeader {
+  symbol: string
+  code: string
+  change: number
+  edge: number
+}
+
+export interface KplMetric {
+  name: string | null
+  day_change: number | null
+  recent: number | null
+  amount: number | null
+  rank: number | null
+}
+
+export interface KplMinute {
+  clock: string
+  price: number | null
+  amount: number | null
+}
+
+export interface KplPoint {
+  clock: string
+  seen: number | null
+  rise: number | null
+  fall: number | null
+  locked: boolean | null
+  sectors: KplSector[]
+  leaders: KplLeader[] | null
+  cap: number[] | null
+}
+
+export interface KplReview {
+  source: "盘后分钟重建 · 非实收"
+  total: number
+  points: KplPoint[]
+  metrics: Record<string, KplMetric>
+}
+
+export interface KplSector {
+  code: string
+  name: string
+  size: number
+  seen: number
+  rise: number
+  strong: boolean | null
+}
+
 export interface KplShadowBalance {
   cash: number
   market_value: number
@@ -982,6 +1030,15 @@ export interface KplTailRow {
   gap: string | null
 }
 
+export interface KplTrace {
+  source: "盘后分钟重建 · 非实收"
+  session: string
+  cutoff: string
+  book: "expanded" | "zt_only"
+  symbol: string
+  minutes: KplMinute[] | null
+}
+
 export interface KplWorkbench {
   schema_version: 1
   session: string
@@ -997,6 +1054,7 @@ export interface KplWorkbench {
   candidates: KplCandidate[] | null
   themes: AiluThemeItem[] | null
   funnel: number[] | null
+  review: KplReview | null
   tail: KplTail | null
   shadow_balance: KplShadowBalance | null
 }

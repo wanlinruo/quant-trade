@@ -656,3 +656,44 @@ test('入场尾盘回查保留第二只入选，换账后重新选取', async ({
     await expect(detail).toContainText('990003.SH')
   }
 })
+
+test('日终九点联查保留原截止和账本，回拨隔离盘后数据', async ({ page }) => {
+  const session = '2026-11-17'
+  const symbol = '990002.SH'
+  const source = '盘后分钟重建 · 非实收'
+  const clocks = ['09:32', '09:35', '09:40', '09:45', '10:00', '14:30', '14:55', '14:57', '15:00']
+  await page.route(api, r => {
+    const params = new URL(r.request().url()).searchParams
+    if (!params.has('cutoff')) params.set('cutoff', '23:59:59')
+    const view = kplResponse(params)
+    if (params.get('cutoff') !== '23:59:59') return r.fulfill({ json: view })
+    view.review = { total: 100, source, metrics: {
+      [symbol]: { name: '测试标的', day_change: .02, recent: null, amount: 100000000, rank: 1 },
+    }, points: clocks.map(clock => ({
+      clock, rise: .6, fall: .3, seen: 100, locked: false, cap: null,
+      sectors: [{ code: 'T', name: '示例主题', size: 30, seen: 30, rise: .9, strong: true }],
+      leaders: [{ symbol, code: 'T', change: .02, edge: 1.2 }],
+    })) }
+    return r.fulfill({ json: view })
+  })
+  await page.route('**/workbench/minutes?*', r => {
+    const params = new URL(r.request().url()).searchParams
+    return r.fulfill({ json: { source, session, cutoff: params.get('cutoff'), book: params.get('book'),
+      symbol: params.get('symbol'), minutes: [{ clock: '14:30', price: 10, amount: 10000 }] } })
+  })
+  await page.goto('/app/ailu?view=kpl-selection')
+  await page.getByRole('button', { name: '早盘竞价', exact: true }).click()
+  await expect(page.getByRole('button', { name: '早盘竞价', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('[data-region=kpl-list]')).toContainText('测试标的')
+  await page.goto('/app/ailu?view=kpl-overview&session=' + session + '&cutoff=23:59:59&book=expanded')
+  await expect(page.getByLabel('九时点涨跌广度')).toBeVisible()
+  await page.locator('.kp-budget button').filter({ hasText: '14:55' }).click()
+  await expect(page.locator('[data-region=kpl-heat]')).toContainText('14:55')
+  await page.locator('.kp-leader').click()
+  await expect(page.getByLabel(symbol + ' 分时价格与成交额')).toBeVisible()
+  await expect(page.locator('[data-region=kpl-list]')).toContainText('测试标的')
+  await page.getByRole('button', { name: '尾盘终筛', exact: true }).click()
+  await expect(page.getByLabel('观察时点')).toHaveValue('23:59:59')
+  await page.getByLabel('观察时点').selectOption('15:00:00')
+  await expect(page.locator('.kpl-desk')).not.toContainText(source)
+})

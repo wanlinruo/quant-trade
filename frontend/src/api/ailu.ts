@@ -54,3 +54,13 @@ export async function fetchKplWorkbench(
   }
   return data
 }
+
+export async function fetchMinutes(data: KplWorkbench, symbol: string, signal: AbortSignal) {
+  const cutoff = data.cutoff.slice(11, 19)
+  const params = new URLSearchParams({ day: data.session, cutoff, book: data.book, symbol })
+  const trace = await getJson<import('./contracts.gen').KplTrace>(`/api/app/ailu/workbench/minutes?${params}`, signal)
+  if (trace.session !== data.session || trace.book !== data.book || trace.symbol !== symbol || trace.cutoff !== cutoff) {
+    throw new Error('分时与当前归档不符')
+  }
+  return trace
+}

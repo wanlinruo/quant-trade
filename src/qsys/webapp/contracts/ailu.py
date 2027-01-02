@@ -219,6 +219,63 @@ class KplShadowBalance(Contract):
     positions: list[KplShadowPosition]
 
 
+class KplSector(Contract):
+    code: str
+    name: str
+    size: int
+    seen: int
+    rise: float
+    strong: bool | None
+
+
+class KplLeader(Contract):
+    symbol: str
+    code: str
+    change: float
+    edge: float
+
+
+class KplPoint(Contract):
+    clock: str
+    seen: int | None
+    rise: float | None
+    fall: float | None
+    locked: bool | None
+    sectors: list[KplSector]
+    leaders: list[KplLeader] | None
+    cap: list[int] | None
+
+
+class KplMetric(Contract):
+    name: str | None = None
+    day_change: float | None
+    recent: float | None
+    amount: float | None
+    rank: int | None
+
+
+class KplReview(Contract):
+    source: Literal["盘后分钟重建 · 非实收"] = "盘后分钟重建 · 非实收"
+    total: int
+    points: list[KplPoint]
+    metrics: dict[str, KplMetric]
+
+
+class KplMinute(Contract):
+    clock: str
+    price: float | None
+    amount: float | None
+
+
+class KplTrace(Contract):
+    source: Literal["盘后分钟重建 · 非实收"] = "盘后分钟重建 · 非实收"
+    session: str
+    cutoff: str
+    book: AiluBook
+    symbol: str
+    minutes: list[KplMinute] | None
+
+
 class KplWorkbench(Contract):
     """只读归档时间视图。无筛选证据时整个结果为空值，不能推断为无人入选。"""
 
@@ -236,5 +293,6 @@ class KplWorkbench(Contract):
     candidates: list[KplCandidate] | None = None
     themes: list[AiluThemeItem] | None = None
     funnel: list[int] | None = None
+    review: KplReview | None = None
     tail: KplTail | None = None
     shadow_balance: KplShadowBalance | None = None
