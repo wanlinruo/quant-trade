@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+import re
 from datetime import date
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 
-from qsys.webapp.contracts.ailu import AiluBook, AiluLedger, AiluOverview, AiluTickTrace, KplWorkbench
+from qsys.webapp.contracts.ailu import AiluBook, AiluLedger, AiluOverview, AiluTickTrace, KplTrace, KplWorkbench
 from qsys.webapp.queries.ailu import ailu_ledger, ailu_overview, ailu_tick_trace
 from qsys.webapp.queries.kpl_workbench import kpl_workbench
 
 
-def ailu_router(kpl_shadow_root: Path | None = None, name_lookup=None) -> APIRouter:
+def ailu_router(kpl_shadow_root: Path | None = None, name_lookup=None, warehouse: Path | None = None) -> APIRouter:
     from qsys.webapp.app import no_store
 
     router = APIRouter()
@@ -33,9 +34,23 @@ def ailu_router(kpl_shadow_root: Path | None = None, name_lookup=None) -> APIRou
         if set(params) - {"day", "cutoff", "book"} or len(params.multi_items()) != len(params):
             raise HTTPException(status_code=422, detail="工作台查询参数重复或未知")
         try:
-            view = kpl_workbench(kpl_shadow_root, day=day, cutoff=cutoff, book=book)
+            view = kpl_workbench(kpl_shadow_root, day=day, cutoff=cutoff, book=book, warehouse=warehouse)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="日期或上海截止时间不合法，或尚未到达") from exc
         return no_store(view)
+
+    @router.get("/api/app/ailu/workbench/minutes", response_model=KplTrace)
+    def get_minutes(request: Request, day: str, cutoff: str, book: AiluBook, symbol: str):
+        params = request.query_params
+        if set(params) != {"day", "cutoff", "book", "symbol"} or len(params.multi_items()) != 4:
+            raise HTTPException(status_code=422, detail="分时查询参数重复或未知")
+        if not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", symbol):
+            raise HTTPException(status_code=422, detail="证券代码格式错误")
+        trace = dict(session=day, cutoff=cutoff, book=book, symbol=symbol, minutes=None)
+        try:
+            kpl_workbench(kpl_shadow_root, day=day, cutoff=cutoff, book=book, warehouse=warehouse, trace=trace)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="分时查询时间不合法") from exc
+        return no_store(KplTrace(**trace))
 
     return router

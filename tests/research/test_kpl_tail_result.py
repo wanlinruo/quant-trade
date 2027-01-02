@@ -308,3 +308,182 @@ def test_review_gap_does_not_hide_independent_tail(lab):
     t.main()
     summary = json.loads(lab.read_bytes())["summary"]
     assert summary["state"] == "完成" and summary["selected"] == SYMS[:20]
+
+
+def test_review_cutoff_and_partition_replacement(lab):
+    t.main()
+    client = TestClient(create_app(WebappDeps(live_kill=LiveKillReader(None, None), kpl_shadow_root=t.ROOT,
+                                              kpl_warehouse=t.WAREHOUSE)))
+    url = "/api/app/ailu/workbench"
+    params = dict(day=str(DAY), cutoff="18:30:02", book="expanded")
+    view = client.get(url, params=params).json()
+    review = view["review"]
+    assert review["total"] == 100 and len(review["points"]) == 9
+    point = review["points"][0]
+    assert (point["seen"], point["rise"], point["fall"]) == (100, .52, 0)
+    assert point["sectors"][0]["rise"] == 1 and point["cap"] == [50, 50]
+    assert review["points"][-1]["rise"] is None and review["metrics"][SYMS[0]]["amount"] is None
+    assert client.get(url, params=dict(params, cutoff="15:00:00")).json()["review"] is None
+    params["symbol"] = SYMS[0]
+    url += "/minutes"
+    assert client.get(url, params=dict(params, cutoff="18:30:01")).json()["minutes"] is None
+    assert client.get(url, params=dict(params, symbol=SYMS[-1])).json()["minutes"] is None
+    duplicate = client.get(url, params=[*params.items(), ("day", str(DAY))])
+    assert duplicate.status_code == 422
+    trace = client.get(url, params=params).json()["minutes"]
+    assert len(trace) == 241 and trace[1]["price"] == 10.4 and trace[-1]["price"] is None
+    assert client.get(url, params=params).json()["minutes"] == trace
+    path = t.WAREHOUSE / "bar_minute_1m/year=2099/date=20990105/part.parquet"
+    saved = path.with_suffix(".saved")
+    path.rename(saved)
+    path.symlink_to(saved)
+    assert client.get(url, params=params).json()["minutes"] is None
+    path.unlink()
+    path.write_bytes(b"changed")
+    assert client.get(url, params=params).json()["minutes"] is None
+
+
+def test_review_size_fallback_and_original_hash():
+    record = {"summary": "盘后"}
+    small = json.loads(t._encode(record, {"points": []}))
+    assert small["review"]["points"] == []
+    digest = small.pop("sha256")
+    assert digest == t.compute_payload_sha256(small)
+    assert t._encode(record, {"name": "证" * 1400000}) == t._encode(record, None)
+
+
+def test_review_post_final_never_enters_screen(lab):
+    inputs = t.Inputs()
+    snap, _, prev = t._snapshot(inputs, DAY)
+    sample, names, fade = t._sample(inputs, DAY, prev, snap["t1_themes_all"])
+    calendar = t.AShareCalendar([prev, DAY])
+    frame = t._minute_frame(inputs, sample)
+    def run(data):
+        return t.screen.reconstruct(sample, t._minutes(inputs, sample, data), calendar,
+                                    datetime.combine(DAY, t.screen.FINAL, t.BJ_TZ))
+    result = run(frame)
+    stamp = datetime.combine(DAY, time(15))
+    extra = frame.filter(pl.col("ts").dt.time() == t.screen.FINAL).with_columns(
+        ts=pl.lit(stamp), visible_at=pl.lit(stamp), close=pl.lit(9.9))
+    changed = pl.concat([frame, extra])
+    assert run(changed) == result
+    review = t.workbench_review.aggregate(changed, sample, calendar, snap, names, fade, result, t._cents)
+    assert review["points"][-1]["fall"] == 1
+    assert review["metrics"][SYMS[0]]["recent"] == pytest.approx(9.9 / 10.5 - 1)
+    with pytest.raises(ValueError, match="重复"):
+        t.workbench_review.valid_bars(pl.concat([changed, extra]), DAY)
+
+
+def test_review_names_require_unique_valid_interval(lab):
+    def _read(path, day):
+        return t._historical_names(path, day, t.Inputs())
+
+    path = t.WAREHOUSE / "security_name_history/part.parquet"
+    path.parent.mkdir()
+    pl.DataFrame(dict(symbol=[*SYMS[:3], SYMS[1]], name=["中文简称", "冲突", "晚到", "重复"],
+                      start_date=[PREV, PREV, DAY + timedelta(days=1), DAY],
+                      ann_date=[PREV, PREV, PREV, DAY], end_date=[DAY, None, None, None])).write_parquet(path)
+    assert _read(path, DAY) == {SYMS[0]: "中文简称"}
+
+
+def test_leaders_require_twenty_peers_and_personal_edge():
+    from qsys.research.kpl_auction_shadow.workbench_review import _leaders
+
+    pool = SYMS[:1]
+    universe = set(SYMS)
+    groups = {str(i): set(SYMS[:21]) for i in range(5)}
+    stocks = {s: t.screen.Stock(s, tuple(groups) if s in groups["0"] else (), 1000, 1000, 1100) for s in SYMS}
+    prices = {s: 1010 if s in groups["0"] else 990 for s in SYMS}
+    prices[pool[0]] = 1020
+
+    def read(early):
+        market = t.screen._market(stocks, groups, prices)
+        return _leaders(pool, stocks, groups, market, prices, early, universe, set(SYMS[:21]),
+                        set(SYMS[:21]), universe)
+
+    assert read({}) is None
+    assert read({pool[0]: 1000}) == []
+    assert read({pool[0]: 1001}) == [dict(symbol=pool[0], code="0", change=.02, edge=1.)]
+    for group in groups.values():
+        group.remove(SYMS[20])
+    assert read({pool[0]: 1001}) == []
+
+
+def test_missing_market_does_not_create_flat_breadth(lab):
+    inputs = t.Inputs()
+    snap, _, prev = t._snapshot(inputs, DAY)
+    sample, names, fade = t._sample(inputs, DAY, prev, snap["t1_themes_all"])
+    frame = t._minute_frame(inputs, sample).filter(~pl.col("symbol").is_in(SYMS[:10]))
+    result = t.screen.Result(DAY, "冻结缺证", None)
+    point = t.workbench_review.aggregate(frame, sample, t.AShareCalendar([prev, DAY]), snap, names,
+                                          fade, result, t._cents)["points"][0]
+    assert point["seen"] == 90 and point["rise"] is None and point["fall"] is None
+    assert point["sectors"] == [] and point["signals"]["expanded"]["leaders"] is None
+
+
+def test_first_confirmed_repair_waits_but_uncertainty_breaks_sequence():
+    from fractions import Fraction
+
+    def budget(leaders, previous=False, lock=False):
+        auction, rising = Fraction(1, 4), Fraction(3, 5)
+        return t.workbench_review._budget("frozen", (auction, auction), (rising, rising),
+                                         (rising, rising), leaders, previous, lock)
+
+    assert budget([]) == (None, True)
+    assert budget([], True) == ([30, 30], True)
+    assert budget(None) == (None, False)
+    assert budget([], True, True) == ([0, 0], False)
+    assert budget([], True, None) == (None, False)
+    assert t._encode({}, {"amount": float("inf")}) == t._encode({}, None)
+
+def test_names_frozen_at_publish_and_late_announcements_excluded(lab):
+    path = t.WAREHOUSE / "security_name_history/part.parquet"
+    path.parent.mkdir()
+    history = pl.DataFrame(dict(symbol=SYMS[:3], name=["原名", "未来公告", "未知公告"], start_date=PREV,
+                                end_date=[DAY] * 3, ann_date=[DAY, DAY + timedelta(days=1), None]))
+    history.write_parquet(path)
+    t.main()
+    history.with_columns(name=pl.lit("事后变更")).write_parquet(path)
+    view = workbench.kpl_workbench(t.ROOT, day=str(DAY), cutoff="18:30:02", book="expanded",
+                                    warehouse=t.WAREHOUSE)
+    assert [view.review.metrics[s].name for s in SYMS[:3]] == ["原名", None, None]
+    path.unlink()
+    path.symlink_to(path)
+    review = {"metrics": {SYMS[0]: {}}}
+    assert t._freeze_names(review, DAY) == review
+
+
+def test_minute_duplicates_are_isolated_by_symbol(lab):
+    import hashlib
+
+    from qsys.webapp.queries.kpl_minutes import minutes
+
+    path = t.WAREHOUSE / "bar_minute_1m/year=2099/date=20990105/part.parquet"
+    bars = pl.read_parquet(path)
+    pl.concat([bars, bars.head(1)]).write_parquet(path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert minutes(t.WAREHOUSE, DAY, digest, SYMS[0]) is None
+    assert minutes(t.WAREHOUSE, DAY, digest, SYMS[1])[1].price == 10.4
+
+
+@pytest.mark.parametrize("unsafe", ["directory", "file", "world_writable"])
+def test_minutes_trust_only_warehouse_root_symlink(lab, unsafe):
+    import hashlib
+
+    from qsys.webapp.queries.kpl_minutes import minutes
+
+    root = t.WAREHOUSE.parent / "warehouse-link"
+    root.symlink_to(t.WAREHOUSE, target_is_directory=True)
+    path = t.WAREHOUSE / "bar_minute_1m/year=2099/date=20990105/part.parquet"
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    trace = minutes(root, DAY, digest, SYMS[1])
+    assert trace is not None and len(trace) == 241 and trace[1].price == 10.4
+
+    if unsafe == "world_writable":
+        t.WAREHOUSE.chmod(0o777)
+    else:
+        target = path.parent if unsafe == "directory" else path
+        outside = t.WAREHOUSE.parent / target.name
+        target.rename(outside)
+        target.symlink_to(outside, target_is_directory=unsafe == "directory")
+    assert minutes(root, DAY, digest, SYMS[1]) is None

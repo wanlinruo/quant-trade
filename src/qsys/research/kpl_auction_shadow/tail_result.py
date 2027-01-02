@@ -15,7 +15,7 @@ from qsys.core.calendar import AShareCalendar
 from qsys.data.board import kpl_evidence as evidence
 from qsys.data.suspensions import full_day_suspensions
 
-from . import tail_screen as screen
+from . import tail_screen as screen, workbench_review
 from .io_guard import BJ_TZ, compute_payload_sha256, verify_premarket_chain
 from .prepare import _is_bse
 from .rules import is_valid_limit_price
@@ -221,9 +221,14 @@ def _sample(inputs, day, prev, themes):
     return screen.Sample(day, prev, tuple(stocks), "Y" in fade), names, fade
 
 
-def _minutes(inputs, sample):
-    data = inputs.table("bar_minute_1m", sample.session, "symbol", "ts", "visible_at",
+def _minute_frame(inputs, sample):
+    return inputs.table("bar_minute_1m", sample.session, "symbol", "ts", "visible_at",
                         "source", "high", "close", "volume", "amount")
+
+
+def _minutes(inputs, sample, data=None):
+    if data is None:
+        data = _minute_frame(inputs, sample)
     halted = [x.symbol for x in sample.stocks if x.full_day_halt]
     if halted:
         _require(not data.filter(pl.col("symbol").is_in(halted)).height, "全天停牌与分钟归档冲突")
@@ -245,7 +250,51 @@ def _summary(result, names, fade):
                 freeze_gaps=len(result.freeze_gaps), fade=fade)
 
 
-def _publish(inputs, day, chain, summary, group):
+def _historical_names(path, day, inputs):
+    raw = inputs.read("security_name_history", path)
+    history = pl.read_parquet(raw, columns=["symbol", "name", "start_date", "end_date", "ann_date"])
+    names, invalid = {}, set()
+    for symbol, name, start, end, announced in history.iter_rows():
+        if not start or (end and end < start):
+            invalid.add(symbol)
+        elif start <= day and (not end or day <= end):
+            if (not announced or announced > day or symbol in names
+                    or not isinstance(name, str) or not name.strip()):
+                invalid.add(symbol)
+            names[symbol] = name
+    return {s: name for s, name in names.items() if s not in invalid}
+
+
+def _freeze_names(review, day):
+    # 独立可选读集，不改原终筛输入键集合。Web 不从最新主表补历史名称。
+    inputs = Inputs()
+    try:
+        names = _historical_names(WAREHOUSE / "security_name_history/part.parquet", day, inputs)
+        inputs.check()
+    except (OSError, RuntimeError, ValueError, TypeError, ArithmeticError, pl.exceptions.PolarsError):
+        return review
+    metrics = {s: dict(m, name=names.get(s)) for s, m in review["metrics"].items()}
+    return dict(review, metrics=metrics, names_sha256=inputs.hashes["security_name_history"])
+
+
+def _encode(record, review):
+    def encode(payload):
+        signed = dict(payload, sha256=compute_payload_sha256(payload))
+        return json.dumps(signed, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+    if review is not None:
+        try:
+            data = encode(dict(record, review=review))
+        except (ValueError, TypeError, OverflowError):
+            print("工作台扩展编码异常，仅保留原终筛")
+            return encode(record)
+        if len(data) <= 4 * 1024**2:
+            return data
+        print("工作台扩展超限，仅保留原终筛")
+    return encode(record)
+
+
+def _publish(inputs, day, chain, summary, group, review=None):
     directory = ROOT / "tail"
     info = evidence._safe(directory)
     _require(info.st_uid == os.getuid() and info.st_gid == group
@@ -259,8 +308,7 @@ def _publish(inputs, day, chain, summary, group):
             record = dict(schema_version=1, session=day.isoformat(), chain_hash=chain,
                           inputs=inputs.hashes, official=False, received_at=None, available_at=None,
                           summary=dict(summary, generated_at=generated.isoformat()))
-            record["sha256"] = compute_payload_sha256(record)
-            f.write(json.dumps(record, ensure_ascii=False, allow_nan=False).encode())
+            f.write(_encode(record, _freeze_names(review, day) if review else None))
             f.flush()
             os.fchmod(fd, 0o640)
             os.fsync(fd)
@@ -291,9 +339,16 @@ def main():
     inputs = Inputs()
     snap, chain, prev = _snapshot(inputs, day)
     sample, names, fade = _sample(inputs, day, prev, snap["t1_themes_all"])
-    result = screen.reconstruct(sample, _minutes(inputs, sample), AShareCalendar([prev, day]),
+    calendar = AShareCalendar([prev, day])
+    frame = _minute_frame(inputs, sample)
+    result = screen.reconstruct(sample, _minutes(inputs, sample, frame), calendar,
                                 datetime.combine(day, screen.FINAL, BJ_TZ))
-    _publish(inputs, day, chain, _summary(result, names, fade), grp.getgrnam("qsys-web").gr_gid)
+    try:
+        review = workbench_review.aggregate(frame, sample, calendar, snap, names, fade, result, _cents)
+    except (ValueError, TypeError, KeyError, ArithmeticError, pl.exceptions.PolarsError) as exc:
+        print("工作台扩展缺证", type(exc).__name__)
+        review = None
+    _publish(inputs, day, chain, _summary(result, names, fade), grp.getgrnam("qsys-web").gr_gid, review)
     print(day, result.state, len(result.rows), len(result.selected) if result.selected is not None else None)
 
 
