@@ -5,13 +5,13 @@ import { useShellStatus } from '../api/shell'
 import { usePreviewInfo } from '../api/preview'
 import { usePalette } from '../theme/context'
 import { KillBanner } from './KillBanner'
-import { APP_NAV, pageByKey, DEFAULT_PAGE } from './nav'
+import { APP_NAV, kplMenu, pageByKey, DEFAULT_PAGE } from './nav'
 import { Hero } from '../page/Hero'
 import { PAGE_HEAD_SLOT } from '../page/PageHead'
 import { PAGE_COMPONENTS } from '../pages/registry'
 import { Placeholder } from './Placeholder'
 import { refreshPage } from './refresh'
-import { goTo, navigate, setSearch as setQuery, keyFromPath, useSearch } from './router'
+import { goTo, navigate, setSearch as setQuery, keyFromPath, isKplQuery, useSearch } from './router'
 import { hms } from './time'
 import { SearchPalette } from './SearchPalette'
 import { createShortcutHandler, HELP } from './shortcuts'
@@ -28,7 +28,7 @@ import {
 const NAV_ICON: Record<string, React.ReactNode> = {
   today: <DashboardOutlined />, alerts: <AlertOutlined />, live: <WalletOutlined />, orders: <SwapOutlined />,
   recon: <SafetyOutlined />, runs: <FileTextOutlined />, paper: <ExperimentOutlined />, market: <FundOutlined />,
-  news: <FileTextOutlined />, sector: <AppstoreOutlined />, board: <FireOutlined />, strategies: <CodeOutlined />, backtest: <HistoryOutlined />, ailu: <RobotOutlined />,
+  news: <FileTextOutlined />, sector: <AppstoreOutlined />, board: <FireOutlined />, strategies: <CodeOutlined />, backtest: <HistoryOutlined />, kpl: <ExperimentOutlined />, ailu: <RobotOutlined />,
   dataov: <DatabaseOutlined />, tables: <TableOutlined />, catalog: <BookOutlined />, quality: <CheckSquareOutlined />,
   services: <CloudServerOutlined />, nodes: <ClusterOutlined />, releases: <RocketOutlined />,
 }
@@ -75,10 +75,18 @@ export function AppShell() {
   const { reading, source, mounted, address } = useJourney()
   const current = keyFromPath(location.pathname)
   const route = mounted?.route ?? current
-  const rawDay = useSearch().get('day')
+  const query = useSearch()
+  const rawDay = query.get('day')
+  const kpl = route === 'ailu' && isKplQuery(query)
+  const openMenu = (key: string) => {
+    if (key === kplMenu.key) goTo('ailu', { view: 'kpl-overview' })
+    else if (kpl && key === 'ailu') goTo('ailu')
+    else navigate(key)
+  }
   // 板块复盘只显示审定历史日期，没有可切回的今日榜。
   const day = !reading && route !== 'sector' && rawDay && /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : null
   const page = pageByKey(route) ?? pageByKey(DEFAULT_PAGE)!
+  const heading = kpl ? kplMenu.label : page.label
   const PageComponent = PAGE_COMPONENTS[page.key]
   const status = useShellStatus()
   const preview = usePreviewInfo()
@@ -109,13 +117,13 @@ export function AppShell() {
   useEffect(() => { localStorage.setItem(SIDER_KEY, pref ? '1' : '0') }, [pref])
   useEffect(() => {
     if (reading) { document.title = '个股研究 · qsys'; return }
-    document.title = `${page.label} · qsys`
+    document.title = `${heading} · qsys`
     setRecent((r) => {
       const n = [page.key, ...r.filter((x) => x !== page.key)].slice(0, 5)
       localStorage.setItem(RECENT_KEY, JSON.stringify(n))
       return n
     })
-  }, [page.key, page.label, reading])
+  }, [page.key, heading, reading])
 
   const { refresh } = status
   useEffect(() => {
@@ -170,7 +178,7 @@ export function AppShell() {
         <Layout.Sider className="qs-sider" width={196} collapsible collapsed={collapsed} onCollapse={(c, type) => { if (type !== 'responsive') setCollapsed(c) }} collapsedWidth={56}
           breakpoint="lg" onBreakpoint={(broken) => { setNarrow(broken); setNarrowOpen(false) }}
           style={{ borderRight: `1px solid ${p.border}`, position: 'sticky', top: topH, ['--qs-top-h' as string]: `${topH}px`, overflow: 'auto' }}>
-          <Menu mode="inline" selectedKeys={reading && !source ? [] : [page.key]} items={items} onClick={(e) => navigate(e.key)} style={{ borderInlineEnd: 'none', paddingTop: 4, paddingBottom: 56 }} />{/* 底部留出折叠按钮的高度，滚到底时最后一项（发布与版本）不被挡住 */}
+          <Menu mode="inline" selectedKeys={reading && !source ? [] : [kpl ? kplMenu.key : page.key]} items={items} onClick={(e) => openMenu(e.key)} style={{ borderInlineEnd: 'none', paddingTop: 4, paddingBottom: 56 }} />{/* 底部留出折叠按钮的高度，滚到底时最后一项（发布与版本）不被挡住 */}
         </Layout.Sider>
         {/* isolation：页面内的 sticky / 固定列 z-index 只在内容区内比较，不能画到顶栏上（11-23 服务看板固定列盖住停机闸标签） */}
         <Layout.Content id="qs-main-content" role="main" className="qs-content" tabIndex={-1} style={{ padding: '12px 16px 32px', minWidth: 0, isolation: 'isolate', outline: 'none' }}>
@@ -180,7 +188,7 @@ export function AppShell() {
           <Reading.Provider value={reading}><div hidden={reading} inert={reading || undefined}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10, minHeight: 28 }}>
             <span style={{ color: p.muted, fontSize: 12 }}>{page.group} /</span>
-            <h1 style={{ color: p.head, fontSize: 18, fontWeight: 600, margin: 0 }}>{page.label}</h1>
+            <h1 style={{ color: p.head, fontSize: 18, fontWeight: 600, margin: 0 }}>{heading}</h1>
             <span style={{ flex: 1 }} />
             {/* 页面级“数据截至 · 暂停 / 刷新”由各页经 PageHead 放入；没有时显示全局状态时间 */}
             <span id={PAGE_HEAD_SLOT} className="qs-page-head-slot" style={{ display: 'inline-flex', alignItems: 'center' }} />
@@ -194,7 +202,7 @@ export function AppShell() {
           </div></Reading.Provider>
         </Layout.Content>
       </Layout>
-      <SearchPalette open={search} recent={recent} onClose={() => setSearch(false)} onPick={(key, params) => params && Object.keys(params).length ? goTo(key, params) : navigate(key)} />
+      <SearchPalette open={search} recent={recent} onClose={() => setSearch(false)} onPick={(key, params) => params && Object.keys(params).length ? goTo(key, params) : openMenu(key)} />
       <Modal open={help} onCancel={() => setHelp(false)} footer={null} title="快捷键" width={420}>
         {HELP.map(([k, v]) => (
           <div key={k} style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 0', borderBottom: `1px solid ${p.border}` }}>
