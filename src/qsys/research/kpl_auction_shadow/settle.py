@@ -15,10 +15,12 @@ from qsys.research.kpl_auction_shadow.io_guard import (
     BJ_TZ,
     PremarketChainError,
     append_jsonl_safe,
+    assert_no_holiday_artifacts,
     atomic_write_json,
     ensure_safe_dir,
     read_json_safe,
     read_jsonl_safe,
+    resolve_trading_day,
     verify_premarket_chain,
 )
 from qsys.research.kpl_auction_shadow.rules import (
@@ -453,10 +455,22 @@ def run_settle(
     session: date,
 ) -> dict[str, Any]:
     """Run idempotent 20:10 post-close settlement for both shadow books."""
+    state_rel = f"state/book_state_{session:%Y%m%d}.json"
+
+    is_open, _ = resolve_trading_day(warehouse, session, need_prev_day=False)
+    if not is_open:
+        assert_no_holiday_artifacts(shadow_root, session)
+        log.info(
+            "kpl_shadow.settle_skipped_non_trading_day",
+            session=str(session),
+            status="skipped",
+            reason="non_trading_day",
+        )
+        return {"status": "skipped", "reason": "non_trading_day", "session": str(session)}
+
     for sub in ("radar", "equity", "ledger", "state", "traces"):
         ensure_safe_dir(shadow_root, sub)
 
-    state_rel = f"state/book_state_{session:%Y%m%d}.json"
     if read_json_safe(shadow_root, state_rel) is not None:
         log.info("kpl_shadow.settle_already_done", session=str(session))
         return {"status": "already_settled", "session": str(session)}
@@ -605,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
 
     session = date.fromisoformat(args.date) if args.date else datetime.now(BJ_TZ).date()
     result = run_settle(warehouse=args.warehouse, shadow_root=args.shadow_root, session=session)
-    return 0 if result["status"] in ("settled", "already_settled") else 2
+    return 0 if result["status"] in ("settled", "already_settled", "skipped") else 2
 
 
 if __name__ == "__main__":

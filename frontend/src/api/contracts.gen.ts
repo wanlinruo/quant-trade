@@ -945,6 +945,25 @@ export interface KplCandidate {
   rel_tail: number | null
 }
 
+export interface KplShadowBalance {
+  cash: number
+  market_value: number
+  total_equity: number
+  cum_return: number
+  settled_days: number
+  closed_trades: number
+  positions: KplShadowPosition[]
+}
+
+export interface KplShadowPosition {
+  symbol: string
+  buy_date: string
+  qty: number
+  avg_cost: number
+  last_price: number
+  market_value: number
+}
+
 export interface KplTail {
   generated_at: string
   state: "冻结缺证" | "门禁拦截" | "终筛未决" | "部分缺证" | "完成"
@@ -979,6 +998,7 @@ export interface KplWorkbench {
   themes: AiluThemeItem[] | null
   funnel: number[] | null
   tail: KplTail | null
+  shadow_balance: KplShadowBalance | null
 }
 
 export interface LadderRow {

@@ -17,9 +17,11 @@ from qsys.research.kpl_auction_shadow.io_guard import (
     PREMARKET_CUTOFF,
     PremarketChainError,
     append_premarket_chain,
+    assert_no_holiday_artifacts,
     atomic_write_json,
     ensure_safe_dir,
     read_json_safe,
+    resolve_trading_day,
 )
 from qsys.research.kpl_auction_shadow.rules import (
     LIMIT_TOL,
@@ -65,17 +67,6 @@ def _load_list_dates(warehouse: Path) -> dict[str, date]:
     return {}
 
 
-def _load_open_days(warehouse: Path) -> list[date]:
-    cal_dir = warehouse / "trading_calendar"
-    if not cal_dir.exists():
-        return []
-    frames = [pl.read_parquet(p) for p in sorted(cal_dir.glob("year=*/part.parquet"))]
-    if not frames:
-        return []
-    df = pl.concat(frames).filter(pl.col("is_open")).select("dt").unique().sort("dt")
-    return [d if isinstance(d, date) else date.fromisoformat(str(d)[:10]) for d in df["dt"].to_list()]
-
-
 def _read_day_table(warehouse: Path, table: str, day: date, columns: list[str] | None = None) -> pl.DataFrame:
     part = warehouse / table / f"year={day.year}" / "part.parquet"
     if not part.exists():
@@ -112,15 +103,21 @@ def run_prepare(
     max_extra_hot: int = 200,
 ) -> dict[str, Any]:
     """Generate and freeze snapshots/premarket_YYYYMMDD.json + append premarket_chain.jsonl."""
-    ensure_safe_dir(shadow_root, "snapshots")
     now_cst = (now.astimezone(BJ_TZ) if now and now.tzinfo else (now.replace(tzinfo=BJ_TZ) if now else datetime.now(BJ_TZ)))
+    snap_rel = f"snapshots/premarket_{session:%Y%m%d}.json"
 
-    open_days = _load_open_days(warehouse)
-    if session not in open_days:
-        log.info("kpl_shadow.prepare_skipped_non_trading_day", session=str(session))
+    is_open, prev_day = resolve_trading_day(warehouse, session, need_prev_day=True)
+    if not is_open:
+        assert_no_holiday_artifacts(shadow_root, session)
+        log.info(
+            "kpl_shadow.prepare_skipped_non_trading_day",
+            session=str(session),
+            status="skipped",
+            reason="non_trading_day",
+        )
         return {"status": "skipped", "reason": "non_trading_day", "session": str(session)}
 
-    snap_rel = f"snapshots/premarket_{session:%Y%m%d}.json"
+    ensure_safe_dir(shadow_root, "snapshots")
     existing = read_json_safe(shadow_root, snap_rel)
     if existing is not None:
         log.info("kpl_shadow.prepare_already_frozen", session=str(session))
@@ -131,10 +128,8 @@ def run_prepare(
             f"盘前冻结必须在交易日 {session} 09:25:00 CST 前执行，当前时刻: {now_cst.isoformat()}"
         )
 
-    idx = open_days.index(session)
-    if idx == 0:
+    if prev_day is None:
         return {"status": "data_missing", "reason": "no_prev_trading_day", "session": str(session)}
-    prev_day = open_days[idx - 1]
 
     # Check 5 required T-1 tables
     daily_df = _read_day_table(warehouse, "tushare_daily", prev_day, ["symbol", "close", "volume", "amount"])

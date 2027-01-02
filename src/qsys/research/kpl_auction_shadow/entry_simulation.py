@@ -7,7 +7,7 @@
 """
 
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from math import isfinite
 
@@ -81,6 +81,14 @@ def _clock(moment, day):
     return local.time()
 
 
+def _check_symbol(s):
+    _require(isinstance(s, Symbol), "非证券标识")
+    _require(s.code.isascii() and type(s.market) is Market and (
+        (s.market == Market.SH and s.code.startswith(("600", "601", "603", "605", "688", "689")))
+        or (s.market == Market.SZ and s.code.startswith(("000", "001", "002", "003", "300", "301")))
+    ), "非支持的沪深股票")
+
+
 def _validate(d, tickets):
     _require(type(d.day) is date and all(type(s) is str and s.strip() == s and s
                                         for s in (d.source, d.rule, d.regime)), "冻结来源或规则缺证")
@@ -98,10 +106,7 @@ def _validate(d, tickets):
     _require(d.regime != "冰点局部修复" or len(tickets) <= 1, "局部修复仅允许单只")
     for t in tickets:
         s = t.symbol
-        _require(s.code.isascii() and type(s.market) is Market and (
-            (s.market == Market.SH and s.code.startswith(("600", "601", "603", "605", "688", "689")))
-            or (s.market == Market.SZ and s.code.startswith(("000", "001", "002", "003", "300", "301")))
-        ), "非支持的沪深股票")
+        _check_symbol(s)
         _require(all(type(x) is int and 0 < x <= CAPITAL for x in (t.reference, t.limit, t.target))
                  and t.target >= t.reference * LOT_SIZE, "计划金额或整手价格异常")
         _require(time(9, 32) <= _clock(t.reference_available, d.day)
@@ -143,12 +148,13 @@ def _turnover(q, base=None, reference=None):
              "最新价与成交量额不符，无法支持检查价或日内极值")
 
 
-def _quote(q, symbol, day, minute, reference=None):
+def _quote(q, symbol, day, point, reference=None):
     _require(isinstance(q, MarketQuote) and q.symbol == str(symbol) and q.tick_size == .01,
              "行情证券或价格档位错误")
     clock = _clock(q.at, day)
     received = _clock(q.received_at, day)
-    _require(clock.hour == 9 and clock.minute == minute and clock <= received < time(9, minute + 1),
+    _require(clock.replace(second=0, microsecond=0) == point and clock <= received
+             and received.replace(second=0, microsecond=0) == point,
              "行情时序异常")
     _require(type(q.volume) is int and 0 <= q.volume <= 10**12 and isfinite(q.amount)
              and q.amount >= 0 and (q.volume == 0) == (q.amount == 0), "累计量额异常")
@@ -163,7 +169,8 @@ def _reserve(fees, t, qty):
     return gross + _cents(fees.fee_for(Side.BUY, gross / 100, symbol=str(t.symbol)))
 
 
-def _submit_buys(d, tickets, broker, fees, events, emit, budget, held=(), prefix=""):
+def _submit_buys(d, tickets, broker, fees, events, emit, budget, held=(), prefix="", selection=None):
+    point = _clock(d.planned, d.day).replace(second=0, microsecond=0)
     plans = {}
     for t in tickets:
         qty = t.target // t.reference // LOT_SIZE * LOT_SIZE
@@ -171,13 +178,14 @@ def _submit_buys(d, tickets, broker, fees, events, emit, budget, held=(), prefix
         basis = f"{d.rule}/{d.regime}/{d.budget}/{t.target}/{t.reference}/{t.limit}"
         if prefix:
             basis += f"/可用上限={budget}"
-        emit(f"{prefix}plan:{t.symbol}", d.planned, ledger.Plan(t.symbol, Side.BUY, qty, prefix + "selection", basis))
+        plan = ledger.Plan(t.symbol, Side.BUY, qty, selection or prefix + "selection", basis)
+        emit(f"{prefix}plan:{t.symbol}", d.planned, plan)
 
     pending = {}
     frozen = {}
     for t in tickets:
         s, q = t.symbol, t.baseline
-        low, high = _quote(q, s, d.day, 32, t.reference)
+        low, high = _quote(q, s, d.day, point, t.reference)
         # 成功与受阻都会消费前一笔后的剩余预算，统一在分支前校验。
         _require(events[-1].available < q.at.replace(microsecond=0), "前序计划或冻结尚不可用")
         _require(q.at == q.received_at and low <= t.reference <= high and low <= t.limit < high,
@@ -205,13 +213,14 @@ def _submit_buys(d, tickets, broker, fees, events, emit, budget, held=(), prefix
 
 
 def _match_buys(d, quotes, broker, fees, pending, frozen, emit, prefix=""):
+    point = _clock(d.planned + timedelta(minutes=1), d.day).replace(second=0, microsecond=0)
     bought = {}
     _require(type(quotes) is tuple and len(quotes) == len(pending), "下一分钟行情缺证")
     for q in quotes:
         _require(isinstance(q, MarketQuote) and q.symbol in pending, "撮合行情重复或错配")
         t = pending.pop(q.symbol)
         s, base = t.symbol, t.baseline
-        _quote(q, s, d.day, 33)
+        _quote(q, s, d.day, point)
         _require((q.upper_limit, q.lower_limit) == (base.upper_limit, base.lower_limit), "直取限价变更")
         _turnover(q, base)
         broker.on_quote(q, limits=(q.upper_limit, q.lower_limit), board=board_of(s.code))

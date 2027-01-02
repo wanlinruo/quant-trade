@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import tempfile
 from datetime import date, datetime, time
 from pathlib import Path
@@ -29,8 +30,10 @@ class PremarketChainError(RuntimeError):
 
 def _reject_symlink_chain(root: Path, target: Path) -> None:
     """Ensure neither root nor any component between root and target is a symlink."""
-    if root.exists() and root.is_symlink():
+    if root.is_symlink():
         raise ShadowPathError(f"受管根目录禁止为软链接: {root}")
+    if root.exists() and not root.is_dir():
+        raise ShadowPathError(f"受管根目录不是有效目录: {root}")
     for parent in root.parents:
         if parent.is_symlink():
             # Allow OS-level system symlinks like /var -> /private/var on macOS only outside managed root
@@ -54,8 +57,10 @@ def validate_managed_path(root: Path, rel_path: str | Path) -> Path:
 
 
 def ensure_safe_dir(root: Path, *parts: str) -> Path:
-    if root.exists() and root.is_symlink():
+    if root.is_symlink():
         raise ShadowPathError(f"受管根目录禁止为软链接: {root}")
+    if root.exists() and not root.is_dir():
+        raise ShadowPathError(f"受管根目录不是有效目录: {root}")
     root.mkdir(parents=True, exist_ok=True)
     cur = root
     for part in parts:
@@ -77,7 +82,7 @@ def atomic_write_json(root: Path, rel_path: str | Path, payload: Any) -> Path:
     """Atomically write JSON with fsync + chmod 0o644 + os.replace."""
     target = validate_managed_path(root, rel_path)
     parent = target.parent
-    if root.exists() and root.is_symlink():
+    if root.is_symlink():
         raise ShadowPathError(f"受管根目录禁止为软链接: {root}")
     parent.mkdir(parents=True, exist_ok=True)
     _reject_symlink_chain(root, target)
@@ -254,3 +259,188 @@ def verify_premarket_chain(
     if actual_sha != target_entry["snapshot_sha256"]:
         return False, f"盘前快照 {snap_rel} 内容哈希与链不匹配（疑似被篡改）", None
     return True, "PASS", target_entry
+
+
+def _coerce_calendar_date(raw: Any) -> date:
+    if type(raw) is date:
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if len(text) == 8 and text.isdigit():
+            return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            return date.fromisoformat(text)
+    raise ValueError(f"unsupported calendar date value: {raw!r}")
+
+
+def _read_calendar_partition(part_path: Path, *, expected_year: int) -> dict[date, bool]:
+    """Read one trading_calendar partition with strict fail-closed validation.
+
+    Requires ``market`` (string, filtered to ``SSE``), ``dt``, and ``is_open`` (bool) columns,
+    no nulls, no duplicate dates, and every row ``dt.year == expected_year``.
+    """
+    import polars as pl
+
+    try:
+        df = pl.read_parquet(part_path)
+        schema = df.collect_schema()
+        cols = set(schema.names())
+        missing = {"market", "dt", "is_open"} - cols
+        if missing:
+            raise PremarketChainError(f"交易日历分区缺少必需列 {sorted(missing)}: {part_path}")
+        if schema["market"] not in (pl.String, pl.Utf8):
+            raise PremarketChainError(f"交易日历分区 market 列类型非法 ({schema['market']}): {part_path}")
+        if schema["is_open"] != pl.Boolean:
+            raise PremarketChainError(f"交易日历分区 is_open 列必须为 Boolean ({schema['is_open']}): {part_path}")
+        if schema["dt"] not in (pl.Date, pl.String, pl.Utf8):
+            raise PremarketChainError(f"交易日历分区 dt 列类型非法 ({schema['dt']}): {part_path}")
+
+        if df.filter(pl.col("market").is_null()).height > 0:
+            raise PremarketChainError(f"交易日历分区存在空 market 记录: {part_path}")
+        if (
+            df.filter(
+                (pl.col("market").str.strip_chars().str.to_uppercase() == "SSE")
+                & (pl.col("market") != "SSE")
+            ).height
+            > 0
+        ):
+            raise PremarketChainError(f"交易日历分区存在非规范 SSE market 写法: {part_path}")
+
+        sse_df = df.filter(pl.col("market") == "SSE")
+        if sse_df.is_empty():
+            raise PremarketChainError(f"交易日历分区缺少 SSE 市场记录: {part_path}")
+
+        sub = sse_df.select(["dt", "is_open"])
+        if sub.filter(pl.col("dt").is_null() | pl.col("is_open").is_null()).height > 0:
+            raise PremarketChainError(f"交易日历分区存在空 dt 或 is_open: {part_path}")
+        rows = list(sub.iter_rows())
+    except PremarketChainError:
+        raise
+    except (OSError, pl.exceptions.PolarsError) as exc:
+        raise PremarketChainError(f"读取交易日历分区失败 ({part_path}): {exc}") from exc
+
+    mapping: dict[date, bool] = {}
+    for raw_dt, raw_open in rows:
+        try:
+            dt_val = _coerce_calendar_date(raw_dt)
+        except Exception as exc:
+            raise PremarketChainError(f"交易日历日期格式非法 ({raw_dt!r}): {part_path}") from exc
+        if dt_val.year != expected_year:
+            raise PremarketChainError(
+                f"交易日历分区年份归属错误（目录 year={expected_year} 含日期 {dt_val}）: {part_path}"
+            )
+        if not isinstance(raw_open, bool):
+            raise PremarketChainError(f"交易日历 is_open 必须为布尔值 ({raw_open!r}): {part_path}")
+        if dt_val in mapping:
+            if mapping[dt_val] != raw_open:
+                raise PremarketChainError(f"交易日历存在矛盾的开休市状态 ({dt_val}): {part_path}")
+            raise PremarketChainError(f"交易日历存在重复的日期记录 ({dt_val}): {part_path}")
+        mapping[dt_val] = raw_open
+
+    return mapping
+
+
+def _resolve_calendar_partition_path(warehouse_root: Path, year: int) -> Path:
+    """Resolve ``trading_calendar/year=<year>/part.parquet`` under real warehouse_root without symlinks."""
+    rel_part = Path("trading_calendar") / f"year={year}" / "part.parquet"
+    part_path = validate_managed_path(warehouse_root, rel_part)
+    try:
+        exists_file = part_path.exists() and part_path.is_file()
+    except OSError as exc:
+        raise PremarketChainError(f"访问 {year} 年交易日历分区失败 ({part_path}): {exc}") from exc
+    if not exists_file:
+        raise PremarketChainError(f"缺少 {year} 年交易日历分区: {part_path}")
+    return part_path
+
+
+def assert_no_holiday_artifacts(shadow_root: Path, session: date) -> None:
+    """Shared fail-closed conflict guard on non-trading days for both prepare and settle.
+
+    Verifies that neither a premarket snapshot nor a settled book state exists for ``session``
+    and that ``shadow_root``/subpaths are not symlinks or malformed files, without creating dirs.
+    """
+    for rel in (
+        f"snapshots/premarket_{session:%Y%m%d}.json",
+        f"state/book_state_{session:%Y%m%d}.json",
+    ):
+        target = validate_managed_path(shadow_root, rel)
+        try:
+            if not stat.S_ISDIR(target.parent.lstat().st_mode):
+                raise ShadowPathError(f"休市产物父路径不是目录: {target.parent}")
+            target.lstat()
+        except FileNotFoundError:
+            continue
+        raise PremarketChainError(f"休市日 {session} 已存在运行产物 {rel}，与交易日历冲突")
+
+
+def resolve_trading_day(
+    warehouse: Path,
+    session: date,
+    *,
+    need_prev_day: bool = False,
+) -> tuple[bool, date | None]:
+    """Fail-closed authoritative SSE trading-day check shared by prepare (09:00) and settle (20:10).
+
+    Returns ``(is_open_today, prev_trading_day)``. ``prev_trading_day`` is populated only when
+    ``is_open_today`` and ``need_prev_day`` are both True, and is verified to have continuous
+    natural-date coverage with no gaps between ``prev_trading_day`` and ``session``.
+
+    Note: ``warehouse`` itself may be a deployment mount symlink (e.g. ``/home/ubuntu/qsys/warehouse
+    -> /data/qsys/warehouse``), which is resolved once via ``resolve(strict=True)``; any symlink
+    inside ``warehouse_root`` along ``trading_calendar/year=YYYY/part.parquet`` is rejected.
+    """
+    from datetime import timedelta
+
+    try:
+        warehouse_root = warehouse.resolve(strict=True)
+        is_wh_dir = warehouse_root.is_dir()
+    except (OSError, RuntimeError) as exc:
+        raise PremarketChainError(f"warehouse 路径无效或不可访问 ({warehouse}): {exc}") from exc
+    if not is_wh_dir:
+        raise PremarketChainError(f"warehouse 不是有效目录: {warehouse_root}")
+
+    cal_dir = validate_managed_path(warehouse_root, "trading_calendar")
+    try:
+        is_cal_dir = cal_dir.exists() and cal_dir.is_dir()
+    except OSError as exc:
+        raise PremarketChainError(f"访问交易日历目录失败 ({cal_dir}): {exc}") from exc
+    if not is_cal_dir:
+        raise PremarketChainError(f"缺少交易日历目录: {cal_dir}")
+
+    year_part = _resolve_calendar_partition_path(warehouse_root, session.year)
+    year_map = _read_calendar_partition(year_part, expected_year=session.year)
+    if session not in year_map:
+        raise PremarketChainError(f"交易日历缺少目标日期 {session} 的 SSE 记录: {year_part}")
+
+    is_open_today = year_map[session]
+    if not is_open_today or not need_prev_day:
+        return is_open_today, None
+
+    combined: dict[date, bool] = dict(year_map)
+    same_year_prev = [d for d, opened in year_map.items() if opened and d < session]
+    if same_year_prev:
+        prev_day = max(same_year_prev)
+    else:
+        prev_year = session.year - 1
+        prev_part = _resolve_calendar_partition_path(warehouse_root, prev_year)
+        prev_map = _read_calendar_partition(prev_part, expected_year=prev_year)
+        prev_open = [d for d, opened in prev_map.items() if opened]
+        if not prev_open:
+            raise PremarketChainError(f"{prev_year} 年交易日历无开市记录，无法确定 {session} 的上一交易日")
+        prev_day = max(prev_open)
+        combined.update(prev_map)
+
+    # Verify continuous natural-date coverage between prev_day and session (no silent gaps)
+    cursor = prev_day + timedelta(days=1)
+    while cursor < session:
+        if cursor not in combined:
+            raise PremarketChainError(
+                f"交易日历在上一交易日 {prev_day} 与 {session} 之间缺少自然日 {cursor} 的记录"
+            )
+        if combined[cursor]:
+            raise PremarketChainError(
+                f"交易日历连续性异常：{prev_day} 与 {session} 之间存在未计入的开市日 {cursor}"
+            )
+        cursor += timedelta(days=1)
+
+    return True, prev_day

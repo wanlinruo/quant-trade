@@ -138,9 +138,11 @@ def _build_synthetic_warehouse(wh: Path, kpl_root: Path) -> tuple[date, date, da
     d0, d1, d2 = date(2026, 9, 10), date(2026, 9, 11), date(2026, 9, 14)
 
     (wh / "trading_calendar/year=2026").mkdir(parents=True)
-    pl.DataFrame({"dt": [d0, d1, d2], "is_open": [True, True, True]}).write_parquet(
-        wh / "trading_calendar/year=2026/part.parquet"
-    )
+    pl.DataFrame({
+        "market": ["SSE", "SSE", "SSE", "SSE", "SSE"],
+        "dt": [d0, d1, date(2026, 9, 12), date(2026, 9, 13), d2],
+        "is_open": [True, True, False, False, True],
+    }).write_parquet(wh / "trading_calendar/year=2026/part.parquet")
 
     (wh / "tushare_daily/year=2026").mkdir(parents=True)
     pl.DataFrame({
@@ -309,3 +311,227 @@ def test_settlement_uses_last_valid_bid_at_exact_checkpoints(tmp_path: Path, leg
     prices, traces = _load_auction_ticks(tmp_path, day, set("ABCD"))
     assert prices == {"A": (11.0, 13.0), "B": (5.0, 5.0), "C": (None, 6.0), "D": (None, None)}
     assert [p["price"] for p in traces["B"]] == [5.0]
+
+
+def test_settle_and_prepare_skip_explicit_holiday_and_exit_zero(tmp_path: Path):
+    from qsys.research.kpl_auction_shadow.prepare import main as prepare_main
+    from qsys.research.kpl_auction_shadow.settle import main as settle_main
+
+    wh = tmp_path / "warehouse"
+    kpl_root = wh / "kpl_concept_cons"
+    shadow_root = tmp_path / "shadow"
+    cal_dir = wh / "trading_calendar/year=2027"
+    cal_dir.mkdir(parents=True)
+    pl.DataFrame({
+        "market": ["SSE", "SSE", "SSE", "SSE"],
+        "dt": [date(2027, 1, 1), date(2027, 1, 2), date(2027, 1, 3), date(2027, 1, 4)],
+        "is_open": [False, False, False, True],
+    }).write_parquet(cal_dir / "part.parquet")
+
+    holiday = date(2027, 1, 1)
+    p_res = run_prepare(
+        warehouse=wh,
+        kpl_concept_root=kpl_root,
+        shadow_root=shadow_root,
+        session=holiday,
+        now=datetime(2027, 1, 1, 9, 0, 5, tzinfo=BJ_TZ),
+    )
+    assert p_res == {"status": "skipped", "reason": "non_trading_day", "session": "2027-01-01"}
+
+    s_res = run_settle(warehouse=wh, shadow_root=shadow_root, session=holiday)
+    assert s_res == {"status": "skipped", "reason": "non_trading_day", "session": "2027-01-01"}
+    assert not shadow_root.exists()
+
+    assert prepare_main([
+        "--warehouse", str(wh),
+        "--kpl-concept-root", str(kpl_root),
+        "--shadow-root", str(shadow_root),
+        "--date", "2027-01-01",
+    ]) == 0
+    assert settle_main([
+        "--warehouse", str(wh),
+        "--shadow-root", str(shadow_root),
+        "--date", "2027-01-01",
+    ]) == 0
+
+    # Top-level warehouse mount symlink (as in production /home/ubuntu/qsys/warehouse -> /data/qsys/warehouse) works
+    wh_link = tmp_path / "warehouse_link"
+    wh_link.symlink_to(wh)
+    assert run_settle(warehouse=wh_link, shadow_root=shadow_root, session=holiday)["status"] == "skipped"
+
+    # Existing settled state or premarket snapshot on a calendar holiday must fail-closed across both entrypoints
+    atomic_write_json(shadow_root, "state/book_state_20270101.json", {"session": "2027-01-01"})
+    with pytest.raises(PremarketChainError, match="与交易日历冲突"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=holiday)
+    with pytest.raises(PremarketChainError, match="与交易日历冲突"):
+        run_prepare(
+            warehouse=wh, kpl_concept_root=kpl_root, shadow_root=shadow_root,
+            session=holiday, now=datetime(2027, 1, 1, 9, 0, 5, tzinfo=BJ_TZ),
+        )
+    (shadow_root / "state/book_state_20270101.json").unlink()
+
+    atomic_write_json(shadow_root, "snapshots/premarket_20270101.json", {"session": "2027-01-01"})
+    with pytest.raises(PremarketChainError, match="与交易日历冲突"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=holiday)
+    with pytest.raises(PremarketChainError, match="与交易日历冲突"):
+        run_prepare(
+            warehouse=wh, kpl_concept_root=kpl_root, shadow_root=shadow_root,
+            session=holiday, now=datetime(2027, 1, 1, 9, 0, 5, tzinfo=BJ_TZ),
+        )
+
+    # Dangling symlink or regular file as shadow_root must fail-closed even on holidays
+    dangling_root = tmp_path / "dangling_shadow"
+    dangling_root.symlink_to(tmp_path / "nonexistent_target")
+    with pytest.raises(ShadowPathError):
+        run_settle(warehouse=wh, shadow_root=dangling_root, session=holiday)
+
+    file_root = tmp_path / "file_shadow"
+    file_root.write_text("not-a-dir", encoding="utf-8")
+    with pytest.raises(ShadowPathError):
+        run_settle(warehouse=wh, shadow_root=file_root, session=holiday)
+
+    # Open trading day without premarket chain must still fail-closed
+    with pytest.raises(PremarketChainError, match="盘前哈希链校验失败"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 4))
+
+
+def test_trading_day_guard_fails_closed_on_missing_or_corrupt_calendar(tmp_path: Path):
+    from qsys.research.kpl_auction_shadow.io_guard import resolve_trading_day
+
+    wh = tmp_path / "warehouse"
+    kpl_root = wh / "kpl_concept_cons"
+    shadow_root = tmp_path / "shadow"
+
+    # 1. Missing warehouse / trading_calendar directory -> fail-closed (not skipped)
+    with pytest.raises(PremarketChainError, match="warehouse 路径无效"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+    wh.mkdir(parents=True)
+    with pytest.raises(PremarketChainError, match="缺少交易日历目录"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+    with pytest.raises(PremarketChainError, match="缺少交易日历目录"):
+        run_prepare(
+            warehouse=wh, kpl_concept_root=kpl_root, shadow_root=shadow_root,
+            session=date(2027, 1, 1), now=datetime(2027, 1, 1, 9, 0, 5, tzinfo=BJ_TZ),
+        )
+
+    # 2. Missing target year partition -> fail-closed
+    cal_2026 = wh / "trading_calendar/year=2026"
+    cal_2026.mkdir(parents=True)
+    pl.DataFrame({"market": ["SSE"], "dt": [date(2026, 12, 31)], "is_open": [True]}).write_parquet(
+        cal_2026 / "part.parquet"
+    )
+    with pytest.raises(PremarketChainError, match="缺少 2027 年交易日历分区"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+
+    # 3. Missing target date inside range (gap) -> MUST fail-closed (never inferred as holiday)
+    cal_2027 = wh / "trading_calendar/year=2027"
+    cal_2027.mkdir(parents=True)
+    pl.DataFrame({
+        "market": ["SSE", "SSE"],
+        "dt": [date(2027, 1, 4), date(2027, 1, 6)],
+        "is_open": [True, True],
+    }).write_parquet(cal_2027 / "part.parquet")
+    with pytest.raises(PremarketChainError, match="缺少目标日期 2027-01-05"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 5))
+    # Cross-gap prev_day resolution also fails closed (2027-01-06 missing 2027-01-05)
+    with pytest.raises(PremarketChainError, match="缺少自然日 2027-01-05"):
+        resolve_trading_day(wh, date(2027, 1, 6), need_prev_day=True)
+
+    # 4. Cross-year prev_day succeeds when continuous, fails when previous year partition is missing
+    pl.DataFrame({
+        "market": ["SSE", "SSE", "SSE", "SSE"],
+        "dt": [date(2027, 1, 1), date(2027, 1, 2), date(2027, 1, 3), date(2027, 1, 4)],
+        "is_open": [False, False, False, True],
+    }).write_parquet(cal_2027 / "part.parquet")
+    assert resolve_trading_day(wh, date(2027, 1, 4), need_prev_day=True) == (True, date(2026, 12, 31))
+    (cal_2026 / "part.parquet").unlink()
+    with pytest.raises(PremarketChainError, match="缺少 2026 年交易日历分区"):
+        resolve_trading_day(wh, date(2027, 1, 4), need_prev_day=True)
+
+    # 5. Missing market column or non-string market dtype -> fail-closed
+    pl.DataFrame({"dt": [date(2027, 1, 1)], "is_open": [False]}).write_parquet(cal_2027 / "part.parquet")
+    with pytest.raises(PremarketChainError, match="缺少必需列"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+    pl.DataFrame({"market": [1], "dt": [date(2027, 1, 1)], "is_open": [False]}).write_parquet(
+        cal_2027 / "part.parquet"
+    )
+    with pytest.raises(PremarketChainError, match="market 列类型非法"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+    pl.DataFrame({
+        "market": ["SSE", None],
+        "dt": [date(2027, 1, 1), date(2027, 1, 1)],
+        "is_open": [False, True],
+    }).write_parquet(cal_2027 / "part.parquet")
+    with pytest.raises(PremarketChainError, match="空 market 记录"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+    pl.DataFrame({
+        "market": ["SSE", " SSE "],
+        "dt": [date(2027, 1, 1), date(2027, 1, 1)],
+        "is_open": [False, True],
+    }).write_parquet(cal_2027 / "part.parquet")
+    with pytest.raises(PremarketChainError, match="非规范 SSE market"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+
+    # 6. Wrong year in partition, duplicate date, contradictory is_open, null dt/is_open, corrupt parquet
+    pl.DataFrame({
+        "market": ["SSE"],
+        "dt": [date(2026, 12, 31)],
+        "is_open": [True],
+    }).write_parquet(cal_2027 / "part.parquet")
+    with pytest.raises(PremarketChainError, match="年份归属错误"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+
+    pl.DataFrame({
+        "market": ["SSE", "SSE"],
+        "dt": [date(2027, 1, 1), date(2027, 1, 1)],
+        "is_open": [False, False],
+    }).write_parquet(cal_2027 / "part.parquet")
+    with pytest.raises(PremarketChainError, match="重复的日期记录"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+
+    pl.DataFrame({
+        "market": ["SSE", "SSE"],
+        "dt": [date(2027, 1, 1), date(2027, 1, 1)],
+        "is_open": [False, True],
+    }).write_parquet(cal_2027 / "part.parquet")
+    with pytest.raises(PremarketChainError, match="矛盾的开休市状态"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+
+    pl.DataFrame({
+        "market": ["SSE"],
+        "dt": [date(2027, 1, 1)],
+        "is_open": [None],
+    }).cast({"market": pl.String, "dt": pl.Date, "is_open": pl.Boolean}).write_parquet(
+        cal_2027 / "part.parquet"
+    )
+    with pytest.raises(PremarketChainError, match="存在空 dt 或 is_open"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+
+    (cal_2027 / "part.parquet").write_bytes(b"not-a-parquet")
+    with pytest.raises(PremarketChainError, match="读取交易日历分区失败"):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+
+    # 7. Symlink inside trading_calendar -> ShadowPathError
+    outside = tmp_path / "outside.parquet"
+    pl.DataFrame({"market": ["SSE"], "dt": [date(2027, 1, 1)], "is_open": [False]}).write_parquet(outside)
+    (cal_2027 / "part.parquet").unlink()
+    (cal_2027 / "part.parquet").symlink_to(outside)
+    with pytest.raises(ShadowPathError):
+        run_settle(warehouse=wh, shadow_root=shadow_root, session=date(2027, 1, 1))
+
+
+@pytest.mark.parametrize("directory", ["state", "snapshots"])
+def test_holiday_rejects_file_in_place_of_artifact_directory(tmp_path, directory):
+    wh = tmp_path / "warehouse"
+    kpl = wh / "kpl_concept_cons"
+    _build_synthetic_warehouse(wh, kpl)
+    holiday = date(2026, 9, 12)
+    shadow = tmp_path / "shadow"
+    shadow.mkdir()
+    invalid = shadow / directory
+    invalid.write_text("invalid")
+    with pytest.raises(ShadowPathError):
+        run_prepare(warehouse=wh, kpl_concept_root=kpl, shadow_root=shadow, session=holiday)
+    with pytest.raises(ShadowPathError):
+        run_settle(warehouse=wh, shadow_root=shadow, session=holiday)
+    assert list(shadow.iterdir()) == [invalid] and invalid.read_text() == "invalid"

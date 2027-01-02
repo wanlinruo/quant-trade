@@ -162,6 +162,40 @@ function Archive({ day, cutoff, book, stock, view, group, choose }: {
 
 type Pane = { data: KplWorkbench; stock: string | null; pick(symbol: string): void }
 
+const money = (amount: number) => amount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+function ShadowBalance({ data, pick }: Pick<Pane, 'data' | 'pick'>) {
+  const balance = data.stage === 'radar' ? data.shadow_balance : null
+  return <details key={data.session + data.cutoff + data.book} className="kp-balance">
+    <summary>原策略影子日结 · {books[data.book]}　{balance
+      ? `账面相符 · 总权益 ¥${money(balance.total_equity)}`
+      : '缺证 · 截止前未取得相符的雷达与日结状态（#971）'}</summary>
+    <p className="kp-note">{data.session} · 上海时间 {at(data.cutoff)} 前。仅核对同日账面数据，无法证明两份归档来自同一次执行或发生了实际成交。新版五组验收仍缺执行回执（#971）。</p>
+    {balance && <>
+      <div className="kp-pair">
+        <span>现金 <b>¥{money(balance.cash)}</b></span>
+        <span>持仓估值 <b>¥{money(balance.market_value)}</b></span>
+        <span>总权益 <strong>¥{money(balance.total_equity)}</strong></span>
+      </div>
+      <div className="kp-pair">
+        <span>期初 100 万元 · 累计收益率 <b>{(balance.cum_return * 100).toFixed(4)}%</b></span>
+        <span>已结算 {balance.settled_days} 日 · 累计平仓 {balance.closed_trades} 笔</span>
+      </div>
+      {balance.positions.length === 0 ? <p>日结空仓</p> : balance.positions.map(row =>
+        <div className="kp-pair" key={row.symbol}>
+          <b>{row.symbol}</b>
+          <span>{row.buy_date} 买入 · {row.qty.toLocaleString('zh-CN')} 股</span>
+          <span>均价 {row.avg_cost.toFixed(4)} · 账面估值单价 {row.last_price.toFixed(4)}</span>
+          <b>¥{money(row.market_value)}</b>
+          {data.candidates?.some(r => r.symbol === row.symbol)
+            ? <button className="kp-link" onClick={() => pick(row.symbol)}>查 {data.session} 筛选 ↗</button>
+            : <span className="kp-note">当日池外</span>}
+        </div>)}
+      <p className="kp-note">估值按影子账留存单价复算，可能沿用成本。累计平仓笔数仅比对两份记录，未逐笔核对历史成交。</p>
+    </>}
+  </details>
+}
+
 function Overview({ data, stock, pick }: Pane) {
   const [focus, setFocus] = useState<string | null>(null)
   const s = data.sentiment
@@ -181,7 +215,7 @@ function Overview({ data, stock, pick }: Pane) {
         {s && <div className="kp-track"><i style={{ width: s.max_exposure * 100 + '%' }} /></div>}
         <div className="kp-pair">最多名额<b>{s?.max_slots ?? '—'}</b></div>
         <div className="kp-pair">每个名额预算占比<b>{s ? Math.round(s.per_slot_budget * 100) + '%' : '—'}</b></div>
-        <div className="kp-gap">实际可新增金额缺证 · 缺持仓、待成交委托和可用现金。</div>
+        <div className="kp-gap">实际可新增金额缺证 · 缺当时的委托和可用资金记录。</div>
       </Panel>
     </div>
     <div className="kp-grid">
@@ -198,6 +232,7 @@ function Overview({ data, stock, pick }: Pane) {
           : <p>暂无领涨记录</p>}
       </Panel>
     </div>
+    <ShadowBalance data={data} pick={pick} />
     <div className="kp-bar"><b>当前股票</b>{stock ? <button className="kp-link" onClick={() => pick(stock)}>{stock} · 查看依据 ↗</button>
       : <span className="kp-note">在选股中心选择股票</span>}
       {data.candidates?.filter(r => r.status === 'buy' && r.symbol !== stock).map(r =>
